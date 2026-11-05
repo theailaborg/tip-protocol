@@ -1391,6 +1391,12 @@ const EMAIL_SEALS_REQUIRED_ACTIVATION_MS = 1793966100000; // 2026-11-06 11:55:00
 // once per anchor, and requeue starts only 10 minutes after it. Every node runs
 // 2.9.7 before the activation. New commit rule.
 const SEALED_REQUEUE_ACTIVATION_MS = 1794309600000; // 2026-11-10 11:20:00 UTC mainnet activation
+// Committee-only quorums, certs on a quorum of committee parents, and recursive anchor commit
+// (Bullshark's rule, so the committed sequence depends on the DAG alone, not on when votes arrived).
+// Changes which anchors commit, so every node, partners included, runs it before this epoch.
+// Placeholder: never. Set the real epoch at release; TIP_DETERMINISTIC_COMMIT_ACTIVATION_MS
+// overrides it (identical on every node, or an isolated test cluster only).
+const DETERMINISTIC_COMMIT_ACTIVATION_MS = Number.MAX_SAFE_INTEGER;
 
 const ORG_MEMBER_STATUS = Object.freeze({
   INVITED: "invited",
@@ -1472,6 +1478,7 @@ module.exports = {
   EMAIL_PRIVATE_ACTIVATION_MS,
   EMAIL_SEALS_REQUIRED_ACTIVATION_MS,
   SEALED_REQUEUE_ACTIVATION_MS,
+  DETERMINISTIC_COMMIT_ACTIVATION_MS,
   ORG_MEMBER_ROLES,
   ORG_MEMBER_EXTRA_ROLES,
   ORG_MEMBER_ROLES_CHANGE,

@@ -173,6 +173,7 @@ function loadConfig() {
     orgMembersActivationMs: _epochMsOverride("TIP_ORG_MEMBERS_ACTIVATION_MS"),
     keyRetirementActivationMs: _epochMsOverride("TIP_KEY_RETIREMENT_ACTIVATION_MS"),
     scoreCauseCheckActivationMs: _epochMsOverride("TIP_SCORE_CAUSE_CHECK_ACTIVATION_MS"),
+    deterministicCommitActivationMs: _epochMsOverride("TIP_DETERMINISTIC_COMMIT_ACTIVATION_MS"),
     prescanReviewCapActivationMs: _epochMsOverride("TIP_PRESCAN_REVIEW_CAP_ACTIVATION_MS"),
     prescanReviewCloseActivationMs: _epochMsOverride("TIP_PRESCAN_REVIEW_CLOSE_ACTIVATION_MS"),
     authorExtraRolesActivationMs: _epochMsOverride("TIP_AUTHOR_EXTRA_ROLES_ACTIVATION_MS"),
