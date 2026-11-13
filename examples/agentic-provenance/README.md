@@ -118,7 +118,7 @@ Python 3.11+ and a `cryptography` release with ML-DSA support (tested with 50.0.
 ```bash
 cd examples/agentic-provenance
 python -m pip install "cryptography>=50" pytest
-python -m pytest -q                 # 35 tests
+python -m pytest -q                 # 50 tests
 python demo.py --export out/        # narrated run, writes evidence bundles
 ```
 
@@ -191,3 +191,46 @@ later stops new actions and leaves earlier receipts valid.
 3. If useful to the maintainers, an RFC for delegation and revocation records as TIP transaction types, with Node and Python reference implementations.
 
 License: TIPCL-1.0, see [LICENSE.txt](../../LICENSE.txt).
+
+## Local assurance exercises (13 November)
+
+The additional `test_assurance.py` cases use synthetic data only:
+
+```bash
+python -m pytest -q test_tip_agentic.py test_assurance.py
+python benchmark.py --sizes 1000 10000 100000 --samples 100 --output review-13nov/benchmark.json
+```
+
+`assurance.verify_run` verifies the complete ordered receipt list against a
+separately retained final signed checkpoint, detecting loss, duplication and
+reordering. Use a fresh gateway log for each run. There is no signed run ID or
+external checkpoint anchor, so an older checkpoint cannot establish that no
+later receipts were withheld. This helper checks the log; use `verify_evidence`
+for each action's authority.
+
+`SiteGateway(..., evidence_sink=callback)` accepts an optional synchronous
+callback that must return `True` after accepting a copy of the signed outcome.
+An exception or missing acknowledgement stops the action before content and
+local log mutation, and releases the reserved nonce for retry. Checkpoint
+signing failure also leaves content and the log unchanged. Without a callback,
+only the local in-memory log is used. The callback is trusted and must not
+reenter the gateway. This is a serial in-memory demonstration: there is no
+atomic transaction spanning a remote service and a durable content store.
+A crash or content-store failure after evidence acknowledgement still needs a
+prepare/commit and recovery design; an acknowledgement lost after remote
+acceptance can leave remote evidence for an action that did not execute.
+
+`assurance.EncryptedRecordStore` can replace `gateway.store` for a demonstration
+of AES-256-GCM encryption with an independent key per record. A signed delete
+removes the record key; ciphertext remains and prior audit receipts still
+verify. Python key-reference removal does not guarantee erasure from memory,
+backups or other holders. Keys and ciphertext are in the same process; this
+is not a KMS. Logs still expose metadata and exact plaintext commitments, so
+this example does not establish GDPR erasure or HIPAA compliance. No real
+patient information belongs in these tests.
+
+The benchmark separates bulk receipt signature rates from sampled complete
+action latency at each prefilled log depth. It encodes real records to measure
+sizes; it does not run 100,000 sequential full gateway actions. See
+`review-13nov/REPORT.md` and the raw benchmark JSON for measured values, commands
+and limitations.

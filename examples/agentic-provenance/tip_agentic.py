@@ -27,6 +27,7 @@ License: TIPCL-1.0 (see LICENSE.txt at the repository root).
 from __future__ import annotations
 
 import hashlib
+import copy
 import json
 import secrets
 from dataclasses import dataclass, field
@@ -500,12 +501,17 @@ class SiteGateway:
         directory: IdentityDirectory,
         clock: Callable[[], int],
         max_skew_ms: int = 300_000,
+        evidence_sink: Callable[[dict], bool] | None = None,
     ) -> None:
         self.signer = signer
         self.site_identity = site_identity
         self.directory = directory
         self.clock = clock
         self.max_skew_ms = max_skew_ms
+        # Optional synchronous evidence service. It must acknowledge the exact
+        # outcome before this single-process demo changes content or its log.
+        # This is not a distributed transaction or a durable crash-recovery log.
+        self.evidence_sink = evidence_sink
         self.store: dict[str, bytes] = {}
         self.log: list[str] = []
         self._seen: set[tuple[str, str]] = set()
@@ -523,9 +529,15 @@ class SiteGateway:
         before = self.store.get(resource) if isinstance(resource, str) else None
         before_hash = None if before is None else content_hash(before)
         after_hash = before_hash
+        reserved_replay_key = None
 
         def decide(decision: str, reason: str) -> dict:
-            return self._record(request, body, decision, reason, before_hash, after_hash, now)
+            try:
+                return self._record(request, body, decision, reason, before_hash, after_hash, now)
+            except Exception:
+                if reserved_replay_key is not None:
+                    self._seen.discard(reserved_replay_key)
+                raise
 
         if not _verify_record(request, "agent_key") or body.get("type") != "action":
             return decide("rejected", "request signature invalid")
@@ -542,6 +554,7 @@ class SiteGateway:
         if replay_key in self._seen:
             return decide("rejected", "replayed request")
         self._seen.add(replay_key)
+        reserved_replay_key = replay_key
 
         auth = check_authority(
             body, {record_id(d): d for d in delegations}, list(revocations), self.directory, now
@@ -565,12 +578,15 @@ class SiteGateway:
             return decide("rejected", "resource changed since the agent read it")
 
         if action in WRITE_ACTIONS:
-            self.store[resource] = content
             after_hash = content_hash(content)
         elif action == "delete":
-            del self.store[resource]
             after_hash = None
-        return decide("committed", "")
+        outcome = decide("committed", "")
+        if action in WRITE_ACTIONS:
+            self.store[resource] = content
+        elif action == "delete":
+            del self.store[resource]
+        return outcome
 
     def _record(self, request, body, decision, reason, before_hash, after_hash, now) -> dict:
         receipt = self.signer.sign_body({
@@ -590,21 +606,26 @@ class SiteGateway:
             "decided_at": now,
             "log_index": len(self.log),
         })
-        self.log.append(record_id(receipt))
+        proposed_log = [*self.log, record_id(receipt)]
         checkpoint = self.signer.sign_body({
             "schema": SCHEMA,
             "type": "checkpoint",
             "site": self.site_identity,
             "site_key": self.signer.public_key_hex,
-            "size": len(self.log),
-            "root": merkle_root(self.log),
+            "size": len(proposed_log),
+            "root": merkle_root(proposed_log),
             "at": now,
         })
-        return {
+        outcome = {
             "receipt": receipt,
-            "proof": merkle_proof(self.log, len(self.log) - 1),
+            "proof": merkle_proof(proposed_log, len(proposed_log) - 1),
             "checkpoint": checkpoint,
         }
+        if self.evidence_sink is not None:
+            if self.evidence_sink(copy.deepcopy(outcome)) is not True:
+                raise ConnectionError("evidence service did not acknowledge the outcome")
+        self.log.append(record_id(receipt))
+        return outcome
 
 
 # --- Independent verification ----------------------------------------------
