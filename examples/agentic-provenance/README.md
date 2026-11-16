@@ -118,7 +118,7 @@ Python 3.11+ and a `cryptography` release with ML-DSA support (tested with 50.0.
 ```bash
 cd examples/agentic-provenance
 python -m pip install "cryptography>=50" pytest
-python -m pytest -q                 # 50 tests
+python -m pytest -q                 # 97 tests
 python demo.py --export out/        # narrated run, writes evidence bundles
 ```
 
@@ -234,3 +234,15 @@ action latency at each prefilled log depth. It encodes real records to measure
 sizes; it does not run 100,000 sequential full gateway actions. See
 `review-13nov/REPORT.md` and the raw benchmark JSON for measured values, commands
 and limitations.
+
+## TIP Agent Conformance Checklist
+
+[CONFORMANCE.md](CONFORMANCE.md) maps items 7, 15, 16, 27 and 2 to runnable
+synthetic tests, and explains the local Agent Record, Mandate, Action Request,
+Receipt and Seal terminology. Existing wire names and APIs remain compatible.
+Approval and Stop All records are outside this build.
+
+The gateway now uses an incremental Merkle log, a shared principal budget for
+synthetic payments, cycle checks, Receipt-based output lineage and optional
+Agent Record enrolment. See the checklist for the tested contracts and their
+limits; see `review-16nov/REPORT.md` for measured before/after results.
