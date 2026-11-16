@@ -31,6 +31,7 @@ import copy
 import json
 import secrets
 from dataclasses import dataclass, field
+from collections.abc import Sequence
 from typing import Any, Callable, Iterable
 
 try:
@@ -442,6 +443,110 @@ def _node_hash(left: str, right: str) -> str:
     return shake256("N" + left + right)
 
 
+@dataclass(frozen=True, slots=True)
+class _MerkleNode:
+    size: int
+    digest: str
+    left: _MerkleNode | None = None
+    right: _MerkleNode | None = None
+    item: str | None = None
+
+
+def _join(left: _MerkleNode, right: _MerkleNode) -> _MerkleNode:
+    return _MerkleNode(left.size + right.size, _node_hash(left.digest, right.digest), left, right)
+
+
+def _append_tree(root: _MerkleNode | None, leaf: _MerkleNode) -> _MerkleNode:
+    if root is None:
+        return leaf
+    if root.size & (root.size - 1) == 0:
+        return _join(root, leaf)
+    return _join(root.left, _append_tree(root.right, leaf))
+
+
+def _tree_proof(root: _MerkleNode | None, index: int) -> list[dict] | None:
+    if root is None or not 0 <= index < root.size:
+        return None
+    proof = []
+    while root.left is not None:
+        if index < root.left.size:
+            proof.append({"hash": root.right.digest, "position": "right"})
+            root = root.left
+        else:
+            proof.append({"hash": root.left.digest, "position": "left"})
+            index -= root.left.size
+            root = root.right
+    return proof[::-1]
+
+
+class IncrementalMerkleLog(Sequence):
+    """Cached TIP Merkle tree: O(log n) append/proof, O(1) current root.
+
+    Immutable nodes share unchanged subtrees, so preparing a Receipt/Seal can
+    fail without publishing a partial log. Odd subtrees promote unchanged,
+    exactly as in shared/merkle.js. The live tree occupies O(n) memory.
+    Bulk restoration is O(n); iteration/serialisation is deliberately O(n).
+    """
+
+    def __init__(self, items=()):
+        items = list(items)
+        def build(start, size):
+            if size == 0:
+                return None
+            if size == 1:
+                return _MerkleNode(1, _leaf_hash(items[start]), item=items[start])
+            split = 1 << ((size - 1).bit_length() - 1)
+            return _join(build(start, split), build(start + split, size - split))
+        self._root = build(0, len(items))
+
+    @property
+    def root(self):
+        return self._root.digest if self._root else shake256("tip-merkle-empty-tree")
+
+    def prepare_append(self, item):
+        return _append_tree(self._root, _MerkleNode(1, _leaf_hash(item), item=item))
+
+    def append(self, item):
+        root = self.prepare_append(item)
+        self._root = root
+
+    def proof(self, index):
+        return _tree_proof(self._root, index)
+
+    def __len__(self):
+        return self._root.size if self._root else 0
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return list(self)[index]
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        node = self._root
+        while node.left is not None:
+            if index < node.left.size:
+                node = node.left
+            else:
+                index -= node.left.size
+                node = node.right
+        return node.item
+
+    def __iter__(self):
+        stack = [self._root] if self._root else []
+        while stack:
+            node = stack.pop()
+            if node.left is None:
+                yield node.item
+            else:
+                stack.extend((node.right, node.left))
+
+    def __eq__(self, other):
+        if isinstance(other, IncrementalMerkleLog):
+            return list(self) == list(other)
+        return list(self) == other
+
+
 def _levels(leaves: list[str]) -> list[list[str]]:
     if not leaves:
         return []
@@ -457,12 +562,16 @@ def _levels(leaves: list[str]) -> list[list[str]]:
 
 
 def merkle_root(items: list[str]) -> str:
+    if isinstance(items, IncrementalMerkleLog):
+        return items.root
     if not items:
         return shake256("tip-merkle-empty-tree")
     return _levels([_leaf_hash(x) for x in items])[-1][0]
 
 
 def merkle_proof(items: list[str], index: int) -> list[dict] | None:
+    if isinstance(items, IncrementalMerkleLog):
+        return items.proof(index)
     levels = _levels([_leaf_hash(x) for x in items])
     if not levels or not (0 <= index < len(levels[0])):
         return None
@@ -513,8 +622,17 @@ class SiteGateway:
         # This is not a distributed transaction or a durable crash-recovery log.
         self.evidence_sink = evidence_sink
         self.store: dict[str, bytes] = {}
-        self.log: list[str] = []
+        self.log = []
         self._seen: set[tuple[str, str]] = set()
+
+    @property
+    def log(self) -> IncrementalMerkleLog:
+        return self._log
+
+    @log.setter
+    def log(self, items):
+        # Compatibility for existing fixture/benchmark bulk log restoration.
+        self._log = IncrementalMerkleLog(items)
 
     def submit(
         self,
@@ -606,25 +724,28 @@ class SiteGateway:
             "decided_at": now,
             "log_index": len(self.log),
         })
-        proposed_log = [*self.log, record_id(receipt)]
+        rid = record_id(receipt)
+        proposed_root = self.log.prepare_append(rid)
         checkpoint = self.signer.sign_body({
             "schema": SCHEMA,
             "type": "checkpoint",
             "site": self.site_identity,
             "site_key": self.signer.public_key_hex,
-            "size": len(proposed_log),
-            "root": merkle_root(proposed_log),
+            "size": len(self.log) + 1,
+            "root": proposed_root.digest,
             "at": now,
         })
         outcome = {
             "receipt": receipt,
-            "proof": merkle_proof(proposed_log, len(proposed_log) - 1),
+            "proof": _tree_proof(proposed_root, len(self.log)),
             "checkpoint": checkpoint,
         }
         if self.evidence_sink is not None:
             if self.evidence_sink(copy.deepcopy(outcome)) is not True:
                 raise ConnectionError("evidence service did not acknowledge the outcome")
-        self.log.append(record_id(receipt))
+        # Publishing the prepared immutable root avoids both a full log copy
+        # and a second append calculation. Only this serial gateway owns it.
+        self.log._root = proposed_root
         return outcome
 
 
