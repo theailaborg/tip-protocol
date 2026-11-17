@@ -262,6 +262,34 @@ one worker (Python 3.12, AMD EPYC), median added latency per action:
 
 These are machine-specific samples, not capacity guarantees.
 
+## Privacy convergence
+
+Agents can each stay inside their own Mandate while, together, they assemble
+data on more people than anyone approved. Three claim-preparation agents that
+may each read "some patient records" can between them read every patient's
+records. Budgets catch this for money; this extension catches it for people.
+
+A root Mandate can carry `exposure: {id, purpose, max_subjects}`. The site
+knows which stored records belong to which data subject (`gateway.subject_of`,
+salted pseudonyms). For every principal and exposure id it counts the distinct
+subjects touched by all agents, under one lock:
+
+- an action that would bring in one subject too many gets a signed refusal;
+- re-reading a subject already in the batch does not count again;
+- the request's `purpose` must equal the Mandate's purpose;
+- personal data is refused outright when the Mandate has no exposure limit;
+- sub-Mandates can only narrow the limit, never rename or widen it, and a
+  later root Mandate cannot reset an established limit;
+- receipts record counts only (`subjects_before`, `subjects_after`), never the
+  subject identifiers, and verifiers check that arithmetic.
+
+`test_privacy_convergence.py` covers these cases with synthetic data. Limits:
+counters are in memory and per gateway; the subject mapping is the site's own
+and is trusted; the count is shared across agents, so a narrower child limit
+is checked against the principal-wide total, not a separate per-agent count.
+This is the database "aggregation problem" applied to delegated agents; it is
+a design demonstration, not a HIPAA or GDPR compliance claim.
+
 ## TIP Agent Conformance Checklist
 
 [CONFORMANCE.md](CONFORMANCE.md) maps items 7, 15, 16, 27 and 2 to runnable

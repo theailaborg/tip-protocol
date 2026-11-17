@@ -382,8 +382,14 @@ def issue_delegation(
     parent: str | None = None,
     issued_at: int | None = None,
     budget: dict | None = None,
+    exposure: dict | None = None,
 ) -> dict:
-    """Sign a Mandate authorising an agent key (wire type remains delegation)."""
+    """Sign a Mandate authorising an agent key (wire type remains delegation).
+
+    `exposure` = {id, purpose, max_subjects} caps how many distinct data
+    subjects (for example patients) all agents acting for the principal may
+    touch together under this purpose. Sub-Mandates can only narrow it.
+    """
     return issuer.sign_body({
         "schema": SCHEMA,
         "type": "delegation",
@@ -398,6 +404,7 @@ def issue_delegation(
         "issued_at": not_before if issued_at is None else issued_at,
         "nonce": secrets.token_hex(16),
         **({"budget": copy.deepcopy(budget)} if budget is not None else {}),
+        **({"exposure": copy.deepcopy(exposure)} if exposure is not None else {}),
     })
 
 
@@ -426,6 +433,7 @@ def make_request(
     agent_record: dict | None = None,
     runtime_hashes: dict | None = None,
     audience: str | None = None,
+    purpose: str | None = None,
 ) -> dict:
     """Sign an Action Request committing to the exact intended action.
 
@@ -438,6 +446,7 @@ def make_request(
         "agent": agent_id(agent.public_key_hex),
         "agent_key": agent.public_key_hex,
         **({"audience": audience} if audience is not None else {}),
+        **({"purpose": purpose} if purpose is not None else {}),
         "chain": list(chain),
         "action": action,
         "resource": resource,
@@ -477,10 +486,19 @@ class Authority:
     scope: dict | None = None
     budget: dict | None = None
     root_budget: dict | None = None
+    exposure: dict | None = None
+    root_exposure: dict | None = None
 
 
 def _amount(value) -> bool:
     return type(value) is int and 0 <= value <= 2**53 - 1
+
+
+def _valid_exposure(exposure) -> bool:
+    return (isinstance(exposure, dict)
+            and set(exposure) == {"id", "purpose", "max_subjects"}
+            and all(isinstance(exposure[k], str) and exposure[k] for k in ("id", "purpose"))
+            and _amount(exposure["max_subjects"]) and exposure["max_subjects"] > 0)
 
 
 def _valid_budget(budget) -> bool:
@@ -570,6 +588,22 @@ def check_authority(
             return Authority(INVALID, "sub-Mandate budget changes identity or widens its parent")
         budget = narrowed
 
+    # The same rule for data exposure: the root Mandate sets how many distinct
+    # data subjects all agents together may touch for one purpose.
+    root_exposure = bodies[0].get("exposure")
+    exposure = root_exposure
+    if "exposure" in bodies[0] and not _valid_exposure(exposure):
+        return Authority(INVALID, "malformed root Mandate exposure limit")
+    for child in bodies[1:]:
+        if "exposure" not in child:
+            continue
+        narrowed = child["exposure"]
+        if (exposure is None or not _valid_exposure(narrowed)
+                or narrowed["id"] != exposure["id"] or narrowed["purpose"] != exposure["purpose"]
+                or narrowed["max_subjects"] > exposure["max_subjects"]):
+            return Authority(INVALID, "sub-Mandate exposure limit changes identity or widens its parent")
+        exposure = narrowed
+
     leaf = bodies[-1]
     if leaf["subject"] != request_body.get("agent") or leaf["subject_key"] != request_body.get("agent_key"):
         return Authority(INVALID, "acting key is not the key the chain delegates to")
@@ -613,6 +647,8 @@ def check_authority(
         scope=leaf["scope"],
         budget=copy.deepcopy(budget),
         root_budget=copy.deepcopy(root_budget),
+        exposure=copy.deepcopy(exposure),
+        root_exposure=copy.deepcopy(root_exposure),
     )
 
 
@@ -848,6 +884,12 @@ class SiteGateway:
         self._seen: dict[tuple[str, str], int] = {}
         self._budget_spend: dict[tuple[str, str], int] = {}
         self._budget_limits: dict[tuple[str, str], tuple[str, int]] = {}
+        # Which stored resources belong to which data subject (for example a
+        # salted patient identifier). The site knows this; receipts carry only
+        # counts, never the subject identifiers.
+        self.subject_of: dict[str, str] = {}
+        self._exposure_subjects: dict[tuple[str, str], set[str]] = {}
+        self._exposure_limits: dict[tuple[str, str], tuple[str, int]] = {}
         self._lock = threading.RLock()
         self._submitting = False
 
@@ -891,10 +933,12 @@ class SiteGateway:
         after_hash = before_hash
         reserved_replay_key = None
         budget_state = None
+        exposure_state = None
 
         def decide(decision: str, reason: str) -> dict:
             try:
-                return self._record(request, body, decision, reason, before_hash, after_hash, now, budget_state)
+                return self._record(request, body, decision, reason, before_hash, after_hash, now,
+                                    budget_state, exposure_state)
             except Exception:
                 if reserved_replay_key is not None:
                     self._seen.pop(reserved_replay_key, None)
@@ -986,6 +1030,33 @@ class SiteGateway:
         elif "spend" in body:
             return decide("rejected", "spend has no root Mandate budget")
 
+        # Privacy convergence: each agent may stay inside its own Mandate while
+        # the agents together assemble data on more people than the principal
+        # approved. Count distinct data subjects per principal and exposure id.
+        exposure_account = None
+        subject = self.subject_of.get(resource)
+        if subject is not None:
+            if auth.exposure is None:
+                return decide("rejected", "personal data requires a Mandate exposure limit")
+            exposure = auth.exposure
+            if body.get("purpose") != exposure["purpose"]:
+                return decide("rejected", "request purpose does not match the Mandate's stated purpose")
+            exposure_account = (auth.principal, exposure["id"])
+            definition_x = (auth.root_exposure["purpose"], auth.root_exposure["max_subjects"])
+            if (exposure_account in self._exposure_limits
+                    and self._exposure_limits[exposure_account] != definition_x):
+                return decide("rejected", "root Mandate conflicts with the established exposure limit")
+            seen = self._exposure_subjects.get(exposure_account, set())
+            new_subject = subject not in seen
+            exposure_state = {"principal": auth.principal, "id": exposure["id"],
+                              "purpose": exposure["purpose"], "max_subjects": exposure["max_subjects"],
+                              "subjects_before": len(seen), "subjects_after": len(seen)}
+            if new_subject and len(seen) + 1 > exposure["max_subjects"]:
+                return decide("rejected", "combined access would exceed the principal's data-subject limit")
+            exposure_state["subjects_after"] = len(seen) + (1 if new_subject else 0)
+        elif "purpose" in body and auth.exposure is None:
+            return decide("rejected", "purpose has no root Mandate exposure limit")
+
         if action in WRITE_ACTIONS:
             after_hash = content_hash(content)
         elif action == "delete":
@@ -998,9 +1069,13 @@ class SiteGateway:
         if account is not None:
             self._budget_limits[account] = definition
             self._budget_spend[account] = budget_state["spent_after"]
+        if exposure_account is not None:
+            self._exposure_limits[exposure_account] = definition_x
+            self._exposure_subjects.setdefault(exposure_account, set()).add(subject)
         return outcome
 
-    def _record(self, request, body, decision, reason, before_hash, after_hash, now, budget_state=None) -> dict:
+    def _record(self, request, body, decision, reason, before_hash, after_hash, now,
+                budget_state=None, exposure_state=None) -> dict:
         request_ref = None
         if isinstance(request, dict) and isinstance(request.get("body"), dict):
             try:
@@ -1024,6 +1099,7 @@ class SiteGateway:
             "decided_at": now,
             "log_index": len(self.log),
             **({"budget": budget_state} if budget_state is not None else {}),
+            **({"exposure": exposure_state} if exposure_state is not None else {}),
         })
         rid = record_id(receipt)
         proposed_root = self.log.prepare_append(rid)
@@ -1168,6 +1244,20 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
                 return Verdict(INVALID, ["committed Receipt violates its Mandate budget"], answers)
         elif "spend" in qb or "budget" in rb:
             return Verdict(INVALID, ["committed spend has no root Mandate budget"], answers)
+        xstate = rb.get("exposure")
+        if xstate is not None:
+            ex = auth.exposure
+            if (ex is None or not isinstance(xstate, dict)
+                    or qb.get("purpose") != ex["purpose"]
+                    or any(xstate.get(k) != v for k, v in {
+                        "principal": auth.principal, "id": ex["id"], "purpose": ex["purpose"],
+                        "max_subjects": ex["max_subjects"]}.items())
+                    or not _amount(xstate.get("subjects_before")) or not _amount(xstate.get("subjects_after"))
+                    or xstate["subjects_after"] - xstate["subjects_before"] not in (0, 1)
+                    or xstate["subjects_after"] > ex["max_subjects"]):
+                return Verdict(INVALID, ["committed Receipt violates its Mandate exposure limit"], answers)
+        elif "purpose" in qb and auth.exposure is None:
+            return Verdict(INVALID, ["committed purpose has no root Mandate exposure limit"], answers)
         if qb["action"] in WRITE_ACTIONS and rb["after_hash"] != qb["content_hash"]:
             return Verdict(INVALID, ["committed content differs from what the agent signed"], answers)
         if content is not None and content_hash(content) != rb["after_hash"]:
