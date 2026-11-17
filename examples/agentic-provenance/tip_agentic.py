@@ -217,6 +217,35 @@ class IdentityDirectory:
     def __init__(self) -> None:
         self._keys: dict[str, str] = {}
         self._agent_records: dict[str, list[dict]] = {}
+        self._revocations: dict[str, tuple[dict, int]] = {}
+
+    def publish_revocation(self, record: dict, at_ms: int) -> str | None:
+        """Accept a signed revocation into the trusted registry.
+
+        The registry, not the submitter, decides which revocations exist, so
+        an agent cannot escape one by leaving it out of its request. The first
+        publication time is kept: a revocation takes effect at the later of
+        its declared time and that publication time, so a back-dated
+        revocation cannot rewrite earlier history. In production this is a
+        TIP transaction ordered by the DAG; here it is an in-memory stand-in.
+        """
+        if not _verify_record(record, "issuer_key"):
+            return None
+        body = record["body"]
+        if (body.get("schema") != SCHEMA or body.get("type") != "revocation"
+                or not isinstance(body.get("target"), str) or not _amount(body.get("revoked_at"))
+                or not _amount(at_ms)):
+            return None
+        rid = record_id(record)
+        self._revocations.setdefault(rid, (copy.deepcopy(record), at_ms))
+        return rid
+
+    def published_revocations(self) -> list[dict]:
+        return [copy.deepcopy(record) for record, _ in self._revocations.values()]
+
+    def revocation_published_at(self, rid: str) -> int | None:
+        entry = self._revocations.get(rid)
+        return None if entry is None else entry[1]
 
     def register(self, tip_identity: str, public_key_hex: str) -> None:
         self._keys[tip_identity] = public_key_hex
@@ -262,8 +291,19 @@ class IdentityDirectory:
 
 # --- Mandate scopes -----------------------------------------------------------------
 
+def _plain_resource(resource: str) -> bool:
+    # Dot segments, percent-encoding and backslashes could make a string that
+    # starts with ".../docs/" resolve outside it; refuse them instead of guessing.
+    if "%" in resource or "\\" in resource:
+        return False
+    path = resource.split("?", 1)[0].split("#", 1)[0]
+    return not any(segment in (".", "..") for segment in path.split("/"))
+
+
 def _resource_matches(resource: str, prefix: str) -> bool:
     # Exact match, or a prefix ending in "/" so ".../docs/" never matches ".../docs-evil".
+    if not isinstance(resource, str) or not _plain_resource(resource):
+        return False
     return resource == prefix or (prefix.endswith("/") and resource.startswith(prefix))
 
 
@@ -385,13 +425,19 @@ def make_request(
     inputs: list[dict] | None = None,
     agent_record: dict | None = None,
     runtime_hashes: dict | None = None,
+    audience: str | None = None,
 ) -> dict:
-    """Sign an Action Request committing to the exact intended action."""
+    """Sign an Action Request committing to the exact intended action.
+
+    `audience` names the receiving site's TIP-ID, so the same signed request
+    cannot be replayed at a different site.
+    """
     return agent.sign_body({
         "schema": SCHEMA,
         "type": "action",
         "agent": agent_id(agent.public_key_hex),
         "agent_key": agent.public_key_hex,
+        **({"audience": audience} if audience is not None else {}),
         "chain": list(chain),
         "action": action,
         "resource": resource,
@@ -535,21 +581,30 @@ def check_authority(
 
     # A revocation counts only if correctly signed by the issuer of the revoked
     # link or of any link above it; unsigned or third-party revocations are ignored.
+    # Revocations come from the trusted registry as well as the presenter, and
+    # only registry-published ones count: an unpublished revocation cannot be
+    # dated. Each takes effect at max(declared time, first publication time).
     position = {did: i for i, did in enumerate(chain)}
-    for rv in revocations:
-        if not _verify_record(rv, "issuer_key"):
+    candidates = {}
+    for rv in list(revocations) + directory.published_revocations():
+        if _verify_record(rv, "issuer_key"):
+            candidates.setdefault(record_id(rv), rv)
+    for rid, rv in candidates.items():
+        published_at = directory.revocation_published_at(rid)
+        if published_at is None:
             continue
         r = rv["body"]
         if r.get("type") != "revocation" or r.get("target") not in position:
             continue
-        if not isinstance(r.get("revoked_at"), int) or isinstance(r.get("revoked_at"), bool):
+        if not _amount(r.get("revoked_at")):
             continue
         upto = position[r["target"]]
         allowed = {(bodies[j]["issuer"], bodies[j]["issuer_key"]) for j in range(upto + 1)}
         if (r.get("issuer"), r.get("issuer_key")) not in allowed:
             continue
-        if r["revoked_at"] <= at_ms:
-            return Authority(INVALID, f"delegation {r['target'][:12]} revoked at {r['revoked_at']}")
+        effective = max(r["revoked_at"], published_at)
+        if effective <= at_ms:
+            return Authority(INVALID, f"delegation {r['target'][:12]} revoked at {effective}")
 
     return Authority(
         VALID,
@@ -719,6 +774,34 @@ def merkle_proof(items: list[str], index: int) -> list[dict] | None:
     return proof
 
 
+def _proof_sides(index: int, size: int) -> list[str] | None:
+    """Sibling sides an inclusion proof must have for leaf `index` in a tree
+    of `size` leaves, under TIP's construction (odd last node promoted)."""
+    if type(index) is not int or type(size) is not int or not 0 <= index < size:
+        return None
+    sides, n = [], size
+    while n > 1:
+        if index % 2 == 1:
+            sides.append("left")
+        elif index + 1 < n:
+            sides.append("right")
+        index //= 2
+        n = (n + 1) // 2
+    return sides
+
+
+def verify_merkle_proof_at(item: str, proof: Any, root: str, index: int, size: int) -> bool:
+    """Inclusion proof bound to a log position: the path shape must be the one
+    leaf `index` has in a log of `size`, so a receipt cannot claim one index
+    while being proven at another."""
+    sides = _proof_sides(index, size)
+    if sides is None or not isinstance(proof, list) or len(proof) != len(sides):
+        return False
+    if any(not isinstance(step, dict) or step.get("position") != side for step, side in zip(proof, sides)):
+        return False
+    return verify_merkle_proof(item, proof, root)
+
+
 def verify_merkle_proof(item: str, proof: Any, root: str) -> bool:
     if not isinstance(proof, list):
         return False
@@ -744,19 +827,25 @@ class SiteGateway:
         clock: Callable[[], int],
         max_skew_ms: int = 300_000,
         evidence_sink: Callable[[dict], bool] | None = None,
+        require_audience: bool = False,
     ) -> None:
         self.signer = signer
         self.site_identity = site_identity
         self.directory = directory
         self.clock = clock
         self.max_skew_ms = max_skew_ms
+        # When True, every request must name this site as its audience.
+        # Requests that name a different site are refused either way.
+        self.require_audience = require_audience
         # Optional synchronous evidence service. It must acknowledge the exact
         # outcome before this single-process demo changes content or its log.
         # This is not a distributed transaction or a durable crash-recovery log.
         self.evidence_sink = evidence_sink
         self.store: dict[str, bytes] = {}
         self.log = []
-        self._seen: set[tuple[str, str]] = set()
+        # Replay keys with their request time. Entries older than twice the
+        # skew window are pruned: such requests are refused as stale anyway.
+        self._seen: dict[tuple[str, str], int] = {}
         self._budget_spend: dict[tuple[str, str], int] = {}
         self._budget_limits: dict[tuple[str, str], tuple[str, int]] = {}
         self._lock = threading.RLock()
@@ -792,7 +881,10 @@ class SiteGateway:
         upstream_evidence: dict | None = None,
     ) -> dict:
         now = self.clock()
-        body = request.get("body", {}) if isinstance(request, dict) else {}
+        body = request.get("body") if isinstance(request, dict) else None
+        if not isinstance(body, dict):
+            body = {}
+        revocations = list(revocations)
         resource = body.get("resource")
         before = self.store.get(resource) if isinstance(resource, str) else None
         before_hash = None if before is None else content_hash(before)
@@ -805,7 +897,7 @@ class SiteGateway:
                 return self._record(request, body, decision, reason, before_hash, after_hash, now, budget_state)
             except Exception:
                 if reserved_replay_key is not None:
-                    self._seen.discard(reserved_replay_key)
+                    self._seen.pop(reserved_replay_key, None)
                 raise
 
         if not _verify_record(request, "agent_key") or body.get("type") != "action":
@@ -819,14 +911,26 @@ class SiteGateway:
             return decide("rejected", "malformed request")
         if abs(now - issued_at) > self.max_skew_ms:
             return decide("rejected", "request is stale or future-dated")
+        audience = body.get("audience")
+        if audience is not None and audience != self.site_identity:
+            return decide("rejected", "request is addressed to a different site")
+        if audience is None and self.require_audience:
+            return decide("rejected", "request does not name this site as its audience")
+        horizon = now - 2 * self.max_skew_ms
+        for key in [k for k, t in self._seen.items() if t < horizon]:
+            del self._seen[key]
         replay_key = (body["agent"], str(body.get("nonce")))
         if replay_key in self._seen:
             return decide("rejected", "replayed request")
-        self._seen.add(replay_key)
+        self._seen[replay_key] = issued_at
         reserved_replay_key = replay_key
 
+        # Presented revocations are published to the trusted registry first,
+        # so they take effect now and are visible to every later check.
+        for rv in revocations:
+            self.directory.publish_revocation(rv, now)
         auth = check_authority(
-            body, {record_id(d): d for d in delegations}, list(revocations), self.directory, now
+            body, {record_id(d): d for d in delegations}, revocations, self.directory, now
         )
         if auth.status != VALID:
             return decide("rejected", auth.reason)
@@ -897,12 +1001,18 @@ class SiteGateway:
         return outcome
 
     def _record(self, request, body, decision, reason, before_hash, after_hash, now, budget_state=None) -> dict:
+        request_ref = None
+        if isinstance(request, dict) and isinstance(request.get("body"), dict):
+            try:
+                request_ref = record_id(request)
+            except (TypeError, ValueError):
+                request_ref = None  # not canonicalisable; refused below, still receipted
         receipt = self.signer.sign_body({
             "schema": SCHEMA,
             "type": "receipt",
             "site": self.site_identity,
             "site_key": self.signer.public_key_hex,
-            "request": record_id(request) if isinstance(request, dict) and "body" in request else None,
+            "request": request_ref,
             "agent": body.get("agent"),
             "chain": body.get("chain"),
             "action": body.get("action"),
@@ -983,10 +1093,13 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
     cb = checkpoint["body"]
     if cb.get("site") != rb["site"] or cb.get("site_key") != site_key or not _verify_record(checkpoint, "site_key"):
         return Verdict(INVALID, ["log checkpoint not signed by the site"])
-    if not (0 <= rb["log_index"] < cb["size"]):
+    index, size = rb.get("log_index"), cb.get("size")
+    if type(index) is not int or type(size) is not int or not (0 <= index < size):
         return Verdict(INVALID, ["receipt index outside the checkpointed log"])
-    if not verify_merkle_proof(record_id(receipt), bundle.get("proof"), cb["root"]):
-        return Verdict(INVALID, ["receipt is not in the checkpointed log"])
+    if not verify_merkle_proof_at(record_id(receipt), bundle.get("proof"), cb.get("root"), index, size):
+        return Verdict(INVALID, ["receipt is not in the checkpointed log at its stated index"])
+    if rb.get("decision") not in ("committed", "rejected"):
+        return Verdict(INVALID, [f"unknown decision value {rb.get('decision')!r}"])
 
     if not isinstance(request, dict) or "body" not in request:
         return Verdict(INDETERMINATE, ["agent's signed request not provided"])
@@ -998,6 +1111,8 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
     for f in ("agent", "chain", "action", "resource"):
         if rb.get(f) != qb.get(f):
             return Verdict(INVALID, [f"receipt '{f}' differs from the signed request"])
+    if qb.get("audience") is not None and qb["audience"] != rb["site"]:
+        return Verdict(INVALID, ["request was addressed to a different site"])
 
     auth = check_authority(
         qb,

@@ -134,9 +134,9 @@ node examples/agentic-provenance/verify_with_tip.js examples/agentic-provenance/
 | Area | Cases |
 |---|---|
 | Identity | another organisation signing authority in a principal's name; a stolen chain used with a different key; a forged request signature; a principal with no TIP identity record |
-| Authority | action outside scope; resource stretched by string prefix; sub-agent widening its own scope; sub-delegation from a key never delegated to; sub-delegation outliving its parent; repeated link (cycle); expiry; revocation by the principal; revocation by an unrelated party (ignored); revocation after the action (history stands) |
+| Authority | action outside scope; resource stretched by string prefix, dot segments or percent-encoding; sub-agent widening its own scope; sub-delegation from a key never delegated to; sub-delegation outliving its parent; repeated link (cycle); expiry; revocation by the principal; revocation by an unrelated party (ignored); revocation after the action (history stands); a published revocation the agent leaves out; a back-dated revocation; a site that ignores the registry |
 | Activity | one-character content substitution; replay; stale or future-dated request; edit based on an outdated read |
-| Record | edited receipt; receipt paired with another request; receipt missing from the log; checkpoint signed by another key; a site committing an action the chain does not authorise; missing delegation (indeterminate, not valid); content that differs from the commit; inclusion proofs across a longer log |
+| Record | edited receipt; receipt paired with another request; receipt missing from the log; receipt claiming a different log position; unknown decision label; malformed request bodies (signed refusal, no crash); request addressed to another site; checkpoint signed by another key; a site committing an action the chain does not authorise; missing delegation (indeterminate, not valid); content that differs from the commit; inclusion proofs across a longer log |
 | Conformance | canonical JSON rules including UTF-16 key order; Merkle construction and the duplicated-leaf case; key and signature sizes; TIP-ID format |
 | Post-quantum agility | every record names its signature and hash algorithm; an unlisted, missing or relabelled algorithm is refused even when the signature maths is valid |
 
@@ -171,15 +171,35 @@ proof of when records existed, should any algorithm weaken in future.
 **Invalid is not the same as indeterminate.** Missing evidence (an absent
 delegation, an unknown identity) gives `indeterminate`, never `valid`.
 
-**Revocation is judged at the time of the action.** A revocation counts when it
-is signed by the issuer of the revoked link or of any link above it. Revoking
-later stops new actions and leaves earlier receipts valid.
+**Revocation comes from a trusted registry, not from the agent.** A revocation
+counts when it is signed by the issuer of the revoked link or of any link above
+it, and has been published to the registry (the identity directory here, a TIP
+transaction in production). The gateway and the verifier both read the
+registry, so an agent cannot escape a revocation by leaving it out of its
+request, and a site that ignores the registry is caught by the verifier.
+Revocations a requester presents are published before the check.
+
+**A revocation takes effect when it is published, not when it says.** The
+effective time is the later of the declared time and the first publication
+time. Revoking stops new actions from that moment; a back-dated revocation
+cannot turn an honest site's earlier receipt invalid. A revocation that was
+never published cannot be dated, so verifiers ignore it.
+
+**Receipts are bound to their log position.** An inclusion proof must have the
+exact shape of leaf `log_index` in a log of the checkpoint's size, so a receipt
+cannot claim one position while being proven at another. Requests can name
+their receiving site (`audience`); a site refuses requests addressed elsewhere,
+and can require an audience on every request (`require_audience=True`).
 
 ## Limits
 
 - The identity directory is in memory. In production it is the TIP identity record for each TIP-ID.
 - `decided_at` comes from the site's clock. Anchoring checkpoint roots in TIP would give the log an external timestamp. This demo does not write to a TIP node.
 - A site could withhold a receipt. Agents keeping their own receipts and anchored checkpoints narrow that gap; they do not close it.
+- There are no consistency proofs between checkpoints yet, so a site that rewrites or forks its log is not detected by per-receipt checks. Each receipt is tamper-evident; append-only history across checkpoints needs consistency proofs (RFC 9162 style) or checkpoints anchored on TIP.
+- The revocation registry is in memory. In production its ordering and timestamps would come from TIP's DAG.
+- Requests without a valid signature still receive a signed refusal and a log entry, so a flood of junk requests grows the log. A deployment should rate-limit before the gateway. Replay keys are pruned after twice the clock-skew window.
+- `audience` is optional unless the site sets `require_audience=True`; without it, a request could be replayed at another site within the skew window.
 - A stolen agent key works until it is revoked or the delegation expires. Short validity windows limit the damage.
 - `tip-agent:` identifiers are illustrative. An agent namespace in TIP URIs would be an RFC decision.
 - Timing printed by `demo.py` is one machine, one thread, and re-signs the checkpoint on every receipt. It is indicative only.
