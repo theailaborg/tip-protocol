@@ -198,7 +198,7 @@ The additional `test_assurance.py` cases use synthetic data only:
 
 ```bash
 python -m pytest -q test_tip_agentic.py test_assurance.py
-python benchmark.py --sizes 1000 10000 100000 --samples 100 --output review-13nov/benchmark.json
+python benchmark.py --sizes 1000 10000 100000 --samples 100 --output benchmark.json
 ```
 
 `assurance.verify_run` verifies the complete ordered receipt list against a
@@ -231,9 +231,16 @@ patient information belongs in these tests.
 
 The benchmark separates bulk receipt signature rates from sampled complete
 action latency at each prefilled log depth. It encodes real records to measure
-sizes; it does not run 100,000 sequential full gateway actions. See
-`review-13nov/REPORT.md` and the raw benchmark JSON for measured values, commands
-and limitations.
+sizes; it does not run 100,000 sequential full gateway actions. Measured on
+one worker (Python 3.12, AMD EPYC), median added latency per action:
+
+| Receipts in log | Before incremental log | After |
+| ---: | ---: | ---: |
+| 1,000 | 8.5 ms | 5.5 ms |
+| 10,000 | 37.9 ms | 4.9 ms |
+| 100,000 | 349.2 ms | 5.2 ms |
+
+These are machine-specific samples, not capacity guarantees.
 
 ## TIP Agent Conformance Checklist
 
@@ -245,4 +252,4 @@ Approval and Stop All records are outside this build.
 The gateway now uses an incremental Merkle log, a shared principal budget for
 synthetic payments, cycle checks, Receipt-based output lineage and optional
 Agent Record enrolment. See the checklist for the tested contracts and their
-limits; see `review-16nov/REPORT.md` for measured before/after results.
+limits.

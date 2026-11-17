@@ -635,8 +635,13 @@ class IncrementalMerkleLog(Sequence):
         return _append_tree(self._root, _MerkleNode(1, _leaf_hash(item), item=item))
 
     def append(self, item):
-        root = self.prepare_append(item)
-        self._root = root
+        self.commit(self.prepare_append(item))
+
+    def commit(self, prepared_root):
+        """Publish a root returned by prepare_append, if it extends this log by one."""
+        if prepared_root.size != len(self) + 1:
+            raise ValueError("prepared root does not extend the current log by one")
+        self._root = prepared_root
 
     def proof(self, index):
         return _tree_proof(self._root, index)
@@ -931,7 +936,7 @@ class SiteGateway:
                 raise ConnectionError("evidence service did not acknowledge the outcome")
         # Publishing the prepared immutable root avoids both a full log copy
         # and a second append calculation. Only this serial gateway owns it.
-        self.log._root = proposed_root
+        self.log.commit(proposed_root)
         return outcome
 
 
