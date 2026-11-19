@@ -803,3 +803,143 @@ def test_item13_only_the_principals_registered_key_can_stop_it():
     forged = ta.issue_stop_all(w.impostor, w.principal_id, w.now)  # impostor key, principal's name
     assert w.directory.publish_stop(forged, w.now) is None
     assert w.submit(w.edit())["receipt"]["body"]["decision"] == "committed"
+
+
+# --- Item 18: human approval signed separately ---------------------------------
+
+class ApprovalWorld:
+    def __init__(self, child_requirement="inherit"):
+        self.w = w = World()
+        self.human = ta.Signer.generate()
+        self.human_id = ta.tip_id("IN", self.human.public_key_hex)
+        w.directory.register(self.human_id, self.human.public_key_hex, role="person")
+        self.root = ta.issue_delegation(w.principal, w.principal_id, w.agent.public_key_hex,
+            ta.make_scope(["edit", "delete"], [DOCS]), w.now - 1, w.now + 10_000,
+            approval_required=["delete"])
+        kw = {} if child_requirement == "inherit" else {"approval_required": child_requirement}
+        self.child = ta.issue_delegation(w.agent, w.agent_id, w.sub.public_key_hex,
+            ta.make_scope(["edit", "delete"], [DOCS]), w.now - 1, w.now + 10_000,
+            parent=ta.record_id(self.root), **kw)
+        self.chain = [self.root, self.child]
+
+    def delete(self):
+        return ta.make_request(self.w.sub, [ta.record_id(m) for m in self.chain], "delete", PLAN,
+                               self.w.now, base=b"balance=0")
+
+    def approve(self, request, signer=None, identity=None, expires_in=5_000):
+        return ta.issue_approval(signer or self.human, identity or self.human_id, request,
+                                 self.w.now, self.w.now + expires_in)
+
+    def submit(self, request, approval=None):
+        return self.w.gw.submit(request, self.chain, approval=approval)
+
+    def bundle(self, request, outcome, approval=None):
+        return ta.evidence_bundle(request, outcome, self.chain, approval=approval)
+
+
+def refused(outcome, text):
+    body = outcome["receipt"]["body"]
+    return body["decision"] == "rejected" and text in body["reason"]
+
+
+def test_item18_valid_approval_commits_and_verifies():
+    a = ApprovalWorld()
+    req = a.delete()
+    approval = a.approve(req)
+    out = a.submit(req, approval)
+    assert out["receipt"]["body"]["decision"] == "committed", out["receipt"]["body"]["reason"]
+    assert out["receipt"]["body"]["approval"] == ta.record_id(approval)
+    assert PLAN not in a.w.gw.store
+    assert ta.verify_evidence(a.bundle(req, out, approval), a.w.directory).status == ta.VALID
+    assert ta.verify_evidence(a.bundle(req, out), a.w.directory).status == ta.UNKNOWN  # approval withheld
+
+
+def test_item18_missing_approval_is_refused():
+    a = ApprovalWorld()
+    out = a.submit(a.delete())
+    assert refused(out, "needs a separately signed human approval")
+    assert a.w.gw.store[PLAN] == b"balance=0"
+
+
+def test_item18_actions_without_a_requirement_need_no_approval():
+    a = ApprovalWorld()
+    req = ta.make_request(a.w.sub, [ta.record_id(m) for m in a.chain], "edit", PLAN, a.w.now,
+                          content=b"balance=+1", base=b"balance=0")
+    assert a.w.gw.submit(req, a.chain, content=b"balance=+1")["receipt"]["body"]["decision"] == "committed"
+
+
+def test_item18_approval_for_a_different_request_is_refused():
+    a = ApprovalWorld()
+    other = a.delete()
+    req = a.delete()  # same action, new nonce: a different request
+    assert refused(a.submit(req, a.approve(other)), "approval is for a different request")
+
+
+def test_item18_expired_approval_is_refused():
+    a = ApprovalWorld()
+    req = a.delete()
+    approval = a.approve(req, expires_in=1_000)
+    a.w.now += 1_000  # still inside the request's clock-skew window
+    assert refused(a.submit(req, approval), "approval not valid at")
+
+
+@pytest.mark.parametrize("who", ["acting-agent", "parent-agent"])
+def test_item18_an_agent_cannot_approve_its_own_action(who):
+    a = ApprovalWorld()
+    signer = a.w.sub if who == "acting-agent" else a.w.agent
+    # Even with its key registered as a person's TIP-ID, an agent in the chain cannot approve.
+    identity = ta.tip_id("IN", signer.public_key_hex)
+    a.w.directory.register(identity, signer.public_key_hex, role="person")
+    req = a.delete()
+    assert refused(a.submit(req, a.approve(req, signer, identity)), "cannot approve its own action")
+
+
+def test_item18_approver_must_be_a_registered_person():
+    a = ApprovalWorld()
+    req = a.delete()
+    stranger = ta.Signer.generate()
+    assert refused(a.submit(req, a.approve(req, stranger, ta.tip_id("IN", stranger.public_key_hex))),
+                   "no TIP identity record for approver")
+    a.w.directory.register(a.w.site_id, a.w.site_key.public_key_hex, role="site")
+    req = a.delete()
+    assert refused(a.submit(req, a.approve(req, a.w.site_key, a.w.site_id)), "not a person")
+
+
+@pytest.mark.parametrize("child", [[], ["edit"]])
+def test_item18_sub_mandate_cannot_drop_the_requirement(child):
+    a = ApprovalWorld(child_requirement=child)
+    out = a.submit(a.delete())
+    assert refused(out, "sub-Mandate drops an approval requirement")
+
+
+def test_item18_sub_mandate_may_add_a_requirement():
+    a = ApprovalWorld(child_requirement=["delete", "edit"])
+    req = ta.make_request(a.w.sub, [ta.record_id(m) for m in a.chain], "edit", PLAN, a.w.now,
+                          content=b"balance=+1", base=b"balance=0")
+    assert refused(a.w.gw.submit(req, a.chain, content=b"balance=+1"), "human approval")
+
+
+def test_item18_verifier_rejects_a_commit_without_or_with_a_bad_approval():
+    a = ApprovalWorld()
+    req = a.delete()
+    body = req["body"]
+    before = ta.content_hash(a.w.gw.store.pop(PLAN))
+    unapproved = a.w.gw._record(req, body, "committed", "", before, None, a.w.now)
+    verdict = ta.verify_evidence(a.bundle(req, unapproved), a.w.directory)
+    assert verdict.status == ta.INVALID and "without one" in verdict.reasons[0]
+    expired = ta.issue_approval(a.human, a.human_id, req, a.w.now - 10, a.w.now - 1)
+    stale = a.w.gw._record(req, body, "committed", "", before, None, a.w.now,
+                           extra={"approval": ta.record_id(expired)})
+    verdict = ta.verify_evidence(a.bundle(req, stale, expired), a.w.directory)
+    assert verdict.status == ta.INVALID and "approval not valid" in verdict.reasons[0]
+    swapped = a.approve(a.delete())
+    verdict = ta.verify_evidence(a.bundle(req, stale, swapped), a.w.directory)
+    assert verdict.status == ta.INVALID and "differs from the one the Receipt names" in verdict.reasons[0]
+
+
+def test_item18_malformed_requirement_fails_closed():
+    w = World()
+    bad = ta.issue_delegation(w.principal, w.principal_id, w.agent.public_key_hex,
+        ta.make_scope(["edit"], [DOCS]), w.now - 1, w.now + 1000, approval_required=["edti"])
+    req = w.edit(signer=w.agent, chain=[ta.record_id(bad)])
+    assert refused(w.submit(req, delegations=[bad]), "malformed Mandate approval requirement")

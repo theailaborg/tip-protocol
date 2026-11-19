@@ -513,12 +513,15 @@ def issue_delegation(
     issued_at: int | None = None,
     budget: dict | None = None,
     exposure: dict | None = None,
+    approval_required: list[str] | None = None,
 ) -> dict:
     """Sign a Mandate authorising an agent key (wire type remains delegation).
 
     `exposure` = {id, purpose, max_subjects} caps how many distinct data
     subjects (for example patients) all agents acting for the principal may
     touch together under this purpose. Sub-Mandates can only narrow it.
+    `approval_required` lists actions that also need a separately signed
+    human approval; sub-Mandates may add actions to it, never remove them.
     """
     return issuer.sign_body({
         "schema": SCHEMA,
@@ -535,6 +538,7 @@ def issue_delegation(
         "nonce": secrets.token_hex(16),
         **({"budget": copy.deepcopy(budget)} if budget is not None else {}),
         **({"exposure": copy.deepcopy(exposure)} if exposure is not None else {}),
+        **({"approval_required": sorted(approval_required)} if approval_required is not None else {}),
     })
 
 
@@ -547,6 +551,44 @@ def issue_revocation(issuer: Signer, issuer_identity: str, target: str, revoked_
         "target": target,
         "revoked_at": revoked_at,
     })
+
+
+def issue_approval(approver: Signer, approver_identity: str, request: dict,
+                   issued_at: int, expires_at: int) -> dict:
+    """A person's signed approval of one exact Action Request, until expiry."""
+    return approver.sign_body({"schema": SCHEMA, "type": "approval", "approver": approver_identity,
+        "approver_key": approver.public_key_hex, "request": record_id(request),
+        "issued_at": issued_at, "expires_at": expires_at})
+
+
+def check_approval(approval: Any, request: dict, agent_keys: Iterable[str],
+                   directory: IdentityDirectory, at_ms: int) -> "Authority":
+    """Is `approval` a valid human approval of exactly this request at `at_ms`?"""
+    if approval is None:
+        return Authority(UNKNOWN, "approval record not provided")
+    if not _verify_record(approval, "approver_key"):
+        return Authority(INVALID, "approval signature invalid")
+    a = approval["body"]
+    approver = a.get("approver")
+    if (a.get("schema") != SCHEMA or a.get("type") != "approval" or not isinstance(approver, str)
+            or not _amount(a.get("issued_at")) or not _amount(a.get("expires_at"))):
+        return Authority(INVALID, "malformed approval")
+    registered = directory.key_for(approver)
+    if registered is None:
+        return Authority(UNKNOWN, f"no TIP identity record for approver {approver}")
+    if registered != a["approver_key"]:
+        return Authority(INVALID, "approval not signed by the approver's registered key")
+    role = directory.role_of(approver)
+    if role not in (None, "person"):
+        return Authority(INVALID, f"approver is registered as a {role}, not a person")
+    if a.get("request") != record_id(request):
+        return Authority(INVALID, "approval is for a different request")
+    if not a["issued_at"] <= at_ms < a["expires_at"]:
+        return Authority(INVALID, f"approval not valid at {at_ms}")
+    body = request["body"]
+    if a["approver_key"] in set(agent_keys) | {body.get("agent_key")} or approver == body.get("agent"):
+        return Authority(INVALID, "an agent cannot approve its own action")
+    return Authority(VALID)
 
 
 def issue_stop_all(principal: Signer, principal_identity: str, declared_at: int) -> dict:
@@ -630,6 +672,8 @@ class Authority:
     root_budget: dict | None = None
     exposure: dict | None = None
     root_exposure: dict | None = None
+    approval_required: list[str] = field(default_factory=list)
+    agent_keys: list[str] = field(default_factory=list)
 
 
 def _amount(value) -> bool:
@@ -641,6 +685,11 @@ def _valid_exposure(exposure) -> bool:
             and set(exposure) == {"id", "purpose", "max_subjects"}
             and all(isinstance(exposure[k], str) and exposure[k] for k in ("id", "purpose"))
             and _amount(exposure["max_subjects"]) and exposure["max_subjects"] > 0)
+
+
+def _valid_approval_required(actions) -> bool:
+    return (isinstance(actions, list) and len(set(actions)) == len(actions)
+            and all(isinstance(a, str) and a in ACTIONS for a in actions))
 
 
 def _valid_budget(budget) -> bool:
@@ -746,6 +795,19 @@ def check_authority(
             return Authority(INVALID, "sub-Mandate exposure limit changes identity or widens its parent")
         exposure = narrowed
 
+    # Actions that need a separate human approval: set by any link, inherited
+    # when omitted, and never removed by a sub-Mandate.
+    approval_required: set[str] = set()
+    for link in bodies:
+        if "approval_required" not in link:
+            continue
+        listed = link["approval_required"]
+        if not _valid_approval_required(listed):
+            return Authority(INVALID, "malformed Mandate approval requirement")
+        if not approval_required <= set(listed):
+            return Authority(INVALID, "sub-Mandate drops an approval requirement")
+        approval_required = set(listed)
+
     leaf = bodies[-1]
     if leaf["subject"] != request_body.get("agent") or leaf["subject_key"] != request_body.get("agent_key"):
         return Authority(INVALID, "acting key is not the key the chain delegates to")
@@ -791,6 +853,8 @@ def check_authority(
         root_budget=copy.deepcopy(root_budget),
         exposure=copy.deepcopy(exposure),
         root_exposure=copy.deepcopy(root_exposure),
+        approval_required=sorted(approval_required),
+        agent_keys=[b["subject_key"] for b in bodies],
     )
 
 
@@ -1070,7 +1134,8 @@ class SiteGateway:
         # Compatibility for existing fixture/benchmark bulk log restoration.
         self._log = IncrementalMerkleLog(items)
 
-    def submit(self, request, delegations, revocations=(), content=None, upstream_evidence=None):
+    def submit(self, request, delegations, revocations=(), content=None, upstream_evidence=None,
+               approval=None):
         # All agents sharing this gateway check and consume budgets under one
         # lock. A trusted evidence callback must not reenter the gateway.
         with self._lock:
@@ -1078,7 +1143,7 @@ class SiteGateway:
                 raise RuntimeError("evidence callback must not reenter the gateway")
             self._submitting = True
             try:
-                return self._submit(request, delegations, revocations, content, upstream_evidence)
+                return self._submit(request, delegations, revocations, content, upstream_evidence, approval)
             finally:
                 self._submitting = False
 
@@ -1089,6 +1154,7 @@ class SiteGateway:
         revocations: Iterable[dict] = (),
         content: bytes | None = None,
         upstream_evidence: dict | None = None,
+        approval: dict | None = None,
     ) -> dict:
         now = self.clock()
         body = request.get("body") if isinstance(request, dict) else None
@@ -1102,11 +1168,12 @@ class SiteGateway:
         reserved_replay_key = None
         budget_state = None
         exposure_state = None
+        extra: dict = {}
 
         def decide(decision: str, reason: str) -> dict:
             try:
                 return self._record(request, body, decision, reason, before_hash, after_hash, now,
-                                    budget_state, exposure_state)
+                                    budget_state, exposure_state, extra)
             except Exception:
                 if reserved_replay_key is not None:
                     self._seen.pop(reserved_replay_key, None)
@@ -1152,6 +1219,12 @@ class SiteGateway:
         stop = self.directory.stop_in_effect(auth.principal, now)
         if stop is not None:
             return decide("rejected", f"principal issued Stop All {stop[0][:12]}, in effect from {stop[1]}")
+        if body["action"] in auth.approval_required:
+            approved = check_approval(approval, request, auth.agent_keys, self.directory, now)
+            if approved.status != VALID:
+                return decide("rejected", f"'{body['action']}' needs a separately signed human approval: "
+                                          + approved.reason)
+            extra["approval"] = record_id(approval)
 
         registration = check_agent_record(body, self.directory, auth.principal, now)
         if registration.status != VALID:
@@ -1249,7 +1322,7 @@ class SiteGateway:
         return outcome
 
     def _record(self, request, body, decision, reason, before_hash, after_hash, now,
-                budget_state=None, exposure_state=None) -> dict:
+                budget_state=None, exposure_state=None, extra=None) -> dict:
         resource = body.get("resource")
         if self.is_personal(resource):
             where = {"resource_ref": self.resource_ref(resource)}
@@ -1281,6 +1354,7 @@ class SiteGateway:
             "log_index": len(self.log),
             **({"budget": budget_state} if budget_state is not None else {}),
             **({"exposure": exposure_state} if exposure_state is not None else {}),
+            **(extra or {}),
         })
         rid = record_id(receipt)
         proposed_root = self.log.prepare_append(rid)
@@ -1317,7 +1391,7 @@ class Verdict:
 
 
 def evidence_bundle(request: dict, outcome: dict, delegations: Iterable[dict], revocations: Iterable[dict] = (),
-                    upstream_evidence: dict | None = None) -> dict:
+                    upstream_evidence: dict | None = None, approval: dict | None = None) -> dict:
     """Everything a third party needs, apart from the public identity directory."""
     return {
         "schema": SCHEMA,
@@ -1328,6 +1402,7 @@ def evidence_bundle(request: dict, outcome: dict, delegations: Iterable[dict], r
         "delegations": list(delegations),
         "revocations": list(revocations),
         **({"upstream_evidence": copy.deepcopy(upstream_evidence)} if upstream_evidence is not None else {}),
+        **({"approval": copy.deepcopy(approval)} if approval is not None else {}),
     }
 
 
@@ -1430,6 +1505,18 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
         stop = directory.stop_in_effect(auth.principal, rb["decided_at"])
         if stop is not None:
             return Verdict(INVALID, [f"site committed an action during the principal's Stop All {stop[0][:12]}"], answers)
+        if qb["action"] in auth.approval_required or "approval" in rb:
+            if not isinstance(rb.get("approval"), str):
+                return Verdict(INVALID, ["site committed an action needing approval without one"], answers)
+            approval = bundle.get("approval")
+            if approval is None:
+                return Verdict(UNKNOWN, ["approval record not provided"], answers)
+            if not isinstance(approval, dict) or not isinstance(approval.get("body"), dict) \
+                    or record_id(approval) != rb["approval"]:
+                return Verdict(INVALID, ["approval differs from the one the Receipt names"], answers)
+            approved = check_approval(approval, request, auth.agent_keys, directory, rb["decided_at"])
+            if approved.status != VALID:
+                return Verdict(approved.status, [approved.reason], answers)
         registration = check_agent_record(qb, directory, auth.principal, rb["decided_at"])
         if registration.status != VALID:
             return Verdict(registration.status, [registration.reason], answers)

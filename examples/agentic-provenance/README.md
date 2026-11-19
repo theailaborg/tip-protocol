@@ -208,6 +208,23 @@ published stop is caught. Limits: the registry is in memory here (a TIP
 transaction in production), a stop does not cancel work an agent does outside
 a gateway, and a gateway acts on a stop only once it can read the registry.
 
+**Human approval is a separate signature.** A Mandate can list actions that
+also need a person's sign-off: `issue_delegation(..., approval_required=["delete"])`.
+Sub-Mandates inherit the list when they omit it and may add actions, but a
+sub-Mandate that leaves one out is refused. The person signs an `approval`
+record with their own TIP-ID (`issue_approval(person, person_id, request,
+issued_at, expires_at)`), bound to the exact Action Request by its record id,
+and the agent presents it with `gateway.submit(..., approval=record)`. The
+gateway refuses the action when the approval is missing, is for another
+request, has expired, is signed by a key other than the one registered for the
+approver, comes from an identity registered as something other than a person,
+or is signed by any agent key in the Mandate chain. A committed Receipt names
+the approval id, and `evidence_bundle(..., approval=record)` carries it so the
+verifier can repeat every check at the Receipt's time; without it the result
+is `unknown`, and a site that committed without an approval is `invalid`.
+Limits: the example cannot tell whether a person really read what they
+signed, and an agent that controls a person's key can approve its own work.
+
 **Each site publishes its receipt key.** `directory.register(site_id, key,
 role="site")` publishes the key a site signs Receipts and Seals with, and
 `directory.publish_site_key(site_id, new_key, from_ms)` rotates it: the old key
@@ -353,7 +370,7 @@ bundles must go only to parties entitled to see them.
 [CONFORMANCE.md](CONFORMANCE.md) maps items 7, 15, 16, 27 and 2 to runnable
 synthetic tests, and explains the local Agent Record, Mandate, Action Request,
 Receipt and Seal terminology. Existing wire names and APIs remain compatible.
-Stop All is built (see the design notes above); Approval records are outside this build.
+Stop All and human approval records are built; see the design notes above.
 
 The gateway now uses an incremental Merkle log, a shared principal budget for
 synthetic payments, cycle checks, Receipt-based output lineage and optional
