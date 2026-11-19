@@ -49,6 +49,12 @@ it is yet.
 | 22 | Missing monitoring counts as unknown. | Built | Third status `UNKNOWN` (`INDETERMINATE` kept as an alias). Missing receipt, checkpoint, inclusion proof, request or delegation, or a directory without the revocation registry, gives `unknown`; provable faults stay `invalid`; a gateway without the registry refuses. `test_item22_unknown_is_its_own_status_and_the_old_name_still_works`; `test_item22_each_missing_piece_gives_unknown_not_valid`; `test_item22_registry_snapshot_unavailable_gives_unknown`; `test_item22_registry_outage_hides_a_revocation_but_never_makes_it_valid`; `test_item22_provably_wrong_evidence_stays_invalid`; `test_item22_gateway_without_registry_refuses_and_logs_it` |
 | 23 | Early warning before a limit. | Built | Gateway option `warn_ratio` (default 0.8, exact fraction); committed actions reaching it carry a signed `warning` and add to `gateway.alerts`; refusals never warn; the verifier checks the warning against the Receipt's counters. No notification channel. `test_item23_budget_warning_at_eighty_percent_not_seventy_five`; `test_item23_exposure_warning_counts_distinct_people`; `test_item23_refusals_do_not_raise_warnings`; `test_item23_no_alert_when_evidence_is_not_acknowledged`; `test_item23_warning_ratio_is_configurable_and_bounded`; `test_item23_verifier_rejects_a_warning_that_does_not_match_the_counters` |
 
+## Further controls without a checklist number
+
+| Control | Status | Notes and tests |
+|---|---|---|
+| Shared counter across sites, with outage behaviour | Built (in memory) | `shared_ledger.SharedLimitLedger` keeps `reserved + consumed + leased <= total` (EMILIA draft -06 invariant, plus our leases) with reserve, commit, release and signed checkpoints; gateways with `shared_ledger=LedgerLink(...)` count budgets and distinct data subjects there. Escrow leases let a cut-off site spend only its lease until expiry; unused units return on settlement; unsettled expired leases stay held. No lease: personal data fails closed, money fails closed unless `budget_outage="open"`. Not replicated or durable. `test_shared_limit_two_sites_cannot_together_exceed_the_total`; `test_shared_limit_offline_site_spends_only_its_lease`; `test_shared_limit_leases_expire_and_return_unused_units`; `test_shared_limit_personal_data_fails_closed_without_the_ledger`; `test_shared_limit_money_budget_outage_mode_is_configurable`; `test_shared_limit_refused_or_released_reservations_consume_nothing`; `test_shared_limit_root_mandate_cannot_reset_the_ledger_total`; `test_shared_limit_one_subject_held_at_two_sites_at_once_counts_once`; `test_shared_limit_hold_is_given_back_when_a_later_check_refuses` |
+
 ## Record vocabulary
 
 | Reviewer term | Local representation | Scope |
@@ -60,6 +66,7 @@ it is yet.
 | Seal | Existing `type: checkpoint` | This example's site-signed Merkle root and size; no claim that it implements any separate whitepaper Seal format. |
 | Approval | `type: approval`, `issue_approval`, `check_approval`; Mandate `approval_required` | Person-signed, bound to one Action Request id, with expiry; item 18. |
 | Claim | `type: claim`, `issue_claim`, `claim_from_outcome`, `reconcile` | Agent-signed statement of a request and the outcome it says it got; item 6. |
+| Lease, ledger checkpoint | `type: lease`, `type: ledger_checkpoint` (`shared_ledger.py`) | Ledger-signed escrow lease of N units for one site until expiry, and the ledger's signed counters. |
 | Stop All | `type: stop_all` and `type: resume`, `issue_stop_all`, `issue_resume`, `IdentityDirectory.publish_stop` | Principal-signed records in the local trusted registry; item 13. |
 
 ## Implementation boundaries

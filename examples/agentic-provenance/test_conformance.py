@@ -1515,3 +1515,221 @@ def test_item26_verifier_rejects_a_receipt_that_misstates_inputs_or_output(chang
     assert verdict.status == ta.INVALID, verdict.reasons
     assert ("ingredients" if change == "ingredients" else
             "output hash" if change == "output_hash" else "Origin Code") in verdict.reasons[0]
+
+
+# --- Shared limits across sites, with escrow leases for outages ----------------
+
+class LedgerWorld:
+    """One principal budget counted by one ledger, used by gateways at two sites."""
+
+    def __init__(self, budget_outage="closed"):
+        from shared_ledger import LedgerLink, SharedLimitLedger
+        self.w = w = World()
+        key = ta.Signer.generate()
+        self.ledger_id = ta.tip_id("IN", key.public_key_hex)
+        w.directory.register(self.ledger_id, key.public_key_hex)
+        self.ledger = SharedLimitLedger(key, self.ledger_id, lambda: w.now)
+        self.links, self.gws = [], []
+        for i in range(2):
+            site = ta.Signer.generate() if i else w.site_key
+            site_id = ta.tip_id("IN", site.public_key_hex)
+            w.directory.register(site_id, site.public_key_hex)
+            link = LedgerLink(self.ledger, site_id)
+            self.links.append(link)
+            self.gws.append(ta.SiteGateway(site, site_id, w.directory, lambda: w.now, shared_ledger=link,
+                                           budget_outage=budget_outage))
+        self.root = ta.issue_delegation(w.principal, w.principal_id, w.agent.public_key_hex,
+            ta.make_scope(["create"], [PAYMENTS]), w.now - 1, w.now + 10 * HOUR_MS, budget=BUDGET)
+        self.limit = ta.shared_limit_id(w.principal_id, "budget", BUDGET["id"])
+        self.ledger.ensure_limit(self.limit, BUDGET["total"], BUDGET["unit"])  # set up by the principal
+        self.count = 0
+
+    def pay(self, site, amount):
+        self.count += 1
+        payload = ta.canonical_json({"amount": amount, "unit": BUDGET["unit"]}).encode()
+        req = ta.make_request(self.w.agent, [ta.record_id(self.root)], "create", PAYMENTS + str(self.count),
+                              self.w.now, content=payload, spend={"amount": amount, "unit": BUDGET["unit"]})
+        out = self.gws[site].submit(req, [self.root], content=payload)
+        return req, out
+
+    def decision(self, site, amount):
+        return self.pay(site, amount)[1]["receipt"]["body"]["decision"]
+
+
+HOUR_MS = 3_600_000
+
+
+def test_shared_limit_two_sites_cannot_together_exceed_the_total():
+    from shared_ledger import verify_ledger_checkpoint
+    lw = LedgerWorld()
+    assert lw.decision(0, 40) == lw.decision(1, 40) == "committed"
+    req, out = lw.pay(0, 40)
+    assert refused(out, "combined spend exceeds the principal budget (shared across sites)")
+    assert out["receipt"]["body"]["budget"]["spent_before"] == 80
+    assert lw.ledger.state(lw.limit)["consumed"] == 80
+    assert ta.verify_evidence(ta.evidence_bundle(req, out, [lw.root]), lw.w.directory).status == ta.VALID
+    req, out = lw.pay(1, 20)
+    assert out["receipt"]["body"]["shared_limit"] == [{"kind": "budget", "mode": "ledger", "ledger": lw.ledger_id}]
+    assert ta.verify_evidence(ta.evidence_bundle(req, out, [lw.root]), lw.w.directory).status == ta.VALID
+    checkpoint = lw.ledger.checkpoint(lw.limit)
+    assert checkpoint["body"]["consumed"] == 100 and verify_ledger_checkpoint(checkpoint, lw.w.directory).status == ta.VALID
+    tampered = copy.deepcopy(checkpoint)
+    tampered["body"]["consumed"] = 10
+    assert verify_ledger_checkpoint(tampered, lw.w.directory).status == ta.INVALID
+    # Control: the same two sites with their own counters each allow 80.
+    plain = LedgerWorld()
+    for gw in plain.gws:
+        gw.shared_ledger = None
+    assert [plain.decision(s, 40) for s in (0, 0, 1, 1)] == ["committed"] * 4  # 160 of a 100 budget
+
+
+def test_shared_limit_offline_site_spends_only_its_lease():
+    from tip_agentic import LedgerUnavailable
+    lw = LedgerWorld()
+    lw.gws[1].take_lease(lw.w.principal_id, "budget", BUDGET["id"], 30, lw.w.now + HOUR_MS)
+    assert lw.ledger.state(lw.limit)["available"] == 70
+    lw.links[1].online = False
+    req, out = lw.pay(1, 20)
+    assert out["receipt"]["body"]["decision"] == "committed"
+    assert out["receipt"]["body"]["shared_limit"][0]["mode"] == "lease"
+    assert ta.verify_evidence(ta.evidence_bundle(req, out, [lw.root]), lw.w.directory).status == ta.VALID
+    assert refused(lw.pay(1, 20)[1], "would exceed this site's lease while the limit service is unavailable")
+    assert lw.decision(1, 10) == "committed"  # exactly the lease
+    lw.links[0].online = False
+    with pytest.raises(LedgerUnavailable):  # no new leases during an outage
+        lw.gws[0].take_lease(lw.w.principal_id, "budget", BUDGET["id"], 10, lw.w.now + HOUR_MS)
+    lw.links[0].online = True
+    # The connected site can use only what is not leased out.
+    assert lw.decision(0, 60) == "committed"
+    assert refused(lw.pay(0, 20)[1], "shared across sites")
+    lw.links[1].online = True
+    assert lw.gws[1].settle_leases(expired_only=False) == 0
+    state = lw.ledger.state(lw.limit)
+    assert (state["consumed"], state["leased"], state["available"]) == (90, 0, 10)
+
+
+def test_shared_limit_leases_expire_and_return_unused_units():
+    lw = LedgerWorld()
+    T = lw.w.now
+    lw.gws[1].take_lease(lw.w.principal_id, "budget", BUDGET["id"], 30, T + 1000)
+    lw.links[1].online = False
+    assert lw.decision(1, 10) == "committed"
+    lw.w.now = T + 1000  # lease expired by the site's clock
+    assert refused(lw.pay(1, 5)[1], "limit service unavailable")
+    assert lw.ledger.state(lw.limit)["leased"] == 30  # unsettled: still held, never assumed unused
+    lw.links[1].online = True
+    assert lw.decision(1, 5) == "committed"  # reconnecting settles the expired lease first
+    state = lw.ledger.state(lw.limit)
+    assert (state["consumed"], state["leased"], state["available"]) == (15, 0, 85)
+    assert lw.gws[1].leases == {}
+
+
+def test_shared_limit_personal_data_fails_closed_without_the_ledger():
+    from shared_ledger import LedgerLink, SharedLimitLedger
+    from test_privacy_convergence import PATIENTS, Ward
+    ward = Ward()
+    key = ta.Signer.generate()
+    ledger_id = ta.tip_id("IN", key.public_key_hex)
+    ward.directory.register(ledger_id, key.public_key_hex)
+    ledger = SharedLimitLedger(key, ledger_id, lambda: ward.now)
+    link = ward.gw.shared_ledger = LedgerLink(ledger, ward.site_id)
+    other_key = ta.Signer.generate()
+    other_id = ta.tip_id("IN", other_key.public_key_hex)
+    ward.directory.register(other_id, other_key.public_key_hex)
+    other = ta.SiteGateway(other_key, other_id, ward.directory, lambda: ward.now,
+                           shared_ledger=LedgerLink(ledger, other_id))
+    other.store, other.subject_of = dict(ward.gw.store), dict(ward.gw.subject_of)
+    # The same patient read at two sites counts once; four patients fill the limit.
+    assert ward.read(0, 1)[1]["receipt"]["body"]["exposure"]["subjects_after"] == 1
+    for agent, patient in ((1, 1), (1, 2), (2, 3), (2, 4)):
+        mandate = ward.mandates[agent]
+        req = ta.make_request(ward.agents[agent], [ta.record_id(mandate)], "read",
+                              f"{PATIENTS}p{patient}/summary", ward.now, purpose="claim-preparation")
+        assert other.submit(req, [mandate])["receipt"]["body"]["decision"] == "committed"
+    assert refused(ward.read(0, 5)[1], "data-subject limit (shared across sites)")
+    assert ward.read(0, 1, doc="bill")[1]["receipt"]["body"]["decision"] == "committed"  # already counted
+    link.online = False
+    req, out = ward.read(0, 1)  # even a patient already counted: the site cannot check
+    assert refused(out, "limit service unavailable")
+    assert ta.verify_evidence(ta.evidence_bundle(req, out, [ward.mandates[0]]), ward.directory).status == ta.VALID
+
+
+@pytest.mark.parametrize("outage", ["closed", "open"])
+def test_shared_limit_money_budget_outage_mode_is_configurable(outage):
+    lw = LedgerWorld(budget_outage=outage)
+    lw.links[0].online = False
+    req, out = lw.pay(0, 40)
+    if outage == "closed":
+        assert refused(out, "limit service unavailable")
+    else:
+        body = out["receipt"]["body"]
+        assert body["decision"] == "committed"
+        assert body["shared_limit"][0]["mode"] == "fail-open"
+        assert lw.gws[0]._budget_spend[(lw.w.principal_id, BUDGET["id"])] == 40  # local counter only
+    assert ta.verify_evidence(ta.evidence_bundle(req, out, [lw.root]), lw.w.directory).status == ta.VALID
+    with pytest.raises(ValueError):
+        ta.SiteGateway(lw.w.site_key, lw.w.site_id, lw.w.directory, lambda: lw.w.now, budget_outage="maybe")
+
+
+def test_shared_limit_refused_or_released_reservations_consume_nothing():
+    from tip_agentic import LimitExceeded
+    lw = LedgerWorld()
+    assert lw.decision(0, 60) == "committed"
+    start = lw.ledger.state(lw.limit)
+    with pytest.raises(LimitExceeded):
+        lw.ledger.reserve(lw.limit, 41)
+    assert lw.ledger.state(lw.limit)["reserved"] == start["reserved"]
+    token = lw.ledger.reserve(lw.limit, 40)["token"]
+    lw.ledger.release(token)
+    with pytest.raises(ValueError):
+        lw.ledger.commit(token)  # a released reservation cannot be spent later
+    after = lw.ledger.state(lw.limit)
+    assert (after["reserved"], after["consumed"]) == (start["reserved"], start["consumed"]) == (0, 60)
+    # A gateway refusal and an unacknowledged action both give their hold back.
+    assert refused(lw.pay(0, 41)[1], "shared across sites")
+    lw.gws[0].evidence_sink = lambda outcome: False
+    with pytest.raises(ConnectionError):
+        lw.pay(0, 40)
+    after = lw.ledger.state(lw.limit)
+    assert (after["reserved"], after["consumed"]) == (0, 60)
+    lw.gws[0].evidence_sink = None
+    assert lw.decision(0, 40) == "committed"
+
+
+def test_shared_limit_root_mandate_cannot_reset_the_ledger_total():
+    lw = LedgerWorld()
+    assert lw.decision(0, 10) == "committed"
+    lw.root = ta.issue_delegation(lw.w.principal, lw.w.principal_id, lw.w.agent.public_key_hex,
+        ta.make_scope(["create"], [PAYMENTS]), lw.w.now - 1, lw.w.now + 1000, budget={**BUDGET, "total": 500})
+    assert refused(lw.pay(1, 10)[1], "conflicts with the established principal budget")
+
+
+def test_shared_limit_one_subject_held_at_two_sites_at_once_counts_once():
+    lw = LedgerWorld()
+    limit = ta.shared_limit_id(lw.w.principal_id, "exposure", "batch")
+    lw.ledger.ensure_limit(limit, 2, "data-subjects:claims")
+    first = lw.ledger.reserve(limit, 1, "student-a")   # two sites, same new student, in flight together
+    second = lw.ledger.reserve(limit, 1, "student-a")
+    assert first["amount"] == second["amount"] == 1     # held twice while unknown: never under-counted
+    lw.ledger.commit(first["token"])
+    lw.ledger.commit(second["token"])
+    assert lw.ledger.state(limit)["consumed"] == 1 and lw.ledger.state(limit)["reserved"] == 0
+
+
+def test_shared_limit_hold_is_given_back_when_a_later_check_refuses():
+    lw = LedgerWorld()
+    exposure = {"id": "payees", "purpose": "pay-suppliers", "max_subjects": 1}
+    lw.root = ta.issue_delegation(lw.w.principal, lw.w.principal_id, lw.w.agent.public_key_hex,
+        ta.make_scope(["create"], [PAYMENTS]), lw.w.now - 1, lw.w.now + 1000, budget=BUDGET, exposure=exposure)
+    for n, payee in ((1, "payee-a"), (2, "payee-b")):
+        lw.gws[0].subject_of[PAYMENTS + str(n)] = payee
+    payload = ta.canonical_json({"amount": 10, "unit": BUDGET["unit"]}).encode()
+    decisions = []
+    for n in (1, 2):
+        req = ta.make_request(lw.w.agent, [ta.record_id(lw.root)], "create", PAYMENTS + str(n), lw.w.now,
+            content=payload, spend={"amount": 10, "unit": BUDGET["unit"]}, purpose="pay-suppliers")
+        decisions.append(lw.gws[0].submit(req, [lw.root], content=payload))
+    assert decisions[0]["receipt"]["body"]["decision"] == "committed"
+    assert refused(decisions[1], "data-subject limit")  # refused after the budget was held
+    state = lw.ledger.state(lw.limit)
+    assert (state["reserved"], state["consumed"]) == (0, 10)

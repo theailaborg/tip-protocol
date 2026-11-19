@@ -499,6 +499,43 @@ that the Origin Code is honest (TIP's dispute process exists for that); this
 is not a C2PA manifest and embeds nothing in the content; and a later action
 writing identical bytes is not reported as a second producer.
 
+**One shared counter across sites, and what happens in an outage.** Budgets
+and data-subject limits are counted per gateway by default, so two sites of
+one principal could each spend the full budget. `shared_ledger.py` adds one
+authority for such limits, `SharedLimitLedger`, keeping the invariant from the
+EMILIA draft ([draft-schrock-ep-bounded-capability-receipts-06](https://www.ietf.org/archive/id/draft-schrock-ep-bounded-capability-receipts-06.html), Section 9),
+`reserved + consumed <= total`, extended with `leased`. A gateway given
+`shared_ledger=LedgerLink(ledger, site_id)` reserves at the ledger before it
+signs a commit, moves the reservation to consumed after the commit, and gives
+it back (`release`) when the action is refused or the evidence service does
+not acknowledge it, so a refused or released reservation consumes nothing.
+Distinct data subjects are counted once across sites: the ledger stores only
+`SHAKE-256(limit id | subject pseudonym)`, so sites must use the same
+pseudonym for a person. The ledger signs checkpoints (`ledger.checkpoint`,
+checked by `verify_ledger_checkpoint`, which also checks the invariant). The
+total is fixed by the first root Mandate; a later one with another total is
+refused. For outages, a site can take an escrow lease while it can still
+reach the ledger, `gateway.take_lease(principal, "exposure", id, units,
+expires_at)`, signed by the ledger. While the ledger is unreachable the site
+spends only that lease, never more, and only until the lease expires by its
+own clock; no new lease can be taken during the outage. When it reconnects,
+expired leases are settled first and the unused units return to the pool. A
+lease that expires while the site is still cut off stays held at the ledger,
+because the ledger cannot know what was spent (EMILIA keeps unknown outcomes
+consumed for the same reason). With no lease, a data-subject limit always
+fails closed with a signed refusal, "limit service unavailable"; a money
+budget does too unless the gateway is set up with `budget_outage="open"`, in
+which case it falls back to its own local counter and the Receipt says
+`mode: fail-open`. Every committed Receipt counted this way names the ledger
+and the mode (`ledger`, `lease` or `fail-open`). EMILIA leaves offline
+spending out of scope and has no lease implementation, so the leases are our
+extension, and EMILIA itself is an individual Experimental draft, not a
+standard. Limits: the ledger is in memory and single-process, not replicated
+or durable; a site that re-reads a person offline counts them again against
+its lease (over-counting, never under-counting); the verifier checks a
+Receipt's own counters but cannot check them against the ledger or a lease
+without those records.
+
 ## TIP Agent Conformance Checklist
 
 [CONFORMANCE.md](CONFORMANCE.md) maps items 7, 15, 16, 27 and 2 to runnable

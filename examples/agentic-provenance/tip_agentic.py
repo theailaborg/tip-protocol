@@ -1146,6 +1146,33 @@ def verify_merkle_proof(item: str, proof: Any, root: str) -> bool:
     return h == root
 
 
+# --- Shared limits across sites (see shared_ledger.py) ---------------------
+
+class LedgerUnavailable(ConnectionError):
+    """The shared limit service cannot be reached."""
+
+
+class LimitExceeded(Exception):
+    """A shared limit has no room for the request; carries the ledger state."""
+
+    def __init__(self, state: dict) -> None:
+        super().__init__("shared limit exceeded")
+        self.state = state
+
+
+class _SharedRefusal(Exception):
+    def __init__(self, reason: str, before: int | None = None) -> None:
+        super().__init__(reason)
+        self.reason, self.before = reason, before
+
+
+def shared_limit_id(principal: str, kind: str, name: str) -> str:
+    """Ledger name of a principal's shared limit: kind is budget or exposure."""
+    if kind not in ("budget", "exposure"):
+        raise ValueError("shared limits are budgets or exposure limits")
+    return f"{principal}#{kind}#{name}"
+
+
 # --- The receiving side: a website or API that agents act on ---------------
 
 class SiteGateway:
@@ -1164,6 +1191,8 @@ class SiteGateway:
         resource_pepper: bytes | None = None,
         require_purpose: bool = False,
         warn_ratio: float = 0.8,
+        shared_ledger=None,
+        budget_outage: str = "closed",
     ) -> None:
         self.signer = signer
         self.site_identity = site_identity
@@ -1217,6 +1246,19 @@ class SiteGateway:
         self._exposure_limits: dict[tuple[str, str], tuple[str, int]] = {}
         self._lock = threading.RLock()
         self._submitting = False
+        # Optional link to one shared limit ledger (shared_ledger.LedgerLink).
+        # When set, budgets and data-subject limits are counted there, across
+        # every site, instead of in this gateway's own counters. If the ledger
+        # cannot be reached, this site may spend only an escrow lease it took
+        # earlier. Without a lease, a data-subject limit always fails closed;
+        # a money budget fails closed unless budget_outage="open", in which
+        # case this gateway's local counter is used and the Receipt says so.
+        if budget_outage not in ("closed", "open"):
+            raise ValueError("budget_outage must be 'closed' or 'open'")
+        self.shared_ledger = shared_ledger
+        self.budget_outage = budget_outage
+        self.leases: dict[str, dict] = {}
+        self._ledger_pending: list[tuple[str, str]] = []
 
     @property
     def log(self) -> IncrementalMerkleLog:
@@ -1241,6 +1283,109 @@ class SiteGateway:
     def log(self, items):
         # Compatibility for existing fixture/benchmark bulk log restoration.
         self._log = IncrementalMerkleLog(items)
+
+    # -- shared limits ---------------------------------------------------------
+    def take_lease(self, principal: str, kind: str, name: str, amount: int, expires_at: int) -> dict:
+        """Take an escrow lease of `amount` units of a shared limit, to spend
+        only while the ledger is unreachable. The ledger must be reachable now."""
+        with self._lock:
+            limit_id = shared_limit_id(principal, kind, name)
+            if limit_id in self.leases:
+                raise ValueError("this site already holds a lease on that limit; settle it first")
+            record = self.shared_ledger.take_lease(limit_id, self.site_identity, amount, expires_at)
+            b = record["body"]
+            if (not _verify_record(record, "ledger_key")
+                    or self.directory.key_for(b.get("ledger")) != b.get("ledger_key")
+                    or b.get("ledger") != self.shared_ledger.ledger_identity
+                    or (b.get("limit"), b.get("site"), b.get("amount"), b.get("expires_at"))
+                    != (limit_id, self.site_identity, amount, expires_at)):
+                raise ValueError("lease is not signed by the ledger's registered key for this request")
+            self.leases[limit_id] = {"id": record_id(record), "record": record, "amount": amount,
+                                     "expires_at": expires_at, "used": 0, "subjects": set()}
+            return record
+
+    def settle_leases(self, expired_only: bool = True) -> int:
+        """Report lease use to the ledger, returning unused units. By default
+        only leases this site's clock shows as expired. Returns units given back."""
+        with self._lock:
+            returned = 0
+            now = self.clock()
+            for limit_id, lease in list(self.leases.items()):
+                if expired_only and now < lease["expires_at"]:
+                    continue
+                returned += self.shared_ledger.settle_lease(lease["id"], self.site_identity, lease["used"],
+                                                            sorted(lease["subjects"]))
+                del self.leases[limit_id]
+            return returned
+
+    def _ledger_sync(self) -> None:
+        # Finish commits and releases the ledger missed, then settle expired leases.
+        while self._ledger_pending:
+            op, token = self._ledger_pending[0]
+            getattr(self.shared_ledger, op)(token)
+            self._ledger_pending.pop(0)
+        self.settle_leases()
+
+    def _shared_take(self, kind, principal, name, root_total, unit, amount, subject, narrowed_total, now):
+        """Hold `amount` of a shared limit: at the ledger, or from this site's
+        lease when the ledger is unreachable. Returns (handle, before, after)."""
+        limit_id = shared_limit_id(principal, kind, name)
+        subject_key = None if subject is None else shake256(f"{limit_id}|{subject}")
+        try:
+            self._ledger_sync()
+            try:
+                self.shared_ledger.ensure_limit(limit_id, root_total, unit)
+            except ValueError:
+                raise _SharedRefusal("root Mandate conflicts with the established "
+                                     + ("principal budget" if kind == "budget" else "exposure limit"))
+            try:
+                held = self.shared_ledger.reserve(limit_id, amount, subject_key)
+            except LimitExceeded as exc:
+                raise _SharedRefusal(
+                    ("combined spend exceeds the principal budget" if kind == "budget" else
+                     "combined access would exceed the principal's data-subject limit")
+                    + " (shared across sites)", exc.state["reserved"] + exc.state["consumed"])
+            handle = {"kind": kind, "mode": "ledger", "token": held["token"]}
+            if held["after"] > narrowed_total:
+                self._release_shared([handle])
+                raise _SharedRefusal("combined spend exceeds the principal budget" if kind == "budget" else
+                                     "combined access would exceed the principal's data-subject limit",
+                                     held["before"])
+            return handle, held["before"], held["after"]
+        except LedgerUnavailable:
+            lease = self.leases.get(limit_id)
+            if lease is not None and now < lease["expires_at"]:
+                effective = 0 if subject_key is not None and subject_key in lease["subjects"] else amount
+                before, after = lease["used"], lease["used"] + effective
+                if after > lease["amount"] or after > narrowed_total:
+                    raise _SharedRefusal("would exceed this site's lease while the limit service is unavailable",
+                                         before)
+                return ({"kind": kind, "mode": "lease", "lease": lease, "amount": effective,
+                         "subject": subject_key}, before, after)
+            if kind == "budget" and self.budget_outage == "open":
+                return {"kind": kind, "mode": "fail-open"}, None, None
+            raise _SharedRefusal("limit service unavailable")
+
+    def _release_shared(self, handles) -> None:
+        for handle in handles:
+            if handle["mode"] == "ledger":
+                try:
+                    self.shared_ledger.release(handle["token"])
+                except LedgerUnavailable:
+                    self._ledger_pending.append(("release", handle["token"]))
+
+    def _commit_shared(self, handles) -> None:
+        for handle in handles:
+            if handle["mode"] == "ledger":
+                try:
+                    self.shared_ledger.commit(handle["token"])
+                except LedgerUnavailable:
+                    # Still held at the ledger, so the units stay counted.
+                    self._ledger_pending.append(("commit", handle["token"]))
+            elif handle["mode"] == "lease":
+                handle["lease"]["used"] += handle["amount"]
+                if handle["subject"] is not None:
+                    handle["lease"]["subjects"].add(handle["subject"])
 
     def submit(self, request, delegations, revocations=(), content=None, upstream_evidence=None,
                approval=None):
@@ -1277,14 +1422,20 @@ class SiteGateway:
         budget_state = None
         exposure_state = None
         extra: dict = {}
+        held: list[dict] = []  # shared-limit holds to commit or give back
 
         def decide(decision: str, reason: str) -> dict:
+            if decision != "committed":
+                self._release_shared(held)
+                held.clear()
             try:
                 return self._record(request, body, decision, reason, before_hash, after_hash, now,
                                     budget_state, exposure_state, extra)
             except Exception:
                 if reserved_replay_key is not None:
                     self._seen.pop(reserved_replay_key, None)
+                self._release_shared(held)
+                held.clear()
                 raise
 
         if not _verify_record(request, "agent_key") or body.get("type") != "action":
@@ -1397,17 +1548,34 @@ class SiteGateway:
                 return decide("rejected", "spend must match the canonical synthetic payment content")
             account = (auth.principal, budget["id"])
             definition = (auth.root_budget["unit"], auth.root_budget["total"])
-            if account in self._budget_limits and self._budget_limits[account] != definition:
-                return decide("rejected", "root Mandate conflicts with the established principal budget")
-            spent = self._budget_spend.get(account, 0)
-            budget_state = {"principal": auth.principal, "id": budget["id"], "unit": budget["unit"],
-                            "total": budget["total"], "amount": spend["amount"],
-                            "spent_before": spent, "spent_after": spent}
-            if spend["amount"] > budget["per_action"]:
-                return decide("rejected", "spend exceeds the Mandate per-action limit")
-            if spent + spend["amount"] > budget["total"]:
-                return decide("rejected", "combined spend exceeds the principal budget")
-            budget_state["spent_after"] += spend["amount"]
+            fields = {"principal": auth.principal, "id": budget["id"], "unit": budget["unit"],
+                      "total": budget["total"], "amount": spend["amount"]}
+            handle = None
+            if self.shared_ledger is not None:
+                if spend["amount"] > budget["per_action"]:
+                    return decide("rejected", "spend exceeds the Mandate per-action limit")
+                try:
+                    handle, used_before, used_after = self._shared_take(
+                        "budget", auth.principal, budget["id"], auth.root_budget["total"],
+                        auth.root_budget["unit"], spend["amount"], None, budget["total"], now)
+                except _SharedRefusal as no:
+                    if no.before is not None:
+                        budget_state = {**fields, "spent_before": no.before, "spent_after": no.before}
+                    return decide("rejected", no.reason)
+                held.append(handle)
+            if handle is not None and handle["mode"] != "fail-open":
+                account = None  # counted by the shared ledger, not here
+                budget_state = {**fields, "spent_before": used_before, "spent_after": used_after}
+            else:
+                if account in self._budget_limits and self._budget_limits[account] != definition:
+                    return decide("rejected", "root Mandate conflicts with the established principal budget")
+                spent = self._budget_spend.get(account, 0)
+                budget_state = {**fields, "spent_before": spent, "spent_after": spent}
+                if spend["amount"] > budget["per_action"]:
+                    return decide("rejected", "spend exceeds the Mandate per-action limit")
+                if spent + spend["amount"] > budget["total"]:
+                    return decide("rejected", "combined spend exceeds the principal budget")
+                budget_state["spent_after"] += spend["amount"]
         elif "spend" in body:
             return decide("rejected", "spend has no root Mandate budget")
 
@@ -1424,17 +1592,32 @@ class SiteGateway:
                 return decide("rejected", "request purpose does not match the Mandate's stated purpose")
             exposure_account = (auth.principal, exposure["id"])
             definition_x = (auth.root_exposure["purpose"], auth.root_exposure["max_subjects"])
-            if (exposure_account in self._exposure_limits
-                    and self._exposure_limits[exposure_account] != definition_x):
-                return decide("rejected", "root Mandate conflicts with the established exposure limit")
-            seen = self._exposure_subjects.get(exposure_account, set())
-            new_subject = subject not in seen
-            exposure_state = {"principal": auth.principal, "id": exposure["id"],
-                              "purpose": exposure["purpose"], "max_subjects": exposure["max_subjects"],
-                              "subjects_before": len(seen), "subjects_after": len(seen)}
-            if new_subject and len(seen) + 1 > exposure["max_subjects"]:
-                return decide("rejected", "combined access would exceed the principal's data-subject limit")
-            exposure_state["subjects_after"] = len(seen) + (1 if new_subject else 0)
+            fields_x = {"principal": auth.principal, "id": exposure["id"],
+                        "purpose": exposure["purpose"], "max_subjects": exposure["max_subjects"]}
+            if self.shared_ledger is not None:
+                # Personal data always fails closed when the ledger is unreachable.
+                try:
+                    handle_x, seen_before, seen_after = self._shared_take(
+                        "exposure", auth.principal, exposure["id"], auth.root_exposure["max_subjects"],
+                        "data-subjects:" + auth.root_exposure["purpose"], 1, subject,
+                        exposure["max_subjects"], now)
+                except _SharedRefusal as no:
+                    if no.before is not None:
+                        exposure_state = {**fields_x, "subjects_before": no.before, "subjects_after": no.before}
+                    return decide("rejected", no.reason)
+                held.append(handle_x)
+                exposure_account = None  # counted by the shared ledger, not here
+                exposure_state = {**fields_x, "subjects_before": seen_before, "subjects_after": seen_after}
+            else:
+                if (exposure_account in self._exposure_limits
+                        and self._exposure_limits[exposure_account] != definition_x):
+                    return decide("rejected", "root Mandate conflicts with the established exposure limit")
+                seen = self._exposure_subjects.get(exposure_account, set())
+                new_subject = subject not in seen
+                exposure_state = {**fields_x, "subjects_before": len(seen), "subjects_after": len(seen)}
+                if new_subject and len(seen) + 1 > exposure["max_subjects"]:
+                    return decide("rejected", "combined access would exceed the principal's data-subject limit")
+                exposure_state["subjects_after"] = len(seen) + (1 if new_subject else 0)
 
         alerts = []
         for kind, state, used, limit in (
@@ -1453,7 +1636,13 @@ class SiteGateway:
             extra.update(provenance)
         elif action == "delete":
             after_hash = None
+        if held:
+            extra["shared_limit"] = [{"kind": h["kind"], "mode": h["mode"],
+                                      "ledger": self.shared_ledger.ledger_identity,
+                                      **({"lease": h["lease"]["id"]} if h["mode"] == "lease" else {})}
+                                     for h in held]
         outcome = decide("committed", "")
+        self._commit_shared(held)
         if action in WRITE_ACTIONS:
             self.store[resource] = content
         elif action == "delete":
