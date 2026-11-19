@@ -644,6 +644,7 @@ def make_request(
     ingredients: list[dict] | None = None,
     digital_source_type: str | None = None,
     origin_code: str | None = None,
+    retention: dict | None = None,
 ) -> dict:
     """Sign an Action Request committing to the exact intended action.
 
@@ -672,6 +673,7 @@ def make_request(
         **({"ingredients": copy.deepcopy(ingredients)} if ingredients is not None else {}),
         **({"digital_source_type": digital_source_type} if digital_source_type is not None else {}),
         **({"origin_code": origin_code} if origin_code is not None else {}),
+        **({"retention": copy.deepcopy(retention)} if retention is not None else {}),
         **({"agent_record": record_id(agent_record),
             "runtime_hashes": copy.deepcopy(runtime_hashes) if runtime_hashes is not None else
                 {k: agent_record["body"][k] for k in RUNTIME_HASH_FIELDS}} if agent_record is not None else
@@ -1146,6 +1148,76 @@ def verify_merkle_proof(item: str, proof: Any, root: str) -> bool:
     return h == root
 
 
+# --- Retention by jurisdiction ----------------------------------------------
+
+def add_months(at_ms: int, months: int) -> int:
+    """Calendar months after `at_ms` (UTC), clamped to the end of a short month."""
+    import calendar
+    import datetime as _dt
+    t = _dt.datetime.fromtimestamp(at_ms // 1000, tz=_dt.timezone.utc)
+    month0 = t.month - 1 + months
+    year, month = t.year + month0 // 12, month0 % 12 + 1
+    day = min(t.day, calendar.monthrange(year, month)[1])
+    return calendar.timegm(t.replace(year=year, month=month, day=day).timetuple()) * 1000 + at_ms % 1000
+
+
+def _ist_midnight_ms(year: int, month: int, day: int) -> int:
+    import datetime as _dt
+    ist = _dt.timezone(_dt.timedelta(hours=5, minutes=30))
+    return int(_dt.datetime(year, month, day, tzinfo=ist).timestamp() * 1000)
+
+
+@dataclass(frozen=True)
+class RetentionProfile:
+    """A minimum retention rule. EXAMPLES ONLY: each figure comes from our
+    research notes, is configurable, and must be checked against the
+    official text before use. This is not legal advice."""
+    name: str
+    applies_to: tuple[str, ...]          # "content" (stored records) and/or "logs" (Receipts)
+    min_months: int = 0                  # kept at least this long after the record or entry
+    applies_from: int | None = None      # entries made before this time are not covered
+    with_record: bool = False            # log entries about a record are kept while it exists
+    basis: str = ""
+    example: bool = True
+
+
+RETENTION_PROFILES = {p.name: p for p in (
+    RetentionProfile("eu-ai-act-high-risk-logs", ("logs",), min_months=6,
+        basis="EU AI Act Art. 19(1) and 26(6): logs of high-risk systems kept at least six months; "
+              "Annex III systems from 2 Dec 2027 (Reg. (EU) 2026/1744, secondary source)"),
+    RetentionProfile("hipaa-documentation", ("content",), min_months=72,
+        basis="45 CFR 164.316(b)(2)(i): required documentation kept 6 years from creation or last "
+              "effective date; covers documentation, not all PHI"),
+    RetentionProfile("india-dpdp-rules-2025", ("content", "logs"), min_months=12,
+        applies_from=_ist_midnight_ms(2027, 5, 13),
+        basis="DPDP Rules 2025 Rule 8(3), commencing 13 May 2027: personal data, traffic data and "
+              "processing logs kept at least one year (law-firm summary; Gazette not read)"),
+    RetentionProfile("ferpa-record-of-disclosures", ("logs",), with_record=True,
+        basis="34 CFR 99.32(a): the record of each request and disclosure is kept with the education "
+              "record as long as the record is maintained (eCFR not re-fetched)"),
+)}
+
+
+class RetentionError(ValueError):
+    """An erasure that a retention profile does not yet allow."""
+
+
+def _retention_problem(retention, now: int, current: dict | None) -> str:
+    if (not isinstance(retention, dict) or set(retention) != {"profile", "retain_until"}
+            or not _amount(retention.get("retain_until"))):
+        return "malformed retention"
+    profile = RETENTION_PROFILES.get(retention["profile"])
+    if profile is None or "content" not in profile.applies_to:
+        return "unknown content retention profile"
+    if profile.applies_from is None or profile.applies_from <= now:
+        floor = add_months(now, profile.min_months)
+        if retention["retain_until"] < floor:
+            return f"retain_until is earlier than the profile minimum ({floor})"
+    if current is not None and retention["retain_until"] < current["retain_until"]:
+        return "retention cannot be shortened"
+    return ""
+
+
 # --- Shared limits across sites (see shared_ledger.py) ---------------------
 
 class LedgerUnavailable(ConnectionError):
@@ -1193,6 +1265,7 @@ class SiteGateway:
         warn_ratio: float = 0.8,
         shared_ledger=None,
         budget_outage: str = "closed",
+        log_retention: Iterable[str] = (),
     ) -> None:
         self.signer = signer
         self.site_identity = site_identity
@@ -1259,6 +1332,13 @@ class SiteGateway:
         self.budget_outage = budget_outage
         self.leases: dict[str, dict] = {}
         self._ledger_pending: list[tuple[str, str]] = []
+        # Retention: content records may carry a profile and retain_until,
+        # and the site's log may fall under log profiles (see purge_receipts).
+        self.retention: dict[str, dict] = {}
+        self.log_retention = tuple(log_retention)
+        for name in self.log_retention:
+            if name not in RETENTION_PROFILES or "logs" not in RETENTION_PROFILES[name].applies_to:
+                raise ValueError(f"unknown log retention profile {name!r}")
 
     @property
     def log(self) -> IncrementalMerkleLog:
@@ -1317,6 +1397,32 @@ class SiteGateway:
                                                             sorted(lease["subjects"]))
                 del self.leases[limit_id]
             return returned
+
+    def purge_receipts(self, upto_index: int) -> int:
+        """Drop the stored bodies of Receipts before `upto_index`, keeping
+        their ids in the Merkle log, so the root and every Receipt already
+        handed out still verify. Refused (RetentionError, nothing changed)
+        while any of them is inside a log retention minimum, or, for a
+        with-record profile, while the record it is about still exists."""
+        with self._lock:
+            now = self.clock()
+            stored_refs = {self.resource_ref(r) for r in self.store}
+            targets = [i for i in range(min(upto_index, len(self.receipts))) if "body" in self.receipts[i]]
+            for i in targets:
+                rb = self.receipts[i]["body"]
+                for name in self.log_retention:
+                    profile = RETENTION_PROFILES[name]
+                    if profile.applies_from is not None and rb["decided_at"] < profile.applies_from:
+                        continue
+                    keep_until = add_months(rb["decided_at"], profile.min_months)
+                    if now < keep_until:
+                        raise RetentionError(f"log entry {i} must be kept until {keep_until} under {name}")
+                    if profile.with_record and (rb.get("resource") in self.store
+                                                or rb.get("resource_ref") in stored_refs):
+                        raise RetentionError(f"log entry {i} must be kept while its record exists under {name}")
+            for i in targets:
+                self.receipts[i] = {"purged": record_id(self.receipts[i]), "log_index": i}
+            return len(targets)
 
     def _ledger_sync(self) -> None:
         # Finish commits and releases the ledger missed, then settle expired leases.
@@ -1532,6 +1638,16 @@ class SiteGateway:
             return decide("rejected", "resource does not exist")
         elif action in ("edit", "delete") and body.get("base_hash") != before_hash:
             return decide("rejected", "resource changed since the agent read it")
+        current_retention = self.retention.get(resource)
+        if "retention" in body:
+            if action not in WRITE_ACTIONS:
+                return decide("rejected", "retention belongs only on actions that write content")
+            problem = _retention_problem(body["retention"], now, current_retention)
+            if problem:
+                return decide("rejected", problem)
+        if action == "delete" and current_retention is not None and now < current_retention["retain_until"]:
+            return decide("rejected", f"retained until {current_retention['retain_until']} under "
+                                      f"{current_retention['profile']}")
 
         account = None
         spend = body.get("spend")
@@ -1636,6 +1752,8 @@ class SiteGateway:
             extra.update(provenance)
         elif action == "delete":
             after_hash = None
+        if "retention" in body:
+            extra["retention"] = copy.deepcopy(body["retention"])
         if held:
             extra["shared_limit"] = [{"kind": h["kind"], "mode": h["mode"],
                                       "ledger": self.shared_ledger.ledger_identity,
@@ -1645,8 +1763,11 @@ class SiteGateway:
         self._commit_shared(held)
         if action in WRITE_ACTIONS:
             self.store[resource] = content
+            if "retention" in body:
+                self.retention[resource] = copy.deepcopy(body["retention"])
         elif action == "delete":
             del self.store[resource]
+            self.retention.pop(resource, None)
         if account is not None:
             self._budget_limits[account] = definition
             self._budget_spend[account] = budget_state["spent_after"]
@@ -1908,6 +2029,8 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
             return Verdict(INVALID, ["Receipt output hash differs from the committed content"], answers)
         if rb.get("ingredients") != qb.get("ingredients"):
             return Verdict(INVALID, ["Receipt ingredients differ from the ones the agent signed"], answers)
+        if rb.get("retention") != qb.get("retention"):
+            return Verdict(INVALID, ["Receipt retention differs from the request's"], answers)
         dst, code, problem = declared_origin(qb)
         if problem or rb.get("digital_source_type") != dst or rb.get("origin_code") != code:
             return Verdict(INVALID, ["Receipt source type or Origin Code differs from the request"], answers)

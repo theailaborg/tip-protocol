@@ -1733,3 +1733,151 @@ def test_shared_limit_hold_is_given_back_when_a_later_check_refuses():
     assert refused(decisions[1], "data-subject limit")  # refused after the budget was held
     state = lw.ledger.state(lw.limit)
     assert (state["reserved"], state["consumed"]) == (0, 10)
+
+
+# --- Retention by jurisdiction (configurable examples, not legal advice) -------
+
+RECORDS = "https://site.example/docs/records/"
+
+
+def retention_world(log_retention=()):
+    from assurance import EncryptedRecordStore
+    w = World()
+    w.gw = ta.SiteGateway(w.site_key, w.site_id, w.directory, lambda: w.now, log_retention=log_retention)
+    w.gw.store = EncryptedRecordStore()
+    grant = ta.issue_delegation(w.principal, w.principal_id, w.agent.public_key_hex,
+        ta.make_scope(["create", "edit", "delete", "read"], [DOCS]), w.now - 1, w.now + 20 * 365 * 24 * HOUR_MS)
+    return w, grant
+
+
+def keep(w, grant, name, content, retention=None):
+    req = ta.make_request(w.agent, [ta.record_id(grant)], "create", RECORDS + name, w.now, content=content,
+                          retention=retention)
+    return req, w.gw.submit(req, [grant], content=content)
+
+
+def erase(w, grant, name, base):
+    req = ta.make_request(w.agent, [ta.record_id(grant)], "delete", RECORDS + name, w.now, base=base)
+    return req, w.gw.submit(req, [grant])
+
+
+def test_retention_profiles_are_labelled_examples_with_their_basis():
+    for profile in ta.RETENTION_PROFILES.values():
+        assert profile.example and profile.basis
+    p = ta.RETENTION_PROFILES
+    assert p["eu-ai-act-high-risk-logs"].min_months == 6 and p["eu-ai-act-high-risk-logs"].applies_to == ("logs",)
+    assert p["hipaa-documentation"].min_months == 72
+    dpdp = p["india-dpdp-rules-2025"]
+    assert dpdp.min_months == 12 and dpdp.applies_from == 1_810_146_600_000  # 13 May 2027, 00:00 IST
+    assert p["ferpa-record-of-disclosures"].with_record
+    assert ta.add_months(1_800_000_000_000, 72) == 1_989_388_800_000  # 15 Jan 2033 08:00 UTC, calendar exact
+
+
+def test_retention_content_is_kept_until_retain_until_then_erasure_leaves_the_log_verifiable():
+    from assurance import verify_run
+    w, grant = retention_world()
+    until = ta.add_months(w.now, 72)
+    note = b"synthetic policy document; no real patient"
+    req, out = keep(w, grant, "policy", note, {"profile": "hipaa-documentation", "retain_until": until})
+    assert out["receipt"]["body"]["decision"] == "committed"
+    assert out["receipt"]["body"]["retention"] == {"profile": "hipaa-documentation", "retain_until": until}
+    receipts = [out["receipt"]]
+    early_req, early = erase(w, grant, "policy", note)
+    assert refused(early, f"retained until {until} under hipaa-documentation")  # signed refusal
+    assert w.gw.store[RECORDS + "policy"] == note
+    receipts.append(early["receipt"])
+    w.now = until
+    late_req, late = erase(w, grant, "policy", note)
+    assert late["receipt"]["body"]["decision"] == "committed"
+    receipts.append(late["receipt"])
+    assert not w.gw.store.has_key(RECORDS + "policy") and RECORDS + "policy" not in w.gw.retention
+    assert verify_run(receipts, late["checkpoint"], w.directory).status == ta.VALID
+    for r, o in ((req, out), (early_req, early), (late_req, late)):
+        assert ta.verify_evidence(ta.evidence_bundle(r, o, [grant]), w.directory).status == ta.VALID
+
+
+@pytest.mark.parametrize("retention,reason", [
+    ({"profile": "hipaa-documentation", "retain_until": 0}, "earlier than the profile minimum"),
+    ({"profile": "eu-ai-act-high-risk-logs", "retain_until": 2**52}, "unknown content retention profile"),
+    ({"profile": "made-up", "retain_until": 2**52}, "unknown content retention profile"),
+    ({"profile": "hipaa-documentation"}, "malformed retention")])
+def test_retention_bad_or_too_short_retention_is_refused(retention, reason):
+    w, grant = retention_world()
+    assert refused(keep(w, grant, "x", b"synthetic", retention)[1], reason)
+
+
+def test_retention_cannot_be_shortened_by_a_later_edit():
+    w, grant = retention_world()
+    long = ta.add_months(w.now, 80)
+    keep(w, grant, "doc", b"v1", {"profile": "hipaa-documentation", "retain_until": long})
+    req = ta.make_request(w.agent, [ta.record_id(grant)], "edit", RECORDS + "doc", w.now, content=b"v2", base=b"v1",
+                          retention={"profile": "hipaa-documentation", "retain_until": ta.add_months(w.now, 72)})
+    assert refused(w.gw.submit(req, [grant], content=b"v2"), "retention cannot be shortened")
+
+
+def test_retention_dpdp_floor_applies_only_from_commencement():
+    w, grant = retention_world()
+    dpdp = ta.RETENTION_PROFILES["india-dpdp-rules-2025"]
+    assert w.now < dpdp.applies_from
+    out = keep(w, grant, "before", b"synthetic", {"profile": dpdp.name, "retain_until": w.now})[1]
+    assert out["receipt"]["body"]["decision"] == "committed"  # no floor before 13 May 2027
+    w.now = dpdp.applies_from + 1000
+    assert refused(keep(w, grant, "after", b"synthetic", {"profile": dpdp.name, "retain_until": w.now})[1],
+                   "earlier than the profile minimum")
+
+
+@pytest.mark.parametrize("profile", ["eu-ai-act-high-risk-logs", "india-dpdp-rules-2025"])
+def test_retention_logs_cannot_be_purged_before_their_minimum(profile):
+    w, grant = retention_world(log_retention=[profile])
+    w.now = ta.RETENTION_PROFILES["india-dpdp-rules-2025"].applies_from + 1000  # both profiles in force
+    bundles = []
+    for i in range(3):
+        req, out = keep(w, grant, f"r{i}", b"synthetic")
+        bundles.append(ta.evidence_bundle(req, out, [grant]))
+    root = w.gw.log.root
+    months = ta.RETENTION_PROFILES[profile].min_months
+    w.now = ta.add_months(w.now, months) - 1
+    with pytest.raises(ta.RetentionError, match=profile):
+        w.gw.purge_receipts(2)
+    assert all("body" in r for r in w.gw.receipts)  # nothing dropped
+    w.now += 1
+    assert w.gw.purge_receipts(2) == 2
+    assert [("purged" in r) for r in w.gw.receipts] == [True, True, False]
+    assert w.gw.log.root == root and len(w.gw.log) == 3  # the log itself is unchanged
+    for bundle in bundles:  # Receipts already handed out still verify
+        assert ta.verify_evidence(bundle, w.directory).status == ta.VALID
+
+
+def test_retention_disclosure_log_is_kept_while_the_record_exists():
+    w, grant = retention_world(log_retention=["ferpa-record-of-disclosures"])
+    keep(w, grant, "transcript", b"synthetic transcript")
+    read = ta.make_request(w.agent, [ta.record_id(grant)], "read", RECORDS + "transcript", w.now)
+    assert w.gw.submit(read, [grant])["receipt"]["body"]["decision"] == "committed"
+    w.now += 10 * 365 * 24 * HOUR_MS
+    with pytest.raises(ta.RetentionError, match="while its record exists"):
+        w.gw.purge_receipts(2)
+    erase(w, grant, "transcript", b"synthetic transcript")
+    assert w.gw.purge_receipts(2) == 2  # the record is gone; its disclosure log may go too
+
+
+def test_retention_unknown_log_profile_is_refused():
+    w = World()
+    for bad in (["made-up"], ["hipaa-documentation"]):
+        with pytest.raises(ValueError):
+            ta.SiteGateway(w.site_key, w.site_id, w.directory, lambda: w.now, log_retention=bad)
+
+
+def test_retention_verifier_rejects_a_receipt_that_changes_the_retention():
+    w, grant = retention_world()
+    req, out = keep(w, grant, "doc", b"synthetic", {"profile": "hipaa-documentation",
+                                                    "retain_until": ta.add_months(w.now, 72)})
+    fake = _resigned(w.site_key, w.site_id, out["receipt"], log_index=0,
+                     retention={"profile": "hipaa-documentation", "retain_until": w.now})
+    verdict = ta.verify_evidence(ta.evidence_bundle(req, fake, [grant]), w.directory)
+    assert verdict.status == ta.INVALID and "retention" in verdict.reasons[0]
+
+
+def test_retention_log_floor_does_not_reach_back_before_commencement():
+    w, grant = retention_world(log_retention=["india-dpdp-rules-2025"])
+    keep(w, grant, "early", b"synthetic")  # logged in January 2027, before 13 May 2027
+    assert w.gw.purge_receipts(1) == 1

@@ -536,6 +536,40 @@ its lease (over-counting, never under-counting); the verifier checks a
 Receipt's own counters but cannot check them against the ledger or a lease
 without those records.
 
+**Retention by jurisdiction.** Rules disagree on how long records and logs
+must or may be kept, so the example keeps the rule as data.
+`RETENTION_PROFILES` holds four **configurable examples, drawn from our
+research notes, not legal advice; check each against the official text
+before relying on it**:
+
+| Profile | Applies to | Minimum | Basis in our notes |
+|---|---|---|---|
+| `eu-ai-act-high-risk-logs` | logs | 6 months | EU AI Act Art. 19(1) and 26(6), "at least six months"; Annex III systems from 2 Dec 2027 ([AI Act Service Desk, Art. 19](https://ai-act-service-desk.ec.europa.eu/en/ai-act/article-19)) |
+| `hipaa-documentation` | content | 6 years | 45 CFR 164.316(b)(2)(i), required documentation, not all health data ([eCFR](https://www.ecfr.gov/current/title-45/subtitle-A/subchapter-C/part-164/subpart-C/section-164.316)) |
+| `india-dpdp-rules-2025` | content and logs | 1 year, for entries from 13 May 2027 (IST) | DPDP Rules 2025 Rule 8(3), from a law-firm summary; the Gazette was not read ([Mondaq](https://www.mondaq.com/data-retention-and-deletion-under-the-dpdp-act-how-long-can-businesses-retain-personal-data-in-india/1844062)) |
+| `ferpa-record-of-disclosures` | logs | as long as the record exists | 34 CFR 99.32(a), not re-fetched ([eCFR](https://www.ecfr.gov/current/title-34/subtitle-A/part-99/subpart-D/section-99.32)) |
+
+A create or edit request may carry `retention: {profile, retain_until}`. The
+gateway refuses an unknown profile, a `retain_until` earlier than the
+profile's minimum from the decision time (calendar months, once the profile
+is in force), or an edit that shortens an existing retention, and records the
+retention in the Receipt (the verifier checks it equals the request). A
+delete before `retain_until` gets a signed refusal; at or after it, the
+delete commits. With `assurance.EncryptedRecordStore` as the store, that
+delete destroys the record key, and every earlier Receipt and the whole run
+still verify, because Receipts hold fingerprints, never the content. A
+gateway can also name log profiles, `SiteGateway(..., log_retention=[...])`.
+`gateway.purge_receipts(n)` then drops the stored bodies of the first `n`
+Receipts only when none is inside a log minimum (and, for the FERPA example,
+only once the record it is about is gone); otherwise it raises
+`RetentionError` and changes nothing. Purging keeps the Receipt ids in the
+Merkle log, so the root does not change and Receipts already handed out
+still verify. Limits: there is no maximum-retention (GDPR "no longer than
+necessary") enforcement, no legal hold, no erasure notice; an edit replaces
+the earlier version, so a profile that must keep every version needs a
+versioned store; and which profile applies to which record is the site's
+decision.
+
 ## TIP Agent Conformance Checklist
 
 [CONFORMANCE.md](CONFORMANCE.md) maps items 7, 15, 16, 27 and 2 to runnable
