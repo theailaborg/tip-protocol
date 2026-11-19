@@ -24,6 +24,25 @@ Every checklist item below is backed by named runnable tests in
 | 27 | An Action Request references the producer's Receipt and output hash; verification walks all declared ancestors to the same principal. | `test_item27_output_handoff_walks_back_through_agents_to_principal`; `test_item27_missing_or_tampered_ancestor_cannot_verify`; `test_item27_gateway_refuses_unverifiable_handoff`; `test_item27_input_reference_is_covered_by_action_signature`; `test_item27_verification_depth_limit_fails_closed` |
 | 2 | Enrolled agents' signed code/model/prompt commitments must match the current Agent Record. | `test_item2_registered_agent_hashes_are_bound_to_action`; `test_item2_changed_runtime_hash_without_reregistration_is_refused`; `test_item2_enrolled_agent_cannot_omit_record_to_bypass_check`; `test_item2_reregistration_allows_new_code_preserves_old_evidence`; `test_item2_forged_registration_and_history_rewrite_are_refused`; `test_item2_registration_is_not_a_substitute_for_mandate_scope`; `test_item2_another_principals_record_cannot_authorise_action` |
 
+## Status of further checklist items
+
+This file does not reproduce the full 27-item list. The rows below record the
+items this example has started on, using the checklist numbers. "Built" means
+the contract is enforced by the gateway, checked by the verifier and covered
+by named tests; "partly built" means some of it is; "to build" means none of
+it is yet.
+
+| Item | Contract | Status | Notes and tests |
+|---|---|---|---|
+| 3 | Each site publishes its receipt key; receipts and Seals signed by any other key are refused. | Partly built | Receipts and Seals must match the key registered for the site's TIP-ID. No site role and no key rotation. |
+| 13 | Stop All with recovery. | To build | Only per-Mandate revocation exists. |
+| 17 | Concurrent edits stay consistent. | Partly built | Edits and deletes carry a base hash; no explicit two-agent test. |
+| 18 | Human approval signed separately. | To build | |
+| 20 | Personal data never enters the log. | Partly built | Receipts carry subject counts, not subject identifiers, but still carry the resource path. |
+| 21 | Purpose on every permission. | Partly built | Purpose exists only inside a personal-data exposure limit. |
+| 22 | Missing monitoring counts as unknown. | Partly built | Missing delegations, checkpoints and requests give `indeterminate`; a missing inclusion proof gives `invalid`; registry availability is not modelled. |
+| 23 | Early warning before a limit. | To build | |
+
 ## Record vocabulary
 
 | Reviewer term | Local representation | Scope |
