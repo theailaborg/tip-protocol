@@ -39,14 +39,18 @@ from typing import Any, Callable, Iterable
 
 try:
     from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.asymmetric.mldsa import (
         MLDSA65PrivateKey,
         MLDSA65PublicKey,
     )
+    from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey, MLKEM768PublicKey
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 except ImportError as exc:  # pragma: no cover
     raise ImportError(
-        "This demo needs a 'cryptography' release with ML-DSA support "
-        "(cryptography.hazmat.primitives.asymmetric.mldsa); tested with 50.0.1."
+        "This demo needs a 'cryptography' release with ML-DSA and ML-KEM support "
+        "(cryptography.hazmat.primitives.asymmetric.mldsa and .mlkem); tested with 50.0.1."
     ) from exc
 
 
@@ -227,6 +231,80 @@ def _verify_record(record: Any, key_field: str) -> bool:
     if not isinstance(key, str) or not isinstance(record.get("sig"), str):
         return False
     return verify_body(body, record["sig"], key)
+
+
+# --- Post-quantum encryption of stored content (KEM-DEM hybrid) -------------
+#
+# ML-KEM (FIPS 203) only establishes a shared secret; it encrypts nothing.
+# Content is sealed for a recipient by encapsulating to their ML-KEM-768
+# key, deriving an AES-256-GCM key with HKDF-SHA256 from the shared secret,
+# and encrypting with AES-256-GCM. The header, including a hash of the KEM
+# ciphertext and the caller's context (for example site and resource), is
+# both bound into the derived key and authenticated as associated data.
+
+KEM_ALG = "ML-KEM-768"
+KDF_ALG = "HKDF-SHA256"
+AEAD_ALG = "AES-256-GCM"
+SEAL_HEADER_FIELDS = ("kem_alg", "kdf", "aead", "key_id", "context", "kem_ciphertext_hash")
+
+
+def kem_key_id(public_key: bytes) -> str:
+    return shake256(public_key.hex())[:16]
+
+
+def _seal_header(key_id: str, context: str, kem_ciphertext: bytes) -> dict:
+    return {"kem_alg": KEM_ALG, "kdf": KDF_ALG, "aead": AEAD_ALG, "key_id": key_id,
+            "context": context, "kem_ciphertext_hash": shake256(kem_ciphertext)}
+
+
+def _seal_key(shared_secret: bytes, header: dict) -> bytes:
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
+                info=b"tip-agentic-provenance/pq-seal/v1|" + canonical_json(header).encode("utf-8")
+                ).derive(shared_secret)
+
+
+def pq_seal(recipient_public_key: bytes, plaintext: bytes, context: str) -> dict:
+    """Encrypt `plaintext` so only the holder of the ML-KEM-768 private key
+    for `recipient_public_key` can read it."""
+    shared_secret, kem_ciphertext = MLKEM768PublicKey.from_public_bytes(recipient_public_key).encapsulate()
+    header = _seal_header(kem_key_id(recipient_public_key), context, kem_ciphertext)
+    nonce = secrets.token_bytes(12)
+    ciphertext = AESGCM(_seal_key(shared_secret, header)).encrypt(
+        nonce, plaintext, canonical_json(header).encode("utf-8"))
+    return {**{k: header[k] for k in SEAL_HEADER_FIELDS if k != "kem_ciphertext_hash"},
+            "kem_ciphertext": kem_ciphertext.hex(), "nonce": nonce.hex(), "ciphertext": ciphertext.hex()}
+
+
+def pq_open(recipient_private_key: MLKEM768PrivateKey, envelope: dict, context: str) -> bytes:
+    """Decrypt a sealed envelope. Raises ValueError for another recipient,
+    algorithm or context, and InvalidTag for any change to the ciphertext."""
+    public = recipient_private_key.public_key().public_bytes_raw()
+    if (envelope.get("kem_alg"), envelope.get("kdf"), envelope.get("aead")) != (KEM_ALG, KDF_ALG, AEAD_ALG):
+        raise ValueError("unsupported sealing algorithms")
+    if envelope.get("key_id") != kem_key_id(public):
+        raise ValueError("sealed for a different recipient key")
+    if envelope.get("context") != context:
+        raise ValueError("sealed for a different context")
+    kem_ciphertext = bytes.fromhex(envelope["kem_ciphertext"])
+    header = _seal_header(envelope["key_id"], context, kem_ciphertext)
+    key = _seal_key(recipient_private_key.decapsulate(kem_ciphertext), header)
+    return AESGCM(key).decrypt(bytes.fromhex(envelope["nonce"]), bytes.fromhex(envelope["ciphertext"]),
+                               canonical_json(header).encode("utf-8"))
+
+
+def envelope_hash(envelope: dict) -> str:
+    return shake256(canonical_json(envelope))
+
+
+def check_sealed(receipt: dict, envelope: dict, recipient_private_key: MLKEM768PrivateKey) -> bool:
+    """Recipient's check: this envelope is the one the Receipt names, and it
+    opens to exactly the content the Receipt committed."""
+    rb = receipt["body"]
+    sealed = rb.get("sealed")
+    if not isinstance(sealed, dict) or sealed.get("ciphertext_hash") != envelope_hash(envelope):
+        return False
+    plaintext = pq_open(recipient_private_key, envelope, envelope.get("context"))
+    return content_hash(plaintext) == rb.get("after_hash")
 
 
 # --- Identity directory (stand-in for TIP identity records) ----------------
@@ -1266,6 +1344,7 @@ class SiteGateway:
         shared_ledger=None,
         budget_outage: str = "closed",
         log_retention: Iterable[str] = (),
+        seal_for: bytes | None = None,
     ) -> None:
         self.signer = signer
         self.site_identity = site_identity
@@ -1334,6 +1413,13 @@ class SiteGateway:
         self._ledger_pending: list[tuple[str, str]] = []
         # Retention: content records may carry a profile and retain_until,
         # and the site's log may fall under log profiles (see purge_receipts).
+        # Optional ML-KEM-768 public key of a recipient (for example an
+        # archive or records office). Committed writes are then also sealed
+        # for it in `self.sealed`, and the Receipt names the envelope by hash.
+        if seal_for is not None:
+            MLKEM768PublicKey.from_public_bytes(seal_for)  # refuse a malformed key now
+        self.seal_for = seal_for
+        self.sealed: dict[str, dict] = {}
         self.retention: dict[str, dict] = {}
         self.log_retention = tuple(log_retention)
         for name in self.log_retention:
@@ -1754,6 +1840,11 @@ class SiteGateway:
             after_hash = None
         if "retention" in body:
             extra["retention"] = copy.deepcopy(body["retention"])
+        envelope = None
+        if self.seal_for is not None and action in WRITE_ACTIONS:
+            envelope = pq_seal(self.seal_for, content, f"{self.site_identity}|{resource}")
+            extra["sealed"] = {"kem_alg": KEM_ALG, "kdf": KDF_ALG, "aead": AEAD_ALG,
+                               "key_id": envelope["key_id"], "ciphertext_hash": envelope_hash(envelope)}
         if held:
             extra["shared_limit"] = [{"kind": h["kind"], "mode": h["mode"],
                                       "ledger": self.shared_ledger.ledger_identity,
@@ -1765,9 +1856,12 @@ class SiteGateway:
             self.store[resource] = content
             if "retention" in body:
                 self.retention[resource] = copy.deepcopy(body["retention"])
+            if envelope is not None:
+                self.sealed[resource] = envelope
         elif action == "delete":
             del self.store[resource]
             self.retention.pop(resource, None)
+            self.sealed.pop(resource, None)
         if account is not None:
             self._budget_limits[account] = definition
             self._budget_spend[account] = budget_state["spent_after"]
@@ -2029,6 +2123,12 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
             return Verdict(INVALID, ["Receipt output hash differs from the committed content"], answers)
         if rb.get("ingredients") != qb.get("ingredients"):
             return Verdict(INVALID, ["Receipt ingredients differ from the ones the agent signed"], answers)
+        sealed = rb.get("sealed")
+        if sealed is not None and (qb["action"] not in WRITE_ACTIONS or not isinstance(sealed, dict)
+                or set(sealed) != {"kem_alg", "kdf", "aead", "key_id", "ciphertext_hash"}
+                or (sealed["kem_alg"], sealed["kdf"], sealed["aead"]) != (KEM_ALG, KDF_ALG, AEAD_ALG)
+                or not isinstance(sealed["ciphertext_hash"], str) or len(sealed["ciphertext_hash"]) != 64):
+            return Verdict(INVALID, ["malformed sealed-content record in the Receipt"], answers)
         if rb.get("retention") != qb.get("retention"):
             return Verdict(INVALID, ["Receipt retention differs from the request's"], answers)
         dst, code, problem = declared_origin(qb)

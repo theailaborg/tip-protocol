@@ -570,6 +570,31 @@ the earlier version, so a profile that must keep every version needs a
 versioned store; and which profile applies to which record is the site's
 decision.
 
+**Post-quantum encryption of stored content.** ML-KEM (FIPS 203) only
+establishes a shared secret; it encrypts and signs nothing. So content is
+sealed with a KEM-DEM hybrid: `pq_seal(recipient_ml_kem_768_public_key,
+content, context)` encapsulates to the recipient's ML-KEM-768 key, derives an
+AES-256-GCM key from the 32-byte shared secret with HKDF-SHA256, and
+encrypts. The header (`kem_alg`, `kdf`, `aead`, `key_id`, `context` and a hash
+of the KEM ciphertext) goes into the key derivation and is authenticated as
+associated data, so a changed ciphertext, KEM ciphertext, nonce or context,
+or the wrong recipient key, fails to open. `SiteGateway(...,
+seal_for=public_key_bytes)` seals every committed write for a recipient such
+as an archive (context `site|resource`, kept in `gateway.sealed`), and the
+Receipt records `sealed: {kem_alg, kdf, aead, key_id, ciphertext_hash}`: the
+ciphertext's hash, never the plaintext. The recipient runs
+`check_sealed(receipt, envelope, private_key)` to confirm that the envelope
+is the one the Receipt names and that it opens to exactly the committed
+content. Records now name `sig_alg`, `hash_alg`, `kem_alg`, `kdf`, `aead` and
+`key_id`, which our research notes recommend for crypto inventories. Limits:
+this is ML-KEM-768 alone, not the hybrid X25519 + ML-KEM-768 exchange the
+notes recommend for a transition period (the X25519 half is not built);
+the site still holds the plaintext in its own store (use
+`assurance.EncryptedRecordStore` for that); there is no key management,
+rotation or re-encryption; and the Receipt's `after_hash` is still an exact
+fingerprint of the plaintext, so guessable content can be confirmed by
+hashing guesses.
+
 ## TIP Agent Conformance Checklist
 
 [CONFORMANCE.md](CONFORMANCE.md) maps items 7, 15, 16, 27 and 2 to runnable

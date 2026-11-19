@@ -1881,3 +1881,73 @@ def test_retention_log_floor_does_not_reach_back_before_commencement():
     w, grant = retention_world(log_retention=["india-dpdp-rules-2025"])
     keep(w, grant, "early", b"synthetic")  # logged in January 2027, before 13 May 2027
     assert w.gw.purge_receipts(1) == 1
+
+
+# --- Post-quantum encryption of stored content (ML-KEM-768 + HKDF + AES-GCM) ---
+
+def test_pq_seal_round_trip_and_header():
+    from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey
+    recipient = MLKEM768PrivateKey.generate()
+    public = recipient.public_key().public_bytes_raw()
+    secret = b"synthetic student record S01, grade D"
+    env = ta.pq_seal(public, secret, "site|record")
+    assert (env["kem_alg"], env["kdf"], env["aead"]) == ("ML-KEM-768", "HKDF-SHA256", "AES-256-GCM")
+    assert len(bytes.fromhex(env["kem_ciphertext"])) == 1088 and env["key_id"] == ta.kem_key_id(public)
+    assert secret.hex() not in ta.canonical_json(env)
+    assert ta.pq_open(recipient, env, "site|record") == secret
+    assert ta.pq_seal(public, secret, "site|record")["ciphertext"] != env["ciphertext"]  # fresh KEM each time
+
+
+def test_pq_wrong_recipient_key_fails():
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey
+    recipient, other = MLKEM768PrivateKey.generate(), MLKEM768PrivateKey.generate()
+    env = ta.pq_seal(recipient.public_key().public_bytes_raw(), b"synthetic", "ctx")
+    with pytest.raises(ValueError, match="different recipient"):
+        ta.pq_open(other, env, "ctx")
+    relabelled = dict(env, key_id=ta.kem_key_id(other.public_key().public_bytes_raw()))
+    with pytest.raises(InvalidTag):  # ML-KEM implicit rejection: wrong secret, tag fails
+        ta.pq_open(other, relabelled, "ctx")
+
+
+@pytest.mark.parametrize("part", ["ciphertext", "kem_ciphertext", "nonce", "context"])
+def test_pq_tampered_envelope_fails(part):
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey
+    recipient = MLKEM768PrivateKey.generate()
+    env = ta.pq_seal(recipient.public_key().public_bytes_raw(), b"synthetic grade", "ctx")
+    if part == "context":
+        with pytest.raises(ValueError, match="different context"):
+            ta.pq_open(recipient, env, "another record")
+        return
+    raw = bytearray(bytes.fromhex(env[part]))
+    raw[0] ^= 1
+    with pytest.raises(InvalidTag):
+        ta.pq_open(recipient, dict(env, **{part: raw.hex()}), "ctx")
+
+
+def test_pq_gateway_receipt_names_the_ciphertext_never_the_plaintext():
+    from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey
+    archive = MLKEM768PrivateKey.generate()
+    w = World()
+    w.gw = ta.SiteGateway(w.site_key, w.site_id, w.directory, lambda: w.now,
+                          seal_for=archive.public_key().public_bytes_raw())
+    secret = b"synthetic-secret-marksheet-7731"
+    req, out, chain, _ = write_output(w, 1, content=secret)
+    rb = out["receipt"]["body"]
+    assert rb["decision"] == "committed"
+    env = w.gw.sealed[OUTPUTS + "1"]
+    assert rb["sealed"] == {"kem_alg": "ML-KEM-768", "kdf": "HKDF-SHA256", "aead": "AES-256-GCM",
+                            "key_id": env["key_id"], "ciphertext_hash": ta.envelope_hash(env)}
+    logged = ta.canonical_json(out)
+    assert secret.decode() not in logged and secret.hex() not in logged
+    assert ta.check_sealed(out["receipt"], env, archive)
+    assert ta.verify_evidence(ta.evidence_bundle(req, out, chain), w.directory).status == ta.VALID
+    swapped = ta.pq_seal(archive.public_key().public_bytes_raw(), b"other", env["context"])
+    assert not ta.check_sealed(out["receipt"], swapped, archive)
+    resealed = ta.pq_seal(archive.public_key().public_bytes_raw(), secret, env["context"])
+    assert not ta.check_sealed(out["receipt"], resealed, archive)  # same bytes, not the envelope named
+    fake = _resigned(w.site_key, w.site_id, out["receipt"], log_index=0, sealed={**rb["sealed"], "kem_alg": "RSA"})
+    assert ta.verify_evidence(ta.evidence_bundle(req, fake, chain), w.directory).status == ta.INVALID
+    with pytest.raises(ValueError):
+        ta.SiteGateway(w.site_key, w.site_id, w.directory, lambda: w.now, seal_for=b"short")
