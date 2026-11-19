@@ -224,6 +224,7 @@ class IdentityDirectory:
         self._agent_records: dict[str, list[dict]] = {}
         self._revocations: dict[str, tuple[dict, int]] = {}
         self._roles: dict[str, str] = {}
+        self._stops: dict[str, tuple[dict, int]] = {}
         # Each site's published receipt keys, oldest first, with the period
         # each key was the site's key: {"key", "published_from", "published_until"}.
         self._site_keys: dict[str, list[dict]] = {}
@@ -236,6 +237,7 @@ class IdentityDirectory:
         snapshot but no revocation registry would have."""
         snapshot = copy.deepcopy(self)
         snapshot._revocations = {}
+        snapshot._stops = {}
         snapshot.registry_available = False
         return snapshot
 
@@ -259,6 +261,46 @@ class IdentityDirectory:
         rid = record_id(record)
         self._revocations.setdefault(rid, (copy.deepcopy(record), at_ms))
         return rid
+
+    def publish_stop(self, record: dict, at_ms: int) -> str | None:
+        """Accept a principal's signed Stop All or resume record.
+
+        The record must be signed by the key registered for the principal's
+        TIP-ID. As with revocations, the first publication time is kept and
+        the record takes effect at max(declared time, publication time), so a
+        back-dated stop or resume cannot rewrite what was decided earlier.
+        """
+        if not _verify_record(record, "issuer_key"):
+            return None
+        body = record["body"]
+        issuer = body.get("issuer")
+        if (body.get("schema") != SCHEMA or body.get("type") not in ("stop_all", "resume")
+                or not isinstance(issuer, str) or not issuer.startswith("tip://id/")
+                or self.key_for(issuer) != body.get("issuer_key")
+                or not _amount(body.get("declared_at")) or not _amount(at_ms)):
+            return None
+        rid = record_id(record)
+        self._stops.setdefault(rid, (copy.deepcopy(record), at_ms))
+        return rid
+
+    def stop_in_effect(self, principal: str, at_ms: int) -> tuple[str, int] | None:
+        """The principal's Stop All in force at `at_ms`, as (record id,
+        effective time), or None. The latest record by effective time wins;
+        a stop and a resume at the same moment count as stopped."""
+        latest = None
+        for rid, (record, published_at) in self._stops.items():
+            body = record["body"]
+            if body["issuer"] != principal:
+                continue
+            effective = max(body["declared_at"], published_at)
+            if effective > at_ms:
+                continue
+            rank = (effective, body["type"] == "stop_all")
+            if latest is None or rank > latest[0]:
+                latest = (rank, body["type"], rid, effective)
+        if latest is not None and latest[1] == "stop_all":
+            return latest[2], latest[3]
+        return None
 
     def published_revocations(self) -> list[dict]:
         return [copy.deepcopy(record) for record, _ in self._revocations.values()]
@@ -505,6 +547,18 @@ def issue_revocation(issuer: Signer, issuer_identity: str, target: str, revoked_
         "target": target,
         "revoked_at": revoked_at,
     })
+
+
+def issue_stop_all(principal: Signer, principal_identity: str, declared_at: int) -> dict:
+    """A principal's signed instruction that every agent acting for it stops."""
+    return principal.sign_body({"schema": SCHEMA, "type": "stop_all", "issuer": principal_identity,
+        "issuer_key": principal.public_key_hex, "declared_at": declared_at, "nonce": secrets.token_hex(16)})
+
+
+def issue_resume(principal: Signer, principal_identity: str, declared_at: int) -> dict:
+    """A principal's signed instruction lifting its earlier Stop All."""
+    return principal.sign_body({"schema": SCHEMA, "type": "resume", "issuer": principal_identity,
+        "issuer_key": principal.public_key_hex, "declared_at": declared_at, "nonce": secrets.token_hex(16)})
 
 
 def make_request(
@@ -1095,6 +1149,9 @@ class SiteGateway:
         )
         if auth.status != VALID:
             return decide("rejected", auth.reason)
+        stop = self.directory.stop_in_effect(auth.principal, now)
+        if stop is not None:
+            return decide("rejected", f"principal issued Stop All {stop[0][:12]}, in effect from {stop[1]}")
 
         registration = check_agent_record(body, self.directory, auth.principal, now)
         if registration.status != VALID:
@@ -1370,6 +1427,9 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
             return Verdict(INDETERMINATE, [auth.reason], answers)
         if auth.status != VALID:
             return Verdict(INVALID, [f"site committed an action the evidence does not authorise: {auth.reason}"], answers)
+        stop = directory.stop_in_effect(auth.principal, rb["decided_at"])
+        if stop is not None:
+            return Verdict(INVALID, [f"site committed an action during the principal's Stop All {stop[0][:12]}"], answers)
         registration = check_agent_record(qb, directory, auth.principal, rb["decided_at"])
         if registration.status != VALID:
             return Verdict(registration.status, [registration.reason], answers)

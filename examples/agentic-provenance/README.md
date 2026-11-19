@@ -191,6 +191,23 @@ time. Revoking stops new actions from that moment; a back-dated revocation
 cannot turn an honest site's earlier receipt invalid. A revocation that was
 never published cannot be dated, so verifiers ignore it.
 
+**Stop All, and resume.** A principal can stop every agent acting for it with
+one signed record: `issue_stop_all(principal, principal_id, declared_at)`,
+published with `directory.publish_stop(record, at_ms)`. From its effective
+time, every gateway reading that registry refuses any request whose Mandate
+chain starts at that principal, with a signed refusal Receipt; other
+principals are unaffected. `issue_resume(...)`, published the same way, lifts
+the stop from its own effective time. Both use the revocation rule: effective
+time is the later of the declared time and first publication, so a back-dated
+stop cannot turn earlier Receipts invalid and a back-dated resume cannot make
+an action inside the stop window valid. The latest record by effective time
+decides; a stop and a resume at the same moment count as stopped. Only the
+key registered for the principal's TIP-ID can publish either record. The
+verifier checks the registry at each Receipt's time, so a site that ignored a
+published stop is caught. Limits: the registry is in memory here (a TIP
+transaction in production), a stop does not cancel work an agent does outside
+a gateway, and a gateway acts on a stop only once it can read the registry.
+
 **Each site publishes its receipt key.** `directory.register(site_id, key,
 role="site")` publishes the key a site signs Receipts and Seals with, and
 `directory.publish_site_key(site_id, new_key, from_ms)` rotates it: the old key
@@ -336,7 +353,7 @@ bundles must go only to parties entitled to see them.
 [CONFORMANCE.md](CONFORMANCE.md) maps items 7, 15, 16, 27 and 2 to runnable
 synthetic tests, and explains the local Agent Record, Mandate, Action Request,
 Receipt and Seal terminology. Existing wire names and APIs remain compatible.
-Approval and Stop All records are outside this build.
+Stop All is built (see the design notes above); Approval records are outside this build.
 
 The gateway now uses an incremental Merkle log, a shared principal budget for
 synthetic payments, cycle checks, Receipt-based output lineage and optional

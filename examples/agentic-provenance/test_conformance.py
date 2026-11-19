@@ -2,6 +2,7 @@
 
 License: TIPCL-1.0 (see ../../LICENSE.txt).
 """
+import copy
 import json
 import math
 import subprocess
@@ -9,7 +10,7 @@ from pathlib import Path
 
 import pytest
 import tip_agentic as ta
-from test_tip_agentic import PLAN, World
+from test_tip_agentic import DOCS, PLAN, World
 
 
 def test_item7_incremental_roots_and_proofs_match_reference():
@@ -691,3 +692,114 @@ def test_item3_run_verifier_uses_the_published_key_too():
     assert verify_run(receipts, out["checkpoint"], w.directory).status == ta.VALID
     w.directory.publish_site_key(w.site_id, ta.Signer.generate().public_key_hex, w.now - 1)
     assert verify_run(receipts, out["checkpoint"], w.directory).status == ta.INVALID
+
+
+# --- Item 13: Stop All with recovery -------------------------------------------
+
+def two_site_world():
+    w = World()
+    other = ta.Signer.generate()
+    other_id = ta.tip_id("IN", other.public_key_hex)
+    w.directory.register(other_id, other.public_key_hex)
+    second = ta.SiteGateway(other, other_id, w.directory, lambda: w.now)
+    second.store[PLAN] = b"balance=0"
+    return w, second
+
+
+def test_item13_one_stop_all_refuses_every_agent_at_every_gateway():
+    w, second = two_site_world()
+    stop = ta.issue_stop_all(w.principal, w.principal_id, w.now)
+    assert w.directory.publish_stop(stop, w.now) == ta.record_id(stop)
+    direct = ta.issue_delegation(w.principal, w.principal_id, w.agent.public_key_hex,
+        ta.make_scope(["edit"], [DOCS]), w.now - 1, w.now + 1000)
+    for gw in (w.gw, second):
+        for signer, chain in ((w.sub, [w.root, w.child]), (w.agent, [direct])):
+            req = ta.make_request(signer, [ta.record_id(m) for m in chain], "edit", PLAN, w.now,
+                                  content=b"balance=+100", base=b"balance=0")
+            out = gw.submit(req, chain, (), b"balance=+100")
+            body = out["receipt"]["body"]
+            assert body["decision"] == "rejected" and "Stop All" in body["reason"]
+            assert ta.verify_evidence(w.bundle(req, out, delegations=chain), w.directory).status == ta.VALID
+    assert w.gw.store[PLAN] == second.store[PLAN] == b"balance=0"
+
+
+def test_item13_other_principals_are_unaffected():
+    w, _ = two_site_world()
+    w.directory.publish_stop(ta.issue_stop_all(w.principal, w.principal_id, w.now), w.now)
+    helper = ta.Signer.generate()
+    grant = ta.issue_delegation(w.impostor, w.impostor_id, helper.public_key_hex,
+        ta.make_scope(["edit"], [DOCS]), w.now - 1, w.now + 1000)
+    req = ta.make_request(helper, [ta.record_id(grant)], "edit", PLAN, w.now, content=b"x", base=b"balance=0")
+    out = w.gw.submit(req, [grant], (), b"x")
+    assert out["receipt"]["body"]["decision"] == "committed"
+    assert ta.verify_evidence(ta.evidence_bundle(req, out, [grant]), w.directory).status == ta.VALID
+
+
+def test_item13_resume_restores_service_from_its_effective_time():
+    w, _ = two_site_world()
+    T = w.now
+    w.directory.publish_stop(ta.issue_stop_all(w.principal, w.principal_id, T), T)
+    w.now = T + 1000
+    assert w.submit(w.edit())["receipt"]["body"]["decision"] == "rejected"
+    w.directory.publish_stop(ta.issue_resume(w.principal, w.principal_id, T + 2000), T + 2000)
+    w.now = T + 1999
+    assert w.submit(w.edit())["receipt"]["body"]["decision"] == "rejected"
+    w.now = T + 2000
+    req = w.edit()
+    out = w.submit(req)
+    assert out["receipt"]["body"]["decision"] == "committed"
+    assert ta.verify_evidence(w.bundle(req, out), w.directory).status == ta.VALID
+
+
+def blind_site(w):
+    """A dishonest site whose registry copy leaves out Stop All records."""
+    blind = copy.deepcopy(w.directory)
+    blind._stops = {}
+    site = ta.SiteGateway(w.site_key, w.site_id, blind, lambda: w.now)
+    site.store[PLAN] = w.gw.store[PLAN]
+    return site
+
+
+def test_item13_back_dated_resume_cannot_validate_an_action_inside_the_stop():
+    w, _ = two_site_world()
+    T = w.now
+    w.directory.publish_stop(ta.issue_stop_all(w.principal, w.principal_id, T + 1000), T + 1000)
+    w.now = T + 2000
+    req = w.edit()
+    assert w.submit(req)["receipt"]["body"]["decision"] == "rejected"
+    ignored = blind_site(w).submit(req, [w.root, w.child], (), b"balance=+100")
+    assert ignored["receipt"]["body"]["decision"] == "committed"
+    # Later the principal publishes a resume dated before that action.
+    w.now = T + 5000
+    w.directory.publish_stop(ta.issue_resume(w.principal, w.principal_id, T + 1500), w.now)
+    verdict = ta.verify_evidence(w.bundle(req, ignored), w.directory)
+    assert verdict.status == ta.INVALID and "Stop All" in verdict.reasons[0]
+
+
+def test_item13_back_dated_stop_cannot_invalidate_earlier_receipts():
+    w, _ = two_site_world()
+    T = w.now
+    req = w.edit()
+    out = w.submit(req)
+    assert out["receipt"]["body"]["decision"] == "committed"
+    w.directory.publish_stop(ta.issue_stop_all(w.principal, w.principal_id, T - 10 * 60_000), T + 1000)
+    assert ta.verify_evidence(w.bundle(req, out), w.directory).status == ta.VALID
+    w.now = T + 1000
+    assert w.submit(w.edit())["receipt"]["body"]["decision"] == "rejected"
+
+
+def test_item13_verifier_catches_a_site_that_ignored_a_published_stop():
+    w, _ = two_site_world()
+    w.directory.publish_stop(ta.issue_stop_all(w.principal, w.principal_id, w.now), w.now)
+    req = w.edit()
+    out = blind_site(w).submit(req, [w.root, w.child], (), b"balance=+100")
+    assert out["receipt"]["body"]["decision"] == "committed"
+    verdict = ta.verify_evidence(w.bundle(req, out), w.directory)
+    assert verdict.status == ta.INVALID and "Stop All" in verdict.reasons[0]
+
+
+def test_item13_only_the_principals_registered_key_can_stop_it():
+    w, _ = two_site_world()
+    forged = ta.issue_stop_all(w.impostor, w.principal_id, w.now)  # impostor key, principal's name
+    assert w.directory.publish_stop(forged, w.now) is None
+    assert w.submit(w.edit())["receipt"]["body"]["decision"] == "committed"

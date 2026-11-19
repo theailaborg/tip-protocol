@@ -35,7 +35,7 @@ it is yet.
 | Item | Contract | Status | Notes and tests |
 |---|---|---|---|
 | 3 | Each site publishes its receipt key; receipts and Seals signed by any other key are refused. | Built | Identity roles (`principal`, `site`, `person`) and published site keys with rotation (`published_from`/`published_until`); `verify_evidence` and `assurance.verify_run` check the key at the Receipt's or Seal's time. Unroled identities keep the registered-key rule. Times are the site's clock (see README). `test_item3_published_site_key_verifies`; `test_item3_receipt_signed_by_an_unpublished_key_is_rejected`; `test_item3_identity_with_another_role_cannot_sign_receipts`; `test_item3_rotated_key_is_refused_after_rotation_and_kept_before`; `test_item3_seal_signed_by_a_rotated_out_key_is_rejected`; `test_item3_run_verifier_uses_the_published_key_too` |
-| 13 | Stop All with recovery. | To build | Only per-Mandate revocation exists. |
+| 13 | Stop All with recovery. | Built | Signed `stop_all` and `resume` records in the trusted registry, effective at max(declared, first publication); gateways refuse with a signed Receipt; the verifier rejects commits inside a stop. `test_item13_one_stop_all_refuses_every_agent_at_every_gateway`; `test_item13_other_principals_are_unaffected`; `test_item13_resume_restores_service_from_its_effective_time`; `test_item13_back_dated_resume_cannot_validate_an_action_inside_the_stop`; `test_item13_back_dated_stop_cannot_invalidate_earlier_receipts`; `test_item13_verifier_catches_a_site_that_ignored_a_published_stop`; `test_item13_only_the_principals_registered_key_can_stop_it` |
 | 17 | Concurrent edits stay consistent. | Partly built | Edits and deletes carry a base hash; no explicit two-agent test. |
 | 18 | Human approval signed separately. | To build | |
 | 20 | Personal data never enters the log. | Built | Receipts for resources with a data subject (or under `personal_prefixes`) carry a peppered `resource_ref`, never the path or pseudonym; refusal reasons are scrubbed. Bundles verify through the request id; a pepper holder can check the reference. `test_item20_receipts_and_log_hold_no_patient_path_or_pseudonym`; `test_item20_refusal_reasons_do_not_leak_the_path`; `test_item20_unmapped_path_under_a_personal_prefix_is_also_hidden`; `test_item20_ordinary_resources_keep_their_path`; `test_item20_reference_that_does_not_match_its_request_is_rejected`; `test_item20_receipt_for_another_patients_request_is_rejected_without_the_pepper`; `test_item20_pepper_is_a_site_secret` |
@@ -53,7 +53,7 @@ it is yet.
 | Receipt | Existing `type: receipt` | Decisions, including refusals; budget decisions include signed counter values. |
 | Seal | Existing `type: checkpoint` | This example's site-signed Merkle root and size; no claim that it implements any separate whitepaper Seal format. |
 | Approval | Not implemented | Outside the requested build. |
-| Stop All | Not implemented | Existing Mandate revocation is not presented as a separate Stop All record. |
+| Stop All | `type: stop_all` and `type: resume`, `issue_stop_all`, `issue_resume`, `IdentityDirectory.publish_stop` | Principal-signed records in the local trusted registry; item 13. |
 
 ## Implementation boundaries
 
