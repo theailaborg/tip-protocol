@@ -1,6 +1,7 @@
 # TIP Agent Conformance Checklist — executable example
 
-This checklist covers the five requested items below. It uses the record names
+This checklist covers the five items in the first table, and the status of
+eight further items in the second. It uses the record names
 supplied for this task, with a local compatibility mapping to the existing
 example. It is not a claim of conformance to an independently reviewed whitepaper
 schema, nor a complete 27-item implementation. All cases use synthetic data.

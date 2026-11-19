@@ -118,7 +118,7 @@ Python 3.11+ and a `cryptography` release with ML-DSA support (tested with 50.0.
 ```bash
 cd examples/agentic-provenance
 python -m pip install "cryptography>=50" pytest
-python -m pytest -q                 # 97 tests
+python -m pytest -q                 # 189 tests (one needs Node and npm packages)
 python demo.py --export out/        # narrated run, writes evidence bundles
 ```
 
@@ -139,6 +139,7 @@ node examples/agentic-provenance/verify_with_tip.js examples/agentic-provenance/
 | Record | edited receipt; receipt paired with another request; receipt missing from the log; receipt claiming a different log position; unknown decision label; malformed request bodies (signed refusal, no crash); request addressed to another site; checkpoint signed by another key; a site committing an action the chain does not authorise; missing delegation (indeterminate, not valid); content that differs from the commit; inclusion proofs across a longer log |
 | Conformance | canonical JSON rules including UTF-16 key order; Merkle construction and the duplicated-leaf case; key and signature sizes; TIP-ID format |
 | Post-quantum agility | every record names its signature and hash algorithm; an unlisted, missing or relabelled algorithm is refused even when the signature maths is valid |
+| Accountability checks | published site keys, roles and rotation; Stop All and resume, including back-dated records; human approval bound to one request; purpose on every Mandate; `unknown` for missing evidence; early warning before shared limits; personal record paths kept out of Receipts; concurrent edits from one base (see `test_conformance.py`) |
 
 Each safety check was also removed one at a time to confirm that at least one test fails without it.
 
@@ -406,7 +407,8 @@ bundles must go only to parties entitled to see them.
 ## TIP Agent Conformance Checklist
 
 [CONFORMANCE.md](CONFORMANCE.md) maps items 7, 15, 16, 27 and 2 to runnable
-synthetic tests, and explains the local Agent Record, Mandate, Action Request,
+synthetic tests, records the status of items 3, 13, 17, 18, 20, 21, 22 and 23
+(all built, with their tests and limits), and explains the local Agent Record, Mandate, Action Request,
 Receipt and Seal terminology. Existing wire names and APIs remain compatible.
 Stop All and human approval records are built; see the design notes above.
 
