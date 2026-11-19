@@ -446,6 +446,31 @@ deployment must measure. The revocation column grows faster because each
 check verifies the signature of every published revocation (50 here), so a
 real registry needs an index of revocations by Mandate id.
 
+**A signed conformance report.** `python conformance_report.py --out
+report.json` runs the checklist tests (`test_conformance.py` and
+`test_education.py`, with the Node cross-check deselected and recorded as
+such), then writes a signed report and the public key to `report.json.pub`.
+`python conformance_report.py --verify report.json --key report.json.pub`
+checks it. The field names follow in-toto and DSSE: the report is an in-toto
+Statement v1 (`_type`, `subject` with a digest of every Python file of the
+example, `predicateType`, `predicate`) using the in-toto test-result predicate
+(`https://in-toto.io/attestation/test-result/v0.1`, with `result`,
+`configuration`, `passedTests`, `warnedTests`, `failedTests`), carried in a
+DSSE-style envelope (`payloadType`, `payload`, `signatures[{keyid, sig}]`)
+whose signature covers DSSE's pre-authentication encoding. `skippedTests`,
+`deselectedTests`, `exitCode`, `timestamp` and `toolVersions` are our
+additions to the predicate. Subject digests carry `sha256` and `shake256`.
+`verify_report(envelope, public_key_hex)` refuses a report with a bad or
+missing signature from the trusted key, an unknown statement or predicate
+type, a subject path that leaves the directory, or any subject file that is
+missing or has changed since signing. A validly signed `FAILED` report
+verifies and says `FAILED`. This is not Sigstore: the signature is ML-DSA-65
+with a local key, with no Fulcio certificate, OIDC identity or Rekor log
+entry, so the verifier must already trust the key, and nothing proves when
+the report was made. The field names come from the in-toto and DSSE
+specifications as described in our research notes, which did not re-open
+those pages, so check them against the current specs before relying on them.
+
 ## TIP Agent Conformance Checklist
 
 [CONFORMANCE.md](CONFORMANCE.md) maps items 7, 15, 16, 27 and 2 to runnable

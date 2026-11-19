@@ -1314,3 +1314,86 @@ def test_item11_benchmark_reports_refusal_on_the_next_request():
         assert row["ms_until_every_gateway_refused"] >= row["publish_ms"] >= 0
     with pytest.raises(ValueError):
         measure_propagation(1, "email")
+
+
+# --- Item 24: signed conformance report ----------------------------------------
+
+def report_fixture(tmp_path, result="PASSED"):
+    import shutil
+    import conformance_report as cr
+    here = Path(__file__).resolve().parent
+    for name in ("tip_agentic.py", "conformance_report.py"):
+        shutil.copy(here / name, tmp_path / name)
+    results = {"passed": ["test_conformance.py::test_item6_clean_run_matches_every_claim_to_its_receipt"],
+               "failed": [] if result == "PASSED" else ["test_conformance.py::test_x"],
+               "skipped": [], "deselected": list(cr.DEFAULT_DESELECT),
+               "exit_code": 0 if result == "PASSED" else 1, "argv": ["python", "-m", "pytest"]}
+    signer = ta.Signer.generate()
+    statement = cr.build_statement(results, base_dir=tmp_path, timestamp="2026-11-19T00:00:00Z")
+    return cr, signer, statement, cr.sign_statement(statement, signer)
+
+
+def test_item24_report_is_an_in_toto_statement_in_a_signed_envelope(tmp_path):
+    import base64
+    cr, signer, statement, envelope = report_fixture(tmp_path)
+    assert set(envelope) == {"payloadType", "payload", "signatures"}
+    assert envelope["payloadType"] == "application/vnd.in-toto+json"
+    decoded = json.loads(base64.b64decode(envelope["payload"]))
+    assert decoded == statement
+    assert decoded["_type"] == "https://in-toto.io/Statement/v1"
+    assert decoded["predicateType"] == "https://in-toto.io/attestation/test-result/v0.1"
+    assert [s["name"] for s in decoded["subject"]] == ["conformance_report.py", "tip_agentic.py"]
+    assert set(decoded["subject"][1]["digest"]) == {"sha256", "shake256"}
+    p = decoded["predicate"]
+    assert p["result"] == "PASSED" and p["failedTests"] == [] and p["passedTests"]
+    assert {"python", "pytest", "cryptography"} <= set(p["toolVersions"]) and p["timestamp"]
+    assert cr.pae("t", b"ab") == b"DSSEv1 1 t 2 ab"  # DSSE pre-authentication encoding
+    verdict = cr.verify_report(envelope, signer.public_key_hex, tmp_path)
+    assert verdict.status == ta.VALID and verdict.answers["result"] == "PASSED"
+
+
+def test_item24_edited_payload_or_another_key_fails(tmp_path):
+    import base64
+    cr, signer, statement, envelope = report_fixture(tmp_path, result="FAILED")
+    assert cr.verify_report(envelope, signer.public_key_hex, tmp_path).answers["result"] == "FAILED"
+    edited = copy.deepcopy(statement)
+    edited["predicate"].update(result="PASSED", failedTests=[])
+    forged = dict(envelope, payload=base64.b64encode(ta.canonical_json(edited).encode()).decode())
+    verdict = cr.verify_report(forged, signer.public_key_hex, tmp_path)
+    assert verdict.status == ta.INVALID and "signature" in verdict.reasons[0]
+    other = ta.Signer.generate()
+    assert cr.verify_report(envelope, other.public_key_hex, tmp_path).status == ta.INVALID
+    resigned = cr.sign_statement(edited, other)  # validly signed, but not by the trusted key
+    assert cr.verify_report(resigned, signer.public_key_hex, tmp_path).status == ta.INVALID
+    assert cr.verify_report({"payloadType": "text/plain"}, signer.public_key_hex, tmp_path).status == ta.INVALID
+
+
+def test_item24_code_changed_after_signing_fails_the_subject_check(tmp_path):
+    cr, signer, statement, envelope = report_fixture(tmp_path)
+    target = tmp_path / "tip_agentic.py"
+    target.write_text(target.read_text() + "\n# changed after the report was signed\n")
+    verdict = cr.verify_report(envelope, signer.public_key_hex, tmp_path)
+    assert verdict.status == ta.INVALID and "changed after the report was signed" in verdict.reasons[0]
+    target.unlink()
+    assert "missing" in cr.verify_report(envelope, signer.public_key_hex, tmp_path).reasons[0]
+
+
+def test_item24_subject_names_cannot_leave_the_directory(tmp_path):
+    cr, signer, statement, _ = report_fixture(tmp_path)
+    statement["subject"][0]["name"] = "../tip_agentic.py"
+    verdict = cr.verify_report(cr.sign_statement(statement, signer), signer.public_key_hex, tmp_path)
+    assert verdict.status == ta.INVALID and "malformed subject" in verdict.reasons[0]
+
+
+def test_item24_runner_records_passed_failed_and_deselected_test_names(tmp_path):
+    import conformance_report as cr
+    (tmp_path / "test_tiny.py").write_text(
+        "def test_ok():\n    pass\n\ndef test_broken():\n    assert False\n\ndef test_left_out():\n    pass\n")
+    results = cr.run_tests(["test_tiny.py"], deselect=["test_tiny.py::test_left_out"], cwd=tmp_path)
+    assert results["passed"] == ["test_tiny.py::test_ok"]
+    assert results["failed"] == ["test_tiny.py::test_broken"]
+    assert results["deselected"] == ["test_tiny.py::test_left_out"] and results["exit_code"] == 1
+    signer = ta.Signer.generate()
+    statement = cr.build_statement(results, ["test_tiny.py"], tmp_path)
+    assert statement["predicate"]["result"] == "FAILED"
+    assert cr.verify_report(cr.sign_statement(statement, signer), signer.public_key_hex, tmp_path).status == ta.VALID

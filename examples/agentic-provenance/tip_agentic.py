@@ -156,6 +156,11 @@ class Signer:
     def from_seed(cls, seed: bytes) -> "Signer":
         return cls(MLDSA65PrivateKey.from_seed_bytes(seed))
 
+    def sign_message(self, message: bytes) -> bytes:
+        """Raw ML-DSA-65 signature over `message`, for envelopes such as
+        DSSE that define their own signing input."""
+        return self._sk.sign(message)
+
     def sign_body(self, body: dict) -> dict:
         # The algorithm labels sit inside the signed body, so they cannot be
         # swapped or stripped without breaking the signature.
