@@ -514,6 +514,7 @@ def issue_delegation(
     budget: dict | None = None,
     exposure: dict | None = None,
     approval_required: list[str] | None = None,
+    purpose: str | None = None,
 ) -> dict:
     """Sign a Mandate authorising an agent key (wire type remains delegation).
 
@@ -522,6 +523,8 @@ def issue_delegation(
     touch together under this purpose. Sub-Mandates can only narrow it.
     `approval_required` lists actions that also need a separately signed
     human approval; sub-Mandates may add actions to it, never remove them.
+    `purpose` states what the permission is for; every request under it must
+    name the same purpose, and sub-Mandates cannot change it.
     """
     return issuer.sign_body({
         "schema": SCHEMA,
@@ -539,6 +542,7 @@ def issue_delegation(
         **({"budget": copy.deepcopy(budget)} if budget is not None else {}),
         **({"exposure": copy.deepcopy(exposure)} if exposure is not None else {}),
         **({"approval_required": sorted(approval_required)} if approval_required is not None else {}),
+        **({"purpose": purpose} if purpose is not None else {}),
     })
 
 
@@ -674,6 +678,8 @@ class Authority:
     root_exposure: dict | None = None
     approval_required: list[str] = field(default_factory=list)
     agent_keys: list[str] = field(default_factory=list)
+    purpose: str | None = None           # the root Mandate's stated purpose
+    mandate_purpose: str | None = None   # set only when stated as `purpose`
 
 
 def _amount(value) -> bool:
@@ -795,6 +801,18 @@ def check_authority(
             return Authority(INVALID, "sub-Mandate exposure limit changes identity or widens its parent")
         exposure = narrowed
 
+    # Purpose belongs to the root Mandate. A sub-Mandate may repeat it but not
+    # change it, and it must agree with a personal-data exposure purpose.
+    mandate_purpose = bodies[0].get("purpose")
+    if "purpose" in bodies[0] and not (isinstance(mandate_purpose, str) and mandate_purpose):
+        return Authority(INVALID, "malformed root Mandate purpose")
+    if mandate_purpose is not None and root_exposure is not None and root_exposure["purpose"] != mandate_purpose:
+        return Authority(INVALID, "root Mandate purpose differs from its exposure purpose")
+    if any("purpose" in child and child["purpose"] != mandate_purpose for child in bodies[1:]):
+        return Authority(INVALID, "sub-Mandate cannot change the purpose")
+    purpose = mandate_purpose if mandate_purpose is not None else (
+        root_exposure["purpose"] if root_exposure is not None else None)
+
     # Actions that need a separate human approval: set by any link, inherited
     # when omitted, and never removed by a sub-Mandate.
     approval_required: set[str] = set()
@@ -855,6 +873,8 @@ def check_authority(
         root_exposure=copy.deepcopy(root_exposure),
         approval_required=sorted(approval_required),
         agent_keys=[b["subject_key"] for b in bodies],
+        purpose=purpose,
+        mandate_purpose=mandate_purpose,
     )
 
 
@@ -1071,6 +1091,7 @@ class SiteGateway:
         evidence_sink: Callable[[dict], bool] | None = None,
         require_audience: bool = False,
         resource_pepper: bytes | None = None,
+        require_purpose: bool = False,
     ) -> None:
         self.signer = signer
         self.site_identity = site_identity
@@ -1080,6 +1101,9 @@ class SiteGateway:
         # When True, every request must name this site as its audience.
         # Requests that name a different site are refused either way.
         self.require_audience = require_audience
+        # When True, every request must state the purpose of its root Mandate,
+        # and Mandates without a purpose are refused.
+        self.require_purpose = require_purpose
         # Optional synchronous evidence service. It must acknowledge the exact
         # outcome before this single-process demo changes content or its log.
         # This is not a distributed transaction or a durable crash-recovery log.
@@ -1225,6 +1249,17 @@ class SiteGateway:
                 return decide("rejected", f"'{body['action']}' needs a separately signed human approval: "
                                           + approved.reason)
             extra["approval"] = record_id(approval)
+        request_purpose = body.get("purpose")
+        if "purpose" in body and not (isinstance(request_purpose, str) and request_purpose):
+            return decide("rejected", "malformed request purpose")
+        if self.require_purpose and auth.purpose is None:
+            return decide("rejected", "site requires a purpose and the root Mandate states none")
+        if (self.require_purpose or auth.mandate_purpose is not None) and request_purpose is None:
+            return decide("rejected", "request does not state the Mandate's purpose")
+        if request_purpose is not None and auth.purpose is None:
+            return decide("rejected", "purpose has no root Mandate purpose or exposure limit")
+        if request_purpose is not None and request_purpose != auth.purpose:
+            return decide("rejected", "request purpose does not match the Mandate's stated purpose")
 
         registration = check_agent_record(body, self.directory, auth.principal, now)
         if registration.status != VALID:
@@ -1301,8 +1336,6 @@ class SiteGateway:
             if new_subject and len(seen) + 1 > exposure["max_subjects"]:
                 return decide("rejected", "combined access would exceed the principal's data-subject limit")
             exposure_state["subjects_after"] = len(seen) + (1 if new_subject else 0)
-        elif "purpose" in body and auth.exposure is None:
-            return decide("rejected", "purpose has no root Mandate exposure limit")
 
         if action in WRITE_ACTIONS:
             after_hash = content_hash(content)
@@ -1549,8 +1582,9 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
                     or xstate["subjects_after"] - xstate["subjects_before"] not in (0, 1)
                     or xstate["subjects_after"] > ex["max_subjects"]):
                 return Verdict(INVALID, ["committed Receipt violates its Mandate exposure limit"], answers)
-        elif "purpose" in qb and auth.exposure is None:
-            return Verdict(INVALID, ["committed purpose has no root Mandate exposure limit"], answers)
+        if ("purpose" in qb or auth.mandate_purpose is not None) and (
+                auth.purpose is None or qb.get("purpose") != auth.purpose):
+            return Verdict(INVALID, ["committed purpose differs from the root Mandate's purpose"], answers)
         if qb["action"] in WRITE_ACTIONS and rb["after_hash"] != qb["content_hash"]:
             return Verdict(INVALID, ["committed content differs from what the agent signed"], answers)
         if content is not None and content_hash(content) != rb["after_hash"]:

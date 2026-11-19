@@ -208,6 +208,18 @@ published stop is caught. Limits: the registry is in memory here (a TIP
 transaction in production), a stop does not cancel work an agent does outside
 a gateway, and a gateway acts on a stop only once it can read the registry.
 
+**Every permission can say what it is for.** Any Mandate can carry
+`purpose` (`issue_delegation(..., purpose="pricing-review")`), not only one
+with a personal-data exposure limit. The purpose belongs to the root Mandate:
+a sub-Mandate may repeat it but cannot change it or add one, and a root
+Mandate's purpose must equal its exposure purpose when it has both. Once a
+Mandate states a purpose, every request under it must state the same one.
+`SiteGateway(..., require_purpose=True)` goes further: a request without a
+purpose, or under a root Mandate with no purpose (an exposure purpose counts),
+is refused. The default stays `False` so existing Mandates keep working. The
+verifier checks committed requests against the root Mandate's purpose; it
+cannot know whether a site required purposes, since that is site policy.
+
 **Human approval is a separate signature.** A Mandate can list actions that
 also need a person's sign-off: `issue_delegation(..., approval_required=["delete"])`.
 Sub-Mandates inherit the list when they omit it and may add actions, but a

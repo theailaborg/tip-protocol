@@ -943,3 +943,86 @@ def test_item18_malformed_requirement_fails_closed():
         ta.make_scope(["edit"], [DOCS]), w.now - 1, w.now + 1000, approval_required=["edti"])
     req = w.edit(signer=w.agent, chain=[ta.record_id(bad)])
     assert refused(w.submit(req, delegations=[bad]), "malformed Mandate approval requirement")
+
+
+# --- Item 21: purpose on every permission --------------------------------------
+
+def purpose_world(root_purpose="pricing-review", child_purpose="inherit", require_purpose=False):
+    w = World()
+    w.root = ta.issue_delegation(w.principal, w.principal_id, w.agent.public_key_hex,
+        ta.make_scope(["read", "create", "edit"], [DOCS]), w.now - 1, w.now + 1000, purpose=root_purpose)
+    w.root_id = ta.record_id(w.root)
+    kw = {} if child_purpose == "inherit" else {"purpose": child_purpose}
+    w.child = ta.issue_delegation(w.agent, w.agent_id, w.sub.public_key_hex,
+        ta.make_scope(["edit"], [DOCS + "pricing/"]), w.now - 1, w.now + 1000, parent=w.root_id, **kw)
+    w.child_id = ta.record_id(w.child)
+    w.gw.require_purpose = require_purpose
+    return w
+
+
+def test_item21_any_mandate_can_state_a_purpose_and_requests_must_match():
+    w = purpose_world()
+    req = w.edit(purpose="pricing-review")
+    out = w.submit(req)
+    assert out["receipt"]["body"]["decision"] == "committed", out["receipt"]["body"]["reason"]
+    assert ta.verify_evidence(w.bundle(req, out), w.directory).status == ta.VALID
+    assert refused(w.submit(w.edit(purpose="marketing")), "purpose does not match")
+    assert refused(w.submit(w.edit()), "does not state the Mandate's purpose")
+
+
+def test_item21_sub_mandate_cannot_change_the_purpose():
+    w = purpose_world(child_purpose="marketing")
+    assert refused(w.submit(w.edit(purpose="marketing")), "sub-Mandate cannot change the purpose")
+    w = purpose_world(child_purpose="pricing-review")  # repeating it is fine
+    assert w.submit(w.edit(purpose="pricing-review"))["receipt"]["body"]["decision"] == "committed"
+    w = purpose_world(root_purpose=None, child_purpose="pricing-review")  # nor can it add one
+    assert refused(w.submit(w.edit(purpose="pricing-review")), "sub-Mandate cannot change the purpose")
+
+
+@pytest.mark.parametrize("case", ["no-request-purpose", "no-mandate-purpose", "different"])
+def test_item21_site_requiring_purpose_refuses_gaps(case):
+    if case == "no-mandate-purpose":
+        w = purpose_world(root_purpose=None, require_purpose=True)
+        req, text = w.edit(purpose="pricing-review"), "root Mandate states none"
+    elif case == "no-request-purpose":
+        w = purpose_world(require_purpose=True)
+        req, text = w.edit(), "does not state the Mandate's purpose"
+    else:
+        w = purpose_world(require_purpose=True)
+        req, text = w.edit(purpose="marketing"), "purpose does not match"
+    out = w.submit(req)
+    assert refused(out, text)
+    assert w.gw.store[PLAN] == b"balance=0"
+    assert ta.verify_evidence(w.bundle(req, out), w.directory).status == ta.VALID
+
+
+def test_item21_purpose_is_optional_by_default():
+    w = purpose_world(root_purpose=None)
+    assert w.submit(w.edit())["receipt"]["body"]["decision"] == "committed"
+    w = purpose_world(root_purpose=None, require_purpose=True)
+    assert refused(w.submit(w.edit()), "root Mandate states none")
+
+
+def test_item21_mandate_purpose_must_agree_with_its_exposure_purpose():
+    from test_privacy_convergence import EXPOSURE, HOUR, PATIENTS, T0, Ward
+    ward = Ward()
+    mixed = ta.issue_delegation(ward.hospital, ward.hospital_id, ward.agents[0].public_key_hex,
+        ta.make_scope(["read"], [PATIENTS]), T0 - HOUR, T0 + HOUR, exposure=dict(EXPOSURE), purpose="research")
+    _, out = ward.read(0, 1, purpose="research", mandate=mixed)
+    assert refused(out, "differs from its exposure purpose")
+    # An exposure purpose alone still counts as the Mandate's purpose under require_purpose.
+    ward.gw.require_purpose = True
+    assert ward.read(0, 1)[1]["receipt"]["body"]["decision"] == "committed"
+
+
+def test_item21_verifier_rejects_a_commit_with_another_purpose():
+    w = purpose_world()
+    req = w.edit(purpose="marketing")
+    out = w.gw._record(req, req["body"], "committed", "", ta.content_hash(b"balance=0"),
+                       ta.content_hash(b"balance=+100"), w.now)
+    verdict = ta.verify_evidence(w.bundle(req, out), w.directory)
+    assert verdict.status == ta.INVALID and "purpose" in verdict.reasons[0]
+    silent = w.edit()
+    out = w.gw._record(silent, silent["body"], "committed", "", ta.content_hash(b"balance=0"),
+                       ta.content_hash(b"balance=+100"), w.now)
+    assert ta.verify_evidence(w.bundle(silent, out), w.directory).status == ta.INVALID
