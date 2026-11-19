@@ -27,22 +27,21 @@ verify_evidence on individual request bundles for that separate question.
 """
     try:
         cb = final_checkpoint["body"]
-        key = directory.key_for(cb["site"])
-        if key is None:
+        if directory.key_for(cb["site"]) is None:
             return ta.Verdict(ta.INDETERMINATE, ["unknown checkpoint site"])
         if (cb.get("schema") != ta.SCHEMA or cb.get("type") != "checkpoint"
-                or cb.get("site_key") != key
-                or not ta.verify_body(cb, final_checkpoint["sig"], key)):
+                or ta.check_site_key(directory, cb["site"], cb.get("site_key"), cb.get("at")).status != ta.VALID
+                or not ta.verify_body(cb, final_checkpoint["sig"], cb["site_key"])):
             return ta.Verdict(ta.INVALID, ["invalid final checkpoint"])
         if type(cb.get("size")) is not int or cb["size"] < 0 or len(receipts) != cb["size"]:
             return ta.Verdict(ta.INVALID, ["run size differs from final checkpoint"])
         ids = []
         for index, receipt in enumerate(receipts):
             rb = receipt["body"]
-            if (rb.get("schema") != ta.SCHEMA or rb.get("type") != "receipt"
-                    or rb.get("site") != cb["site"] or rb.get("site_key") != key
+            if (rb.get("schema") != ta.SCHEMA or rb.get("type") != "receipt" or rb.get("site") != cb["site"]
+                    or ta.check_site_key(directory, cb["site"], rb.get("site_key"), rb.get("decided_at")).status != ta.VALID
                     or type(rb.get("log_index")) is not int or rb["log_index"] != index
-                    or not ta.verify_body(rb, receipt["sig"], key)):
+                    or not ta.verify_body(rb, receipt["sig"], rb["site_key"])):
                 return ta.Verdict(ta.INVALID, ["receipt signature, site or sequence invalid"])
             ids.append(ta.record_id(receipt))
         if len(set(ids)) != len(ids) or ta.merkle_root(ids) != cb["root"]:

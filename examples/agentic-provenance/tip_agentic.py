@@ -54,6 +54,7 @@ ACTIONS = ("read", "create", "edit", "delete")
 WRITE_ACTIONS = ("create", "edit")
 MAX_CHAIN_DEPTH = 4
 MLDSA65_PUBKEY_BYTES = 1952
+IDENTITY_ROLES = ("principal", "site", "person")
 SIG_ALG = "ML-DSA-65"      # NIST FIPS 204
 HASH_ALG = "SHAKE-256"     # NIST FIPS 202
 
@@ -222,6 +223,10 @@ class IdentityDirectory:
         self._keys: dict[str, str] = {}
         self._agent_records: dict[str, list[dict]] = {}
         self._revocations: dict[str, tuple[dict, int]] = {}
+        self._roles: dict[str, str] = {}
+        # Each site's published receipt keys, oldest first, with the period
+        # each key was the site's key: {"key", "published_from", "published_until"}.
+        self._site_keys: dict[str, list[dict]] = {}
         # False when this copy holds identity keys but not the revocation
         # registry, so it cannot show that nothing was revoked.
         self.registry_available = True
@@ -262,8 +267,46 @@ class IdentityDirectory:
         entry = self._revocations.get(rid)
         return None if entry is None else entry[1]
 
-    def register(self, tip_identity: str, public_key_hex: str) -> None:
+    def register(self, tip_identity: str, public_key_hex: str, role: str | None = None) -> None:
+        """Register a TIP-ID's key. `role` ("principal", "site" or "person")
+        is optional for compatibility; once given it cannot change. A site
+        registered with role "site" publishes this key as its receipt key."""
+        if role is not None:
+            if role not in IDENTITY_ROLES:
+                raise ValueError(f"unknown identity role {role!r}")
+            if self._roles.get(tip_identity, role) != role:
+                raise ValueError("identity is already registered with a different role")
+            self._roles[tip_identity] = role
         self._keys[tip_identity] = public_key_hex
+        if role == "site":
+            history = self._site_keys.get(tip_identity)
+            if not history:
+                self.publish_site_key(tip_identity, public_key_hex, 0)
+            elif history[-1]["key"] != public_key_hex:
+                raise ValueError("rotate a site key with publish_site_key, which records when")
+
+    def role_of(self, tip_identity: str) -> str | None:
+        return self._roles.get(tip_identity)
+
+    def publish_site_key(self, site: str, public_key_hex: str, published_from: int | None) -> None:
+        """Publish a site's receipt key from a time on. Publishing a new key
+        ends the previous one at that time (rotation); earlier receipts keep
+        verifying under the key that was published when they were signed."""
+        if self._roles.get(site, "site") != "site":
+            raise ValueError("only a site identity can publish a receipt key")
+        history = self._site_keys.setdefault(site, [])
+        if published_from is None or not _amount(published_from):
+            raise ValueError("a published site key needs a start time")
+        if history and published_from <= history[-1]["published_from"]:
+            raise ValueError("a site key rotation must move forward in time")
+        if history:
+            history[-1]["published_until"] = published_from
+        history.append({"key": public_key_hex, "published_from": published_from, "published_until": None})
+        self._roles[site] = "site"
+        self._keys[site] = public_key_hex
+
+    def site_key_history(self, site: str) -> list[dict]:
+        return copy.deepcopy(self._site_keys.get(site, []))
 
     def register_agent(self, record: dict) -> str:
         """Accept a principal-signed Agent Record into the local trusted registry.
@@ -302,6 +345,36 @@ class IdentityDirectory:
 
     def key_for(self, tip_identity: str) -> str | None:
         return self._keys.get(tip_identity)
+
+
+def check_site_key(directory: IdentityDirectory, site: Any, key: Any, at_ms: Any) -> "Authority":
+    """Was `key` the published receipt key of `site` at `at_ms`?
+
+    Identities registered without a role and without published site keys keep
+    the earlier rule (the registered key) for compatibility.
+    """
+    if not isinstance(site, str) or not isinstance(key, str):
+        return Authority(INVALID, "names no site or key")
+    role = directory.role_of(site)
+    if role is not None and role != "site":
+        return Authority(INVALID, f"signed by {site}, which is registered as a {role}, not a site")
+    history = directory.site_key_history(site)
+    if history:
+        if not _amount(at_ms):
+            return Authority(INVALID, "has no valid time to check the site key against")
+        for entry in history:
+            if entry["key"] == key:
+                until = entry["published_until"]
+                if entry["published_from"] <= at_ms and (until is None or at_ms < until):
+                    return Authority(VALID)
+                return Authority(INVALID, f"signed by a key that was not the site's published key at {at_ms}")
+        return Authority(INVALID, "not signed by the site's published key")
+    registered = directory.key_for(site)
+    if registered is None:
+        return Authority(UNKNOWN, f"no TIP identity record for site {site}")
+    if registered != key:
+        return Authority(INVALID, "not signed by the site's registered key")
+    return Authority(VALID)
 
 
 # --- Mandate scopes -----------------------------------------------------------------
@@ -1210,16 +1283,23 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
     if not isinstance(receipt, dict) or "body" not in receipt:
         return Verdict(INDETERMINATE, ["no receipt"])
     rb = receipt["body"]
-    site_key = directory.key_for(rb.get("site", ""))
-    if site_key is None:
-        return Verdict(INDETERMINATE, [f"no TIP identity record for site {rb.get('site')}"])
-    if rb.get("site_key") != site_key or not _verify_record(receipt, "site_key"):
+    # Each site publishes its receipt key; a Receipt or Seal signed by any
+    # other key, by a rotated-out key, or by a non-site identity is refused.
+    site_key = check_site_key(directory, rb.get("site"), rb.get("site_key"), rb.get("decided_at"))
+    if site_key.status != VALID:
+        return Verdict(site_key.status, ["receipt " + site_key.reason])
+    if not _verify_record(receipt, "site_key"):
         return Verdict(INVALID, ["receipt not signed by the site's registered key"])
 
     if not isinstance(checkpoint, dict) or "body" not in checkpoint:
         return Verdict(INDETERMINATE, ["no log checkpoint"])
     cb = checkpoint["body"]
-    if cb.get("site") != rb["site"] or cb.get("site_key") != site_key or not _verify_record(checkpoint, "site_key"):
+    if cb.get("site") != rb["site"]:
+        return Verdict(INVALID, ["log checkpoint not signed by the site"])
+    seal_key = check_site_key(directory, cb.get("site"), cb.get("site_key"), cb.get("at"))
+    if seal_key.status != VALID:
+        return Verdict(seal_key.status, ["log checkpoint " + seal_key.reason])
+    if not _verify_record(checkpoint, "site_key"):
         return Verdict(INVALID, ["log checkpoint not signed by the site"])
     index, size = rb.get("log_index"), cb.get("size")
     if type(index) is not int or type(size) is not int or not (0 <= index < size):

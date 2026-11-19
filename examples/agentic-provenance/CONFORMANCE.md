@@ -34,7 +34,7 @@ it is yet.
 
 | Item | Contract | Status | Notes and tests |
 |---|---|---|---|
-| 3 | Each site publishes its receipt key; receipts and Seals signed by any other key are refused. | Partly built | Receipts and Seals must match the key registered for the site's TIP-ID. No site role and no key rotation. |
+| 3 | Each site publishes its receipt key; receipts and Seals signed by any other key are refused. | Built | Identity roles (`principal`, `site`, `person`) and published site keys with rotation (`published_from`/`published_until`); `verify_evidence` and `assurance.verify_run` check the key at the Receipt's or Seal's time. Unroled identities keep the registered-key rule. Times are the site's clock (see README). `test_item3_published_site_key_verifies`; `test_item3_receipt_signed_by_an_unpublished_key_is_rejected`; `test_item3_identity_with_another_role_cannot_sign_receipts`; `test_item3_rotated_key_is_refused_after_rotation_and_kept_before`; `test_item3_seal_signed_by_a_rotated_out_key_is_rejected`; `test_item3_run_verifier_uses_the_published_key_too` |
 | 13 | Stop All with recovery. | To build | Only per-Mandate revocation exists. |
 | 17 | Concurrent edits stay consistent. | Partly built | Edits and deletes carry a base hash; no explicit two-agent test. |
 | 18 | Human approval signed separately. | To build | |

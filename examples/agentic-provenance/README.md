@@ -191,6 +191,19 @@ time. Revoking stops new actions from that moment; a back-dated revocation
 cannot turn an honest site's earlier receipt invalid. A revocation that was
 never published cannot be dated, so verifiers ignore it.
 
+**Each site publishes its receipt key.** `directory.register(site_id, key,
+role="site")` publishes the key a site signs Receipts and Seals with, and
+`directory.publish_site_key(site_id, new_key, from_ms)` rotates it: the old key
+stops being the site's key at `from_ms`. The verifier refuses a Receipt or Seal
+signed by a key that is not published for that site, by a key used outside its
+published period, or by an identity registered with another role (`principal`
+or `person`). Receipts signed before a rotation keep verifying. A role, once
+given, cannot change. Identities registered without a role keep the earlier
+rule (the registered key) so existing setups still work. Limits: a Receipt's
+time is the site's own clock, so someone holding a rotated-out key could
+back-date a Receipt into that key's period; anchoring Seals on TIP would close
+this. Rotation times come from the registry as given.
+
 **Receipts are bound to their log position.** An inclusion proof must have the
 exact shape of leaf `log_index` in a log of the checkpoint's size, so a receipt
 cannot claim one position while being proven at another. Requests can name

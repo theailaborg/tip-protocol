@@ -607,3 +607,87 @@ def test_item20_pepper_is_a_site_secret():
     assert fixed.resource_ref(PLAN) == ta.shake256(b"k" * 32 + PLAN.encode())
     with pytest.raises(ValueError):
         ta.SiteGateway(w.site_key, w.site_id, w.directory, lambda: w.now, resource_pepper=b"short")
+
+
+# --- Item 3: each site publishes its receipt key -------------------------------
+
+def published_site_world():
+    w = World()
+    w.directory.register(w.principal_id, w.principal.public_key_hex, role="principal")
+    w.directory.register(w.site_id, w.site_key.public_key_hex, role="site")
+    return w
+
+
+def site_bundle(w, signer, site_id, at):
+    w.now = at
+    gw = ta.SiteGateway(signer, site_id, w.directory, lambda: w.now)
+    gw.store[PLAN] = b"balance=0"
+    req = w.edit(base=b"balance=0")
+    out = gw.submit(req, [w.root, w.child], (), b"balance=+100")
+    assert out["receipt"]["body"]["decision"] == "committed"
+    return w.bundle(req, out)
+
+
+def test_item3_published_site_key_verifies():
+    w = published_site_world()
+    assert w.directory.role_of(w.site_id) == "site"
+    assert w.directory.site_key_history(w.site_id)[0]["key"] == w.site_key.public_key_hex
+    assert ta.verify_evidence(site_bundle(w, w.site_key, w.site_id, w.now), w.directory).status == ta.VALID
+
+
+def test_item3_receipt_signed_by_an_unpublished_key_is_rejected():
+    w = published_site_world()
+    verdict = ta.verify_evidence(site_bundle(w, w.rogue, w.site_id, w.now), w.directory)
+    assert verdict.status == ta.INVALID and "published key" in verdict.reasons[0]
+
+
+def test_item3_identity_with_another_role_cannot_sign_receipts():
+    w = published_site_world()
+    # The principal's own TIP-ID and key, used to run a "site".
+    verdict = ta.verify_evidence(site_bundle(w, w.principal, w.principal_id, w.now), w.directory)
+    assert verdict.status == ta.INVALID and "registered as a principal, not a site" in verdict.reasons[0]
+    with pytest.raises(ValueError, match="different role"):
+        w.directory.register(w.principal_id, w.principal.public_key_hex, role="site")
+    with pytest.raises(ValueError, match="only a site"):
+        w.directory.publish_site_key(w.principal_id, w.rogue.public_key_hex, w.now)
+
+
+def test_item3_rotated_key_is_refused_after_rotation_and_kept_before():
+    w = published_site_world()
+    T = w.now
+    before = site_bundle(w, w.site_key, w.site_id, T)
+    new_key = ta.Signer.generate()
+    w.directory.publish_site_key(w.site_id, new_key.public_key_hex, T + 1000)
+    assert ta.verify_evidence(before, w.directory).status == ta.VALID  # history stands
+    late_old = site_bundle(w, w.site_key, w.site_id, T + 2000)
+    verdict = ta.verify_evidence(late_old, w.directory)
+    assert verdict.status == ta.INVALID and f"not the site's published key at {T + 2000}" in verdict.reasons[0]
+    assert ta.verify_evidence(site_bundle(w, new_key, w.site_id, T + 2000), w.directory).status == ta.VALID
+    early_new = site_bundle(w, new_key, w.site_id, T + 500)  # new key used before it was published
+    assert ta.verify_evidence(early_new, w.directory).status == ta.INVALID
+    with pytest.raises(ValueError, match="forward in time"):
+        w.directory.publish_site_key(w.site_id, ta.Signer.generate().public_key_hex, T)
+
+
+def test_item3_seal_signed_by_a_rotated_out_key_is_rejected():
+    w = published_site_world()
+    T = w.now
+    new_key = ta.Signer.generate()
+    w.directory.publish_site_key(w.site_id, new_key.public_key_hex, T + 1000)
+    bundle = site_bundle(w, new_key, w.site_id, T + 2000)
+    cb = {k: v for k, v in bundle["checkpoint"]["body"].items() if k not in ("sig_alg", "hash_alg")}
+    bundle["checkpoint"] = w.site_key.sign_body({**cb, "site_key": w.site_key.public_key_hex})
+    verdict = ta.verify_evidence(bundle, w.directory)
+    assert verdict.status == ta.INVALID and verdict.reasons[0].startswith("log checkpoint")
+
+
+def test_item3_run_verifier_uses_the_published_key_too():
+    from assurance import verify_run
+    w = published_site_world()
+    receipts = []
+    for i in range(2):
+        out = w.submit(w.edit(content=f"r{i}".encode()), content=f"r{i}".encode())
+        receipts.append(out["receipt"])
+    assert verify_run(receipts, out["checkpoint"], w.directory).status == ta.VALID
+    w.directory.publish_site_key(w.site_id, ta.Signer.generate().public_key_hex, w.now - 1)
+    assert verify_run(receipts, out["checkpoint"], w.directory).status == ta.INVALID
