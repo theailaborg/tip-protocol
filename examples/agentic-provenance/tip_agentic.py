@@ -27,6 +27,7 @@ License: TIPCL-1.0 (see LICENSE.txt at the repository root).
 from __future__ import annotations
 
 import hashlib
+import hmac
 import copy
 import json
 import secrets
@@ -878,6 +879,7 @@ class SiteGateway:
         max_skew_ms: int = 300_000,
         evidence_sink: Callable[[dict], bool] | None = None,
         require_audience: bool = False,
+        resource_pepper: bytes | None = None,
     ) -> None:
         self.signer = signer
         self.site_identity = site_identity
@@ -902,6 +904,16 @@ class SiteGateway:
         # salted patient identifier). The site knows this; receipts carry only
         # counts, never the subject identifiers.
         self.subject_of: dict[str, str] = {}
+        # Paths of personal records never enter a Receipt or the log. For a
+        # resource with a data subject, or under one of these prefixes, the
+        # Receipt carries SHAKE-256(pepper || resource) instead. The pepper is
+        # a site secret, so log readers cannot test guessed paths against it.
+        self.personal_prefixes: list[str] = []
+        if resource_pepper is None:
+            resource_pepper = secrets.token_bytes(32)
+        if not isinstance(resource_pepper, bytes) or len(resource_pepper) < 16:
+            raise ValueError("resource pepper must be at least 16 secret bytes")
+        self._resource_pepper = resource_pepper
         self._exposure_subjects: dict[tuple[str, str], set[str]] = {}
         self._exposure_limits: dict[tuple[str, str], tuple[str, int]] = {}
         self._lock = threading.RLock()
@@ -910,6 +922,21 @@ class SiteGateway:
     @property
     def log(self) -> IncrementalMerkleLog:
         return self._log
+
+    def is_personal(self, resource) -> bool:
+        return isinstance(resource, str) and (
+            resource in self.subject_of
+            or any(resource.startswith(p) for p in self.personal_prefixes))
+
+    def resource_ref(self, resource: str) -> str:
+        """Peppered reference written in place of a personal resource path."""
+        return shake256(self._resource_pepper + resource.encode("utf-8"))
+
+    def check_resource_ref(self, resource, ref) -> bool:
+        """Verifier-supplied check for parties the site lets hold the pepper,
+        such as its auditor: does this reference name this request's resource?"""
+        return (isinstance(resource, str) and isinstance(ref, str)
+                and hmac.compare_digest(self.resource_ref(resource), ref))
 
     @log.setter
     def log(self, items):
@@ -1093,6 +1120,13 @@ class SiteGateway:
 
     def _record(self, request, body, decision, reason, before_hash, after_hash, now,
                 budget_state=None, exposure_state=None) -> dict:
+        resource = body.get("resource")
+        if self.is_personal(resource):
+            where = {"resource_ref": self.resource_ref(resource)}
+            if resource:
+                reason = reason.replace(resource, "[personal resource]")
+        else:
+            where = {"resource": resource}
         request_ref = None
         if isinstance(request, dict) and isinstance(request.get("body"), dict):
             try:
@@ -1108,7 +1142,7 @@ class SiteGateway:
             "agent": body.get("agent"),
             "chain": body.get("chain"),
             "action": body.get("action"),
-            "resource": body.get("resource"),
+            **where,
             "decision": decision,
             "reason": reason,
             "before_hash": before_hash,
@@ -1167,7 +1201,8 @@ def evidence_bundle(request: dict, outcome: dict, delegations: Iterable[dict], r
     }
 
 
-def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content: bytes | None = None) -> Verdict:
+def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content: bytes | None = None,
+                            resource_check: Callable[[str, str], bool] | None = None) -> Verdict:
     """Check a bundle using only public keys. Never trusts the receiver's word:
     authority is re-derived from the signed chain."""
     receipt, request, checkpoint = bundle.get("receipt"), bundle.get("request"), bundle.get("checkpoint")
@@ -1203,9 +1238,21 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
     qb = request["body"]
     if not _verify_record(request, "agent_key") or qb.get("agent") != agent_id(qb.get("agent_key", "")):
         return Verdict(INVALID, ["agent's request signature invalid"])
-    for f in ("agent", "chain", "action", "resource"):
+    for f in ("agent", "chain", "action"):
         if rb.get(f) != qb.get(f):
             return Verdict(INVALID, [f"receipt '{f}' differs from the signed request"])
+    # A personal resource appears in the Receipt only as a peppered reference.
+    # The Receipt is bound to the full request by its record id (checked
+    # above), so the request's resource is what the Receipt is about. Anyone
+    # the site lets hold the pepper can also check the reference itself.
+    if "resource_ref" in rb:
+        ref = rb["resource_ref"]
+        if "resource" in rb or not isinstance(ref, str) or len(ref) != 64:
+            return Verdict(INVALID, ["receipt must carry either the resource or one reference to it"])
+        if resource_check is not None and not resource_check(qb.get("resource"), ref):
+            return Verdict(INVALID, ["receipt resource reference does not match its request"])
+    elif rb.get("resource") != qb.get("resource"):
+        return Verdict(INVALID, ["receipt 'resource' differs from the signed request"])
     if qb.get("audience") is not None and qb["audience"] != rb["site"]:
         return Verdict(INVALID, ["request was addressed to a different site"])
 
@@ -1295,8 +1342,9 @@ MAX_LINEAGE_RECEIPTS = 128
 
 
 class _LineageVerifier:
-    def __init__(self, directory, evidence):
+    def __init__(self, directory, evidence, resource_check=None):
         self.directory = directory
+        self.resource_check = resource_check
         self.pool = {} if evidence is None else evidence
         self.active = set()
         self.visits = 0
@@ -1348,7 +1396,7 @@ class _LineageVerifier:
                 return Verdict(INVALID, ["input Receipt lineage cycle"])
             self.active.add(rid)
             try:
-                own = _verify_single_evidence(bundle, self.directory, content)
+                own = _verify_single_evidence(bundle, self.directory, content, self.resource_check)
                 if own.status != VALID or bundle["receipt"]["body"]["decision"] != "committed":
                     return own
                 lineage = self.inputs(bundle["request"]["body"],
@@ -1363,15 +1411,19 @@ class _LineageVerifier:
             return Verdict(INVALID, ["malformed Receipt lineage evidence"])
 
 
-def verify_evidence(bundle: dict, directory: IdentityDirectory, content: bytes | None = None) -> Verdict:
+def verify_evidence(bundle: dict, directory: IdentityDirectory, content: bytes | None = None,
+                    resource_check: Callable[[str, str], bool] | None = None) -> Verdict:
     """Verify signatures, authority, Seal inclusion and all declared ancestors.
 
     Ancestors are a bounded flat map keyed by Receipt body hash. Each input
     commits to the producer's exact output hash and must reach the same principal.
     Signatures attest declared dependencies; they do not attest actual computation.
+    `resource_check(resource, ref)` lets a party holding the site's pepper
+    confirm a personal-resource reference; without it the reference is bound
+    through the request id only.
     """
     if not isinstance(bundle, dict):
         return Verdict(INVALID, ["malformed evidence bundle"])
     if not isinstance(bundle.get("receipt"), dict) or "body" not in bundle["receipt"]:
         return Verdict(INDETERMINATE, ["no receipt"])
-    return _LineageVerifier(directory, bundle.get("upstream_evidence")).verify(bundle, content)
+    return _LineageVerifier(directory, bundle.get("upstream_evidence"), resource_check).verify(bundle, content)

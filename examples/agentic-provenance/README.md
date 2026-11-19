@@ -296,6 +296,28 @@ is checked against the principal-wide total, not a separate per-agent count.
 This is the database "aggregation problem" applied to delegated agents; it is
 a design demonstration, not a HIPAA or GDPR compliance claim.
 
+**Personal record paths stay out of the log.** A path such as
+`.../patients/p3/summary` names a patient, so it never goes into a Receipt.
+For any resource in `gateway.subject_of`, or under a prefix in
+`gateway.personal_prefixes` (useful for refusals of paths that do not exist),
+the Receipt carries `resource_ref = SHAKE-256(pepper || resource)` instead,
+and any refusal reason that would quote the path says `[personal resource]`.
+The pepper is a site secret (`SiteGateway(..., resource_pepper=...)`, random
+by default), so someone reading the log cannot hash guessed paths to find a
+patient. Verification does not need the pepper: the Receipt already names its
+request by record id, the agent signed the resource inside that request, and
+the person presenting the evidence holds the request. So the request's
+resource is what the Receipt is about, and a Receipt shown with another
+patient's request fails as "different request". A party the site trusts with
+the pepper, such as its auditor, can also pass
+`verify_evidence(..., resource_check=gateway.check_resource_ref)` to confirm the
+reference itself; a mismatch is invalid, as is a Receipt carrying both a path
+and a reference. Limits: the reference is the same for every Receipt about the
+same record, so a log reader can tell two actions touched one record without
+knowing which; the request id hides the path only because requests carry a
+random nonce; Mandates and requests in an evidence bundle still hold paths, so
+bundles must go only to parties entitled to see them.
+
 ## TIP Agent Conformance Checklist
 
 [CONFORMANCE.md](CONFORMANCE.md) maps items 7, 15, 16, 27 and 2 to runnable

@@ -504,3 +504,106 @@ def test_item22_gateway_without_registry_refuses_and_logs_it():
     assert "registry unavailable" in out["receipt"]["body"]["reason"]
     assert gw.store[PLAN] == b"balance=0"
     assert ta.verify_evidence(w.bundle(req, out), w.directory).status == ta.VALID
+
+
+# --- Item 20: personal data never enters the log ------------------------------
+
+def _logged_bytes(gw, outcomes):
+    """Everything the site keeps or sends as evidence: Receipts, Seals, proofs
+    and the log's own entries."""
+    return ta.canonical_json({"outcomes": outcomes, "log": list(gw.log)})
+
+
+def test_item20_receipts_and_log_hold_no_patient_path_or_pseudonym():
+    from test_privacy_convergence import PATIENTS, Ward
+    ward = Ward()
+    sink = []
+    ward.gw.evidence_sink = lambda outcome: sink.append(outcome) is None
+    req, out = ward.read(0, 3)
+    assert out["receipt"]["body"]["decision"] == "committed"
+    path = f"{PATIENTS}p3/summary"
+    logged = _logged_bytes(ward.gw, sink)
+    for secret in (path, "patients/p3", ward.gw.subject_of[path]):
+        assert secret not in logged
+    assert "resource" not in out["receipt"]["body"]
+    assert out["receipt"]["body"]["resource_ref"] == ward.gw.resource_ref(path)
+    bundle = ta.evidence_bundle(req, out, [ward.mandates[0]])
+    assert ta.verify_evidence(bundle, ward.directory).status == ta.VALID
+    assert ta.verify_evidence(bundle, ward.directory, resource_check=ward.gw.check_resource_ref).status == ta.VALID
+    # The presenter holds the request, so the answer still names the record.
+    assert ta.verify_evidence(bundle, ward.directory).answers["what_it_did"]["resource"] == path
+
+
+def test_item20_refusal_reasons_do_not_leak_the_path():
+    from test_privacy_convergence import EXPOSURE, HOUR, PATIENTS, PURPOSE, T0, Ward
+    ward = Ward()
+    narrow = ta.issue_delegation(ward.hospital, ward.hospital_id, ward.agents[0].public_key_hex,
+        ta.make_scope(["read"], [f"{PATIENTS}p1/"]), T0 - HOUR, T0 + HOUR, exposure=dict(EXPOSURE))
+    req = ta.make_request(ward.agents[0], [ta.record_id(narrow)], "read", f"{PATIENTS}p3/summary",
+                          ward.now, purpose=PURPOSE)
+    out = ward.gw.submit(req, [narrow])
+    assert out["receipt"]["body"]["decision"] == "rejected"
+    assert "outside the delegated scope" in out["receipt"]["body"]["reason"]
+    assert "patients/p3" not in ta.canonical_json(out["receipt"]["body"])
+    assert ta.verify_evidence(ta.evidence_bundle(req, out, [narrow]), ward.directory).status == ta.VALID
+
+
+def test_item20_unmapped_path_under_a_personal_prefix_is_also_hidden():
+    from test_privacy_convergence import PATIENTS, Ward
+    ward = Ward()
+    ward.gw.personal_prefixes.append(PATIENTS)
+    req, out = ward.read(0, 99)  # no such patient record: refused, still hidden
+    assert out["receipt"]["body"]["decision"] == "rejected"
+    assert "patients/p99" not in ta.canonical_json(out["receipt"]["body"])
+
+
+def test_item20_ordinary_resources_keep_their_path():
+    w, req, out, bundle = committed_bundle()
+    assert out["receipt"]["body"]["resource"] == PLAN
+    assert "resource_ref" not in out["receipt"]["body"]
+
+
+def _resigned(site, site_id, receipt, **changes):
+    body = {k: v for k, v in receipt["body"].items() if k not in ("sig_alg", "hash_alg")}
+    body.update(changes)
+    fake = site.sign_body(body)
+    log = ta.IncrementalMerkleLog([ta.record_id(fake)])
+    cp = site.sign_body({"schema": ta.SCHEMA, "type": "checkpoint", "site": site_id,
+                         "site_key": site.public_key_hex, "size": 1, "root": log.root,
+                         "at": receipt["body"]["decided_at"]})
+    return {"receipt": fake, "proof": log.proof(0), "checkpoint": cp}
+
+
+def test_item20_reference_that_does_not_match_its_request_is_rejected():
+    from test_privacy_convergence import PATIENTS, Ward
+    ward = Ward()
+    req, out = ward.read(0, 3)
+    wrong = ward.gw.resource_ref(f"{PATIENTS}p4/summary")
+    fake = _resigned(ward.site, ward.site_id, out["receipt"], resource_ref=wrong, log_index=0)
+    bundle = ta.evidence_bundle(req, fake, [ward.mandates[0]])
+    verdict = ta.verify_evidence(bundle, ward.directory, resource_check=ward.gw.check_resource_ref)
+    assert verdict.status == ta.INVALID and "reference does not match" in verdict.reasons[0]
+    both = _resigned(ward.site, ward.site_id, out["receipt"], resource=f"{PATIENTS}p3/summary", log_index=0)
+    verdict = ta.verify_evidence(ta.evidence_bundle(req, both, [ward.mandates[0]]), ward.directory)
+    assert verdict.status == ta.INVALID and "either the resource or one reference" in verdict.reasons[0]
+
+
+def test_item20_receipt_for_another_patients_request_is_rejected_without_the_pepper():
+    from test_privacy_convergence import Ward
+    ward = Ward()
+    req3, out3 = ward.read(0, 3)
+    req4, _ = ward.read(0, 4)
+    # The reference is opaque to an outside verifier, but the Receipt names its
+    # request by record id, and that id covers the resource the agent signed.
+    verdict = ta.verify_evidence(ta.evidence_bundle(req4, out3, [ward.mandates[0]]), ward.directory)
+    assert verdict.status == ta.INVALID and "different request" in verdict.reasons[0]
+
+
+def test_item20_pepper_is_a_site_secret():
+    w = World()
+    other = ta.SiteGateway(w.site_key, w.site_id, w.directory, lambda: w.now)
+    assert w.gw.resource_ref(PLAN) != other.resource_ref(PLAN)
+    fixed = ta.SiteGateway(w.site_key, w.site_id, w.directory, lambda: w.now, resource_pepper=b"k" * 32)
+    assert fixed.resource_ref(PLAN) == ta.shake256(b"k" * 32 + PLAN.encode())
+    with pytest.raises(ValueError):
+        ta.SiteGateway(w.site_key, w.site_id, w.directory, lambda: w.now, resource_pepper=b"short")
