@@ -422,6 +422,30 @@ when every list is empty. Receipts of other agents are ignored. Limits: the
 comparison shows that two signed accounts differ, not which one is lying; an
 agent that never logs a claim simply has unclaimed Receipts.
 
+**How fast a revocation or Stop All takes effect.** Every gateway reads the
+same registry before each decision, so the first request any gateway handles
+after a publication is refused; `test_item11_every_gateway_refuses_the_very_next_request`
+checks this for four gateways, for a Stop All and for revocations, with the
+requests signed before publication. `python benchmark.py --propagation 2 10 50
+--output propagation.json` times it: the clock starts at publication and stops
+when the last gateway has refused its next request. One run on one machine
+(Python 3.13, Intel Xeon 2.1 GHz, one thread):
+
+| Gateways | Stop All: every gateway refused after | Revocation of every agent's Mandate: every gateway refused after |
+| ---: | ---: | ---: |
+| 2 | 4.5 ms | 7.4 ms |
+| 10 | 29.6 ms | 56.6 ms |
+| 50 | 128.3 ms | 788.9 ms |
+
+Every gateway refused on its very next request in every run. These are
+in-process timings, not network timings: the gateways share one in-memory
+registry and handle their next request one after another, so the figure is
+the time to process N requests, roughly 2.5 ms each. It says nothing about how
+long a real registry update takes to reach a remote site; that is the delay a
+deployment must measure. The revocation column grows faster because each
+check verifies the signature of every published revocation (50 here), so a
+real registry needs an index of revocations by Mandate id.
+
 ## TIP Agent Conformance Checklist
 
 [CONFORMANCE.md](CONFORMANCE.md) maps items 7, 15, 16, 27 and 2 to runnable

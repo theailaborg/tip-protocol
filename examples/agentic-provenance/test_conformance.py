@@ -1277,3 +1277,40 @@ def test_item6_forged_claims_and_receipts_are_reported_invalid():
     fake = _resigned(w.rogue, w.site_id, outcomes[0]["receipt"], site_key=w.rogue.public_key_hex)
     result = ta.reconcile(claims[:1], [fake["receipt"]], directory=w.directory)
     assert result.invalid and result.missing
+
+
+# --- Item 11: revocation and Stop All reach every gateway -----------------------
+
+@pytest.mark.parametrize("kind", ["stop_all", "revocation"])
+def test_item11_every_gateway_refuses_the_very_next_request(kind):
+    from benchmark import NOW, PAYLOAD, RESOURCE, propagation_world
+    directory, principal, pid, gateways = propagation_world(4)
+    pending = []
+    for gateway, agent, mandate in gateways:
+        chain = [ta.record_id(mandate)]
+        first = ta.make_request(agent, chain, "edit", RESOURCE, NOW, PAYLOAD, PAYLOAD)
+        assert gateway.submit(first, [mandate], content=PAYLOAD)["receipt"]["body"]["decision"] == "committed"
+        pending.append((gateway, mandate, ta.make_request(agent, chain, "edit", RESOURCE, NOW, PAYLOAD, PAYLOAD)))
+    if kind == "stop_all":
+        assert directory.publish_stop(ta.issue_stop_all(principal, pid, NOW), NOW)
+        expected = "Stop All"
+    else:
+        for _, _, mandate in gateways:
+            assert directory.publish_revocation(ta.issue_revocation(principal, pid, ta.record_id(mandate), NOW), NOW)
+        expected = "revoked"
+    for gateway, mandate, req in pending:  # nothing is refreshed or re-sent in between
+        out = gateway.submit(req, [mandate], content=PAYLOAD)
+        assert refused(out, expected)
+        assert gateway.store[RESOURCE] == PAYLOAD
+        assert ta.verify_evidence(ta.evidence_bundle(req, out, [mandate]), directory).status == ta.VALID
+
+
+def test_item11_benchmark_reports_refusal_on_the_next_request():
+    from benchmark import measure_propagation
+    for kind in ("stop_all", "revocation"):
+        row = measure_propagation(3, kind)
+        assert row["all_refused_next_request"] and row["gateways"] == 3
+        assert [r["requests_until_refusal"] for r in row["per_gateway"]] == [1, 1, 1]
+        assert row["ms_until_every_gateway_refused"] >= row["publish_ms"] >= 0
+    with pytest.raises(ValueError):
+        measure_propagation(1, "email")
