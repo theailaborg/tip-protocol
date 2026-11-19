@@ -355,6 +355,20 @@ is checked against the principal-wide total, not a separate per-agent count.
 This is the database "aggregation problem" applied to delegated agents; it is
 a design demonstration, not a HIPAA or GDPR compliance claim.
 
+**Early warning before a shared limit.** When a committed action brings the
+principal budget or a data-subject limit to the warning share or above
+(`SiteGateway(..., warn_ratio=0.8)` by default), its Receipt carries
+`warning: {kind, used, limit, ratio}` and the site adds an entry to
+`gateway.alerts` naming the principal, the limit id and the Receipt. `ratio`
+is a whole percentage (rounded down) because signed records refuse floats;
+the comparison itself is exact. At 75% of a limit nothing is raised; at 80%
+it is. Refusals never carry a warning, and nothing is alerted when the
+evidence service does not acknowledge the action. If one action nears both
+limits, the Receipt names the nearer one and both are alerted. The verifier
+checks that a warning matches the Receipt's own counters. Limits: `alerts` is
+an in-memory list for the site to read; it does not notify anyone, and a
+verifier cannot tell if a site left a warning out.
+
 **Personal record paths stay out of the log.** A path such as
 `.../patients/p3/summary` names a patient, so it never goes into a Receipt.
 For any resource in `gateway.subject_of`, or under a prefix in

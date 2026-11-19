@@ -32,6 +32,7 @@ import copy
 import json
 import secrets
 import threading
+from fractions import Fraction
 from dataclasses import dataclass, field
 from collections.abc import Sequence
 from typing import Any, Callable, Iterable
@@ -1092,6 +1093,7 @@ class SiteGateway:
         require_audience: bool = False,
         resource_pepper: bytes | None = None,
         require_purpose: bool = False,
+        warn_ratio: float = 0.8,
     ) -> None:
         self.signer = signer
         self.site_identity = site_identity
@@ -1104,6 +1106,15 @@ class SiteGateway:
         # When True, every request must state the purpose of its root Mandate,
         # and Mandates without a purpose are refused.
         self.require_purpose = require_purpose
+        # Early warning: when a committed action brings a shared limit (the
+        # principal budget or a data-subject limit) to this share or more,
+        # the Receipt carries a warning and the site records an alert.
+        # Kept as an exact fraction: signed records refuse floats.
+        ratio = Fraction(str(warn_ratio))
+        if not 0 < ratio <= 1:
+            raise ValueError("warn_ratio must be above 0 and at most 1")
+        self.warn_ratio = ratio
+        self.alerts: list[dict] = []
         # Optional synchronous evidence service. It must acknowledge the exact
         # outcome before this single-process demo changes content or its log.
         # This is not a distributed transaction or a durable crash-recovery log.
@@ -1337,6 +1348,17 @@ class SiteGateway:
                 return decide("rejected", "combined access would exceed the principal's data-subject limit")
             exposure_state["subjects_after"] = len(seen) + (1 if new_subject else 0)
 
+        alerts = []
+        for kind, state, used, limit in (
+                ("budget", budget_state, "spent_after", "total"),
+                ("exposure", exposure_state, "subjects_after", "max_subjects")):
+            if state is not None and Fraction(state[used], state[limit]) >= self.warn_ratio:
+                alerts.append({"kind": kind, "used": state[used], "limit": state[limit],
+                               "ratio": state[used] * 100 // state[limit]})
+        if alerts:
+            # One action rarely nears both limits; the Receipt names the nearer.
+            extra["warning"] = max(alerts, key=lambda a: Fraction(a["used"], a["limit"]))
+
         if action in WRITE_ACTIONS:
             after_hash = content_hash(content)
         elif action == "delete":
@@ -1352,6 +1374,10 @@ class SiteGateway:
         if exposure_account is not None:
             self._exposure_limits[exposure_account] = definition_x
             self._exposure_subjects.setdefault(exposure_account, set()).add(subject)
+        for alert in alerts:
+            state = budget_state if alert["kind"] == "budget" else exposure_state
+            self.alerts.append({**alert, "principal": auth.principal, "limit_id": state["id"],
+                                "receipt": record_id(outcome["receipt"]), "at": now})
         return outcome
 
     def _record(self, request, body, decision, reason, before_hash, after_hash, now,
@@ -1582,6 +1608,17 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
                     or xstate["subjects_after"] - xstate["subjects_before"] not in (0, 1)
                     or xstate["subjects_after"] > ex["max_subjects"]):
                 return Verdict(INVALID, ["committed Receipt violates its Mandate exposure limit"], answers)
+        warning = rb.get("warning")
+        if warning is not None:
+            fields = {"budget": ("spent_after", "total"), "exposure": ("subjects_after", "max_subjects")}
+            kind = warning.get("kind") if isinstance(warning, dict) else None
+            state = rb.get(kind) if kind in fields else None
+            if (not isinstance(state, dict) or set(warning) != {"kind", "used", "limit", "ratio"}
+                    or warning["used"] != state.get(fields[kind][0])
+                    or warning["limit"] != state.get(fields[kind][1])
+                    or not _amount(warning["used"]) or not _amount(warning["limit"]) or warning["limit"] == 0
+                    or warning["ratio"] != warning["used"] * 100 // warning["limit"]):
+                return Verdict(INVALID, ["Receipt warning does not match its own counters"], answers)
         if ("purpose" in qb or auth.mandate_purpose is not None) and (
                 auth.purpose is None or qb.get("purpose") != auth.purpose):
             return Verdict(INVALID, ["committed purpose differs from the root Mandate's purpose"], answers)

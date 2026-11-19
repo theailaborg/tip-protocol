@@ -1026,3 +1026,91 @@ def test_item21_verifier_rejects_a_commit_with_another_purpose():
     out = w.gw._record(silent, silent["body"], "committed", "", ta.content_hash(b"balance=0"),
                        ta.content_hash(b"balance=+100"), w.now)
     assert ta.verify_evidence(w.bundle(silent, out), w.directory).status == ta.INVALID
+
+
+# --- Item 23: early warning before a limit -------------------------------------
+
+def warning_world(**gateway_options):
+    w = World()
+    for name, value in gateway_options.items():
+        setattr(w.gw, name, value)
+    root = ta.issue_delegation(w.principal, w.principal_id, w.agent.public_key_hex,
+        ta.make_scope(["create"], [PAYMENTS]), w.now - 1, w.now + 1000,
+        budget={**BUDGET, "per_action": 100})
+    return w, root
+
+
+def pay(w, root, index, amount, content=None):
+    req, payload, chain = payment(w, root, None, w.agent, index, amount)
+    out = w.gw.submit(req, chain, content=payload if content is None else content)
+    return req, out, chain
+
+
+def test_item23_budget_warning_at_eighty_percent_not_seventy_five():
+    w, root = warning_world()
+    _, out, _ = pay(w, root, 0, 75)
+    assert out["receipt"]["body"]["decision"] == "committed"
+    assert "warning" not in out["receipt"]["body"] and w.gw.alerts == []
+    req, out, chain = pay(w, root, 1, 5)
+    assert out["receipt"]["body"]["warning"] == {"kind": "budget", "used": 80, "limit": 100, "ratio": 80}
+    assert len(w.gw.alerts) == 1
+    alert = w.gw.alerts[0]
+    assert (alert["kind"], alert["principal"], alert["limit_id"]) == ("budget", w.principal_id, BUDGET["id"])
+    assert alert["receipt"] == ta.record_id(out["receipt"])
+    assert ta.verify_evidence(ta.evidence_bundle(req, out, chain), w.directory).status == ta.VALID
+
+
+def test_item23_exposure_warning_counts_distinct_people():
+    from test_privacy_convergence import Ward
+    ward = Ward()  # limit of four patients
+    for patient in (1, 2, 3):
+        req, out = ward.read(0, patient)
+    assert out["receipt"]["body"]["exposure"]["subjects_after"] == 3  # 75%
+    assert "warning" not in out["receipt"]["body"] and ward.gw.alerts == []
+    req, out = ward.read(1, 4)
+    assert out["receipt"]["body"]["warning"] == {"kind": "exposure", "used": 4, "limit": 4, "ratio": 100}
+    assert ward.gw.alerts[0]["kind"] == "exposure"
+    assert "patients" not in ta.canonical_json(ward.gw.alerts)  # alerts hold no record paths
+    assert ta.verify_evidence(ta.evidence_bundle(req, out, [ward.mandates[1]]), ward.directory).status == ta.VALID
+
+
+def test_item23_refusals_do_not_raise_warnings():
+    w, root = warning_world()
+    pay(w, root, 0, 80)
+    alerts = list(w.gw.alerts)
+    _, out, _ = pay(w, root, 1, 30)  # would cross the total: refused
+    assert out["receipt"]["body"]["decision"] == "rejected"
+    assert "warning" not in out["receipt"]["body"]
+    w2, root2 = warning_world()
+    _, out, _ = pay(w2, root2, 0, 90, content=b"not the payment")  # refused for another reason
+    assert out["receipt"]["body"]["decision"] == "rejected"
+    assert "warning" not in out["receipt"]["body"] and w2.gw.alerts == []
+    assert w.gw.alerts == alerts
+
+
+def test_item23_no_alert_when_evidence_is_not_acknowledged():
+    w, root = warning_world()
+    w.gw.evidence_sink = lambda outcome: False
+    with pytest.raises(ConnectionError):
+        pay(w, root, 0, 90)
+    assert w.gw.alerts == []
+
+
+def test_item23_warning_ratio_is_configurable_and_bounded():
+    w, root = warning_world(warn_ratio=ta.Fraction(1, 2))
+    assert "warning" in pay(w, root, 0, 50)[1]["receipt"]["body"]
+    strict = ta.SiteGateway(w.site_key, w.site_id, w.directory, lambda: w.now, warn_ratio=0.5)
+    assert strict.warn_ratio == ta.Fraction(1, 2)
+    for bad in (0, 1.5, -0.1):
+        with pytest.raises(ValueError):
+            ta.SiteGateway(w.site_key, w.site_id, w.directory, lambda: w.now, warn_ratio=bad)
+
+
+def test_item23_verifier_rejects_a_warning_that_does_not_match_the_counters():
+    w, root = warning_world()
+    req, out, chain = pay(w, root, 0, 85)
+    receipt = out["receipt"]
+    fake = _resigned(w.site_key, w.site_id, receipt, log_index=0,
+                     warning={**receipt["body"]["warning"], "used": 40, "ratio": 40})
+    verdict = ta.verify_evidence(ta.evidence_bundle(req, fake, chain), w.directory)
+    assert verdict.status == ta.INVALID and "warning" in verdict.reasons[0]
