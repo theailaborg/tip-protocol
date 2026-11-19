@@ -1397,3 +1397,121 @@ def test_item24_runner_records_passed_failed_and_deselected_test_names(tmp_path)
     statement = cr.build_statement(results, ["test_tiny.py"], tmp_path)
     assert statement["predicate"]["result"] == "FAILED"
     assert cr.verify_report(cr.sign_statement(statement, signer), signer.public_key_hex, tmp_path).status == ta.VALID
+
+
+# --- Items 25 and 26: output and input fingerprints -----------------------------
+
+AI = ta.IPTC_DIGITAL_SOURCE_TYPE + "trainedAlgorithmicMedia"
+COMPOSITE = ta.IPTC_DIGITAL_SOURCE_TYPE + "compositeWithTrainedAlgorithmicMedia"
+SOURCE_A, SOURCE_B = b"synthetic source document A", b"synthetic source document B"
+
+
+def write_output(w, index, content=None, **kw):
+    agent = ta.Signer.generate()
+    mandate = output_mandate(w, agent)
+    content = content or f"synthetic summary {index}".encode()
+    req = ta.make_request(agent, [ta.record_id(mandate)], "create", OUTPUTS + str(index), w.now,
+                          content=content, **kw)
+    out = w.gw.submit(req, [mandate], content=content)
+    return req, out, [mandate], content
+
+
+def test_item25_receipt_records_output_hash_source_type_and_origin_code():
+    w = World()
+    req, out, chain, content = write_output(w, 1, digital_source_type=AI)
+    rb = out["receipt"]["body"]
+    assert rb["decision"] == "committed", rb["reason"]
+    assert rb["output_hash"] == rb["after_hash"] == ta.content_hash(content)
+    assert (rb["digital_source_type"], rb["origin_code"]) == (AI, "AG")
+    assert ta.verify_evidence(ta.evidence_bundle(req, out, chain), w.directory).status == ta.VALID
+    _, out2, _, _ = write_output(w, 2, digital_source_type=COMPOSITE)
+    assert out2["receipt"]["body"]["origin_code"] == "MX"
+    _, out3, _, _ = write_output(w, 3, origin_code="AA")  # AI-assisted edit: no IPTC term mapped
+    assert "digital_source_type" not in out3["receipt"]["body"] and out3["receipt"]["body"]["origin_code"] == "AA"
+    # Plain writes still get an output hash; reads and refusals do not.
+    assert w.submit(w.edit())["receipt"]["body"]["output_hash"] == ta.content_hash(b"balance=+100")
+    assert "output_hash" not in w.gw.submit(ta.make_request(w.agent, [w.root_id], "read", PLAN, w.now),
+                                            [w.root])["receipt"]["body"]
+
+
+@pytest.mark.parametrize("declared,reason", [
+    ({"digital_source_type": AI, "origin_code": "AA"}, "does not match the digital source type"),
+    ({"digital_source_type": ta.IPTC_DIGITAL_SOURCE_TYPE + "madeUp"}, "unknown digital source type"),
+    ({"origin_code": "XX"}, "unknown origin code")])
+def test_item25_inconsistent_or_unknown_origin_declarations_are_refused(declared, reason):
+    w = World()
+    _, out, _, _ = write_output(w, 1, **declared)
+    assert refused(out, reason)
+    assert OUTPUTS + "1" not in w.gw.store
+
+
+def test_item25_which_action_made_finds_the_producing_receipt():
+    w = World()
+    first_req, first, _, content = write_output(w, 1, digital_source_type=AI)
+    write_output(w, 2)
+    edit = w.edit(content=b"balance=+7")
+    edited = w.submit(edit, content=b"balance=+7")
+    found = ta.which_action_made(ta.content_hash(content), w.gw)
+    assert found == first["receipt"] and found["body"]["request"] == ta.record_id(first_req)
+    assert ta.which_action_made(ta.content_hash(b"balance=+7"), w.gw)["body"]["request"] == ta.record_id(edit)
+    assert ta.which_action_made(ta.content_hash(b"never written"), w.gw) is None
+    _, again, _, _ = write_output(w, 1, content=content)  # refused (exists): never a producer
+    assert again["receipt"]["body"]["decision"] == "rejected"
+    assert ta.which_action_made(ta.content_hash(content), w.gw) == first["receipt"]
+    # A refusal records the content it found; that does not make it the producer.
+    seeded = ta.content_hash(b"balance=0")  # put in the store directly, by no action
+    w.gw.store[DOCS + "seeded"] = b"balance=0"
+    refusal = w.gw.submit(ta.make_request(w.sub, [w.root_id, w.child_id], "edit", DOCS + "seeded", w.now,
+                                          content=b"y", base=b"balance=0"), [w.root, w.child], (), b"y")
+    assert refused(refusal, "outside the delegated scope") and refusal["receipt"]["body"]["after_hash"] == seeded
+    assert ta.which_action_made(seeded, w.gw) is None
+    forged = copy.deepcopy(w.gw.receipts)
+    forged[0]["body"]["output_hash"] = ta.content_hash(b"claimed by a forger")
+    assert ta.which_action_made(ta.content_hash(b"claimed by a forger"), forged) is None
+    # With the directory, only Receipts under the site's published key count.
+    w.directory.register(w.site_id, w.site_key.public_key_hex, role="site")
+    rogue = _resigned(w.rogue, w.site_id, first["receipt"], site_key=w.rogue.public_key_hex)["receipt"]
+    assert ta.which_action_made(ta.content_hash(content), [rogue]) == rogue
+    assert ta.which_action_made(ta.content_hash(content), [rogue], w.directory) is None
+
+
+def test_item26_request_ingredients_are_recorded_in_the_receipt():
+    w = World()
+    used = [ta.ingredient(SOURCE_A), ta.ingredient(SOURCE_B, "componentOf")]
+    req, out, chain, _ = write_output(w, 1, ingredients=used, digital_source_type=AI)
+    rb = out["receipt"]["body"]
+    assert rb["decision"] == "committed" and rb["ingredients"] == used == req["body"]["ingredients"]
+    assert used[0] == {"alg": "SHAKE-256", "hash": ta.content_hash(SOURCE_A), "relationship": "inputTo"}
+    assert ta.verify_evidence(ta.evidence_bundle(req, out, chain), w.directory).status == ta.VALID
+
+
+@pytest.mark.parametrize("bad", ["sha256-alg", "short-hash", "relationship", "duplicate", "extra-field"])
+def test_item26_malformed_ingredients_are_refused(bad):
+    w = World()
+    item = ta.ingredient(SOURCE_A)
+    items = {"sha256-alg": [{**item, "alg": "SHA-256"}], "short-hash": [{**item, "hash": "ab"}],
+             "relationship": [{**item, "relationship": "usedBy"}], "duplicate": [item, dict(item)],
+             "extra-field": [{**item, "note": "x"}]}[bad]
+    _, out, _, _ = write_output(w, 1, ingredients=items)
+    assert refused(out, "malformed ingredients")
+    with pytest.raises(ValueError):
+        ta.ingredient(SOURCE_A, "usedBy")
+
+
+def test_item26_provenance_fields_only_on_writes():
+    w = World()
+    req = ta.make_request(w.agent, [w.root_id], "read", PLAN, w.now, ingredients=[ta.ingredient(SOURCE_A)])
+    assert refused(w.gw.submit(req, [w.root]), "only on actions that write content")
+
+
+@pytest.mark.parametrize("change", ["ingredients", "output_hash", "digital_source_type", "origin_code"])
+def test_item26_verifier_rejects_a_receipt_that_misstates_inputs_or_output(change):
+    w = World()
+    req, out, chain, _ = write_output(w, 1, ingredients=[ta.ingredient(SOURCE_A)], digital_source_type=AI)
+    value = {"ingredients": [ta.ingredient(SOURCE_B)], "output_hash": ta.content_hash(b"other"),
+             "digital_source_type": COMPOSITE, "origin_code": "OH"}[change]
+    fake = _resigned(w.site_key, w.site_id, out["receipt"], log_index=0, **{change: value})
+    verdict = ta.verify_evidence(ta.evidence_bundle(req, fake, chain), w.directory)
+    assert verdict.status == ta.INVALID, verdict.reasons
+    assert ("ingredients" if change == "ingredients" else
+            "output hash" if change == "output_hash" else "Origin Code") in verdict.reasons[0]

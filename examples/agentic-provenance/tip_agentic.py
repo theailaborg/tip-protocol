@@ -56,6 +56,19 @@ WRITE_ACTIONS = ("create", "edit")
 MAX_CHAIN_DEPTH = 4
 MLDSA65_PUBKEY_BYTES = 1952
 IDENTITY_ROLES = ("principal", "site", "person")
+# Content provenance vocabulary. Origin Codes are TIP's closed enumeration
+# (TIP Protocol Specification v5.0, Section 17; shared/constants.js ORIGIN).
+# Digital source types are IPTC NewsCodes URLs, as C2PA's c2pa.actions.v2
+# `digitalSourceType` uses them. Only the two AI source types confirmed in
+# the research notes are mapped; an agent may instead state an Origin Code.
+ORIGIN_CODES = ("OH", "AA", "AG", "MX")
+IPTC_DIGITAL_SOURCE_TYPE = "http://cv.iptc.org/newscodes/digitalsourcetype/"
+DIGITAL_SOURCE_ORIGIN = {
+    IPTC_DIGITAL_SOURCE_TYPE + "trainedAlgorithmicMedia": "AG",               # fully AI-generated
+    IPTC_DIGITAL_SOURCE_TYPE + "compositeWithTrainedAlgorithmicMedia": "MX",  # contains AI elements
+}
+# C2PA ingredient relationships: inputTo is content given to a model as input.
+INGREDIENT_RELATIONSHIPS = ("parentOf", "componentOf", "inputTo")
 SIG_ALG = "ML-DSA-65"      # NIST FIPS 204
 HASH_ALG = "SHAKE-256"     # NIST FIPS 202
 
@@ -628,11 +641,17 @@ def make_request(
     runtime_hashes: dict | None = None,
     audience: str | None = None,
     purpose: str | None = None,
+    ingredients: list[dict] | None = None,
+    digital_source_type: str | None = None,
+    origin_code: str | None = None,
 ) -> dict:
     """Sign an Action Request committing to the exact intended action.
 
     `audience` names the receiving site's TIP-ID, so the same signed request
-    cannot be replayed at a different site.
+    cannot be replayed at a different site. `ingredients` lists fingerprints
+    of content the agent read (see `ingredient`), like C2PA ingredients;
+    `digital_source_type` and `origin_code` declare how the output was made.
+    These are separate from `inputs`, which name upstream Receipts.
     """
     return agent.sign_body({
         "schema": SCHEMA,
@@ -650,11 +669,57 @@ def make_request(
         "issued_at": issued_at,
         **({"spend": copy.deepcopy(spend)} if spend is not None else {}),
         **({"inputs": copy.deepcopy(inputs)} if inputs is not None else {}),
+        **({"ingredients": copy.deepcopy(ingredients)} if ingredients is not None else {}),
+        **({"digital_source_type": digital_source_type} if digital_source_type is not None else {}),
+        **({"origin_code": origin_code} if origin_code is not None else {}),
         **({"agent_record": record_id(agent_record),
             "runtime_hashes": copy.deepcopy(runtime_hashes) if runtime_hashes is not None else
                 {k: agent_record["body"][k] for k in RUNTIME_HASH_FIELDS}} if agent_record is not None else
            ({"runtime_hashes": copy.deepcopy(runtime_hashes)} if runtime_hashes is not None else {})),
     })
+
+
+def ingredient(content: bytes, relationship: str = "inputTo") -> dict:
+    """Fingerprint of content an agent read: an {alg, hash} pair over the
+    exact bytes, plus the C2PA ingredient relationship."""
+    if relationship not in INGREDIENT_RELATIONSHIPS:
+        raise ValueError(f"unknown ingredient relationship {relationship!r}")
+    return {"alg": HASH_ALG, "hash": content_hash(content), "relationship": relationship}
+
+
+def _valid_ingredients(items) -> bool:
+    if not isinstance(items, list) or len(items) > MAX_LINEAGE_RECEIPTS:
+        return False
+    seen = set()
+    for item in items:
+        if (not isinstance(item, dict) or set(item) != {"alg", "hash", "relationship"}
+                or item["alg"] != HASH_ALG or item["relationship"] not in INGREDIENT_RELATIONSHIPS
+                or not isinstance(item["hash"], str) or len(item["hash"]) != 64
+                or any(c not in "0123456789abcdef" for c in item["hash"])):
+            return False
+        key = (item["hash"], item["relationship"])
+        if key in seen:
+            return False
+        seen.add(key)
+    return True
+
+
+def declared_origin(body: dict) -> tuple[str | None, str | None, str]:
+    """(digital_source_type, origin_code, error) declared by a request.
+    A source type fixes the Origin Code; a stated code must agree with it."""
+    dst, code = body.get("digital_source_type"), body.get("origin_code")
+    if dst is not None:
+        if dst not in DIGITAL_SOURCE_ORIGIN:
+            return None, None, "unknown digital source type"
+        if code is not None and code != DIGITAL_SOURCE_ORIGIN[dst]:
+            return None, None, "origin code does not match the digital source type"
+        return dst, DIGITAL_SOURCE_ORIGIN[dst], ""
+    if code is not None and code not in ORIGIN_CODES:
+        return None, None, "unknown origin code"
+    return None, code, ""
+
+
+PROVENANCE_FIELDS = ("ingredients", "digital_source_type", "origin_code")
 
 
 # --- Authority check (used by the receiver and by independent verifiers) ---
@@ -1126,6 +1191,9 @@ class SiteGateway:
         self.evidence_sink = evidence_sink
         self.store: dict[str, bytes] = {}
         self.log = []
+        # Every signed Receipt in log order, so the site can answer which
+        # action produced a piece of content (`which_action_made`).
+        self.receipts: list[dict] = []
         # Replay keys with their request time. Entries older than twice the
         # skew window are pruned: such requests are refused as stale anyway.
         self._seen: dict[tuple[str, str], int] = {}
@@ -1290,6 +1358,21 @@ class SiteGateway:
                 return decide("rejected", "delivered content does not match what the agent signed")
         elif body.get("content_hash") is not None or content is not None:
             return decide("rejected", f"'{action}' must not carry content")
+        provenance = {}
+        if any(k in body for k in PROVENANCE_FIELDS):
+            if action not in WRITE_ACTIONS:
+                return decide("rejected", "content provenance fields belong only on actions that write content")
+            if "ingredients" in body:
+                if not _valid_ingredients(body["ingredients"]):
+                    return decide("rejected", "malformed ingredients")
+                provenance["ingredients"] = copy.deepcopy(body["ingredients"])
+            dst, code, problem = declared_origin(body)
+            if problem:
+                return decide("rejected", problem)
+            if dst is not None:
+                provenance["digital_source_type"] = dst
+            if code is not None:
+                provenance["origin_code"] = code
 
         if action == "create":
             if before is not None:
@@ -1366,6 +1449,8 @@ class SiteGateway:
 
         if action in WRITE_ACTIONS:
             after_hash = content_hash(content)
+            extra["output_hash"] = after_hash
+            extra.update(provenance)
         elif action == "delete":
             after_hash = None
         outcome = decide("committed", "")
@@ -1442,6 +1527,7 @@ class SiteGateway:
         # Publishing the prepared immutable root avoids both a full log copy
         # and a second append calculation. Only this serial gateway owns it.
         self.log.commit(proposed_root)
+        self.receipts.append(copy.deepcopy(receipt))
         return outcome
 
 
@@ -1629,6 +1715,13 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
             return Verdict(INVALID, ["committed purpose differs from the root Mandate's purpose"], answers)
         if qb["action"] in WRITE_ACTIONS and rb["after_hash"] != qb["content_hash"]:
             return Verdict(INVALID, ["committed content differs from what the agent signed"], answers)
+        if "output_hash" in rb and (qb["action"] not in WRITE_ACTIONS or rb["output_hash"] != rb["after_hash"]):
+            return Verdict(INVALID, ["Receipt output hash differs from the committed content"], answers)
+        if rb.get("ingredients") != qb.get("ingredients"):
+            return Verdict(INVALID, ["Receipt ingredients differ from the ones the agent signed"], answers)
+        dst, code, problem = declared_origin(qb)
+        if problem or rb.get("digital_source_type") != dst or rb.get("origin_code") != code:
+            return Verdict(INVALID, ["Receipt source type or Origin Code differs from the request"], answers)
         if content is not None and content_hash(content) != rb["after_hash"]:
             return Verdict(INVALID, ["content shown differs from the committed content"], answers)
         # Nothing above is provably wrong, but without the registry an
@@ -1836,3 +1929,29 @@ def reconcile(agent_claims: Iterable[dict], receipts: Iterable[dict], agent: str
     for leftovers in pool.values():
         result.unclaimed.extend({"receipt": r, "reason": "no claim accounts for this Receipt"} for r in leftovers)
     return result
+
+
+# --- Output fingerprints: which action produced this content? ---------------
+
+def which_action_made(content_hash_hex: str, log, directory: IdentityDirectory | None = None) -> dict | None:
+    """The first committed Receipt whose output is `content_hash_hex`.
+
+    `log` is a gateway (its signed Receipts are used) or a list of Receipts.
+    Receipts with a bad signature are skipped; with `directory`, so are
+    Receipts not signed by the site's published key at their time. The first
+    producer is returned: later actions that wrote the same bytes again are
+    not reported. Older Receipts without `output_hash` match on `after_hash`.
+    """
+    receipts = log.receipts if isinstance(log, SiteGateway) else log
+    for receipt in receipts:
+        if not _verify_record(receipt, "site_key"):
+            continue
+        rb = receipt["body"]
+        if rb.get("type") != "receipt" or rb.get("decision") != "committed" or rb.get("action") not in WRITE_ACTIONS:
+            continue
+        if directory is not None and check_site_key(
+                directory, rb.get("site"), rb.get("site_key"), rb.get("decided_at")).status != VALID:
+            continue
+        if rb.get("output_hash", rb.get("after_hash")) == content_hash_hex:
+            return copy.deepcopy(receipt)
+    return None

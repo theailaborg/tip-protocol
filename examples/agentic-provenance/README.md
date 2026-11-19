@@ -471,6 +471,34 @@ the report was made. The field names come from the in-toto and DSSE
 specifications as described in our research notes, which did not re-open
 those pages, so check them against the current specs before relying on them.
 
+**Fingerprints of what an agent read and what it made.** This mirrors the
+C2PA `c2pa.actions.v2` vocabulary where it fits ([CAI docs](https://opensource.contentauthenticity.org/docs/manifest/writing/assertions-actions)).
+A create or edit request may carry `ingredients`, the content the agent read,
+each an `{alg, hash, relationship}` fingerprint over the exact bytes
+(`ingredient(content, "inputTo")`; `relationship` is one of C2PA's
+`parentOf`, `componentOf` or `inputTo`). The field is called `ingredients`
+because `inputs` already names upstream Receipts (item 27); an ingredient is a
+bare fingerprint that no Receipt vouches for. A request may also declare how
+the output was made: `digital_source_type` takes the IPTC NewsCodes URLs C2PA
+uses, and only the two our research confirmed are mapped to TIP Origin Codes
+(TIP Protocol Specification v5.0, Section 17): `trainedAlgorithmicMedia` to
+`AG` (AI-Generated) and `compositeWithTrainedAlgorithmicMedia` to `MX`
+(Mixed). For an AI-assisted edit (`AA`) the request states `origin_code="AA"`
+directly. A stated code that disagrees with the source type, an unknown type
+or code, malformed ingredients, or provenance fields on a read or delete are
+refused. Every committed create or edit Receipt records `output_hash` (equal
+to `after_hash`), plus the request's ingredients, source type and Origin Code;
+the verifier requires all of them to equal what the agent signed.
+`which_action_made(content_hash, gateway_or_receipts)` returns the first
+committed Receipt that produced those bytes (a refusal that merely saw them
+does not count; Receipts with a bad signature, or with `directory=` one not
+under the site's published key, are skipped); the gateway keeps its signed
+Receipts in `gateway.receipts` for this. Limits: the agent declares its
+ingredients and origin, and nothing proves a model used only those inputs or
+that the Origin Code is honest (TIP's dispute process exists for that); this
+is not a C2PA manifest and embeds nothing in the content; and a later action
+writing identical bytes is not reported as a second producer.
+
 ## TIP Agent Conformance Checklist
 
 [CONFORMANCE.md](CONFORMANCE.md) maps items 7, 15, 16, 27 and 2 to runnable
