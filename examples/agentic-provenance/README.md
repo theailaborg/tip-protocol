@@ -355,6 +355,18 @@ is checked against the principal-wide total, not a separate per-agent count.
 This is the database "aggregation problem" applied to delegated agents; it is
 a design demonstration, not a HIPAA or GDPR compliance claim.
 
+**Concurrent edits cannot overwrite each other.** Every edit or delete signs
+the hash of the content the agent read (`base_hash`), and the gateway checks
+and applies it under one lock. When two agents edit the same record from the
+same base, the first commits and the second is refused with "resource changed
+since the agent read it"; its signed refusal records the content it found.
+Both Receipts verify, the log stays in order, and the second agent can re-read
+and try again from the new base. A delete racing an edit behaves the same way.
+This was already how the gateway worked; it is now tested explicitly,
+including two threads released at the same moment. Limits: the lock is one
+process; several gateway processes over one store would need the store
+itself to compare and swap.
+
 **Early warning before a shared limit.** When a committed action brings the
 principal budget or a data-subject limit to the warning share or above
 (`SiteGateway(..., warn_ratio=0.8)` by default), its Receipt carries

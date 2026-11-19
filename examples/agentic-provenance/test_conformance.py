@@ -1114,3 +1114,83 @@ def test_item23_verifier_rejects_a_warning_that_does_not_match_the_counters():
                      warning={**receipt["body"]["warning"], "used": 40, "ratio": 40})
     verdict = ta.verify_evidence(ta.evidence_bundle(req, fake, chain), w.directory)
     assert verdict.status == ta.INVALID and "warning" in verdict.reasons[0]
+
+
+# --- Item 17: concurrent edits stay consistent ---------------------------------
+
+def two_editors():
+    """Two independent agents of one principal, both allowed to edit and delete PLAN."""
+    w = World()
+    editors = []
+    for _ in range(2):
+        agent = ta.Signer.generate()
+        grant = ta.issue_delegation(w.principal, w.principal_id, agent.public_key_hex,
+            ta.make_scope(["edit", "delete"], [DOCS]), w.now - 1, w.now + 1000)
+        editors.append((agent, grant))
+    return w, editors
+
+
+def edit_from(w, editor, content, base=b"balance=0", action="edit"):
+    agent, grant = editor
+    req = ta.make_request(agent, [ta.record_id(grant)], action, PLAN, w.now,
+                          content=None if action == "delete" else content, base=base)
+    return req, [grant], (None if action == "delete" else content)
+
+
+def test_item17_second_edit_from_the_same_base_is_refused_and_both_receipts_verify():
+    from assurance import verify_run
+    w, (first, second) = two_editors()
+    req_a, chain_a, body_a = edit_from(w, first, b"balance=+100")
+    req_b, chain_b, body_b = edit_from(w, second, b"balance=+200")  # both read balance=0
+    out_a = w.gw.submit(req_a, chain_a, content=body_a)
+    out_b = w.gw.submit(req_b, chain_b, content=body_b)
+    a, b = out_a["receipt"]["body"], out_b["receipt"]["body"]
+    assert a["decision"] == "committed"
+    assert b["decision"] == "rejected" and "changed since the agent read it" in b["reason"]
+    assert w.gw.store[PLAN] == b"balance=+100"  # no lost update
+    assert b["before_hash"] == b["after_hash"] == a["after_hash"]  # refusal records the state it saw
+    for req, out, chain in ((req_a, out_a, chain_a), (req_b, out_b, chain_b)):
+        assert ta.verify_evidence(ta.evidence_bundle(req, out, chain), w.directory).status == ta.VALID
+    assert verify_run([out_a["receipt"], out_b["receipt"]], out_b["checkpoint"], w.directory).status == ta.VALID
+    # Re-reading and retrying from the new base succeeds.
+    req_c, chain_c, body_c = edit_from(w, second, b"balance=+300", base=b"balance=+100")
+    assert w.gw.submit(req_c, chain_c, content=body_c)["receipt"]["body"]["decision"] == "committed"
+
+
+def test_item17_racing_threads_commit_exactly_one_edit():
+    from concurrent.futures import ThreadPoolExecutor
+    from assurance import verify_run
+    w, editors = two_editors()
+    attempts = [edit_from(w, e, c) for e, c in zip(editors, (b"balance=+100", b"balance=+200"))]
+    barrier = __import__("threading").Barrier(2)
+    def submit(attempt):
+        req, chain, content = attempt
+        barrier.wait()
+        return w.gw.submit(req, chain, content=content)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(submit, attempts))
+    decisions = [o["receipt"]["body"]["decision"] for o in outcomes]
+    assert sorted(decisions) == ["committed", "rejected"]
+    winner = attempts[decisions.index("committed")]
+    assert w.gw.store[PLAN] == winner[2]
+    receipts = sorted((o["receipt"] for o in outcomes), key=lambda r: r["body"]["log_index"])
+    final = max(outcomes, key=lambda o: o["checkpoint"]["body"]["size"])["checkpoint"]
+    assert verify_run(receipts, final, w.directory).status == ta.VALID
+    for (req, chain, _), out in zip(attempts, outcomes):
+        assert ta.verify_evidence(ta.evidence_bundle(req, out, chain), w.directory).status == ta.VALID
+
+
+@pytest.mark.parametrize("order", ["delete-first", "edit-first"])
+def test_item17_edit_and_delete_from_the_same_base(order):
+    w, (first, second) = two_editors()
+    edit = edit_from(w, first, b"balance=+100")
+    delete = edit_from(w, second, None, action="delete")
+    attempts = [delete, edit] if order == "delete-first" else [edit, delete]
+    outs = [w.gw.submit(req, chain, content=content) for req, chain, content in attempts]
+    assert outs[0]["receipt"]["body"]["decision"] == "committed"
+    loser = outs[1]["receipt"]["body"]
+    assert loser["decision"] == "rejected"
+    assert ("does not exist" if order == "delete-first" else "changed since") in loser["reason"]
+    assert (PLAN in w.gw.store) == (order == "edit-first")
+    for (req, chain, _), out in zip(attempts, outs):
+        assert ta.verify_evidence(ta.evidence_bundle(req, out, chain), w.directory).status == ta.VALID
