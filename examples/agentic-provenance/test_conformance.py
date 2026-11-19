@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 import tip_agentic as ta
-from test_tip_agentic import World
+from test_tip_agentic import PLAN, World
 
 
 def test_item7_incremental_roots_and_proofs_match_reference():
@@ -427,3 +427,80 @@ def test_item2_another_principals_record_cannot_authorise_action():
     out = w.submit(w.edit(agent_record=record))
     assert out["receipt"]["body"]["decision"] == "rejected"
     assert "principal does not match" in out["receipt"]["body"]["reason"]
+
+
+# --- Item 22: missing monitoring counts as unknown ----------------------------
+
+def committed_bundle():
+    w = World()
+    req = w.edit()
+    out = w.submit(req)
+    assert out["receipt"]["body"]["decision"] == "committed"
+    return w, req, out, w.bundle(req, out)
+
+
+def test_item22_unknown_is_its_own_status_and_the_old_name_still_works():
+    assert ta.UNKNOWN == ta.INDETERMINATE == "unknown"
+    assert len({ta.VALID, ta.INVALID, ta.UNKNOWN}) == 3
+
+
+@pytest.mark.parametrize("missing", ["checkpoint", "proof", "request", "delegation", "receipt"])
+def test_item22_each_missing_piece_gives_unknown_not_valid(missing):
+    w, req, out, bundle = committed_bundle()
+    if missing == "delegation":
+        bundle["delegations"] = [w.root]
+    else:
+        del bundle[missing]
+    verdict = ta.verify_evidence(bundle, w.directory)
+    assert verdict.status == ta.UNKNOWN, verdict.reasons
+
+
+def test_item22_registry_snapshot_unavailable_gives_unknown():
+    w, req, out, bundle = committed_bundle()
+    assert ta.verify_evidence(bundle, w.directory).status == ta.VALID
+    verdict = ta.verify_evidence(bundle, w.directory.without_registry())
+    assert verdict.status == ta.UNKNOWN and "registry" in verdict.reasons[0]
+
+
+def test_item22_registry_outage_hides_a_revocation_but_never_makes_it_valid():
+    w = World()
+    rv = ta.issue_revocation(w.principal, w.principal_id, w.root_id, w.now - 10)
+    w.directory.publish_revocation(rv, w.now - 10)
+    blind = w.directory.without_registry()
+    blind.registry_available = True  # a dishonest site pretends it checked
+    rogue_site = ta.SiteGateway(w.site_key, w.site_id, blind, lambda: w.now)
+    rogue_site.store[PLAN] = b"balance=0"
+    req = w.edit(base=b"balance=0")
+    out = rogue_site.submit(req, [w.root, w.child], (), b"balance=+100")
+    bundle = w.bundle(req, out)
+    assert ta.verify_evidence(bundle, w.directory).status == ta.INVALID
+    assert ta.verify_evidence(bundle, w.directory.without_registry()).status == ta.UNKNOWN
+
+
+@pytest.mark.parametrize("fault", ["receipt", "proof", "scope"])
+def test_item22_provably_wrong_evidence_stays_invalid(fault):
+    w, req, out, bundle = committed_bundle()
+    snapshot = w.directory.without_registry()
+    if fault == "receipt":
+        bundle["receipt"]["body"]["after_hash"] = ta.shake256("other")
+        del bundle["checkpoint"]  # missing evidence does not hide a bad signature
+    elif fault == "proof":
+        bundle["proof"] = [{"hash": "00" * 32, "position": "left"}]
+    else:
+        bad = w.edit(action="delete")
+        body = bad["body"]
+        before = ta.content_hash(w.gw.store.pop(PLAN))
+        bundle = w.bundle(bad, w.gw._record(bad, body, "committed", "", before, None, w.now))
+    assert ta.verify_evidence(bundle, snapshot).status == ta.INVALID
+
+
+def test_item22_gateway_without_registry_refuses_and_logs_it():
+    w = World()
+    gw = ta.SiteGateway(w.site_key, w.site_id, w.directory.without_registry(), lambda: w.now)
+    gw.store[PLAN] = b"balance=0"
+    req = w.edit()
+    out = gw.submit(req, [w.root, w.child], (), b"balance=+100")
+    assert out["receipt"]["body"]["decision"] == "rejected"
+    assert "registry unavailable" in out["receipt"]["body"]["reason"]
+    assert gw.store[PLAN] == b"balance=0"
+    assert ta.verify_evidence(w.bundle(req, out), w.directory).status == ta.VALID

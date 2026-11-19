@@ -58,7 +58,10 @@ HASH_ALG = "SHAKE-256"     # NIST FIPS 202
 
 VALID = "valid"
 INVALID = "invalid"
-INDETERMINATE = "indeterminate"
+# Evidence needed to judge is absent: never reported as valid. INDETERMINATE
+# is kept as an alias so existing callers keep working.
+UNKNOWN = "unknown"
+INDETERMINATE = UNKNOWN
 
 
 # --- Hashing and canonical form (mirrors shared/crypto.js) -----------------
@@ -218,6 +221,17 @@ class IdentityDirectory:
         self._keys: dict[str, str] = {}
         self._agent_records: dict[str, list[dict]] = {}
         self._revocations: dict[str, tuple[dict, int]] = {}
+        # False when this copy holds identity keys but not the revocation
+        # registry, so it cannot show that nothing was revoked.
+        self.registry_available = True
+
+    def without_registry(self) -> "IdentityDirectory":
+        """A copy with identity keys only, as a verifier holding an identity
+        snapshot but no revocation registry would have."""
+        snapshot = copy.deepcopy(self)
+        snapshot._revocations = {}
+        snapshot.registry_available = False
+        return snapshot
 
     def publish_revocation(self, record: dict, at_ms: int) -> str | None:
         """Accept a signed revocation into the trusted registry.
@@ -969,6 +983,9 @@ class SiteGateway:
         self._seen[replay_key] = issued_at
         reserved_replay_key = replay_key
 
+        # Without the registry the gateway cannot show the chain is unrevoked.
+        if not self.directory.registry_available:
+            return decide("rejected", "revocation registry unavailable")
         # Presented revocations are published to the trusted registry first,
         # so they take effect now and are visible to every later check.
         for rv in revocations:
@@ -1172,6 +1189,8 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
     index, size = rb.get("log_index"), cb.get("size")
     if type(index) is not int or type(size) is not int or not (0 <= index < size):
         return Verdict(INVALID, ["receipt index outside the checkpointed log"])
+    if bundle.get("proof") is None:
+        return Verdict(UNKNOWN, ["no inclusion proof"])
     if not verify_merkle_proof_at(record_id(receipt), bundle.get("proof"), cb.get("root"), index, size):
         return Verdict(INVALID, ["receipt is not in the checkpointed log at its stated index"])
     if rb.get("decision") not in ("committed", "rejected"):
@@ -1262,6 +1281,10 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
             return Verdict(INVALID, ["committed content differs from what the agent signed"], answers)
         if content is not None and content_hash(content) != rb["after_hash"]:
             return Verdict(INVALID, ["content shown differs from the committed content"], answers)
+        # Nothing above is provably wrong, but without the registry an
+        # unseen revocation could still apply: unknown, never valid.
+        if not directory.registry_available:
+            return Verdict(UNKNOWN, ["revocation registry snapshot unavailable"], answers)
     return Verdict(VALID, [], answers)
 
 

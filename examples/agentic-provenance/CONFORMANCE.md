@@ -40,7 +40,7 @@ it is yet.
 | 18 | Human approval signed separately. | To build | |
 | 20 | Personal data never enters the log. | Partly built | Receipts carry subject counts, not subject identifiers, but still carry the resource path. |
 | 21 | Purpose on every permission. | Partly built | Purpose exists only inside a personal-data exposure limit. |
-| 22 | Missing monitoring counts as unknown. | Partly built | Missing delegations, checkpoints and requests give `indeterminate`; a missing inclusion proof gives `invalid`; registry availability is not modelled. |
+| 22 | Missing monitoring counts as unknown. | Built | Third status `UNKNOWN` (`INDETERMINATE` kept as an alias). Missing receipt, checkpoint, inclusion proof, request or delegation, or a directory without the revocation registry, gives `unknown`; provable faults stay `invalid`; a gateway without the registry refuses. `test_item22_unknown_is_its_own_status_and_the_old_name_still_works`; `test_item22_each_missing_piece_gives_unknown_not_valid`; `test_item22_registry_snapshot_unavailable_gives_unknown`; `test_item22_registry_outage_hides_a_revocation_but_never_makes_it_valid`; `test_item22_provably_wrong_evidence_stays_invalid`; `test_item22_gateway_without_registry_refuses_and_logs_it` |
 | 23 | Early warning before a limit. | To build | |
 
 ## Record vocabulary

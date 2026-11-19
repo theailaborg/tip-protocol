@@ -168,8 +168,14 @@ keys, as TIP already plans) add a new entry while old records keep verifying
 under their own label. Anchoring log checkpoints on TIP would add independent
 proof of when records existed, should any algorithm weaken in future.
 
-**Invalid is not the same as indeterminate.** Missing evidence (an absent
-delegation, an unknown identity) gives `indeterminate`, never `valid`.
+**Missing evidence is unknown, not valid.** The verifier has three answers:
+`valid`, `invalid` and `unknown`. Missing evidence (no checkpoint, no inclusion
+proof, no request, an absent delegation, an unknown identity, or a directory
+copy without the revocation registry, made with `directory.without_registry()`)
+gives `unknown`, never `valid`. `invalid` is kept for something provably wrong,
+such as a bad signature or a proof that does not reach the signed root, and
+that still wins when other evidence is also missing. A gateway whose registry
+is unavailable refuses to act. `INDETERMINATE` remains as an alias of `UNKNOWN`.
 
 **Revocation comes from a trusted registry, not from the agent.** A revocation
 counts when it is signed by the issuer of the revoked link or of any link above
