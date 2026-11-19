@@ -118,7 +118,7 @@ Python 3.11+ and a `cryptography` release with ML-DSA support (tested with 50.0.
 ```bash
 cd examples/agentic-provenance
 python -m pip install "cryptography>=50" pytest
-python -m pytest -q                 # 189 tests (one needs Node and npm packages)
+python -m pytest -q                 # 267 tests (one needs Node and npm packages)
 python demo.py --export out/        # narrated run, writes evidence bundles
 ```
 
@@ -140,6 +140,8 @@ node examples/agentic-provenance/verify_with_tip.js examples/agentic-provenance/
 | Conformance | canonical JSON rules including UTF-16 key order; Merkle construction and the duplicated-leaf case; key and signature sizes; TIP-ID format |
 | Post-quantum agility | every record names its signature and hash algorithm; an unlisted, missing or relabelled algorithm is refused even when the signature maths is valid |
 | Accountability checks | published site keys, roles and rotation; Stop All and resume, including back-dated records; human approval bound to one request; purpose on every Mandate; `unknown` for missing evidence; early warning before shared limits; personal record paths kept out of Receipts; concurrent edits from one base (see `test_conformance.py`) |
+| Further checks | reconciliation of agent claims with Receipts; refusal on the next request at every gateway; signed conformance report; input and output fingerprints with Origin Codes; a shared limit ledger with escrow leases; retention profiles; ML-KEM-768 sealing (`test_conformance.py`) |
+| Education | scholarship over-reading, vendor support scope and window, grade changes after results day, back-dated certificates and re-issues, proctoring early warning and Stop All, a campus offline (`test_education.py`) |
 
 Each safety check was also removed one at a time to confirm that at least one test fails without it.
 
@@ -595,11 +597,88 @@ rotation or re-encryption; and the Receipt's `after_hash` is still an exact
 fingerprint of the plaintext, so guessable content can be confirmed by
 hashing guesses.
 
+## Education
+
+`test_education.py` runs six synthetic scenarios, one per template (E1 to E6)
+in our research report on education. The numbers are scaled down (5 students
+for 5,000) and every name, date and identifier is invented. We found no
+documented case of an AI agent over-reading student records or changing
+grades, so each scenario applies a human or vendor precedent to agents; that
+step is our inference. Two education actions were added to the action set
+without changing the others: `grade_change` behaves like `edit` (it needs
+the signed base it changes) and `issue_certificate` like `create`.
+
+- **E1, three agents and one scholarship cycle.** An income-verification
+  vendor, a university eligibility bot and a document fetcher each read
+  student credit records for one approved purpose. Each stays inside its own
+  Mandate, but the shared distinct-student limit refuses the read that would
+  take the total past it, a re-read of a student counts once, and reusing the
+  records for "alumni outreach" is refused. This reflects India's APAAR, ABC
+  and NAD records, 26.35 crore verified APAAR IDs as of 2 July 2026
+  ([PIB](https://pib.gov.in/FactsheetDetails.aspx?Id=150693)), and the DPDP
+  Rules' education relief, which is tied to purpose
+  ([Storyboard18](https://www.storyboard18.com/digital/dpdp-rules-carve-out-key-exemptions-for-healthcare-providers-schools-and-childcare-services-processing-childrens-data-84208.htm)).
+- **E2, vendor support access.** A support Mandate covers one district's two
+  tables for a four-hour ticket window. Another table, another district, any
+  access after the window, and any access after the vendor revokes the
+  engineer are refused, each with a signed Receipt. This reflects PowerSchool,
+  where a compromised support-portal credential and an engineer maintenance
+  tool exported the students and teachers tables of customer districts,
+  about 62 million people by the court figure
+  ([TechTarget](https://www.techtarget.com/news/PowerSchool-data-breach-Explaining-how-it-happened/872445/)),
+  and Illuminate Education, where a former employee's credentials still
+  worked; the FTC finalised its order on 5 June 2026
+  ([Hunton](https://www.hunton.com/privacy-and-cybersecurity-law-blog/ftc-reaches-settlement-with-ed-tech-provider-over-breach-of-student-data)).
+- **E3, grade change after results day.** The results system publishes a
+  signed `deadline` (`issue_deadline`, `directory.publish_deadline`); like a
+  Stop All it takes effect at the later of its stated time and its
+  publication. After it, a `grade_change` needs a separately signed approval
+  from a registered person who is not an agent in the chain. A request that
+  states an earlier time is judged by the gateway's clock, and the refusal is
+  signed and logged. The verifier catches a site that committed a late change
+  without the approval. This reflects the Baltimore City Public Schools report
+  of 2 September 2021: grades entered after the grading window closed, at
+  least 15 students passed improperly, and the district's fix that no single
+  staffer controls grade entry and review
+  ([WMAR-2](https://www.wmar2news.com/news/local-news/report-former-baltimore-city-school-administrators-altered-student-attendance-grades)).
+- **E4, back-dated certificate.** With `SiteGateway(..., max_backdate_ms=...)`
+  (5 minutes in the test, a design figure), issuing a certificate needs a
+  signed `claimed_at`; if the document is JSON with an `issue_date`, the two
+  must agree. A certificate claiming a date years before its log time is
+  refused. A legitimate duplicate passes when it names the original Receipt
+  (`reissue_of`) and claims the original's time; the verifier checks the
+  original when the bundle carries it (`evidence_bundle(..., original=...)`)
+  and answers `unknown` when it does not. This reflects the fake marksheets
+  recovered from Monad University on 17 May 2025, sold for Rs 50,000 to Rs 4
+  lakh each ([Careers360](https://news.careers360.com/up-fake-marksheets-degrees-recovered-from-private-university-in-hapur-university-chairman-arrested)),
+  and a racket that sold at least 50,000 certificates backed by fake
+  verification websites ([UNESCO IIEP ETICO](https://etico.iiep.unesco.org/en/pan-india-fake-degree-racket-busted-accused-sold-50000-certificates-universities-schools)).
+  Neither source says dates were back-dated; that mechanism is our inference.
+- **E5, a proctoring agent flags too many candidates.** Flags count distinct
+  candidates against a session limit; with `warn_ratio=0.5` the third of six
+  carries a signed warning and an alert. The institution then publishes Stop
+  All and both proctoring agents are refused at both sites. The report bases
+  this on the AI Act's stop "in a safe state" (Art. 14(4)(e)); no proctoring
+  incident was sourced, and the rates are invented.
+- **E6, one campus offline on results day.** Campus B takes a lease of 6 of
+  the university's 30 daily advising reads. Cut off, it reads up to its lease
+  (a re-read is free), is refused the next one, and cannot get a new lease;
+  after reconnecting and expiry the lease is settled and the shared total
+  stays within the limit. This uses the escrow leases above, our extension of
+  the EMILIA draft.
+
+Limits: the gateway cannot read dates inside arbitrary documents, only a
+JSON `issue_date`; a deadline is the site's own record, so a site could leave
+one out (the verifier only knows deadlines in the registry); the cross-log
+check of ABC credits against NAD issuance in the report is not built.
+
 ## TIP Agent Conformance Checklist
 
 [CONFORMANCE.md](CONFORMANCE.md) maps items 7, 15, 16, 27 and 2 to runnable
-synthetic tests, records the status of items 3, 13, 17, 18, 20, 21, 22 and 23
-(all built, with their tests and limits), and explains the local Agent Record, Mandate, Action Request,
+synthetic tests, records the status of items 3, 6, 11, 13, 17, 18, 20, 21, 22,
+23, 24, 25 and 26 and of four further controls (shared counter, retention,
+post-quantum encryption, education scenarios), each with its tests and
+limits, and explains the local Agent Record, Mandate, Action Request,
 Receipt and Seal terminology. Existing wire names and APIs remain compatible.
 Stop All and human approval records are built; see the design notes above.
 

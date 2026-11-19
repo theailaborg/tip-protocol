@@ -55,8 +55,12 @@ except ImportError as exc:  # pragma: no cover
 
 
 SCHEMA = "tip-agentic-provenance/v1"
-ACTIONS = ("read", "create", "edit", "delete")
-WRITE_ACTIONS = ("create", "edit")
+ACTIONS = ("read", "create", "edit", "delete", "grade_change", "issue_certificate")
+# Education actions behave like their general forms: a grade change edits an
+# existing record from a signed base; issuing a certificate creates a new one.
+CREATE_ACTIONS = ("create", "issue_certificate")
+EDIT_ACTIONS = ("edit", "grade_change")
+WRITE_ACTIONS = CREATE_ACTIONS + EDIT_ACTIONS
 MAX_CHAIN_DEPTH = 4
 MLDSA65_PUBKEY_BYTES = 1952
 IDENTITY_ROLES = ("principal", "site", "person")
@@ -322,6 +326,7 @@ class IdentityDirectory:
         self._revocations: dict[str, tuple[dict, int]] = {}
         self._roles: dict[str, str] = {}
         self._stops: dict[str, tuple[dict, int]] = {}
+        self._deadlines: dict[str, tuple[dict, int]] = {}
         # Each site's published receipt keys, oldest first, with the period
         # each key was the site's key: {"key", "published_from", "published_until"}.
         self._site_keys: dict[str, list[dict]] = {}
@@ -335,6 +340,7 @@ class IdentityDirectory:
         snapshot = copy.deepcopy(self)
         snapshot._revocations = {}
         snapshot._stops = {}
+        snapshot._deadlines = {}
         snapshot.registry_available = False
         return snapshot
 
@@ -379,6 +385,38 @@ class IdentityDirectory:
         rid = record_id(record)
         self._stops.setdefault(rid, (copy.deepcopy(record), at_ms))
         return rid
+
+    def publish_deadline(self, record: dict, at_ms: int) -> str | None:
+        """Accept a site's signed deadline (for example results publication).
+        It must be signed by the key registered for the site's TIP-ID and takes
+        effect at max(declared time, first publication), so a deadline cannot
+        be back-dated over actions already taken."""
+        if not _verify_record(record, "issuer_key"):
+            return None
+        body = record["body"]
+        scope = body.get("scope")
+        if (body.get("schema") != SCHEMA or body.get("type") != "deadline"
+                or not isinstance(body.get("issuer"), str) or self.key_for(body["issuer"]) != body.get("issuer_key")
+                or self.role_of(body["issuer"]) not in (None, "site")
+                or not isinstance(scope, dict) or not isinstance(scope.get("actions"), list)
+                or not isinstance(scope.get("resources"), list)
+                or not _amount(body.get("declared_at")) or not _amount(at_ms)):
+            return None
+        rid = record_id(record)
+        self._deadlines.setdefault(rid, (copy.deepcopy(record), at_ms))
+        return rid
+
+    def deadline_in_effect(self, site: str, action: str, resource: str, at_ms: int) -> tuple[str, int] | None:
+        """The earliest deadline of `site` covering this action and resource
+        that is in effect at `at_ms`, as (record id, effective time)."""
+        found = None
+        for rid, (record, published_at) in self._deadlines.items():
+            body = record["body"]
+            effective = max(body["declared_at"], published_at)
+            if body["issuer"] == site and effective <= at_ms and _scope_allows(body["scope"], action, resource):
+                if found is None or effective < found[1]:
+                    found = (rid, effective)
+        return found
 
     def stop_in_effect(self, principal: str, at_ms: int) -> tuple[str, int] | None:
         """The principal's Stop All in force at `at_ms`, as (record id,
@@ -692,6 +730,13 @@ def check_approval(approval: Any, request: dict, agent_keys: Iterable[str],
     return Authority(VALID)
 
 
+def issue_deadline(site: Signer, site_identity: str, scope: dict, declared_at: int) -> dict:
+    """A site's signed deadline: after it, actions in `scope` need a separately
+    signed approval by a person (for example grade changes after results)."""
+    return site.sign_body({"schema": SCHEMA, "type": "deadline", "issuer": site_identity,
+        "issuer_key": site.public_key_hex, "scope": scope, "declared_at": declared_at})
+
+
 def issue_stop_all(principal: Signer, principal_identity: str, declared_at: int) -> dict:
     """A principal's signed instruction that every agent acting for it stops."""
     return principal.sign_body({"schema": SCHEMA, "type": "stop_all", "issuer": principal_identity,
@@ -723,6 +768,8 @@ def make_request(
     digital_source_type: str | None = None,
     origin_code: str | None = None,
     retention: dict | None = None,
+    claimed_at: int | None = None,
+    reissue_of: str | None = None,
 ) -> dict:
     """Sign an Action Request committing to the exact intended action.
 
@@ -752,6 +799,8 @@ def make_request(
         **({"digital_source_type": digital_source_type} if digital_source_type is not None else {}),
         **({"origin_code": origin_code} if origin_code is not None else {}),
         **({"retention": copy.deepcopy(retention)} if retention is not None else {}),
+        **({"claimed_at": claimed_at} if claimed_at is not None else {}),
+        **({"reissue_of": reissue_of} if reissue_of is not None else {}),
         **({"agent_record": record_id(agent_record),
             "runtime_hashes": copy.deepcopy(runtime_hashes) if runtime_hashes is not None else
                 {k: agent_record["body"][k] for k in RUNTIME_HASH_FIELDS}} if agent_record is not None else
@@ -1345,6 +1394,7 @@ class SiteGateway:
         budget_outage: str = "closed",
         log_retention: Iterable[str] = (),
         seal_for: bytes | None = None,
+        max_backdate_ms: int | None = None,
     ) -> None:
         self.signer = signer
         self.site_identity = site_identity
@@ -1419,6 +1469,14 @@ class SiteGateway:
         if seal_for is not None:
             MLKEM768PublicKey.from_public_bytes(seal_for)  # refuse a malformed key now
         self.seal_for = seal_for
+        # Anti-back-dating: when set, a request's `claimed_at` (the time the
+        # record says it happened, such as a certificate's issue date) may be
+        # at most this far from the gateway's clock, unless it re-issues an
+        # original Receipt from about that time. Issuing a certificate then
+        # needs a claimed_at. Off (None) by default.
+        if max_backdate_ms is not None and not _amount(max_backdate_ms):
+            raise ValueError("max_backdate_ms must be a non-negative integer")
+        self.max_backdate_ms = max_backdate_ms
         self.sealed: dict[str, dict] = {}
         self.retention: dict[str, dict] = {}
         self.log_retention = tuple(log_retention)
@@ -1483,6 +1541,37 @@ class SiteGateway:
                                                             sorted(lease["subjects"]))
                 del self.leases[limit_id]
             return returned
+
+    def _backdate_problem(self, body: dict, content, now: int) -> str:
+        claimed, reissue = body.get("claimed_at"), body.get("reissue_of")
+        if "claimed_at" in body and not _amount(claimed):
+            return "malformed claimed time"
+        if "reissue_of" in body and (not isinstance(reissue, str) or "claimed_at" not in body):
+            return "a re-issue must name the original Receipt and its claimed time"
+        if body["action"] == "issue_certificate" and isinstance(content, bytes):
+            try:
+                document = json.loads(content)
+            except ValueError:
+                document = None
+            stated = document.get("issue_date") if isinstance(document, dict) else None
+            if stated is not None and stated != claimed:
+                return "certificate issue date differs from the signed claimed time"
+        tolerance = self.max_backdate_ms
+        if tolerance is None:
+            return ""
+        if body["action"] == "issue_certificate" and claimed is None:
+            return "issuing a certificate needs a claimed issue time"
+        if claimed is None or abs(now - claimed) <= tolerance and reissue is None:
+            return ""
+        if reissue is None:
+            return f"back-dated: claims {claimed}, log time {now}, tolerance {tolerance} ms"
+        original = next((r for r in self.receipts if "body" in r and record_id(r) == reissue), None)
+        if (original is None or original["body"]["decision"] != "committed"
+                or original["body"]["action"] != body["action"]):
+            return "re-issue does not name a committed original Receipt of this site"
+        if abs(original["body"]["decided_at"] - claimed) > tolerance:
+            return "re-issue claims a time that differs from its original Receipt"
+        return ""
 
     def purge_receipts(self, upto_index: int) -> int:
         """Drop the stored bodies of Receipts before `upto_index`, keeping
@@ -1670,10 +1759,12 @@ class SiteGateway:
         stop = self.directory.stop_in_effect(auth.principal, now)
         if stop is not None:
             return decide("rejected", f"principal issued Stop All {stop[0][:12]}, in effect from {stop[1]}")
-        if body["action"] in auth.approval_required:
+        deadline = self.directory.deadline_in_effect(self.site_identity, body["action"], body["resource"], now)
+        if body["action"] in auth.approval_required or deadline is not None:
             approved = check_approval(approval, request, auth.agent_keys, self.directory, now)
             if approved.status != VALID:
-                return decide("rejected", f"'{body['action']}' needs a separately signed human approval: "
+                why = f" after deadline {deadline[0][:12]} (in effect from {deadline[1]})" if deadline else ""
+                return decide("rejected", f"'{body['action']}' needs a separately signed human approval{why}: "
                                           + approved.reason)
             extra["approval"] = record_id(approval)
         request_purpose = body.get("purpose")
@@ -1717,13 +1808,18 @@ class SiteGateway:
             if code is not None:
                 provenance["origin_code"] = code
 
-        if action == "create":
+        if action in CREATE_ACTIONS:
             if before is not None:
                 return decide("rejected", "resource already exists")
         elif before is None:
             return decide("rejected", "resource does not exist")
-        elif action in ("edit", "delete") and body.get("base_hash") != before_hash:
+        elif action in EDIT_ACTIONS + ("delete",) and body.get("base_hash") != before_hash:
             return decide("rejected", "resource changed since the agent read it")
+        problem = self._backdate_problem(body, content, now)
+        if problem:
+            return decide("rejected", problem)
+        if self.max_backdate_ms is not None and "claimed_at" in body:
+            extra["backdate_tolerance_ms"] = self.max_backdate_ms
         current_retention = self.retention.get(resource)
         if "retention" in body:
             if action not in WRITE_ACTIONS:
@@ -1840,6 +1936,9 @@ class SiteGateway:
             after_hash = None
         if "retention" in body:
             extra["retention"] = copy.deepcopy(body["retention"])
+        for name in ("claimed_at", "reissue_of"):
+            if name in body:
+                extra[name] = body[name]
         envelope = None
         if self.seal_for is not None and action in WRITE_ACTIONS:
             envelope = pq_seal(self.seal_for, content, f"{self.site_identity}|{resource}")
@@ -1945,8 +2044,10 @@ class Verdict:
 
 
 def evidence_bundle(request: dict, outcome: dict, delegations: Iterable[dict], revocations: Iterable[dict] = (),
-                    upstream_evidence: dict | None = None, approval: dict | None = None) -> dict:
-    """Everything a third party needs, apart from the public identity directory."""
+                    upstream_evidence: dict | None = None, approval: dict | None = None,
+                    original: dict | None = None) -> dict:
+    """Everything a third party needs, apart from the public identity directory.
+    `original` is the evidence bundle of the Receipt a re-issue names."""
     return {
         "schema": SCHEMA,
         "request": request,
@@ -1957,6 +2058,7 @@ def evidence_bundle(request: dict, outcome: dict, delegations: Iterable[dict], r
         "revocations": list(revocations),
         **({"upstream_evidence": copy.deepcopy(upstream_evidence)} if upstream_evidence is not None else {}),
         **({"approval": copy.deepcopy(approval)} if approval is not None else {}),
+        **({"original": copy.deepcopy(original)} if original is not None else {}),
     }
 
 
@@ -2059,7 +2161,8 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
         stop = directory.stop_in_effect(auth.principal, rb["decided_at"])
         if stop is not None:
             return Verdict(INVALID, [f"site committed an action during the principal's Stop All {stop[0][:12]}"], answers)
-        if qb["action"] in auth.approval_required or "approval" in rb:
+        deadline = directory.deadline_in_effect(rb["site"], qb["action"], qb["resource"], rb["decided_at"])
+        if qb["action"] in auth.approval_required or "approval" in rb or deadline is not None:
             if not isinstance(rb.get("approval"), str):
                 return Verdict(INVALID, ["site committed an action needing approval without one"], answers)
             approval = bundle.get("approval")
@@ -2129,6 +2232,9 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
                 or (sealed["kem_alg"], sealed["kdf"], sealed["aead"]) != (KEM_ALG, KDF_ALG, AEAD_ALG)
                 or not isinstance(sealed["ciphertext_hash"], str) or len(sealed["ciphertext_hash"]) != 64):
             return Verdict(INVALID, ["malformed sealed-content record in the Receipt"], answers)
+        backdate = _check_backdating(bundle, qb, rb, directory)
+        if backdate is not None:
+            return Verdict(backdate[0], [backdate[1]], answers)
         if rb.get("retention") != qb.get("retention"):
             return Verdict(INVALID, ["Receipt retention differs from the request's"], answers)
         dst, code, problem = declared_origin(qb)
@@ -2141,6 +2247,38 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
         if not directory.registry_available:
             return Verdict(UNKNOWN, ["revocation registry snapshot unavailable"], answers)
     return Verdict(VALID, [], answers)
+
+
+def _check_backdating(bundle, qb, rb, directory):
+    """(status, reason) when a committed Receipt's claimed time is not
+    supported, else None. Uses the tolerance the site recorded."""
+    if rb.get("claimed_at") != qb.get("claimed_at") or rb.get("reissue_of") != qb.get("reissue_of"):
+        return INVALID, "Receipt claimed time or re-issue reference differs from the request"
+    tolerance = rb.get("backdate_tolerance_ms")
+    if "claimed_at" not in qb or tolerance is None:
+        return None
+    if not _amount(tolerance):
+        return INVALID, "malformed back-dating tolerance"
+    if qb.get("reissue_of") is None:
+        if abs(rb["decided_at"] - qb["claimed_at"]) > tolerance:
+            return INVALID, "committed record is back-dated beyond the site's tolerance"
+        return None
+    original = bundle.get("original")
+    if original is None:
+        return UNKNOWN, "original Receipt for the re-issue not provided"
+    try:
+        if record_id(original["receipt"]) != qb["reissue_of"]:
+            return INVALID, "original evidence is not the Receipt the re-issue names"
+    except (KeyError, TypeError, ValueError):
+        return INVALID, "malformed original evidence"
+    verdict = verify_evidence(original, directory)
+    if verdict.status != VALID:
+        return verdict.status, "original Receipt: " + "; ".join(verdict.reasons)
+    ob = original["receipt"]["body"]
+    if (ob["decision"] != "committed" or ob["action"] != qb["action"] or ob["site"] != rb["site"]
+            or abs(ob["decided_at"] - qb["claimed_at"]) > tolerance):
+        return INVALID, "re-issue does not match a committed original from its claimed time"
+    return None
 
 
 # --- Output handoff: signed input Receipt references -----------------------
