@@ -1725,3 +1725,109 @@ def verify_evidence(bundle: dict, directory: IdentityDirectory, content: bytes |
     if not isinstance(bundle.get("receipt"), dict) or "body" not in bundle["receipt"]:
         return Verdict(INDETERMINATE, ["no receipt"])
     return _LineageVerifier(directory, bundle.get("upstream_evidence"), resource_check).verify(bundle, content)
+
+
+# --- Reconciliation: the agent's own claim log against the site's Receipts --
+
+CLAIM_FIELDS = ("site", "agent", "action", "decision", "before_hash", "after_hash")
+
+
+def issue_claim(agent: Signer, request: dict, site: str, decision: str, before_hash: str | None,
+                after_hash: str | None, claimed_at: int) -> dict:
+    """The agent's own signed statement of what it did: which request it sent
+    to which site and the outcome it says it got. Kept in the agent's log."""
+    body = request["body"]
+    return agent.sign_body({"schema": SCHEMA, "type": "claim", "agent": agent_id(agent.public_key_hex),
+        "agent_key": agent.public_key_hex, "request": record_id(request), "site": site,
+        "action": body.get("action"), "decision": decision, "before_hash": before_hash,
+        "after_hash": after_hash, "claimed_at": claimed_at})
+
+
+def claim_from_outcome(agent: Signer, request: dict, outcome: dict, claimed_at: int) -> dict:
+    """A claim repeating the Receipt the agent received, as an honest agent logs it."""
+    rb = outcome["receipt"]["body"]
+    return issue_claim(agent, request, rb["site"], rb["decision"], rb["before_hash"],
+                       rb["after_hash"], claimed_at)
+
+
+@dataclass
+class Reconciliation:
+    """Result of comparing an agent's claim log with a site's Receipts.
+
+    matched:   (claim id, Receipt id) pairs that agree on every compared field
+    missing:   claims with no Receipt for that request at that site
+    unclaimed: Receipts naming the agent that no claim accounts for
+    altered:   a claim and a Receipt for the same request that disagree,
+               with the names of the fields that differ
+    invalid:   claims or Receipts whose signature or form does not check out
+    """
+    matched: list[tuple[str, str]] = field(default_factory=list)
+    missing: list[dict] = field(default_factory=list)
+    unclaimed: list[dict] = field(default_factory=list)
+    altered: list[dict] = field(default_factory=list)
+    invalid: list[dict] = field(default_factory=list)
+
+    @property
+    def clean(self) -> bool:
+        return not (self.missing or self.unclaimed or self.altered or self.invalid)
+
+
+def _valid_claim(claim: Any) -> bool:
+    if not _verify_record(claim, "agent_key"):
+        return False
+    body = claim["body"]
+    return (body.get("schema") == SCHEMA and body.get("type") == "claim"
+            and body.get("agent") == agent_id(body["agent_key"])
+            and isinstance(body.get("request"), str) and isinstance(body.get("site"), str))
+
+
+def reconcile(agent_claims: Iterable[dict], receipts: Iterable[dict], agent: str | None = None,
+              directory: IdentityDirectory | None = None) -> Reconciliation:
+    """Compare what an agent says it did with what the site's Receipts say.
+
+    Claims and Receipts are paired by request id and site. Only Receipts
+    naming `agent` (or, when it is omitted, an agent that made a valid claim)
+    take part. A request can have several Receipts (a replayed copy gets its
+    own refusal), so each claim takes the first Receipt that agrees with it,
+    and any Receipt left over is unclaimed. With `directory`, each Receipt
+    must also be signed by its site's published key at its own time.
+    """
+    result = Reconciliation()
+    claims = []
+    for claim in agent_claims:
+        if _valid_claim(claim):
+            claims.append(claim)
+        else:
+            result.invalid.append({"kind": "claim", "record": claim, "reason": "claim signature or form invalid"})
+    agents = {agent} if agent is not None else {c["body"]["agent"] for c in claims}
+    pool: dict[tuple[str, str], list[dict]] = {}
+    for receipt in receipts:
+        ok = _verify_record(receipt, "site_key") and receipt["body"].get("type") == "receipt"
+        if ok and directory is not None:
+            rb = receipt["body"]
+            ok = check_site_key(directory, rb.get("site"), rb.get("site_key"), rb.get("decided_at")).status == VALID
+        if not ok:
+            result.invalid.append({"kind": "receipt", "record": receipt, "reason": "Receipt signature or form invalid"})
+            continue
+        rb = receipt["body"]
+        if rb.get("agent") in agents:
+            pool.setdefault((rb.get("request"), rb.get("site")), []).append(receipt)
+    for claim in claims:
+        cb = claim["body"]
+        if cb["agent"] not in agents:
+            continue
+        candidates = pool.get((cb["request"], cb["site"]), [])
+        exact = next((r for r in candidates
+                      if all(r["body"].get(f) == cb.get(f) for f in CLAIM_FIELDS)), None)
+        if exact is not None:
+            candidates.remove(exact)
+            result.matched.append((record_id(claim), record_id(exact)))
+        elif candidates:
+            receipt = candidates.pop(0)
+            fields = [f for f in CLAIM_FIELDS if receipt["body"].get(f) != cb.get(f)]
+            result.altered.append({"claim": claim, "receipt": receipt, "fields": fields})
+        else:
+            result.missing.append({"claim": claim, "reason": "no Receipt for this request at this site"})
+    for leftovers in pool.values():
+        result.unclaimed.extend({"receipt": r, "reason": "no claim accounts for this Receipt"} for r in leftovers)
+    return result

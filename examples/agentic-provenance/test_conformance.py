@@ -1194,3 +1194,86 @@ def test_item17_edit_and_delete_from_the_same_base(order):
     assert (PLAN in w.gw.store) == (order == "edit-first")
     for (req, chain, _), out in zip(attempts, outs):
         assert ta.verify_evidence(ta.evidence_bundle(req, out, chain), w.directory).status == ta.VALID
+
+
+# --- Item 6: reconcile the agent's claims with the site's Receipts -------------
+
+def claimed_run():
+    """Three actions by one agent; the agent logs a claim for each Receipt it got."""
+    w = World()
+    requests, outcomes, claims = [], [], []
+    for i, content in enumerate((b"balance=+1", b"balance=+2", b"balance=+3")):
+        req = w.edit(content=content)
+        out = w.submit(req, content=content)
+        requests.append(req)
+        outcomes.append(out)
+        claims.append(ta.claim_from_outcome(w.sub, req, out, w.now + i))
+    return w, requests, outcomes, claims
+
+
+def test_item6_clean_run_matches_every_claim_to_its_receipt():
+    w, _, outcomes, claims = claimed_run()
+    result = ta.reconcile(claims, [o["receipt"] for o in outcomes], directory=w.directory)
+    assert result.clean
+    assert [r for _, r in result.matched] == [ta.record_id(o["receipt"]) for o in outcomes]
+
+
+def test_item6_claim_without_a_receipt_is_missing():
+    w, _, outcomes, claims = claimed_run()
+    withheld = [outcomes[0]["receipt"], outcomes[2]["receipt"]]  # the site holds back one Receipt
+    result = ta.reconcile(claims, withheld)
+    assert not result.clean
+    assert [m["claim"] for m in result.missing] == [claims[1]]
+    assert not result.altered and not result.unclaimed and len(result.matched) == 2
+
+
+def test_item6_receipt_without_a_claim_is_unclaimed():
+    w, requests, outcomes, claims = claimed_run()
+    replay = w.submit(requests[0], content=b"balance=+1")  # someone resends the agent's request
+    assert refused(replay, "replayed request")
+    result = ta.reconcile(claims, [o["receipt"] for o in outcomes] + [replay["receipt"]])
+    assert [u["receipt"] for u in result.unclaimed] == [replay["receipt"]]
+    assert len(result.matched) == 3 and not result.missing and not result.altered
+    # Receipts of other agents are not this agent's business.
+    other = ta.make_request(w.agent, [w.root_id], "read", PLAN, w.now)
+    stranger = w.gw.submit(other, [w.root])
+    assert ta.reconcile(claims, [o["receipt"] for o in outcomes] + [stranger["receipt"]]).clean
+
+
+@pytest.mark.parametrize("field,value", [("decision", "rejected"), ("after_hash", "0" * 64),
+                                         ("before_hash", None), ("action", "delete")])
+def test_item6_claim_and_receipt_that_disagree_are_altered(field, value):
+    w, requests, outcomes, claims = claimed_run()
+    cb = {k: v for k, v in claims[1]["body"].items()}
+    args = dict(site=cb["site"], decision=cb["decision"], before_hash=cb["before_hash"],
+                after_hash=cb["after_hash"], claimed_at=cb["claimed_at"])
+    if field == "action":
+        req = copy.deepcopy(requests[1])
+        req["body"]["action"] = value  # the claim is built from a doctored request copy
+        claim = ta.issue_claim(w.sub, req, **args)
+        claim["body"]["request"] = cb["request"]
+        claim = w.sub.sign_body({k: v for k, v in claim["body"].items() if k not in ("sig_alg", "hash_alg")})
+    else:
+        args[field] = value
+        claim = ta.issue_claim(w.sub, requests[1], **args)
+    result = ta.reconcile([claims[0], claim, claims[2]], [o["receipt"] for o in outcomes])
+    assert len(result.altered) == 1 and result.altered[0]["fields"] == [field]
+    assert result.altered[0]["receipt"] == outcomes[1]["receipt"]
+    assert not result.missing and not result.unclaimed
+
+
+def test_item6_forged_claims_and_receipts_are_reported_invalid():
+    w, _, outcomes, claims = claimed_run()
+    forged = copy.deepcopy(claims[0])
+    forged["body"]["decision"] = "rejected"
+    edited = copy.deepcopy(outcomes[1]["receipt"])
+    edited["body"]["after_hash"] = "0" * 64
+    result = ta.reconcile([forged] + claims[1:], [outcomes[0]["receipt"], edited, outcomes[2]["receipt"]])
+    assert [i["kind"] for i in result.invalid] == ["claim", "receipt"]
+    assert [m["claim"] for m in result.missing] == [claims[1]]  # its only Receipt was the edited one
+    assert [u["receipt"] for u in result.unclaimed] == [outcomes[0]["receipt"]]
+    # A Receipt signed by a key the site never published is invalid too.
+    w.directory.register(w.site_id, w.site_key.public_key_hex, role="site")
+    fake = _resigned(w.rogue, w.site_id, outcomes[0]["receipt"], site_key=w.rogue.public_key_hex)
+    result = ta.reconcile(claims[:1], [fake["receipt"]], directory=w.directory)
+    assert result.invalid and result.missing

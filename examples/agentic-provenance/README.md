@@ -404,6 +404,24 @@ knowing which; the request id hides the path only because requests carry a
 random nonce; Mandates and requests in an evidence bundle still hold paths, so
 bundles must go only to parties entitled to see them.
 
+## Further accountability checks
+
+**Reconciliation: what the agent says against what the site signed.** An
+agent can keep its own log of signed claims, one per request it sent:
+`issue_claim(agent, request, site, decision, before_hash, after_hash, at)`, or
+`claim_from_outcome(agent, request, outcome, at)` to repeat the Receipt it got
+back. `reconcile(claims, receipts)` pairs claims with Receipts by request id
+and site and reports four kinds of difference: `missing` (a claim with no
+Receipt, for example a Receipt the site withheld), `unclaimed` (a Receipt the
+agent never claimed, such as the refusal of a replayed copy of its request),
+`altered` (a claim and a Receipt for the same request that disagree on site,
+agent, action, decision, before hash or after hash, with the field names), and
+`invalid` (a claim or Receipt whose signature fails; with `directory=` a
+Receipt must also carry the site's published key). `result.clean` is true only
+when every list is empty. Receipts of other agents are ignored. Limits: the
+comparison shows that two signed accounts differ, not which one is lying; an
+agent that never logs a claim simply has unclaimed Receipts.
+
 ## TIP Agent Conformance Checklist
 
 [CONFORMANCE.md](CONFORMANCE.md) maps items 7, 15, 16, 27 and 2 to runnable
