@@ -1,7 +1,7 @@
 TIP COMMUNITY LICENSE
 Version 1.0 (TIPCL-1.0)
 Effective Date: January 1, 2026
-Last Revised: March 2026
+Last Revised: November 2026
 
 Copyright 2026 The AI Lab Intelligence Unobscured, Inc.
 131 Continental Dr, Suite 305, Newark, DE 19713, United States
@@ -189,17 +189,25 @@ licensing@theailab.org or through theailab.org/licensing.
 
 3.2  COMMERCIAL LICENSE TIERS
 
-Annual fees are denominated in United States Dollars (USD):
+Annual fees are denominated in United States Dollars (USD). Below USD
+$25,000,000 of Annual Revenue, the fee depends on the World Bank income
+group of Your country of principal place of business (Section 3.2.1):
 
-  Micro      Over $100K up to and including $250K rev/yr   USD $500/year
-  Seed       Over $250K up to and including $500K rev/yr  USD $1,100/year
-  Starter    Over $500K up to and including $5M rev/yr    USD $2,750/year
-  Growth     Over $5M up to and including $25M rev/yr     USD $8,250/year
-  Business   Over $25M up to and including $100M rev/yr   USD $27,500/year
-  Enterprise Over $100M up to and including $500M rev/yr  USD $71,500/year
-  Corporate  Over $500M up to and including $2B rev/yr    USD $165,000/year
-  Strategic  Over $2B up to and including $10B rev/yr     USD $385,000/year
-  Global     Over $10B rev/yr                             USD $550,000/year
+  Tier     Annual Revenue                      High    Upper-   Lower-   Low
+                                                       middle   middle
+  Micro    Over $100K up to and including $250K  $500    $250     $125     $125
+  Seed     Over $250K up to and including $500K  $1,100  $550     $275     $130
+  Starter  Over $500K up to and including $5M    $2,750  $1,375   $690     $330
+  Growth   Over $5M up to and including $25M     $8,250  $4,125   $2,050   $990
+
+At Annual Revenue over USD $25,000,000, one fee applies in every income
+group:
+
+  Business   Over $25M up to and including $100M   USD $27,500/year
+  Enterprise Over $100M up to and including $500M  USD $71,500/year
+  Corporate  Over $500M up to and including $2B    USD $165,000/year
+  Strategic  Over $2B up to and including $10B     USD $385,000/year
+  Global     Over $10B                             USD $550,000/year
 
 For the avoidance of doubt: Annual Revenue of exactly USD $250,000
 falls in the Micro tier. Annual Revenue exceeding USD $250,000 falls
@@ -207,6 +215,42 @@ in the Seed tier. The same inclusive/exclusive principle applies at
 each tier boundary: "up to and including" the upper bound falls in the
 lower tier; any amount strictly above the upper bound falls in the next
 higher tier.
+
+3.2.1  HOW YOUR TIER AND YOUR RATE ARE DETERMINED
+
+(a) Annual Revenue is defined in Section 1 and is counted across all
+    entities under Common Control with You.
+
+(b) "Income group" means the World Bank classification (high,
+    upper-middle, lower-middle, or low income) of Your country of
+    principal place of business, taken from the World Bank Country and
+    Lending Groups list current on the date Your Commercial License is
+    issued or renewed.
+
+(c) "Country of principal place of business" means where You are
+    actually headquartered and managed. It is not Your country of
+    incorporation, not the seat of a holding company, and not the
+    address of a branch or sales office. A group under Common Control
+    is classified by the income group of its ultimate parent.
+
+(d) Currency. All fees are stated and payable in United States dollars.
+    Where local law requires payment in another currency, conversion
+    uses the European Central Bank euro reference rate cross-published
+    for USD on the invoice date.
+
+(e) Scaling ceiling. Income-group scaling applies only at or below USD
+    $25,000,000 of Annual Revenue. Above that amount, one fee applies
+    worldwide. The high-income column is the base rate, and scaling
+    reduces a fee, never raises one.
+
+(f) Reclassification. If the World Bank moves Your country to a higher
+    income group, You keep Your existing rate until the second renewal
+    after the reclassification. If Your country moves to a lower income
+    group, the reduced rate applies from Your next renewal.
+
+(g) Fees of USD $250 or less are payable annually in advance by card at
+    the point of licensing. The AI Lab does not issue invoices, accept
+    purchase orders, or extend payment terms at that level.
 
 Annual fees are fixed for the current license year. The AI Lab will provide
 at least ninety (90) days written notice of any fee increase before it
