@@ -238,9 +238,10 @@ higher tier.
     uses the European Central Bank euro reference rate cross-published
     for USD on the invoice date.
 
-(e) Scaling ceiling. Income-group scaling applies only at or below USD
-    $25,000,000 of Annual Revenue. Above that amount, one fee applies
-    worldwide. The high-income column is the base rate, and scaling
+(e) Scaling ceiling. Income-group scaling applies only below USD
+    $25,000,000 of Annual Revenue. At USD $25,000,000 and above, one
+    fee applies worldwide, so Annual Revenue of exactly USD $25,000,000
+    pays the high-income Growth fee. The high-income column is the base rate, and scaling
     reduces a fee, never raises one.
 
 (f) Reclassification. If the World Bank moves Your country to a higher
