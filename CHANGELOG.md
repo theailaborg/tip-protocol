@@ -35,7 +35,7 @@ consensus change and no activation; mixed versions are safe)
 ### Added
 
 **Node 2.9.12: several roles for one person on a post** (commit rule, gated on
-`AUTHOR_EXTRA_ROLES.ACTIVATION_MS` = 2026-11-29 06:00 UTC; every node, partners included,
+`AUTHOR_EXTRA_ROLES.ACTIVATION_MS` = 2026-11-29 04:15 UTC; every node, partners included,
 on 2.9.12 before it)
 - An author entry may carry an optional signed `extra_roles` next to `role`, for example
   `"role": "author", "extra_roles": ["editor", "reviewer"]`. It is bound into the signed
