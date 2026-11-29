@@ -142,6 +142,40 @@ public keys. It reuses TIP's existing primitives and conventions. It does not
 change the DAG, the transaction format, trust scoring or consensus, so it sits
 outside the RFC process. A protocol-level version would go through an RFC.
 
+## Reading TIP-IDs from a TIP node
+
+`tip_node.py` gives the gateway a directory backed by a running TIP node. It
+reads endpoints the node already serves, and writes nothing to the node:
+
+| Endpoint | Used for |
+|---|---|
+| `GET /v1/identity/{tipId}` | who the principal is, and its status |
+| `GET /v1/identity/{tipId}/keys` | every key it has held, with `valid_from_ts` and `valid_to_ts` |
+| `GET /v1/revocations` | revoked TIP-IDs and when |
+
+- A root Mandate must be signed by the principal's key both when it was issued
+  and when the agent acts. After a key change on the node, Mandates signed with
+  the old key stop authorising new actions and cannot be back-dated past the
+  change; actions taken before it still verify at their own time.
+- A revoked principal TIP-ID stops its agents from the revocation time.
+- If the node cannot be read, or answers inconsistently, the gateway refuses
+  every request until the next good read.
+- `limit_refusal` answers a full shared limit the way the node answers a full
+  organisation email pool (`email_sign_pool_limit`, node 2.9.10): status 429
+  with `used`, `limit` and `resets_at`. An unreachable limit service is 503.
+
+`local_tip_node.js` starts the node's own HTTP API, DAG and commit handler on
+this machine, in memory, for `test_tip_node.py`. Consensus is replaced by a
+queue the test commits. `record_trace.py` writes the same scenario as a
+replayable trace; the [live proof](https://tip-research-explorer.vercel.app/proof)
+re-checks every signature in it in the browser.
+
+```bash
+npm install                       # at the repository root, once
+cd examples/agentic-provenance
+python -m pytest -q test_tip_node.py
+```
+
 ## Run it
 
 Python 3.11+ and a `cryptography` release with ML-DSA support (tested with 50.0.1).
