@@ -523,6 +523,20 @@ class IdentityDirectory:
     def key_for(self, tip_identity: str) -> str | None:
         return self._keys.get(tip_identity)
 
+    def key_valid_at(self, tip_identity: str, key: str, at_ms: int) -> bool | None:
+        """Was `key` this TIP-ID's key at `at_ms`? None when the identity is
+        unknown. This in-memory copy holds one key per identity; a directory
+        that reads the node's key history answers for any time."""
+        current = self.key_for(tip_identity)
+        if current is None:
+            return None
+        return current == key
+
+    def identity_revoked_at(self, tip_identity: str) -> int | None:
+        """When the TIP-ID itself was revoked on TIP, or None. The in-memory
+        copy has no TIP-ID revocations; a node-backed directory does."""
+        return None
+
 
 def check_site_key(directory: IdentityDirectory, site: Any, key: Any, at_ms: Any) -> "Authority":
     """Was `key` the published receipt key of `site` at `at_ms`?
@@ -626,7 +640,7 @@ def check_agent_record(body: dict, directory: IdentityDirectory, principal: str,
         return Authority(VALID)  # backwards-compatible, unenrolled example agents
     registration = enrolled["body"]
     if (registration["principal"] != principal
-            or registration["principal_key"] != directory.key_for(principal)
+            or directory.key_valid_at(principal, registration["principal_key"], at_ms) is not True
             or not _verify_record(enrolled, "principal_key")):
         return Authority(INVALID, "Agent Record principal does not match the root Mandate")
     if body.get("agent_record") != record_id(enrolled):
@@ -941,14 +955,24 @@ def check_authority(
                 return Authority(INVALID, "root delegation claims a parent")
             if not str(d["issuer"]).startswith("tip://id/"):
                 return Authority(INVALID, "root issuer is not a TIP identity")
-            registered = directory.key_for(d["issuer"])
-            if registered is None:
+            # The root key must be the issuer's TIP key both when the Mandate
+            # was issued and when the agent acts. After a key rotation, a
+            # Mandate signed with the retired key stops authorising new
+            # actions (it cannot be back-dated past the rotation either), while
+            # actions taken before the rotation still verify at their own time.
+            issued = d.get("issued_at", d["not_before"])
+            then = directory.key_valid_at(d["issuer"], d["issuer_key"], issued if _amount(issued) else at_ms)
+            now_ok = directory.key_valid_at(d["issuer"], d["issuer_key"], at_ms)
+            if then is None or now_ok is None:
                 return Authority(INDETERMINATE, f"no TIP identity record for {d['issuer']}")
-            if registered != d["issuer_key"]:
+            if not then or not now_ok:
                 return Authority(
                     INVALID,
                     f"root delegation not signed by the key registered for {d['issuer']}",
                 )
+            revoked_at = directory.identity_revoked_at(d["issuer"])
+            if revoked_at is not None and revoked_at <= at_ms:
+                return Authority(INVALID, f"principal TIP-ID {d['issuer']} was revoked at {revoked_at}")
         else:
             p = bodies[-1]
             if d.get("parent") != chain[i - 1]:
