@@ -103,6 +103,20 @@ const PRESCAN_JOB = Object.freeze({
 // PROTOCOL_PARAM_UPDATE ships; changing genesis on a live chain is not an option.
 const PRESCAN_FAIL_OPEN_AFTER_MS = 2 * 60 * 60_000;
 
+// Points a voluntary retraction takes off the author's score (founder,
+// 2026-11-28): 10, down from the genesis 50. In code (not genesis) until
+// PROTOCOL_PARAM_UPDATE ships; changing genesis on a live chain is not an
+// option, so genesis keeps -50 as the founding record and GET /v1/constants
+// reports this value instead. No activation epoch is needed: the node that
+// takes a retraction freezes the delta into the paired SCORE_UPDATE, and
+// commit applies that frozen delta without re-deriving it, so nodes on
+// different versions cannot fork. Retractions already committed keep the -50
+// they were recorded with.
+const RETRACTION_PENALTY = Object.freeze({
+  DELTA: -10,
+  GENESIS_PATH: "penalties.retraction",
+});
+
 // Joiner-side DoS guards for downloading a snapshot from a peer (#94). Local
 // operational caps (NOT consensus state, NOT genesis): each node protects its
 // own memory + liveness, so a divergent value can't fork the chain. Sized
@@ -1506,4 +1520,5 @@ module.exports = {
   ISO_3166_ALPHA2,
   PRESCAN_JOB,
   PRESCAN_FAIL_OPEN_AFTER_MS,
+  RETRACTION_PENALTY,
 };

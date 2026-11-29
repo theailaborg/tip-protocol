@@ -25,6 +25,11 @@ from typing import Any
 
 # Default protocol constants — must match genesis block exactly.
 # In production, these are overridden by genesis payload at boot.
+# Points a voluntary retraction takes off the author's score, matching the
+# JavaScript node's RETRACTION_PENALTY (shared/constants.js). Lives in code, not
+# genesis, which keeps its founding -50.
+RETRACTION_PENALTY_DELTA = -10
+
 _DEFAULT_PROTOCOL_CONSTANTS = {
     "score": {"max_total": 1000, "max_identity": 530, "max_content": 350, "max_reputation": 50, "max_longevity": 70, "initial_identity": 500},
     "identity": {"social_link_bonus": 5, "max_social_accounts": 6, "max_social_bonus": 30},
@@ -192,7 +197,8 @@ class _AiClassifierAccessor:
 
 class _ScoreEventsAccessor:
     @property
-    def CONTENT_RETRACTION(self): return _p().retraction
+    # Code value, not genesis: genesis keeps -50 as the founding record (node 2.9.13).
+    def CONTENT_RETRACTION(self): return RETRACTION_PENALTY_DELTA
     @property
     def DEVICE_COMPROMISE_PENDING(self): return _p().device_compromise
     # Per-pair offense escalation [1st, 2nd, 3rd+] per spec

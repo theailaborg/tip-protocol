@@ -405,7 +405,7 @@ Then don't dispute. The protocol is designed so the stake reflects the seriousne
 You're identified by your TIP ID (a pseudonym). Your legal name isn't shown. But the chain has the dispute permanently — and your activity feed shows it. Filing a dispute is a public act.
 
 **What if the creator deletes the content during my dispute?**
-They can retract it (-50 to them). The dispute proceeds — content history is on the chain. Retracting doesn't escape the dispute.
+They can retract it (-10 to them). The dispute proceeds, because content history is on the chain. Retracting doesn't escape the dispute.
 
 **What's "CONSERVATIVE_LABEL" verdict?**
 Means jurors agreed something was wrong (you were right to dispute), but they couldn't agree on the new label. The system picks the smallest-penalty label as a fair fallback. You still win + get the refund.

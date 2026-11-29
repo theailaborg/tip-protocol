@@ -1972,7 +1972,7 @@ describe("Semantic Dedup", () => {
     expect(r2.status).toBe(409);
   });
 
-  test("9.19 Content retraction succeeds with -50 penalty", async () => {
+  test("9.19 Content retraction succeeds with -10 penalty", async () => {
     const rc = "Content for retraction test.";
     const ctRes = await request(sdApp)
       .post("/v1/content/register")
@@ -1985,7 +1985,7 @@ describe("Semantic Dedup", () => {
       .send({ ...retractFields, signature: signBody(retractFields, sdAuthorPriv) });
     expect(res.status).toBe(202);
     expect(res.body.data.success).toBe(true);
-    expect(res.body.data.penalty).toBe(-50);
+    expect(res.body.data.penalty).toBe(-10);
 
     // Content status is retracted
     const getRes = await request(sdApp).get(`/v1/content/${encodeURIComponent(rCtid)}`);

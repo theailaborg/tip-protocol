@@ -20,7 +20,7 @@
 "use strict";
 
 const LC = require("./local-config");
-const { PRESCAN_FAIL_OPEN_AFTER_MS } = require("./constants");
+const { PRESCAN_FAIL_OPEN_AFTER_MS, RETRACTION_PENALTY } = require("./constants");
 
 let _instance = null;
 
@@ -92,6 +92,26 @@ function _deepEqual(a, b) {
     if (!_deepEqual(a[k], b[k])) return false;
   }
   return true;
+}
+
+/**
+ * The constants as the node applies them, for GET /v1/constants: a deep
+ * clone of the genesis payload with the values that now live in code laid
+ * over it, plus `genesis_overrides` naming each one and its genesis value,
+ * so a reader can see both. The frozen genesis instance is never touched.
+ */
+function effective() {
+  const out = JSON.parse(JSON.stringify(get()));
+  const overrides = {};
+  if (out.penalties && typeof out.penalties === "object") {
+    overrides[RETRACTION_PENALTY.GENESIS_PATH] = {
+      genesis: out.penalties.retraction ?? null,
+      value: RETRACTION_PENALTY.DELTA,
+    };
+    out.penalties.retraction = RETRACTION_PENALTY.DELTA;
+  }
+  out.genesis_overrides = overrides;
+  return out;
 }
 
 /**
@@ -202,7 +222,8 @@ const AI_CLASSIFIER = {
 // reading `oh_as_ag`) over-penalised repeat AA→AG / OH→AA offenders.
 const SCORE_EVENTS = {
   // Penalties — genesis stores negative values directly
-  get CONTENT_RETRACTION() { return { delta: _p().retraction }; },
+  // Code value, not genesis (see RETRACTION_PENALTY in shared/constants.js).
+  get CONTENT_RETRACTION() { return { delta: RETRACTION_PENALTY.DELTA }; },
   get DEVICE_COMPROMISE_PENDING() { return { delta: _p().device_compromise }; },
   get OH_CONFIRMED_AG_1ST() { return { delta: _p().oh_as_ag[0] }; },
   get OH_CONFIRMED_AG_2ND() { return { delta: _p().oh_as_ag[1] }; },
@@ -544,7 +565,7 @@ function getTier(score) {
 
 module.exports = {
   // Core singleton
-  init, get, isInitialized, _resetForTesting,
+  init, get, effective, isInitialized, _resetForTesting,
   // Backward-compatible accessors (import these instead of shared/constants.js)
   VERIFY_CAPS, DISPUTE, JURY, APPEAL, AI_CLASSIFIER, SCORE_EVENTS,
   PRESCAN_THRESHOLDS, PRESCAN_TIER_THRESHOLDS, CALIBRATION_THRESHOLDS,
