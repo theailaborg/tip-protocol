@@ -86,8 +86,21 @@ async function* _packBatches(record, bytes, onWorker) {
   }
 }
 
-function _keysOf(row) {
+function keysOf(row) {
   return row && row.paragraph_keys ? row.paragraph_keys.split(" ").filter(Boolean) : [];
+}
+
+// A page against the same URL in the previous snapshot. Shared by ingest and the
+// page read so both give the same answer: `changed` is null for a page new in this
+// snapshot, `kept` the share of the previous version's paragraph keys still present.
+function pageChange(prev, pageHash, keys) {
+  if (!prev) return { changed: null, kept: null };
+  const prevKeys = keysOf(prev);
+  const have = new Set(keys);
+  return {
+    changed: prev.page_hash !== pageHash,
+    kept: prevKeys.length ? prevKeys.filter((k) => have.has(k)).length / prevKeys.length : null,
+  };
 }
 
 function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log = console, now = nowMs, keepSnapshots = SITE_INGEST.KEEP_SNAPSHOTS } = {}) {
@@ -321,8 +334,6 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
         const keys = Array.isArray(p.paragraph_keys) ? [...new Set(p.paragraph_keys.filter((k) => typeof k === "string" && k.length <= 16))] : [];
         const away = !onSite(p.url, record.domain);
         const prev = prevByUrl.get(p.url);
-        const prevKeys = _keysOf(prev);
-        const have = new Set(keys);
         // A page whose indexed content and owner match the previous snapshot reuses
         // that version's index rows instead of writing them again.
         const indexHash = !away && typeof p.content_hash === "string" ? shake256(`${p.content_hash}\n${owner}`) : null;
@@ -332,8 +343,7 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
         pending.pages.push({
           page_key: key, snapshot_tx: record.tx_id, domain: record.domain, seq: record.seq, url: p.url,
           text_hash: p.text_hash, page_hash: p.page_hash, offsite: away,
-          changed: prev ? prev.page_hash !== p.page_hash : null,
-          kept: prev && prevKeys.length ? prevKeys.filter((k) => have.has(k)).length / prevKeys.length : null,
+          ...pageChange(prev, p.page_hash, keys),
           paragraph_keys: keys.join(" "), proof: typeof p.proof === "string" ? p.proof : null,
           index_key: indexKey, index_hash: indexHash, created_at: createdAt,
         });
@@ -426,9 +436,12 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
   }
 
   // Every committed snapshot not yet indexed, including those that arrived by
-  // state sync rather than through this node's commit path.
+  // state sync rather than through this node's commit path. Queued per domain in
+  // seq order, not tx id order, so each finds its predecessor indexed (page
+  // changes and index reuse read it).
   async function reconcile() {
     let after = "";
+    const due = [];
     while (!stopped) {
       const batch = dag.listSiteSnapshotsAfter(after, 500);
       if (!batch.length) break;
@@ -436,11 +449,13 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
         if (known.has(r.tx_id)) continue;
         const st = await dag.getSiteIngest(r.tx_id);
         if (st && (st.state === DONE || st.state === MISMATCH || st.state === PRIVATE || st.state === PRUNED)) { known.add(r.tx_id); continue; }
-        if (!st || Number(st.next_attempt_at) <= now()) enqueue(r.tx_id);
+        if (!st || Number(st.next_attempt_at) <= now()) due.push({ tx_id: r.tx_id, domain: r.domain, seq: Number(r.seq) });
       }
       after = batch[batch.length - 1].tx_id;
       await _yield();
     }
+    due.sort((a, b) => (a.domain === b.domain ? a.seq - b.seq : (a.domain < b.domain ? -1 : 1)));
+    for (const r of due) enqueue(r.tx_id);
   }
 
   async function retryDue() {
@@ -468,4 +483,4 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
   return { enqueue, idle, processSnapshot, pruneDomain, reconcile, retryDue, start, stop };
 }
 
-module.exports = { createSiteIngest, checkPack, pageKeyFor, isSitePageKey, onSite };
+module.exports = { createSiteIngest, checkPack, pageKeyFor, isSitePageKey, onSite, keysOf, pageChange };

@@ -296,6 +296,54 @@ describe("versions", () => {
     await expect(fx.siteService.getPage(SITE, { url: changedUrl, at: String(t0 - 10 * MIN) }))
       .rejects.toEqual(expect.objectContaining({ status: 404, code: "site_snapshot_not_found" }));
   });
+
+  // Two snapshots that arrive by state sync, the later one with the lower tx id.
+  function installedPair() {
+    const v2 = repack({
+      seq: 2,
+      mutate: (lines) => {
+        const l = lines[2];
+        l.paragraph_keys = l.paragraph_keys.slice(0, Math.floor(l.paragraph_keys.length / 2));
+        l.page_hash = hex("1");
+        l.text_hash = hex("2");
+        return lines;
+      },
+    });
+    const fx = setup({ routes: { [route(real)]: real.bytes, [route(v2)]: v2.bytes } });
+    const t = nowMs();
+    const save = (txId, seq, prev, pack, at) => fx.dag.saveSiteSnapshot({
+      tx_id: txId, domain: SITE, seq, prev_snapshot_tx: prev, root: pack.root, page_count: pack.page_count,
+      template_hash: TEST1.template_hash, profile: "cf-web-1", wacz_hash: hex("c"), pack_hash: shake256(pack.bytes),
+      ai_signals_hash: hex("e"), captured_at: at - MIN, signer_tip_id: OWNER, witness_vp_id: null, registered_at: at,
+    });
+    const tx1 = hex("9"), tx2 = hex("1");
+    save(tx1, 1, null, real, t - 30 * MIN);
+    save(tx2, 2, tx1, v2, t - 10 * MIN);
+    return { fx, tx1, tx2 };
+  }
+
+  test("snapshots found by reconcile are indexed in seq order, not tx id order, so each finds its predecessor", async () => {
+    const { fx, tx1, tx2 } = installedPair();
+    await fx.siteIngest.reconcile();
+    await fx.siteIngest.idle();
+    const rows = new Map((await fx.dag.listSitePages(tx2)).map((r) => [r.url, r]));
+    expect(Number(rows.get(LINES[2].url).changed)).toBe(1);
+    expect(rows.get(firstUrl)).toEqual(expect.objectContaining({ kept: 1 }));
+    expect(Number(rows.get(firstUrl).changed)).toBe(0);
+    expect(rows.get(firstUrl).index_key).toBe(pageKeyFor(tx1, firstUrl));
+  });
+
+  test("a row indexed before its predecessor stored no change; the page read derives it the same way ingest does", async () => {
+    const { fx, tx1, tx2 } = installedPair();
+    await fx.siteIngest.processSnapshot(tx2);
+    await fx.siteIngest.processSnapshot(tx1);
+    expect((await fx.dag.getSitePage(pageKeyFor(tx2, LINES[2].url))).changed).toBeNull();
+    const before = LINES[2].paragraph_keys.length;
+    const page = await fx.siteService.getPage(SITE, { url: LINES[2].url });
+    expect(page).toEqual(expect.objectContaining({ seq: 2, changed: true }));
+    expect(page.kept).toBeCloseTo(Math.floor(before / 2) / before, 6);
+    expect(await fx.siteService.getPage(SITE, { url: firstUrl })).toEqual(expect.objectContaining({ seq: 2, changed: false, kept: 1 }));
+  });
 });
 
 describe("similar", () => {

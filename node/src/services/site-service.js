@@ -9,7 +9,7 @@ const { schemaError } = require("../schemas/_common");
 const { validateTransaction } = require("../validators/tx-validator");
 const { siteKey, liveBindingFor } = require("../validators/business-rules");
 const { withTxId } = require("./helpers");
-const { pageKeyFor, onSite } = require("../perceptual/site-ingest");
+const { pageKeyFor, onSite, keysOf, pageChange } = require("../perceptual/site-ingest");
 const { decodeProof } = require("../perceptual/site-pack");
 const { log } = require("../logger");
 
@@ -154,12 +154,21 @@ function createSiteService({ dag, submitTx, websitePages }) {
       log.error(`site page proof failed: ${domain} seq ${snap.seq} ${url}`);
       throw schemaError(500, "The indexed page does not match the snapshot root", "site_page_proof_failed");
     }
+    let change = {
+      changed: page.changed == null ? null : Boolean(Number(page.changed)),
+      kept: page.kept == null ? null : Number(page.kept),
+    };
+    // A row indexed before its predecessor (out of order after a state sync)
+    // stored no change; derive it from the predecessor's row as ingest would.
+    if (change.changed === null && snap.prev_snapshot_tx) {
+      const prev = await dag.getSitePage(pageKeyFor(snap.prev_snapshot_tx, url));
+      if (prev) change = pageChange(prev, page.page_hash, keysOf(page));
+    }
     return {
       domain, url, seq: snap.seq, tx_id: snap.tx_id, captured_at: snap.captured_at, registered_at: snap.registered_at,
       root: snap.root, text_hash: page.text_hash, page_hash: page.page_hash,
       leaf: web.leafHash(url, page.text_hash), proof,
-      changed: page.changed == null ? null : Boolean(Number(page.changed)),
-      kept: page.kept == null ? null : Number(page.kept),
+      ...change,
     };
   }
 

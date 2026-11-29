@@ -52,7 +52,9 @@ upgrades before it; `TIP_SITE_SNAPSHOT_ACTIVATION_MS` overrides it outside produ
   (migration `018_site_pages`, node-local).
 - `GET /v1/site/:domain/page?url=&at=`: one page of the snapshot covering `at`, with a
   Merkle proof the node checks with `web.verifyPage`, and `changed` / `kept` against the
-  previous snapshot.
+  previous snapshot. Snapshots that arrive by state sync are indexed per site in seq order,
+  and a page indexed before its predecessor gets `changed` / `kept` worked out at read time
+  from the predecessor's row, so every node answers the same.
 - Private snapshots: an optional signed `visibility: "private"` (absent keeps the 12-field
   bytes). Nodes keep the record and root but never fetch or index the pack; page reads
   answer `404 site_snapshot_private`. Column `site_snapshots.visibility` (migration
