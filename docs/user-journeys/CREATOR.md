@@ -141,7 +141,7 @@ You retract the content
        ↓
 Content marked RETRACTED — hidden from public surfaces
        ↓
-Small penalty (-50 score) — retractions are tracked
+Small penalty (-10 score). Retractions are tracked
        ↓
 But: no public dispute, no reviewer, no jury. You handled it yourself.
 ```
@@ -264,7 +264,7 @@ Same flow if you WON Stage 2 and the disputer appealed — except now you're hop
 | You update origin within the 24h grace window (LOW/ELEVATED content) | **0** — free correction |
 | You update origin within the 48h grace window (HIGH/CRITICAL content, before reviewer is assigned) | **0** — free correction |
 | Reviewer is assigned, then confirms, you accept correction privately | **-10** (small relabel penalty — but you avoid a public dispute) |
-| You retract your own content | **-50** |
+| You retract your own content | **-10** (it was -50 before node 2.9.13; earlier retractions keep -50) |
 | Stage 2 jury sides with you (DISMISSED) | **+5 vindication bonus** |
 | Stage 2 CONSERVATIVE_LABEL (you declared AG and the jury confirmed OH — over-declaration) | **0** — content gets relabeled to OH and no score penalty applies (the protocol encourages conservative labeling) |
 | Stage 2 jury sides against you (UPHELD) | **Varies — heavy.** Per-pair, per-offense escalation [1st, 2nd, 3rd+]: OH→AG is -100 / -200 / -300. OH→AA is -40 / -80 / -120. AA→AG is -25 / -50 / -75. |
@@ -490,7 +490,7 @@ Self-correct quickly (zero or low penalty), or fight the flag (reviewer → jury
 Plagiarism is a different concern. TIP's prescan/dispute is specifically about AI-generated origin labeling, not copyright. Plagiarism would be handled by separate (currently informal) channels.
 
 **Can I delete my content?**
-You can retract it (-50). The content's metadata stays on the chain — it's append-only — but the body is marked "retracted" and apps hide it.
+You can retract it (-10). The content's metadata stays on the chain, because it is append-only, but the body is marked "retracted" and apps hide it.
 
 **Can I appeal if I lose Stage 1 (reviewer)?**
 Effectively yes — by not accepting the correction. That auto-escalates to Stage 2 (public Jury). And then if you lose Stage 2, you can appeal to Stage 3 (Experts).

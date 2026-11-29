@@ -121,14 +121,13 @@ function createRouter({ dag, scoring, config, consensus, network }) {
   });
 
   router.get("/constants", (req, res) => {
-    // PC.get() returns the deep-frozen genesis-anchored constants. The
-    // boundary timestamp middleware mutates response bodies in place
-    // (ms → ISO on the way out); a frozen body would crash at the
-    // first assignment. Deep-clone the plain-data tree so the
-    // middleware can rewrite *_ms timestamps without touching the
-    // canonical instance.
+    // PC.effective() is a deep clone of the frozen genesis constants with
+    // the values that now live in code laid over it (the retraction
+    // penalty), so clients show what this node applies. A clone also lets
+    // the boundary timestamp middleware rewrite *_ms fields in place
+    // without touching the canonical instance.
     res.json({
-      ...JSON.parse(JSON.stringify(PC.get())),
+      ...PC.effective(),
       media_limits: config.mediaLimits,
     });
   });

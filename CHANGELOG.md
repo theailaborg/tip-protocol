@@ -9,6 +9,29 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+**Node 2.9.13: a retraction costs 10 points, down from 50** (API time only, no
+consensus change and no activation; mixed versions are safe)
+- A voluntary retraction now takes 10 points off the author's Trust Score
+  (`RETRACTION_PENALTY.DELTA` in `shared/constants.js`, read by
+  `SCORE_EVENTS.CONTENT_RETRACTION`). The retract answer says `penalty: -10`.
+- Genesis keeps `penalties.retraction: -50` as the founding record: changing
+  genesis on the live chain is not an option. The value lives in code until
+  `PROTOCOL_PARAM_UPDATE` governance ships.
+- `GET /v1/constants` reports `penalties.retraction: -10`, the value the node
+  applies, and a new `genesis_overrides` object names each code value beside
+  its genesis value (`"penalties.retraction": { "genesis": -50, "value": -10 }`).
+  VP's retract dialog reads this number.
+- Why no activation epoch: the node that takes a retraction freezes the delta
+  into the paired SCORE_UPDATE, and commit applies the frozen delta without
+  re-deriving it, so every node commits the same score whichever version
+  proposed it. Retractions already committed keep their -50. During a rolling
+  upgrade a node still on 2.9.12 charges 50 for the retractions it takes.
+- The Python reference node, the node's scoring page, the Grafana scoring
+  dashboard, the specification v5.0, the creator and disputer journeys and the
+  API notes say 10.
+
 ### Added
 
 **Node 2.10.0: domain bindings by committee quorum** (consensus change behind `DOMAIN_QUORUM.ACTIVATION_MS`,
@@ -88,6 +111,18 @@ upgrades before it; `TIP_SITE_SNAPSHOT_ACTIVATION_MS` overrides it outside produ
 - tip-content-fingerprint 2.9.0 (`cf-web-1`, the v2.9.0 release tarball, SHAKE-256
   `3b963bbf1959b664f1ba1253dd634ed6890720c8f623c897a6a3ca0d6854929f`); 2.7.1 to 2.9.0
   changes nothing the node already used. Page proofs come from its `web.merkleTree`.
+**Node 2.9.12: several roles for one person on a post** (commit rule, gated on
+`AUTHOR_EXTRA_ROLES.ACTIVATION_MS` = 2026-11-29 04:15 UTC; every node, partners included,
+on 2.9.12 before it)
+- An author entry may carry an optional signed `extra_roles` next to `role`, for example
+  `"role": "author", "extra_roles": ["editor", "reviewer"]`. It is bound into the signed
+  payload only when present, so single-role entries and every existing signature are
+  unchanged (new golden vector `REGISTER_CONTENT:with_extra_roles`).
+- Rules: `role` is a roster role; `extra_roles` holds 1 to 4 other roster roles, each once,
+  in roster order (`400 author_extra_roles_invalid`). Before the epoch the API answers
+  `409 author_extra_roles_not_open` and commit drops it, judged at the round's certificate
+  time. `TIP_AUTHOR_EXTRA_ROLES_ACTIVATION_MS` overrides it on an isolated cluster.
+- `GET /v1/content/:ctid` `authors_resolved[]` gains `extra_roles` (`[]` when none).
 
 **Node 2.9.10: a licensed organization's signed emails are one pool** (API time only,
 no consensus change and no activation; mixed versions are safe)

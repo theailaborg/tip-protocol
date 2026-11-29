@@ -1122,7 +1122,7 @@ def test_api_endpoints() -> None:
         **retract_fields, "signature": _sign_body(retract_fields, test_author_priv),
     })
     check("Retraction returns 200",                     st == 200)
-    check("Retraction returns penalty -50",             body.get("penalty") == -50)
+    check("Retraction returns penalty -10",             body.get("penalty") == -10)
 
     st, body = _get(f"{base}/v1/content/{quote(retract_ctid, safe='')}")
     check("Retracted content status is retracted",      body.get("status") == "retracted")

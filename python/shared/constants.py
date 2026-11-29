@@ -200,7 +200,7 @@ class ScoreEvent:
     FACTUAL_FALSEHOOD_MAJOR  = -300
     DEVICE_COMPROMISE        = -15
     CLEAN_PERIOD_BONUS       = 10   # per 90-day clean period
-    CONTENT_RETRACTION       = -50  # voluntary retraction penalty
+    CONTENT_RETRACTION       = -10  # voluntary retraction penalty (was -50 in genesis; code value since node 2.9.13)
 
     # Attestation
     VOUCHER_STAKE            = 25

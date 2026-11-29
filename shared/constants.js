@@ -103,6 +103,20 @@ const PRESCAN_JOB = Object.freeze({
 // PROTOCOL_PARAM_UPDATE ships; changing genesis on a live chain is not an option.
 const PRESCAN_FAIL_OPEN_AFTER_MS = 2 * 60 * 60_000;
 
+// Points a voluntary retraction takes off the author's score (founder,
+// 2026-11-28): 10, down from the genesis 50. In code (not genesis) until
+// PROTOCOL_PARAM_UPDATE ships; changing genesis on a live chain is not an
+// option, so genesis keeps -50 as the founding record and GET /v1/constants
+// reports this value instead. No activation epoch is needed: the node that
+// takes a retraction freezes the delta into the paired SCORE_UPDATE, and
+// commit applies that frozen delta without re-deriving it, so nodes on
+// different versions cannot fork. Retractions already committed keep the -50
+// they were recorded with.
+const RETRACTION_PENALTY = Object.freeze({
+  DELTA: -10,
+  GENESIS_PATH: "penalties.retraction",
+});
+
 // Joiner-side DoS guards for downloading a snapshot from a peer (#94). Local
 // operational caps (NOT consensus state, NOT genesis): each node protects its
 // own memory + liveness, so a divergent value can't fork the chain. Sized
@@ -1337,6 +1351,13 @@ const ORG_MEMBERS = Object.freeze({
 // Roster roles are labels only (no permission is attached yet); locked so the
 // chain never carries variants of the same word.
 const ORG_MEMBER_ROLES = Object.freeze(["author", "editor", "contributor", "reviewer", "correspondent"]);
+// A person's further roles on one post, next to `role`: optional signed
+// `authors[].extra_roles`, absent when there are none (strip rule). Each role
+// appears once, in ORG_MEMBER_ROLES order. New commit rule, so epoch-gated.
+const AUTHOR_EXTRA_ROLES = Object.freeze({
+  MAX: 4,
+  ACTIVATION_MS: 1795925700000, // 2026-11-29 04:15:00 UTC mainnet activation
+});
 // Signing keys resolve at tx.timestamp so history keeps verifying after a
 // rotation or recovery, which would also let a retired key sign forever via a
 // backdated tx. At commit the resolved key must not have been retired more
@@ -1439,6 +1460,7 @@ module.exports = {
   EMAIL_SEALS_REQUIRED_ACTIVATION_MS,
   SEALED_REQUEUE_ACTIVATION_MS,
   ORG_MEMBER_ROLES,
+  AUTHOR_EXTRA_ROLES,
   ORG_MEMBER_STATUS,
   PARENT_URL_LOOKUP,
   PRESCAN_FAIL_OPEN_REEMIT_COOLDOWN_MS,
@@ -1578,4 +1600,5 @@ module.exports = {
   ISO_3166_ALPHA2,
   PRESCAN_JOB,
   PRESCAN_FAIL_OPEN_AFTER_MS,
+  RETRACTION_PENALTY,
 };
