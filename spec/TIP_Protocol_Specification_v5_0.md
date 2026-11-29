@@ -1815,7 +1815,7 @@ The complete enumeration of score effect events is maintained at `docs/DISPUTE_S
 | Origin updated within 24h grace (LOW/ELEVATED) | 0 | n/a | n/a |
 | Origin updated within 48h grace (HIGH/CRITICAL) | 0 | n/a | n/a |
 | Reviewer assigned, creator accepts correction privately | -10 | n/a (reviewer +5) | n/a |
-| Content retracted by creator | -50 | n/a | n/a |
+| Content retracted by creator | -10 (-50 before node 2.9.13) | n/a | n/a |
 | Stage 2 DISMISSED | +5 vindication | -15 stake forfeit | majority +3 / minority -8 / no-commit -1 / no-reveal -8 |
 | Stage 2 CONSERVATIVE_LABEL | 0 | +15 refund (no bonus) | majority +3 / minority -8 / no-commit -1 / no-reveal -8 |
 | Stage 2 UPHELD (OHtoAG 1st) | -100 | +20 (refund + bonus) | majority +3 / minority -8 / no-commit -1 / no-reveal -8 |
@@ -1941,7 +1941,7 @@ The protocol defines 29 transaction types in v5.0. They are grouped by functiona
 
 **8. UPDATE_ORIGIN.** Creator updates the origin code on existing registered content within the decision window. Data: `ctid`, `new_origin_code`, `reason`, `signature_by_creator`.
 
-**9. CONTENT_RETRACTED.** Creator retracts a content registration. Data: `ctid`, `retraction_reason`, `signature_by_creator`. Carries a -50 score penalty to the creator.
+**9. CONTENT_RETRACTED.** Creator retracts a content registration. Data: `ctid`, `retraction_reason`, `signature_by_creator`. Carries a -10 score penalty to the creator (amended 2026-11-28 in node 2.9.13; it was -50, and retractions committed before then keep -50). Genesis still records -50 as the founding value; the node applies the code value and reports it from `GET /v1/constants`.
 
 **10. CONTENT_VERIFIED.** A community member manually verifies content (separate from automatic registration validation). Data: `ctid`, `verifier_tip_id`, `verifier_signature`.
 

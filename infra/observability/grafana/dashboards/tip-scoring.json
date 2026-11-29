@@ -1023,7 +1023,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "Applied to the **author** when a dispute is upheld. Escalates by prior offense (1st / 2nd / 3rd), and each upheld dispute adds 1 to the offense count.\n\n### Origin misdeclaration\n| Misdeclaration | 1st / 2nd / 3rd |\n|---|---|\n| Original-Human \u2192 AI-Generated | -100 / -200 / -300 |\n| Original-Human \u2192 AI-Assisted | -40 / -80 / -120 |\n| AI-Assisted \u2192 AI-Generated | -25 / -50 / -75 |\n\n### Other penalties\n| Event | Penalty |\n|---|---|\n| Minor / major falsehood | -75 / -300 |\n| Retraction | -50 |\n| Device compromise | -15 |\n\nAppeal overturn restores **50%** of the author's penalty."
+        "content": "Applied to the **author** when a dispute is upheld. Escalates by prior offense (1st / 2nd / 3rd), and each upheld dispute adds 1 to the offense count.\n\n### Origin misdeclaration\n| Misdeclaration | 1st / 2nd / 3rd |\n|---|---|\n| Original-Human \u2192 AI-Generated | -100 / -200 / -300 |\n| Original-Human \u2192 AI-Assisted | -40 / -80 / -120 |\n| AI-Assisted \u2192 AI-Generated | -25 / -50 / -75 |\n\n### Other penalties\n| Event | Penalty |\n|---|---|\n| Minor / major falsehood | -75 / -300 |\n| Retraction | -10 |\n| Device compromise | -15 |\n\nAppeal overturn restores **50%** of the author's penalty."
       }
     },
     {

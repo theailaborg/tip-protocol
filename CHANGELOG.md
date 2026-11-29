@@ -9,6 +9,29 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+**Node 2.9.13: a retraction costs 10 points, down from 50** (API time only, no
+consensus change and no activation; mixed versions are safe)
+- A voluntary retraction now takes 10 points off the author's Trust Score
+  (`RETRACTION_PENALTY.DELTA` in `shared/constants.js`, read by
+  `SCORE_EVENTS.CONTENT_RETRACTION`). The retract answer says `penalty: -10`.
+- Genesis keeps `penalties.retraction: -50` as the founding record: changing
+  genesis on the live chain is not an option. The value lives in code until
+  `PROTOCOL_PARAM_UPDATE` governance ships.
+- `GET /v1/constants` reports `penalties.retraction: -10`, the value the node
+  applies, and a new `genesis_overrides` object names each code value beside
+  its genesis value (`"penalties.retraction": { "genesis": -50, "value": -10 }`).
+  VP's retract dialog reads this number.
+- Why no activation epoch: the node that takes a retraction freezes the delta
+  into the paired SCORE_UPDATE, and commit applies the frozen delta without
+  re-deriving it, so every node commits the same score whichever version
+  proposed it. Retractions already committed keep their -50. During a rolling
+  upgrade a node still on 2.9.12 charges 50 for the retractions it takes.
+- The Python reference node, the node's scoring page, the Grafana scoring
+  dashboard, the specification v5.0, the creator and disputer journeys and the
+  API notes say 10.
+
 ### Added
 
 **Node 2.9.12: several roles for one person on a post** (commit rule, gated on
