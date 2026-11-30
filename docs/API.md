@@ -562,6 +562,12 @@ today's and yesterday's counts by owner and key, and always requires
 `Authorization: Bearer <TIP_METRICS_TOKEN>` (403 when no token is set).
 Nothing about the person checking is recorded.
 
+The day's counts are saved to `<TIP_DATA_DIR>/lookup-meter.json` every 5
+minutes and on shutdown, so a restart keeps them. The folder must be writable
+by the node's user; with the Docker image and the compose bind mount
+`./data:/app/data`, run `sudo chown 1001:1001 data` once on the host. If it is
+not writable the node warns once and keeps counting in memory.
+
 ---
 
 ## Error Format

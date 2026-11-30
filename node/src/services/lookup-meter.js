@@ -81,6 +81,7 @@ function createLookupMeter({ dataDir, flushMs = 5 * 60 * 1000, maxPerType = 5000
   let previous = null;
   const sinceStart = Object.fromEntries(TYPES.map(t => [t, 0]));
   let timer = null;
+  let lastSaveError = null;   // warn once per distinct failure, not every flush
 
   // Restore today's and yesterday's counts after a restart.
   if (file) {
@@ -130,9 +131,18 @@ function createLookupMeter({ dataDir, flushMs = 5 * 60 * 1000, maxPerType = 5000
       const tmp = `${file}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(snapshot()));
       fs.renameSync(tmp, file);
+      if (lastSaveError && log) log.info(`lookup meter: saving to ${file} again`);
+      lastSaveError = null;
       return true;
     } catch (e) {
-      if (log) log.warn(`lookup meter: could not save ${file}: ${e.message}`);
+      const code = (e && e.code) || "error";
+      if (code !== lastSaveError && log) {
+        const hint = code === "EACCES" || code === "EPERM"
+          ? " (the data folder must be writable by the node's user; counts are kept in memory until it is)"
+          : "";
+        log.warn(`lookup meter: could not save ${file}: ${e.message}${hint}`);
+      }
+      lastSaveError = code;
       return false;
     }
   }

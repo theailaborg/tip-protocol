@@ -100,6 +100,29 @@ describe("saving and restoring", () => {
     expect(memOnly.flush()).toBe(false);
   });
 
+  // A Docker bind mount owned by root is not writable by the node's user.
+  const asRoot = typeof process.getuid === "function" && process.getuid() === 0;
+  (asRoot ? test.skip : test)("a folder it cannot write warns once, keeps counting, and recovers", () => {
+    const dir = path.join(tmp, "data");
+    fs.mkdirSync(dir, { mode: 0o500 });
+    const warn = jest.fn();
+    const info = jest.fn();
+    const m = createLookupMeter({ dataDir: dir, now: () => NOV_30, log: { warn, info } });
+    m.record("tipid", { issuer: A });
+    expect(m.flush()).toBe(false);
+    expect(m.flush()).toBe(false);
+    expect(m.flush()).toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toMatch(/must be writable/);
+    expect(m.snapshot().current.totals.tipid).toBe(1);
+
+    fs.chmodSync(dir, 0o700);
+    expect(m.flush()).toBe(true);
+    expect(info).toHaveBeenCalledTimes(1);
+    const back = createLookupMeter({ dataDir: dir, now: () => NOV_30 });
+    expect(back.snapshot().current.by_issuer.tipid).toEqual({ [A]: 1 });
+  });
+
   test("hostile values in the file never become counts", () => {
     fs.writeFileSync(path.join(tmp, "lookup-meter.json"), JSON.stringify({
       current: { day: "2026-11-30", totals: { tipid: -5, ctid: "x", similar: 1.5, history: 3 },
