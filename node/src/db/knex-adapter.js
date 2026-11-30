@@ -882,6 +882,7 @@ class KnexAdapter {
   getTxsByTypeAndCtid(t, c) { return this.mirror.getTxsByTypeAndCtid(t, c); }
   getTxsByTipId(id) { return this.mirror.getTxsByTipId(id); }
   getTxsBySubject(id) { return this.mirror.getTxsBySubject(id); }
+  verifyLookupIndexes() { return this.mirror.verifyLookupIndexes(); }
   getRecentPrev() { return this.mirror.getRecentPrev ? this.mirror.getRecentPrev() : []; }
 
   *iterateAllTransactions() { yield* this.mirror.iterateAllTransactions(); }
