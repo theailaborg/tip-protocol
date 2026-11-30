@@ -1359,7 +1359,13 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     return { ctid, count: similar.length, similar };
   }
 
-  return { register, resolve, resolveForOg, list, verify, updateOrigin, updateRegisteredUrls, retract, getPrescanStatus, findSimilar, matchesByHash };
+  // The record's publisher (signer, else author), for the lookup meter. One read.
+  function ownerOf(ctid) {
+    const rec = typeof ctid === "string" ? dag.getContent(ctid) : null;
+    return rec ? (rec.signer_tip_id || rec.author_tip_id || null) : null;
+  }
+
+  return { register, resolve, resolveForOg, list, verify, updateOrigin, updateRegisteredUrls, retract, getPrescanStatus, findSimilar, matchesByHash, ownerOf };
 }
 
 module.exports = { createContentService };
