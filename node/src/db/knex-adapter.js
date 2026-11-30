@@ -1026,6 +1026,7 @@ class KnexAdapter {
   getReferencedMediaIds() { return this.mirror.getReferencedMediaIds(); }
   listContent(opts) { return this.mirror.listContent(opts); }
   summarizeContent(opts) { return this.mirror.summarizeContent(opts); }
+  countEmailsByAuthors(authors, fromMs, toMs) { return this.mirror.countEmailsByAuthors(authors, fromMs, toMs); }
   getContentByAuthor(id) { return this.mirror.getContentByAuthor(id); }
   getContentBylined(id) { return this.mirror.getContentBylined(id); }
   getContentByHash(h) { return this.mirror.getContentByHash(h); }

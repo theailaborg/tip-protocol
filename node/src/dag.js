@@ -612,6 +612,75 @@ class ContentMap extends SmtMap {
   }
 }
 
+// Roster reads run on every invite, accept, email signature and org-signed
+// post view, so they read these indexes instead of walking every org's rows.
+// Rows come back in the same order as a filter over the whole map: a key's
+// org and member never change, so each index keeps the map's insertion order.
+class OrgMemberMap extends SmtMap {
+  constructor(owner, table) {
+    super(owner, table);
+    this._byOrg = new Map();      // org_tip_id -> Set<invite_tx_id>
+    this._byMember = new Map();   // member_tip_id -> Set<invite_tx_id>
+    this._byAddTx = new Map();    // add_tx_id -> invite_tx_id
+  }
+  set(k, v) {
+    const prev = super.get(k);
+    super.set(k, v);
+    this._move(this._byOrg, k, prev && prev.org_tip_id, v && v.org_tip_id);
+    this._move(this._byMember, k, prev && prev.member_tip_id, v && v.member_tip_id);
+    if (prev && prev.add_tx_id && prev.add_tx_id !== (v && v.add_tx_id) && this._byAddTx.get(prev.add_tx_id) === k) {
+      this._byAddTx.delete(prev.add_tx_id);
+    }
+    if (v && v.add_tx_id && !this._byAddTx.has(v.add_tx_id)) this._byAddTx.set(v.add_tx_id, k);
+    return this;
+  }
+  delete(k) {
+    const prev = super.get(k);
+    const r = super.delete(k);
+    if (r && prev) {
+      this._move(this._byOrg, k, prev.org_tip_id, undefined);
+      this._move(this._byMember, k, prev.member_tip_id, undefined);
+      if (prev.add_tx_id && this._byAddTx.get(prev.add_tx_id) === k) this._byAddTx.delete(prev.add_tx_id);
+    }
+    return r;
+  }
+  clear() {
+    super.clear();
+    this._byOrg.clear();
+    this._byMember.clear();
+    this._byAddTx.clear();
+  }
+  byOrg(orgTipId) { return this._rows(this._byOrg.get(orgTipId)); }
+  byMember(memberTipId) { return this._rows(this._byMember.get(memberTipId)); }
+  byAddTx(addTxId) {
+    const k = this._byAddTx.get(addTxId);
+    const hit = k === undefined ? null : super.get(k);
+    if (hit && hit.add_tx_id === addTxId) return hit;
+    // Not indexed (or the indexed row moved on): fall back to the full walk.
+    for (const [key, r] of super.entries()) {
+      if (r.add_tx_id === addTxId) { this._byAddTx.set(addTxId, key); return r; }
+    }
+    return null;
+  }
+  _rows(keys) {
+    if (!keys) return [];
+    const out = [];
+    for (const k of keys) { const r = super.get(k); if (r) out.push(r); }
+    return out;
+  }
+  _move(index, k, from, to) {
+    if (from === to) return;
+    if (from !== undefined && from !== null) {
+      const s = index.get(from);
+      if (s) { s.delete(k); if (!s.size) index.delete(from); }
+    }
+    if (to !== undefined && to !== null) {
+      if (!index.has(to)) index.set(to, new Set());
+      index.get(to).add(k);
+    }
+  }
+}
+
 class MemoryStore {
   constructor() {
     this._smt = createSMT();   // #88 , must exist before any canonical map
@@ -667,7 +736,7 @@ class MemoryStore {
     this._documentPassages = new Map();         // `${profile}|${passage_key}` -> document_passage rows
     this._domainPending = new Map();  // domain -> pending claim record (local-only, NOT canonical)
     this._platformLinks = new SmtMap(this, "platform_links"); // key: `${tip_id}::${platform}` (== row.id)
-    this._orgMembers = new SmtMap(this, "org_members"); // invite_tx_id -> roster row (canonical)
+    this._orgMembers = new OrgMemberMap(this, "org_members"); // invite_tx_id -> roster row (canonical)
   }
 
   // ── Transactions ─────────────────────────────────────────────────────────
@@ -826,6 +895,19 @@ class MemoryStore {
   // the reader's time zone, posts and emails apart. Unfiltered on purpose;
   // it is the index the filters navigate. lib/month-buckets does the
   // counting for every store, so they cannot disagree.
+  // Email records per author in [fromMs, toMs), for many authors in one pass
+  // (an organization's email pool). Same email test as summarizeContent.
+  countEmailsByAuthors(authors, fromMs, toMs) {
+    const out = new Map();
+    const want = new Set(authors);
+    if (!want.size) return out;
+    for (const c of this._content.values()) {
+      if (!want.has(c.author_tip_id) || !_isEmailRec(c)) continue;
+      if (!(c.registered_at >= fromMs && c.registered_at < toMs)) continue;
+      out.set(c.author_tip_id, (out.get(c.author_tip_id) || 0) + 1);
+    }
+    return out;
+  }
   summarizeContent({ author, tz = "UTC" }) {
     const rows = [];
     for (const c of this._content.values()) {
@@ -1038,14 +1120,13 @@ class MemoryStore {
     return this._orgMembers.get(inviteTxId) || null;
   }
   getOrgMemberByAddTxId(addTxId) {
-    for (const r of this._orgMembers.values()) if (r.add_tx_id === addTxId) return r;
-    return null;
+    return this._orgMembers.byAddTx(addTxId);
   }
   getOrgMembersByOrg(orgTipId) {
-    return [...this._orgMembers.values()].filter(r => r.org_tip_id === orgTipId);
+    return this._orgMembers.byOrg(orgTipId);
   }
   getOrgMembersByMember(memberTipId) {
-    return [...this._orgMembers.values()].filter(r => r.member_tip_id === memberTipId);
+    return this._orgMembers.byMember(memberTipId);
   }
 
   // ── Domain pending claims (local-only; NOT canonical, NOT in merkle root) ─
@@ -3721,6 +3802,21 @@ class SQLiteStore {
       .all(author).map(r => ({ t: r.t, e: r.e === 1 }));
     return monthBuckets.summarize(rows, tz);
   }
+  // See MemoryStore.countEmailsByAuthors. Authors go in chunks so a large
+  // team stays under SQLite's bound-parameter limit.
+  countEmailsByAuthors(authors, fromMs, toMs) {
+    const out = new Map();
+    const list = [...new Set(authors)];
+    for (let i = 0; i < list.length; i += 500) {
+      const chunk = list.slice(i, i + 500);
+      const rows = this.db.prepare(
+        `SELECT author_tip_id AS a, COUNT(*) AS n FROM content WHERE author_tip_id IN (${chunk.map(() => "?").join(",")})
+          AND registered_at >= ? AND registered_at < ? AND ${SQL_IS_EMAIL} = 1 GROUP BY author_tip_id`)
+        .all(...chunk, fromMs, toMs);
+      for (const r of rows) out.set(r.a, r.n);
+    }
+    return out;
+  }
   // M6 — content rows registered before `cutoffMs` that carry media[].
   getContentWithMediaBefore(cutoffMs) {
     return this._stmts.contentWithMediaBefore.all(cutoffMs).map(r => this._hydrateContent(r));
@@ -5093,6 +5189,7 @@ function _buildDagHandle(store, config) {
     getContentByHash: (h) => store.getContentByHash(h),
     listContent: (opts) => store.listContent(opts),
     summarizeContent: (opts) => store.summarizeContent(opts),
+    countEmailsByAuthors: (authors, fromMs, toMs) => store.countEmailsByAuthors(authors, fromMs, toMs),
     // M6 — used by the periodic media-retention sweep.
     getContentWithMediaBefore: (cutoffMs) => store.getContentWithMediaBefore(cutoffMs),
     getReferencedMediaIds: () => store.getReferencedMediaIds(),

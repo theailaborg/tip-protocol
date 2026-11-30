@@ -186,23 +186,42 @@ function createOrgMemberService({ dag, config, submitTx, seatAllowance }) {
     };
   }
 
+  const PAGE_MAX = 500;
+  // Optional ?limit=1..PAGE_MAX&offset=0..: each list comes back as that window,
+  // with totals in `page`. Without limit the whole roster comes back, as before.
+  function _pageOf(query) {
+    if (query.limit === undefined && query.offset === undefined) return null;
+    const limit = Number(query.limit);
+    const offset = query.offset === undefined ? 0 : Number(query.offset);
+    if (!Number.isInteger(limit) || limit < 1 || limit > PAGE_MAX || !Number.isInteger(offset) || offset < 0) {
+      throw schemaError(400, `limit must be 1 to ${PAGE_MAX} and offset 0 or more`, "invalid_page");
+    }
+    return { limit, offset };
+  }
+
   // GET /identity/:org/members: active roster plus open invites; ?include=removed adds history.
   async function listMembers(orgTipId, query = {}) {
     if (!dag.getIdentity(orgTipId)) throw schemaError(404, "TIP-ID not found", "tip_id_not_found");
+    const page = _pageOf(query);
     const now = nowMs();
     const rows = dag.getOrgMembersByOrg(orgTipId) || [];
     const includeRemoved = String(query.include || "").split(",").includes("removed");
-    return {
-      org_tip_id: orgTipId,
-      ...(await _seatsView(orgTipId)),
-      roles: ORG_MEMBER_ROLES,
-      members: rows.filter(r => r.status === ORG_MEMBER_STATUS.ACTIVE).map(_view),
-      pending_invites: rows.filter(r => roster.isOpenInvite(r, now)).map(_view),
+    const lists = {
+      members: rows.filter(r => r.status === ORG_MEMBER_STATUS.ACTIVE),
+      pending_invites: rows.filter(r => roster.isOpenInvite(r, now)),
       ...(includeRemoved ? {
-        removed: rows.filter(r => r.status === ORG_MEMBER_STATUS.REMOVED).map(_view),
-        cancelled: rows.filter(r => r.status === ORG_MEMBER_STATUS.CANCELLED).map(_view),
+        removed: rows.filter(r => r.status === ORG_MEMBER_STATUS.REMOVED),
+        cancelled: rows.filter(r => r.status === ORG_MEMBER_STATUS.CANCELLED),
       } : {}),
     };
+    const out = { org_tip_id: orgTipId, ...(await _seatsView(orgTipId)), roles: ORG_MEMBER_ROLES };
+    const totals = {};
+    for (const [key, list] of Object.entries(lists)) {
+      totals[`${key}_total`] = list.length;
+      out[key] = (page ? list.slice(page.offset, page.offset + page.limit) : list).map(_view);
+    }
+    if (page) out.page = { limit: page.limit, offset: page.offset, ...totals };
+    return out;
   }
 
   async function _seatsView(orgTipId) {
