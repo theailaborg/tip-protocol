@@ -26,7 +26,10 @@ time only, no consensus change and no activation; mixed versions are safe)
   key, node-local and off the DAG. `tip_lookups_total{type}` in `/metrics`;
   `GET /metrics/lookups` (always behind `TIP_METRICS_TOKEN`) for the
   operator's billing service. Saved under the data dir every 5 minutes and on
-  shutdown. Nothing about the person checking is kept.
+  shutdown. Nothing about the person checking is kept. The data folder must be
+  writable by the node's user (Docker: `sudo chown 1001:1001 data` on the
+  host, since the compose bind mount is root-owned); otherwise the node warns
+  once and counts in memory.
 - Optional `X-TIP-API-Key`: checked by the operator's billing service
   (`POST /api/api-keys/check`, SHA-256 of the key only), cached; a valid key
   gets its own rate-limit bucket (`TIP_API_KEY_RATE_LIMIT_MAX`, default 6000
