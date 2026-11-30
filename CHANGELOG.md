@@ -29,6 +29,14 @@ unchanged, so mixed versions are safe)
   that kind of lookup walks every row, so answers never change.
   `TIP_INDEX_SELFCHECK` (0 to 1, test networks only) also compares that share
   of live lookups with the full walk.
+- A write never fails because of a list: if working out a row's owners ever
+  throws, the row is still saved, the list is marked broken and that kind of
+  lookup walks every row until restart.
+- Snapshot-install prunes (`pruneTransactionsExcept`,
+  `pruneSupersededContentTxs`, `pruneCanonicalStateExcept`) pause the lists
+  and rebuild them in one walk, so deleting many rows from long lists does not
+  block the event loop. Rows with very long `authors[]` (possible before the
+  byline cap) are indexed in one pass.
 - SQLite (local development without Docker) keeps its current queries.
 
 **Node 2.9.15: fast rosters, lookup counts, API keys, real client IPs** (API
