@@ -61,6 +61,18 @@ function _epochMsOverride(name) {
   return n;
 }
 
+// Express "trust proxy": unset or "false" means none (req.ip is the socket
+// address, as before); a whole number is the count of proxy hops in front of
+// the node; anything else is a comma list of addresses or subnets
+// ("loopback, uniquelocal"). "true" is refused: it would trust any client's
+// X-Forwarded-For and let it pick its own rate-limit bucket.
+function _trustProxy(raw) {
+  if (raw === undefined || raw === "" || raw === "false") return false;
+  if (raw === "true") throw new Error("TIP_TRUST_PROXY=true would trust every client's X-Forwarded-For; give the hop count or the proxy addresses");
+  if (/^\d+$/.test(raw.trim())) return parseInt(raw, 10);
+  return raw.split(",").map(s => s.trim()).filter(Boolean);
+}
+
 function loadConfig() {
   const nodeKeys = loadNodeKeypair();
 
@@ -120,6 +132,17 @@ function loadConfig() {
     // status, easily exceeding the prod default of 200/min).
     rateLimitWindow: parseInt(process.env.TIP_RATE_LIMIT_WINDOW_MS || `${60 * 1000}`, 10),
     rateLimitMax: parseInt(process.env.TIP_RATE_LIMIT_MAX || "200", 10),
+    // A request with a valid API key gets its own bucket at this limit per
+    // window, or the per-key limit the billing service returns.
+    apiKeyRateLimitMax: parseInt(process.env.TIP_API_KEY_RATE_LIMIT_MAX || "6000", 10),
+    trustProxy: _trustProxy(process.env.TIP_TRUST_PROXY),
+    // API keys for automated lookups (optional billing service, same channel
+    // as mediaQuota); see services/api-key-client.js.
+    apiKeys: {
+      url: process.env.TIP_API_KEYS_URL || process.env.TIP_MEDIA_QUOTA_URL || "",
+      key: process.env.TIP_API_KEYS_KEY || process.env.TIP_MEDIA_QUOTA_KEY || "",
+      timeoutMs: parseInt(process.env.TIP_API_KEYS_TIMEOUT_MS || "", 10) || 1500,
+    },
 
     // ── DAG settings ──────────────────────────────────────────────────────────
     dagMaxPrevRefs: 2,            // each tx references 2 prior txs
@@ -248,4 +271,4 @@ function parseCorsOrigins(envVal) {
   return envVal.split(",").map(o => o.trim()).filter(Boolean);
 }
 
-module.exports = { loadConfig };
+module.exports = { loadConfig, parseTrustProxy: _trustProxy };

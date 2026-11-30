@@ -18,6 +18,7 @@ const { schemaError } = require("../schemas/_common");
 const { validateTransaction } = require("../validators/tx-validator");
 const rules = require("../validators/business-rules");
 const { createUrlTakeovers } = require("./url-takeovers");
+const { subjectTipIds } = require("../tx-attribution");
 const { createRegisteredAgain, isNeverACopy } = require("./registered-again");
 const { withTxId, buildPrescanDescriptor } = require("./helpers");
 const contentType = require("./content-type");
@@ -113,6 +114,29 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     return committed + pending;
   }
 
+  // The same total as adding _emailsThisMonth over every TIP-ID in `team`, in
+  // one pass over content and one over the mempool, so a pool check stays fast
+  // for a large organization.
+  function _poolEmailsThisMonth(team, atMs) {
+    if (typeof dag.countEmailsByAuthors !== "function" || typeof dag.getMempoolTxs !== "function") {
+      let sum = 0;
+      for (const p of team) sum += _emailsThisMonth(p, atMs);
+      return sum;
+    }
+    const { startMs: start, nextStartMs: end } = utcMonth(atMs);
+    const weight = new Map();
+    for (const p of team) weight.set(p, (weight.get(p) || 0) + 1);
+    let total = 0;
+    for (const [author, n] of dag.countEmailsByAuthors([...weight.keys()], start, end)) total += n * (weight.get(author) || 0);
+    for (const t of dag.getMempoolTxs()) {
+      // A tx that already committed is counted above; never twice.
+      if (!(t && t.tx_type === TX_TYPES.REGISTER_CONTENT && t.data && contentRegisterSchema.isEmailExtras(t.data.extras)
+          && Number(t.timestamp) >= start && !(typeof dag.getContent === "function" && dag.getContent(t.data.ctid)))) continue;
+      for (const id of new Set(subjectTipIds(t))) total += weight.get(id) || 0;
+    }
+    return total;
+  }
+
   // Signed emails a month by plan (founder, 2026-11-13: Free 100, Plus 500;
   // since 2026-11-19 Pro 5,000 and Max 10,000). The allowance comes from the
   // operator's billing service; the count from this node's own records. Asked
@@ -145,8 +169,7 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     const org = pool.org_tip_id;
     const members = roster.activeMembers(dag, org).map((r) => r.member_tip_id).filter((m) => m !== org);
     if (signerTipId !== org && !members.includes(signerTipId)) return;
-    let total = _emailsThisMonth(org, atMs);
-    for (const m of members) total += _emailsThisMonth(m, atMs);
+    const total = _poolEmailsThisMonth([org, ...members], atMs);
     if (total < pool.limit) return;
     throw schemaError(429,
       `This organization has signed ${pool.limit.toLocaleString("en-US")} emails this month, all that its license includes. ` +
@@ -1366,7 +1389,13 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     return { ctid, count: similar.length, similar, sites };
   }
 
-  return { register, resolve, resolveForOg, list, verify, updateOrigin, updateRegisteredUrls, retract, getPrescanStatus, findSimilar, matchesByHash };
+  // The record's publisher (signer, else author), for the lookup meter. One read.
+  function ownerOf(ctid) {
+    const rec = typeof ctid === "string" ? dag.getContent(ctid) : null;
+    return rec ? (rec.signer_tip_id || rec.author_tip_id || null) : null;
+  }
+
+  return { register, resolve, resolveForOg, list, verify, updateOrigin, updateRegisteredUrls, retract, getPrescanStatus, findSimilar, matchesByHash, ownerOf };
 }
 
 module.exports = { createContentService };

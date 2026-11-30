@@ -213,6 +213,13 @@ describe("a licensed organization's shared pool", () => {
     const real = dag.summarizeContent.bind(dag);
     jest.spyOn(dag, "summarizeContent").mockImplementation((q) =>
       q && q.author in counts ? { months: [{ month: "2026-11", emails: counts[q.author] }] } : real(q));
+    // The pool reads every author in one pass; the same counts stand in there.
+    const realCount = dag.countEmailsByAuthors.bind(dag);
+    jest.spyOn(dag, "countEmailsByAuthors").mockImplementation((authors, fromMs, toMs) => {
+      const out = realCount(authors, fromMs, toMs);
+      for (const a of authors) if (a in counts) out.set(a, counts[a]);
+      return out;
+    });
   }
 
   test("the pool full: 429 email_sign_pool_limit, even with the member under 500", async () => {
