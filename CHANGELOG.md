@@ -11,6 +11,26 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+**Node 2.9.14: up to 25,000 team members, with absolute invite caps** (commit
+rule, gated on `ORG_MEMBERS.SEATS_V2_ACTIVATION_MS` = 2026-11-30 16:00 UTC;
+every node, partners included, on 2.9.14)
+- Consensus seat ceiling: 1 member before `SEATS_ACTIVATION_MS`, 250
+  (`MAX_MEMBER_LIMIT`) from it, and 25,000 (`SEATS_V2_MAX_MEMBER_LIMIT`) from
+  `SEATS_V2_ACTIVATION_MS`, decided by the tx timestamp. The second step only
+  applies once the first has, so a cluster pinned before the first stays at 1.
+- Invites are capped in absolute numbers on top of the multipliers:
+  `MAX_INVITES_PER_DAY` (2,500 in a rolling 24 h) and `MAX_OPEN_INVITES`
+  (5,000). At every ceiling up to 250 these equal the multiplied values (250 x
+  10 and 250 x 3 stay under them), so they only bind above 250. The API's own
+  open-invite check uses the same cap.
+- Seats inside the ceiling stay operator policy (`/api/team-seats/check`).
+  A node still on 2.9.13 after the activation rejects a 251st member, so it
+  only diverges if an organization actually passes 250 members. Operators keep
+  every organization's allowance at 250 or below until all nodes run 2.9.14.
+- `TIP_ORG_SEATS_V2_ACTIVATION_MS` overrides the second step on an isolated
+  cluster only, like `TIP_ORG_SEATS_ACTIVATION_MS`; a malformed value refuses to
+  boot. Both are now listed in `.env.example`.
+
 **Node 2.9.13: a retraction costs 10 points, down from 50** (API time only, no
 consensus change and no activation; mixed versions are safe)
 - A voluntary retraction now takes 10 points off the author's Trust Score
