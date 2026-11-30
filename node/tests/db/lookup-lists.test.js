@@ -205,6 +205,65 @@ describe("lookup lists, startup check and fallback", () => {
   });
 });
 
+describe("lookup lists, writes never fail and bulk deletes stay fast", () => {
+  test("if working out a row's owners throws, the write still succeeds and lookups walk every row", () => {
+    const store = new MemoryStore();
+    store.saveTx({ tx_id: "a", tx_type: TX_TYPES.SCORE_UPDATE, timestamp: T, data: { tip_id: tip(1), delta: 1 } });
+    const bad = { tx_id: "b", tx_type: TX_TYPES.SCORE_UPDATE, timestamp: T, data: {} };
+    let calls = 0;   // fails while being indexed, reads normally afterwards
+    Object.defineProperty(bad.data, "tip_id", { enumerable: true, get() { if (calls++ === 0) throw new Error("boom"); return undefined; } });
+    expect(() => store._txs.set("b", bad)).not.toThrow();
+    expect(store._txs.healthy()).toBe(false);
+    expect(txIds(store.getTxsByTipId(tip(1)))).toEqual(["a"]);
+    expect(store._lookupIndexOk.txs).toBe(false);
+    expect(store.verifyLookupIndexes().txs).toBe(false);
+  });
+
+  test("a record with 200,000 authors (possible before the byline cap) is indexed quickly and correctly", () => {
+    const store = new MemoryStore();
+    const many = Array.from({ length: 200000 }, (_, i) => tip(i % 150000));
+    const t0 = process.hrtime.bigint();
+    store.saveContent(content(1, tip(0), many));
+    expect(Number(process.hrtime.bigint() - t0) / 1e6).toBeLessThan(2000);
+    expect(store._content.healthy()).toBe(true);
+    expect(ctids(store.getContentBylined(tip(149999)))).toEqual([ctidOf(1)]);
+    expect(store.getContentBylined(tip(0))).toEqual([]);   // the author is not their own byline
+    expect(store.verifyLookupIndexes().content).toBe(true);
+  });
+
+  test("snapshot-install prunes delete thousands of rows in one pass and the lists still match", () => {
+    const store = new MemoryStore();
+    const owners = [tip(1), tip(2)];
+    const keep = new Set();
+    for (let i = 0; i < 30000; i++) {
+      const id = `t${i}`;
+      store.saveTx({ tx_id: id, tx_type: TX_TYPES.SCORE_UPDATE, timestamp: T + i, data: { tip_id: owners[i % 2], ctid: ctidOf(i % 3), delta: 1 } });
+      if (i % 3 === 0) keep.add(id);
+    }
+    const t0 = process.hrtime.bigint();
+    const removed = store.pruneTransactionsExcept(keep);
+    expect(Number(process.hrtime.bigint() - t0) / 1e6).toBeLessThan(2000);
+    expect(removed).toHaveLength(20000);
+    expectAllMatch(store, owners, [ctidOf(0), ctidOf(1), ctidOf(2)]);
+
+    // Superseded REGISTER_CONTENT txs: only the record's own tx stays.
+    store.saveContent(content(1, tip(1), [], { tx_id: "keep_me" }));
+    store.saveTx({ tx_id: "old_reg", tx_type: TX_TYPES.REGISTER_CONTENT, timestamp: T, data: { signer_tip_id: tip(1), ctid: ctidOf(1) } });
+    store.saveTx({ tx_id: "keep_me", tx_type: TX_TYPES.REGISTER_CONTENT, timestamp: T + 1, data: { signer_tip_id: tip(1), ctid: ctidOf(1) } });
+    expect(store.pruneSupersededContentTxs()).toEqual(["old_reg"]);
+    expectAllMatch(store, owners, [ctidOf(1)]);
+  });
+
+  test("pruning canonical state keeps the content lists equal to the walk", () => {
+    const store = new MemoryStore();
+    for (let i = 1; i <= 50; i++) store.saveContent(content(i, tip(i % 3), [tip((i + 1) % 3)]));
+    const keep = new Map([["content", new Set(Array.from({ length: 50 }, (_, i) => i + 1).filter(i => i % 2).map(i => ctidOf(i)))]]);
+    store.pruneCanonicalStateExcept(keep);
+    expect(store._content.size).toBe(25);
+    expectAllMatch(store, [tip(0), tip(1), tip(2)], []);
+  });
+});
+
 describe("lookup lists, answers are unchanged", () => {
   // The same data in two dags; the second has its lists switched off by a
   // failed startup check, so it answers from the full walk as 2.9.15 did.

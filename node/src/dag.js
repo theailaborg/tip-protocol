@@ -585,30 +585,47 @@ class SmtMap extends Map {
 // place in the map, so an owner it gains is rebuilt from the map (owners of a
 // row almost never change). Lists are arrays: a Set per owner costs far more.
 class OwnerIndex {
-  constructor(ownersOf) { this._ownersOf = ownersOf; this._lists = new Map(); }
+  constructor(ownersOf) { this._ownersOf = ownersOf; this._lists = new Map(); this.broken = false; }
+  // A write must never throw because of a list. If working out a row's owners
+  // ever fails, the list is marked broken and its lookups walk every row.
+  _owners(v) {
+    try { return this._ownersOf(v); } catch (e) {
+      if (!this.broken) log.warn(`lookup lists: could not index a row (${e && e.message}); using the full walk until restart`);
+      this.broken = true;
+      return _NO_KEYS;
+    }
+  }
   onSet(map, k, prev, v, isNew) {
-    if (isNew) { for (const o of this._ownersOf(v)) this._push(o, k); return; }
-    const before = this._ownersOf(prev), after = this._ownersOf(v);
+    if (isNew) { for (const o of this._owners(v)) this._push(o, k); return; }
+    const before = this._owners(prev), after = this._owners(v);
     for (const o of before) if (!after.includes(o)) this._remove(o, k);
     for (const o of after) if (!before.includes(o)) this._rebuild(map, o);
   }
-  onDelete(k, prev) { for (const o of this._ownersOf(prev)) this._remove(o, k); }
+  onDelete(k, prev) { for (const o of this._owners(prev)) this._remove(o, k); }
   clear() { this._lists.clear(); }
+  // One walk of the map, for bulk deletes (snapshot install) where removing
+  // keys one by one from long lists would be slow.
+  rebuildAll(map) { this._lists = this._fresh(map); }
   keys(owner) { return this._lists.get(owner) || _NO_KEYS; }
   count(owner) { const a = this._lists.get(owner); return a ? a.length : 0; }
   // True when every list matches a fresh walk of the map, key for key.
   matches(map) {
-    const fresh = new Map();
-    for (const [k, v] of Map.prototype.entries.call(map)) {
-      for (const o of this._ownersOf(v)) { if (!fresh.has(o)) fresh.set(o, []); fresh.get(o).push(k); }
-    }
-    if (fresh.size !== this._lists.size) return false;
+    if (this.broken) return false;
+    const fresh = this._fresh(map);
+    if (this.broken || fresh.size !== this._lists.size) return false;
     for (const [o, a] of fresh) {
       const b = this._lists.get(o);
       if (!b || b.length !== a.length) return false;
       for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
     }
     return true;
+  }
+  _fresh(map) {
+    const fresh = new Map();
+    for (const [k, v] of Map.prototype.entries.call(map)) {
+      for (const o of this._owners(v)) { const a = fresh.get(o); if (a) a.push(k); else fresh.set(o, [k]); }
+    }
+    return fresh;
   }
   _push(o, k) { const a = this._lists.get(o); if (a) a.push(k); else this._lists.set(o, [k]); }
   _remove(o, k) {
@@ -620,25 +637,37 @@ class OwnerIndex {
   }
   _rebuild(map, o) {
     const out = [];
-    for (const [k, v] of Map.prototype.entries.call(map)) if (this._ownersOf(v).includes(o)) out.push(k);
+    for (const [k, v] of Map.prototype.entries.call(map)) if (this._owners(v).includes(o)) out.push(k);
     if (out.length) this._lists.set(o, out); else this._lists.delete(o);
   }
 }
 const _NO_KEYS = Object.freeze([]);
-function _strOwners(...ids) {
+// Distinct non-empty strings, first seen first. Takes an array (no spread, so
+// a row with a very long authors[] from before the byline cap is fine) and
+// dedupes with a Set once the list is long.
+function _strOwners(ids) {
   const out = [];
+  if (ids.length > 16) {
+    const seen = new Set();
+    for (const id of ids) if (typeof id === "string" && id && !seen.has(id)) { seen.add(id); out.push(id); }
+    return out;
+  }
   for (const id of ids) if (typeof id === "string" && id && !out.includes(id)) out.push(id);
   return out;
 }
 // Same fields getTxsByTipId and getContentByAuthor/getContentBylined match.
-const _contentAuthor = (c) => (c ? _strOwners(c.author_tip_id) : _NO_KEYS);
+// Stored rows must never be edited in place (saveTx and saveContent copy only
+// the top level); a list is built when a row is written.
+const _contentAuthor = (c) => (c ? _strOwners([c.author_tip_id]) : _NO_KEYS);
 const _contentBylines = (c) => {
   if (!c || !Array.isArray(c.authors)) return _NO_KEYS;
-  return _strOwners(...c.authors.map(a => a && a.tip_id)).filter(id => id !== c.author_tip_id);
+  const ids = [];
+  for (const a of c.authors) { const id = a && a.tip_id; if (id !== c.author_tip_id) ids.push(id); }
+  return _strOwners(ids);
 };
-const _txTipIds = (t) => (t && t.data ? _strOwners(t.data.tip_id, t.data.signer_tip_id, t.data.author_tip_id) : _NO_KEYS);
-const _txSubjects = (t) => (t ? _strOwners(...subjectTipIds(t)) : _NO_KEYS);
-const _txCtid = (t) => (t && t.data ? _strOwners(t.data.ctid) : _NO_KEYS);
+const _txTipIds = (t) => (t && t.data ? _strOwners([t.data.tip_id, t.data.signer_tip_id, t.data.author_tip_id]) : _NO_KEYS);
+const _txSubjects = (t) => (t ? _strOwners(subjectTipIds(t)) : _NO_KEYS);
+const _txCtid = (t) => (t && t.data ? _strOwners([t.data.ctid]) : _NO_KEYS);
 
 // Transactions by TIP-ID, by subject and by CTID (2.9.16). Not part of the
 // state root: the map and its lists live in memory only.
@@ -653,16 +682,23 @@ class TxMap extends Map {
     const isNew = !super.has(k);
     const prev = super.get(k);
     super.set(k, v);
-    for (const ix of this._indexes()) ix.onSet(this, k, prev, v, isNew);
+    if (!this._bulk) for (const ix of this._indexes()) ix.onSet(this, k, prev, v, isNew);
     return this;
   }
   delete(k) {
     const prev = super.get(k);
     const r = super.delete(k);
-    if (r) for (const ix of this._indexes()) ix.onDelete(k, prev);
+    if (r && !this._bulk) for (const ix of this._indexes()) ix.onDelete(k, prev);
     return r;
   }
   clear() { super.clear(); for (const ix of this._indexes()) ix.clear(); }
+  // Runs fn with the lists paused, then rebuilds them in one walk. fn is
+  // synchronous, so no lookup can read a paused list.
+  bulk(fn) {
+    this._bulk = true;
+    try { return fn(); } finally { this._bulk = false; for (const ix of this._indexes()) ix.rebuildAll(this); }
+  }
+  healthy() { return this._indexes().every(ix => !ix.broken); }
   byTipId(id) { return this._rows(this._byTipId.keys(id)); }
   bySubject(id) { return this._rows(this._bySubject.keys(id)); }
   byCtid(ctid) { return this._rows(this._byCtid.keys(ctid)); }
@@ -688,15 +724,14 @@ class ContentMap extends SmtMap {
     super.set(k, v);
     if (prev && prev.content_hash !== v?.content_hash) this._unindex(k, prev.content_hash);
     if (v?.content_hash) this._index(k, v.content_hash);
-    this._byAuthor.onSet(this, k, prev, v, isNew);
-    this._byByline.onSet(this, k, prev, v, isNew);
+    if (!this._bulk) { this._byAuthor.onSet(this, k, prev, v, isNew); this._byByline.onSet(this, k, prev, v, isNew); }
     return this;
   }
   delete(k) {
     const prev = super.get(k);
     const r = super.delete(k);
     if (r && prev) this._unindex(k, prev.content_hash);
-    if (r) { this._byAuthor.onDelete(k, prev); this._byByline.onDelete(k, prev); }
+    if (r && !this._bulk) { this._byAuthor.onDelete(k, prev); this._byByline.onDelete(k, prev); }
     return r;
   }
   clear() {
@@ -708,6 +743,11 @@ class ContentMap extends SmtMap {
   byAuthor(tipId) { return this._byAuthor.keys(tipId).map(k => super.get(k)); }
   bylined(tipId) { return this._byByline.keys(tipId).map(k => super.get(k)); }
   ownerIndexesMatch() { return this._byAuthor.matches(this) && this._byByline.matches(this); }
+  bulk(fn) {
+    this._bulk = true;
+    try { return fn(); } finally { this._bulk = false; this._byAuthor.rebuildAll(this); this._byByline.rebuildAll(this); }
+  }
+  healthy() { return !this._byAuthor.broken && !this._byByline.broken; }
   ctidsByHash(h) {
     const cur = this._byHash.get(h);
     if (cur === undefined) return [];
@@ -872,6 +912,7 @@ class MemoryStore {
   // restart, so a missed write path can slow a lookup but never change it.
   _lookup(kind, name, fast, full) {
     if (!this._lookupIndexOk[kind]) return full();
+    if (!(kind === "txs" ? this._txs : this._content).healthy()) { this._lookupIndexOk[kind] = false; return full(); }
     const rows = fast();
     const rate = _indexSelfCheckRate();
     if (rate > 0 && Math.random() < rate) {
@@ -1533,7 +1574,7 @@ class MemoryStore {
   }
 
   pruneCanonicalStateExcept(keepByTable) {
-    return _pruneCanonicalStateExcept(this, keepByTable);
+    return this._content.bulk(() => _pruneCanonicalStateExcept(this, keepByTable));
   }
 
   // ── Certificates (Narwhal consensus) ──────────────────────────────────
@@ -2218,8 +2259,9 @@ class MemoryStore {
       const ctid = tx.data && tx.data.ctid;
       if (!ctid) continue;
       const rec = this._content.get(ctid);
-      if (rec && rec.tx_id && rec.tx_id !== txId) { this._txs.delete(txId); removed.push(txId); }
+      if (rec && rec.tx_id && rec.tx_id !== txId) removed.push(txId);
     }
+    if (removed.length) this._txs.bulk(() => { for (const id of removed) this._txs.delete(id); });
     return removed;
   }
   // Snapshot install: drop tx rows the attested history lacks. Catch-up skips a tx it already holds
@@ -2233,7 +2275,7 @@ class MemoryStore {
   }
   pruneTransactionsExcept(keepIds) {
     const removed = [...this._txs.keys()].filter(id => !keepIds.has(id));
-    for (const id of removed) this._txs.delete(id);
+    if (removed.length) this._txs.bulk(() => { for (const id of removed) this._txs.delete(id); });
     return removed;
   }
   clearStaleMempoolTxs() { /* no-op for in-memory tests */ }
