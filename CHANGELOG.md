@@ -11,6 +11,26 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+**Node 2.9.16: lookups by TIP-ID and CTID read per-owner lists** (API time
+and replay speed only, no consensus change and no activation; every answer is
+unchanged, so mixed versions are safe)
+- The in-memory store (and the Postgres mirror) keeps lists of transactions by
+  TIP-ID, by subject and by CTID, and of content by author and by byline.
+  `getTxsByTipId`, `getTxsBySubject`, `getTxsByTypeAndCtid`,
+  `getContentByAuthor`, `getContentBylined`, `hasVerification` and
+  `hasDispute` read them instead of walking every row. TIP-ID, CTID, history
+  and activity lookups, Trust Score replay and platform link commits no longer
+  slow down as the network grows. On testnode (181,105 records) these lookups
+  cost 20 to 50 ms of CPU each before.
+- Each list returns rows in exactly the order of a walk over every row, which
+  Trust Score replay relies on for timestamp ties.
+- The lists are checked against one full walk when the node opens and after a
+  snapshot install. A list that disagrees is switched off until restart and
+  that kind of lookup walks every row, so answers never change.
+  `TIP_INDEX_SELFCHECK` (0 to 1, test networks only) also compares that share
+  of live lookups with the full walk.
+- SQLite (local development without Docker) keeps its current queries.
+
 **Node 2.9.15: fast rosters, lookup counts, API keys, real client IPs** (API
 time only, no consensus change and no activation; mixed versions are safe)
 - Roster reads by organization, member and add tx use indexes on the in-memory
