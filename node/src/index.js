@@ -207,6 +207,7 @@ async function main() {
       try { mediaRetention.stop(); } catch { }
       try { textIndexJob.stop(); } catch { }
       try { chunkedUploadCleanup.stop(); } catch { }
+      try { app.locals.lookupMeter.stop(); } catch { }
       // Await prescan worker drain so in-flight classifier calls finish
       // before the process exits. Without this, the safety net is the
       // queue's claim-timeout (60s) — recovers correctness, costs latency.
