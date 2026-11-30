@@ -1256,6 +1256,14 @@ const ORG_MEMBERS = Object.freeze({
   LEGACY_MEMBER_LIMIT: 1,
   MAX_MEMBER_LIMIT: 250,
   SEATS_ACTIVATION_MS: 1792425600000, // 2026-10-19 16:00:00 UTC
+  // Second ceiling step: SEATS_V2_MAX_MEMBER_LIMIT from SEATS_V2_ACTIVATION_MS
+  // (a commit-rule change like the first; operators still sell seats inside it).
+  SEATS_V2_MAX_MEMBER_LIMIT: 25000,
+  SEATS_V2_ACTIVATION_MS: 1796054400000, // 2026-11-30 16:00:00 UTC
+  // Absolute invite caps on top of the multipliers below. At every ceiling up
+  // to 250 they equal the multiplied values, so they only bind above it.
+  MAX_OPEN_INVITES: 5000,
+  MAX_INVITES_PER_DAY: 2500,
   OPEN_INVITE_MULTIPLIER: 3,
   // Invites an org may create per rolling 24 h, any status: limit x this.
   // Cancelling frees an open slot at once, so without it an org could grow

@@ -91,7 +91,7 @@ function createOrgMemberService({ dag, config, submitTx, seatAllowance }) {
       throw schemaError(409, `Organization has no free seat (limit ${seats.limit})`, "member_limit_reached", details);
     }
     if (opening) {
-      const openCap = seats.limit * ORG_MEMBERS.OPEN_INVITE_MULTIPLIER;
+      const openCap = Math.min(seats.limit * ORG_MEMBERS.OPEN_INVITE_MULTIPLIER, ORG_MEMBERS.MAX_OPEN_INVITES);
       if (roster.openInvites(dag, orgTipId, nowMs()).length + _held(orgTipId, "inv") >= openCap) {
         throw schemaError(409, `Organization has too many open invites (limit ${openCap})`, "invite_limit_reached", details);
       }
