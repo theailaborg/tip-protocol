@@ -450,13 +450,48 @@ Get VP details.
 
 ---
 
+### Organization roster
+
+`GET /v1/identity/:orgTipId/members` returns the active members and open
+invites (`?include=removed` adds removed and cancelled rows), with the seat
+`limit`, `plan` and `upgrade_url`. Optional paging: `?limit=1..500&offset=0..`
+returns that window of each list plus
+`page: { limit, offset, members_total, pending_invites_total, ... }`. Without
+`limit` the whole roster comes back. A bad page is `400 invalid_page`.
+
 ## Rate Limits
 
-| Endpoint Group | Limit (unauthenticated) | Limit (admin auth) |
-|---------------|------------------------|-------------------|
-| Read endpoints | 100 req/min per IP | 1000 req/min |
-| Write endpoints | 20 req/min per IP | 200 req/min |
-| Admin endpoints | N/A | 50 req/min |
+One limiter covers every `/v1/*` route. `/health`, `/ready` and `/metrics`
+are never limited.
+
+| Caller | Limit per window (`TIP_RATE_LIMIT_WINDOW_MS`, default 60 s) | Bucket |
+|---|---|---|
+| No API key | `TIP_RATE_LIMIT_MAX` (default 200; mainnet runs 1000) | per client IP |
+| Valid API key | the key's own limit from the operator, else `TIP_API_KEY_RATE_LIMIT_MAX` (default 6000) | per key |
+
+Over the limit: `429` with `code: "RATE_LIMITED"`. Behind a proxy, set
+`TIP_TRUST_PROXY` to the number of proxy hops (or the proxy addresses) so the
+limit applies to each real client rather than to the proxy.
+
+### API keys
+
+Automated lookups may send an `X-TIP-API-Key: tipk_...` header. The node asks
+the operator's billing service whether the key is valid, sending only the
+key's SHA-256, and caches the answer. A valid key gets its own rate-limit
+bucket. A key the service refused is answered `401` with
+`code: "api_key_invalid"`. A key that cannot be checked (no billing service
+configured, or the service unreachable) is ignored and the request is served
+as a keyless one. Checking a TIP-ID or CTID never needs a key.
+
+### Lookup counts (operators)
+
+The node counts public lookups (TIP-ID resolution, content record resolution,
+near-similar search, identity history and activity) per UTC day, by the
+TIP-ID that owns the record and by API key id. Totals per type are in
+`/metrics` as `tip_lookups_total{type}`. `GET /metrics/lookups` returns
+today's and yesterday's counts by owner and key, and always requires
+`Authorization: Bearer <TIP_METRICS_TOKEN>` (403 when no token is set).
+Nothing about the person checking is recorded.
 
 ---
 

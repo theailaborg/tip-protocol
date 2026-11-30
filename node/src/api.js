@@ -44,6 +44,8 @@ const { createMediaQuotaClient } = require("./services/media-quota-client");
 const { createSeatAllowanceClient } = require("./services/seat-allowance-client");
 const { createWebsitePagesClient } = require("./services/website-pages-client");
 const { createLookupMeter } = require("./services/lookup-meter");
+const { createApiKeyClient } = require("./services/api-key-client");
+const { createApiKeyMiddleware } = require("./middleware/api-key");
 
 // Routes
 const healthRoutes = require("./routes/health");
@@ -86,6 +88,10 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
     log: getLogger("tip.lookups"),
   });
   lookupMeter.start();
+
+  // API keys for automated lookups: checked by the operator's billing service
+  // when one is configured, otherwise a sent key is ignored.
+  const apiKeyClient = createApiKeyClient({ ...(config.apiKeys || {}), log: getLogger("tip.api.keys") });
 
   const chunkedUploadService = createChunkedUploadService({
     storage: mediaStorage,
@@ -134,6 +140,9 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
 
   // ── Build Express app ──────────────────────────────────────────────────────
   const app = express();
+  // Proxy hops in front of the node (TIP_TRUST_PROXY), so req.ip and the
+  // rate limiter see the real client. Unset keeps the socket address.
+  if (config.trustProxy) app.set("trust proxy", config.trustProxy);
 
   // CORS (before all routes including static)
   app.use(cors({ origin: config.corsOrigins, methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"] }));
@@ -178,8 +187,14 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
   //   - outgoing: integer ms in response bodies → ISO 8601
   app.use(createTimestampFormat({ outgoing: true, incoming: true }));
 
+  // Optional API key (X-TIP-API-Key), checked before the limiter so a valid
+  // key gets its own bucket. Keyless requests keep the per-IP limit.
+  app.use("/v1/", createApiKeyMiddleware({ client: apiKeyClient }));
+
   const limiter = rateLimit({
-    windowMs: config.rateLimitWindow, max: config.rateLimitMax,
+    windowMs: config.rateLimitWindow,
+    max: (req) => (req.tipApiKey ? (req.tipApiKey.limit || config.apiKeyRateLimitMax) : config.rateLimitMax),
+    keyGenerator: (req) => (req.tipApiKey ? `key:${req.tipApiKey.id}` : req.ip),
     standardHeaders: true, legacyHeaders: false,
     handler: (req, res) => {
       res.status(429).json({

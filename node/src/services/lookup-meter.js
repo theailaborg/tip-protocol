@@ -22,7 +22,7 @@
 
 const fs = require("fs");
 const path = require("path");
-const { nowMs } = require("../../../shared/time");
+const { nowMs, toIso } = require("../../../shared/time");
 
 const TYPES = Object.freeze(["tipid", "ctid", "similar", "history"]);
 const OTHER = "other";
@@ -30,7 +30,7 @@ const TIP_ID_RE = /^tip:\/\/id\/[A-Za-z0-9-]{1,64}$/;
 const KEY_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 function _day(ms) {
-  return new Date(ms).toISOString().slice(0, 10);
+  return toIso(ms).slice(0, 10);   // UTC calendar day, YYYY-MM-DD
 }
 
 function _emptyDay(day) {

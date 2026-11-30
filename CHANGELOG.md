@@ -11,6 +11,33 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+**Node 2.9.15: fast rosters, lookup counts, API keys, real client IPs** (API
+time only, no consensus change and no activation; mixed versions are safe)
+- Roster reads by organization, member and add tx use indexes on the in-memory
+  store (and the Postgres mirror) instead of walking every org's rows, and
+  return rows in the same order as before. SQLite already reads by index.
+- An organization's email pool is counted in one pass over content and one over
+  the mempool (`countEmailsByAuthors` on every store) instead of a full content
+  summary per member, with the same totals.
+- `GET /identity/:org/members` takes optional `limit` (1 to 500) and `offset`;
+  without them the whole roster comes back as before.
+- Lookup meter: TIP-ID resolution, CTID resolution, near-similar search and
+  identity history/activity are counted per UTC day by record owner and API
+  key, node-local and off the DAG. `tip_lookups_total{type}` in `/metrics`;
+  `GET /metrics/lookups` (always behind `TIP_METRICS_TOKEN`) for the
+  operator's billing service. Saved under the data dir every 5 minutes and on
+  shutdown. Nothing about the person checking is kept.
+- Optional `X-TIP-API-Key`: checked by the operator's billing service
+  (`POST /api/api-keys/check`, SHA-256 of the key only), cached; a valid key
+  gets its own rate-limit bucket (`TIP_API_KEY_RATE_LIMIT_MAX`, default 6000
+  per window, or the key's own limit); a refused key is `401 api_key_invalid`;
+  a key that cannot be checked is ignored. Keyless requests keep the per-IP
+  limit.
+- `TIP_TRUST_PROXY` (hop count or proxy addresses) lets the limiter see the
+  real client behind a proxy. Unset keeps today's behavior; `true` is refused.
+- docs/API.md: the rate-limit section now matches the code, plus API keys,
+  lookup counts and roster paging.
+
 **Node 2.9.14: up to 25,000 team members, with absolute invite caps** (commit
 rule, gated on `ORG_MEMBERS.SEATS_V2_ACTIVATION_MS` = 2026-11-30 16:00 UTC;
 every node, partners included, on 2.9.14)
