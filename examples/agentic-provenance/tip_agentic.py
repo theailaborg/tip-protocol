@@ -1419,8 +1419,19 @@ class SiteGateway:
         log_retention: Iterable[str] = (),
         seal_for: bytes | None = None,
         max_backdate_ms: int | None = None,
+        safe_state_actions: Iterable[tuple[str, str]] = (),
     ) -> None:
         self.signer = signer
+        # Declared safe-state actions, as (action, resource prefix). While the
+        # revocation registry cannot be read, only these stay available, on
+        # the last good copy of the registry, and their Receipts are marked
+        # degraded. They never touch a person's record or spend a shared limit.
+        self.safe_state_actions: list[tuple[str, str]] = []
+        for pair in safe_state_actions:
+            if (not isinstance(pair, (tuple, list)) or len(pair) != 2
+                    or not all(isinstance(x, str) and x for x in pair)):
+                raise ValueError("a safe-state action is an (action, resource prefix) pair")
+            self.safe_state_actions.append((pair[0], pair[1]))
         self.site_identity = site_identity
         self.directory = directory
         self.clock = clock
@@ -1692,6 +1703,16 @@ class SiteGateway:
                 if handle["subject"] is not None:
                     handle["lease"]["subjects"].add(handle["subject"])
 
+    def _safe_state(self, body: dict) -> bool:
+        """Is this request a declared safe-state action that may run while the
+        registry cannot be read? Never for a person's record or a spend."""
+        action, resource = body.get("action"), body.get("resource")
+        if not isinstance(action, str) or not isinstance(resource, str):
+            return False
+        if "spend" in body or self.is_personal(resource) or resource in self.subject_of:
+            return False
+        return any(action == a and resource.startswith(prefix) for a, prefix in self.safe_state_actions)
+
     def submit(self, request, delegations, revocations=(), content=None, upstream_evidence=None,
                approval=None):
         # All agents sharing this gateway check and consume budgets under one
@@ -1769,8 +1790,12 @@ class SiteGateway:
         reserved_replay_key = replay_key
 
         # Without the registry the gateway cannot show the chain is unrevoked.
+        # Only declared safe-state actions continue, on the last good copy,
+        # and their Receipts say so.
         if not self.directory.registry_available:
-            return decide("rejected", "revocation registry unavailable")
+            if not self._safe_state(body):
+                return decide("rejected", "revocation registry unavailable")
+            extra["degraded"] = "revocation registry unavailable; declared safe-state action"
         # Presented revocations are published to the trusted registry first,
         # so they take effect now and are visible to every later check.
         for rv in revocations:

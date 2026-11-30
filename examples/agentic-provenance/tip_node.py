@@ -11,25 +11,29 @@ serves:
     GET /v1/revocations               revoked TIP-IDs and when
 
 Nothing is written to the node. The gateway reads the copy taken by the last
-`sync()`; when a sync fails the directory marks its registry unavailable, and
-the gateway then refuses every request ("revocation registry unavailable")
-until a later sync succeeds. Agent Records, Mandate revocations and Stop All
+`sync()`. When a sync fails the directory marks its registry unavailable, and
+the gateway refuses every request ("revocation registry unavailable") except
+declared safe-state actions, which run degraded on the last good copy, until
+a later sync succeeds. With nodes from two or more operators, each sync reads
+at least two of them and the stricter answer wins. Agent Records, Mandate revocations and Stop All
 records stay where they were: they are not TIP transactions yet.
 
-`limit_refusal` turns a gateway receipt refused by a shared limit into the
-same answer shape the node gives for a full organisation email pool
-(node 2.9.10, `email_sign_pool_limit`): status 429, a plain message, a code and
-details with used, limit and resets_at.
+`agent_reply` is what the agent is told for each request. A full shared
+limit answers 429 in the envelope of the node's organisation email pool
+answer (node 2.9.10, `email_sign_pool_limit`), but without `used`, `limit` or
+which limit refused. The signed Receipt itself stays with the site.
 
 License: TIPCL-1.0 (see LICENSE.txt at the repository root).
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import urllib.error
 import urllib.parse
 import urllib.request
+import time
 from datetime import datetime
 from typing import Callable
 
@@ -63,146 +67,246 @@ def _iso_ms(value) -> int:
 
 
 class TipNodeDirectory(ta.IdentityDirectory):
-    """An IdentityDirectory backed by a TIP node for TIP-ID keys and revocations."""
+    """An IdentityDirectory backed by TIP nodes for TIP-ID keys and revocations.
 
-    def __init__(self, node_url: str, fetch: Callable[[str], dict] | None = None,
-                 timeout: float = 5.0) -> None:
+    `nodes` is one node URL, or a list of {"url", "operator"} entries. When the
+    list names two or more operators, every sync must read at least two of
+    them, and where their answers differ the stricter one wins: a key counts
+    only while every node holds it in effect, and a TIP-ID is revoked from the
+    earliest time any node lists.
+    """
+
+    def __init__(self, nodes, fetch: Callable[[str], dict] | None = None,
+                 timeout: float = 5.0, clock: Callable[[], int] | None = None) -> None:
         super().__init__()
-        self.node_url = node_url.rstrip("/")
+        if isinstance(nodes, str):
+            nodes = [{"url": nodes, "operator": "operator-1"}]
+        self.nodes = [{"url": n["url"].rstrip("/"), "operator": n["operator"]} for n in nodes]
+        if not self.nodes or any(not isinstance(n["operator"], str) or not n["operator"] for n in self.nodes):
+            raise ValueError("each node needs a url and an operator name")
         self._fetch = fetch or (lambda url: _http_get_json(url, timeout))
+        self._clock = clock or (lambda: int(time.time() * 1000))
         self._followed: dict[str, str | None] = {}
-        self._key_history: dict[str, list[dict]] = {}
+        self._histories: dict[str, list[list[dict]]] = {}  # per TIP-ID, one history per node read
         self._tip_revoked: dict[str, int] = {}
         self.last_sync_error: str | None = None
+        self.last_sync_operators: list[str] = []
         self.registry_available = False  # nothing read yet
 
-    # -- reading the node ---------------------------------------------------
+    @property
+    def node_url(self) -> str:
+        """The first node (kept for single-node use)."""
+        return self.nodes[0]["url"]
+
+    @node_url.setter
+    def node_url(self, url: str) -> None:
+        self.nodes[0]["url"] = url.rstrip("/")
+
+    # -- reading the nodes --------------------------------------------------
 
     def follow(self, tip_identity: str, role: str | None = None) -> None:
-        """Read this TIP-ID from the node on every sync."""
+        """Read this TIP-ID from the nodes on every sync."""
         if not isinstance(tip_identity, str) or not tip_identity.startswith("tip://id/"):
             raise ValueError("only TIP identities are read from the node")
         self._followed[tip_identity] = role
 
-    def _get(self, path: str) -> dict:
-        answer = self._fetch(self.node_url + path)
+    def _get(self, base: str, path: str) -> dict:
+        answer = self._fetch(base + path)
         if not isinstance(answer, dict):
             raise NodeUnavailable(f"unexpected answer for {path}")
         if answer.get("ok") is False or "data" not in answer:
             raise NodeUnavailable(f"node refused {path}: {answer.get('error') or answer.get('status')}")
         return answer["data"]
 
+    def _read_node(self, base: str, now: int) -> tuple[dict, dict]:
+        """One node's key histories and revocations for the followed TIP-IDs."""
+        histories, statuses = {}, {}
+        for tip in self._followed:
+            quoted = urllib.parse.quote(tip, safe="")
+            identity = self._get(base, f"/v1/identity/{quoted}")
+            keys = self._get(base, f"/v1/identity/{quoted}/keys")
+            if identity.get("tip_id") != tip or keys.get("tip_id") != tip:
+                raise NodeUnavailable(f"node answered for a different identity than {tip}")
+            rows = []
+            for row in keys.get("keys") or []:
+                start, end = row.get("valid_from_ts"), row.get("valid_to_ts")
+                if (not isinstance(row.get("public_key"), str) or not ta._amount(start)
+                        or not (end is None or (ta._amount(end) and end > start))):
+                    raise NodeUnavailable(f"malformed key history for {tip}")
+                rows.append({"key": row["public_key"], "from": start, "until": end,
+                             "algorithm": row.get("algorithm")})
+            rows.sort(key=lambda r: r["from"])
+            if not rows or rows[-1]["until"] is not None:
+                raise NodeUnavailable(f"no current key for {tip}")
+            # The node lists a rotated key as its active key as soon as the
+            # rotation commits, which can be up to a day before the key starts.
+            # Accept either the newest key or the key in effect now.
+            in_effect = [r["key"] for r in rows if r["from"] <= now and (r["until"] is None or now < r["until"])]
+            if identity.get("public_key") not in (rows[-1]["key"], *in_effect):
+                raise NodeUnavailable(f"identity and key history disagree for {tip}")
+            histories[tip] = rows
+            statuses[tip] = identity.get("status")
+        listed = self._get(base, "/v1/revocations")
+        revoked = {}
+        for item in listed.get("revocations") or []:
+            tip = item.get("tip_id")
+            if isinstance(tip, str):
+                at = _iso_ms(item.get("timestamp"))
+                revoked[tip] = min(at, revoked.get(tip, at))
+        for tip, status in statuses.items():
+            # A revoked status with no dated revocation cannot be placed
+            # in time, so nothing can be shown valid: treat as unavailable.
+            if status == "revoked" and tip not in revoked:
+                raise NodeUnavailable(f"{tip} is revoked but the revocation is not listed")
+        return histories, revoked
+
     def sync(self) -> bool:
-        """Take a fresh copy from the node. True on success; on any failure the
-        previous copy is kept but marked unavailable, so the gateway refuses."""
-        try:
-            histories, statuses = {}, {}
-            for tip in self._followed:
-                quoted = urllib.parse.quote(tip, safe="")
-                identity = self._get(f"/v1/identity/{quoted}")
-                keys = self._get(f"/v1/identity/{quoted}/keys")
-                if identity.get("tip_id") != tip or keys.get("tip_id") != tip:
-                    raise NodeUnavailable(f"node answered for a different identity than {tip}")
-                rows = []
-                for row in keys.get("keys") or []:
-                    start, end = row.get("valid_from_ts"), row.get("valid_to_ts")
-                    if (not isinstance(row.get("public_key"), str) or not ta._amount(start)
-                            or not (end is None or (ta._amount(end) and end > start))):
-                        raise NodeUnavailable(f"malformed key history for {tip}")
-                    rows.append({"key": row["public_key"], "from": start, "until": end,
-                                 "algorithm": row.get("algorithm")})
-                rows.sort(key=lambda r: r["from"])
-                if not rows or rows[-1]["until"] is not None:
-                    raise NodeUnavailable(f"no current key for {tip}")
-                if identity.get("public_key") != rows[-1]["key"]:
-                    raise NodeUnavailable(f"identity and key history disagree for {tip}")
-                histories[tip] = rows
-                statuses[tip] = identity.get("status")
-            listed = self._get("/v1/revocations")
-            revoked = {}
-            for item in listed.get("revocations") or []:
-                tip = item.get("tip_id")
-                if isinstance(tip, str):
-                    at = _iso_ms(item.get("timestamp"))
-                    revoked[tip] = min(at, revoked.get(tip, at))
-            for tip, status in statuses.items():
-                # A revoked status with no dated revocation cannot be placed
-                # in time, so nothing can be shown valid: treat as unavailable.
-                if status == "revoked" and tip not in revoked:
-                    raise NodeUnavailable(f"{tip} is revoked but the revocation is not listed")
-        except NodeUnavailable as exc:
-            self.last_sync_error = str(exc)
+        """Take a fresh copy from the nodes. True on success. On failure the
+        previous copy is kept but marked unavailable, so the gateway refuses
+        everything except declared safe-state actions."""
+        now = self._clock()
+        operators = {n["operator"] for n in self.nodes}
+        needed = min(2, len(operators))
+        reads, errors = [], []
+        for node in self.nodes:
+            try:
+                reads.append((node["operator"], *self._read_node(node["url"], now)))
+            except NodeUnavailable as exc:
+                errors.append(f"{node['operator']}: {exc}")
+        read_operators = sorted({op for op, _, _ in reads})
+        if len(read_operators) < needed:
+            self.last_sync_error = ("; ".join(errors) or "no node answered") + (
+                f" (read {len(read_operators)} of the {needed} operators required)")
             self.registry_available = False
             return False
-        for tip, rows in histories.items():
-            self._key_history[tip] = rows
+        merged_hist: dict[str, list[list[dict]]] = {tip: [] for tip in self._followed}
+        merged_revoked: dict[str, int] = {}
+        for _, histories, revoked in reads:
+            for tip, rows in histories.items():
+                merged_hist[tip].append(rows)
+            for tip, at in revoked.items():
+                merged_revoked[tip] = min(at, merged_revoked.get(tip, at))
+        self._histories = merged_hist
+        self._tip_revoked = merged_revoked
+        for tip in self._followed:
             role = self._followed[tip]
             if role is not None and tip not in self._roles:
                 self._roles[tip] = role
-            self._keys[tip] = rows[-1]["key"]
-        self._tip_revoked = revoked
-        self.last_sync_error = None
+            current = self.key_for(tip)
+            if current is not None:
+                self._keys[tip] = current
+            else:
+                self._keys.pop(tip, None)
+        self.last_sync_error = "; ".join(errors) or None
+        self.last_sync_operators = read_operators
         self.registry_available = True
         return True
 
     # -- the IdentityDirectory answers --------------------------------------
 
-    def key_history(self, tip_identity: str) -> list[dict]:
-        return [dict(r) for r in self._key_history.get(tip_identity, [])]
+    def key_history(self, tip_identity: str, node: int = 0) -> list[dict]:
+        """The key history as one node reported it."""
+        per_node = self._histories.get(tip_identity) or [[]]
+        return [dict(r) for r in per_node[node]]
 
     def key_valid_at(self, tip_identity: str, key: str, at_ms: int) -> bool | None:
-        rows = self._key_history.get(tip_identity)
-        if rows is None:
+        per_node = self._histories.get(tip_identity)
+        if per_node is None:
             return super().key_valid_at(tip_identity, key, at_ms)
-        return any(r["key"] == key and r["from"] <= at_ms and (r["until"] is None or at_ms < r["until"])
-                   for r in rows)
+        # A key counts only inside its own window, from its start time, and
+        # only when every node read holds it there.
+        return all(any(r["key"] == key and r["from"] <= at_ms and (r["until"] is None or at_ms < r["until"])
+                       for r in rows) for rows in per_node)
+
+    def key_for(self, tip_identity: str) -> str | None:
+        """The key in effect now on every node read, or None when they differ."""
+        per_node = self._histories.get(tip_identity)
+        if per_node is None:
+            return super().key_for(tip_identity)
+        now = self._clock()
+        found = set()
+        for rows in per_node:
+            live = [r["key"] for r in rows if r["from"] <= now and (r["until"] is None or now < r["until"])]
+            if len(live) != 1:
+                return None
+            found.add(live[0])
+        return found.pop() if len(found) == 1 else None
 
     def identity_revoked_at(self, tip_identity: str) -> int | None:
         return self._tip_revoked.get(tip_identity)
 
 
-# -- answers in the node's limit format --------------------------------------
+# -- what the agent is told ---------------------------------------------------
 
-POOL_REASONS = {
-    "combined spend exceeds the principal budget": ("budget", "agent_budget_pool_limit"),
-    "combined access would exceed the principal's data-subject limit": ("exposure", "agent_subject_pool_limit"),
+# Refusal reasons that mean a shared limit is full. The agent is told only
+# that a shared limit was reached: not which one, and not how much of it
+# others used, because either can show whether a patient was already counted.
+POOL_REASON_PREFIXES = (
+    "combined spend exceeds the principal budget",
+    "combined access would exceed the principal's data-subject limit",
+    "would exceed this site's lease",
+)
+
+POOL_FULL = {
+    "status": 429,
+    "error": "This request would go over a shared limit set by the Mandate, so it was refused.",
+    "code": "agent_pool_limit",
+    "details": {"resets_at": None},
+}
+POOL_UNAVAILABLE = {
+    "status": 503,
+    "error": "The shared limit service cannot be reached, so the request was refused.",
+    "code": "agent_pool_unavailable",
+    "details": {"resets_at": None},
 }
 
 
-def limit_refusal(receipt: dict) -> dict | None:
-    """The node-style answer for a receipt refused because a shared limit is
-    full, or None when the receipt was refused for another reason.
+def _body(receipt) -> dict:
+    return receipt.get("body", receipt) if isinstance(receipt, dict) else {}
 
-    Shape as in node 2.9.10 (`email_sign_pool_limit`):
-        {"status": 429, "error": <message>, "code": <code>,
-         "details": {"used", "limit", "resets_at", ...}}
-    `resets_at` is null: Mandate limits have no window yet. Sliding windows
-    (whitepaper 8.10) would set it.
-    A limit service that cannot be reached is a different answer, 503, as the
-    node answers when consensus is not available.
+
+def limit_refusal(receipt: dict) -> dict | None:
+    """The answer an agent gets for a receipt refused by a shared limit, or
+    None when the receipt was refused for another reason (or allowed).
+
+    The envelope matches the node's organisation email pool answer
+    (`email_sign_pool_limit`, node 2.9.10): status 429 with an error, a code
+    and details. Unlike that answer it carries no `used`, no `limit` and no
+    pool id, and it is the same whichever limit refused. `resets_at` is null:
+    Mandate limits have no time window yet (whitepaper 8.10 would set it).
+    An unreachable limit service answers 503, as the node does when consensus
+    is not available.
     """
-    body = receipt.get("body", receipt) if isinstance(receipt, dict) else {}
+    body = _body(receipt)
     if body.get("decision") != "rejected" or not isinstance(body.get("reason"), str):
         return None
     reason = body["reason"]
     if reason == "limit service unavailable":
-        return {"status": 503, "error": "The shared limit service cannot be reached, so the request was refused.",
-                "code": "agent_pool_unavailable", "details": {"resets_at": None}}
-    for prefix, (kind, code) in POOL_REASONS.items():
-        if not reason.startswith(prefix):
-            continue
-        state = body.get(kind)
-        if not isinstance(state, dict):
-            return None
-        if kind == "budget":
-            used, limit = state.get("spent_before"), state.get("total")
-            error = (f"This principal's agents have used {limit:,} {state.get('unit')} together, "
-                     "all that the Mandate allows.")
-        else:
-            used, limit = state.get("subjects_before"), state.get("max_subjects")
-            error = (f"This principal's agents have reached {limit:,} people for "
-                     f"{state.get('purpose')}, all that the Mandate allows.")
-        return {"status": 429, "error": error, "code": code,
-                "details": {"used": used, "limit": limit, "resets_at": None,
-                            "principal_tip_id": state.get("principal"), "pool_id": state.get("id")}}
+        return copy.deepcopy(POOL_UNAVAILABLE)
+    if reason.startswith(POOL_REASON_PREFIXES):
+        return copy.deepcopy(POOL_FULL)
     return None
+
+
+def agent_reply(outcome: dict) -> dict:
+    """What goes back to the agent for one submitted request.
+
+    The signed Receipt, with its counts, budgets and reasons, stays with the
+    site and its auditors. The agent gets only the decision, a receipt id it
+    can cite, and for a full shared limit the 429 answer above. Degraded
+    safe-state actions say so, because the agent must know the registry was
+    not read.
+    """
+    receipt = outcome["receipt"]
+    body = _body(receipt)
+    rid = ta.record_id(receipt)
+    if body.get("decision") == "committed":
+        reply = {"status": 200, "receipt_id": rid}
+        if "degraded" in body:
+            reply["degraded"] = True
+        return reply
+    pool = limit_refusal(receipt)
+    if pool is not None:
+        return {**pool, "receipt_id": rid}
+    return {"status": 403, "error": "The request was refused.", "code": "agent_request_refused",
+            "receipt_id": rid}

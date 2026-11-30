@@ -7,6 +7,8 @@ public endpoints and commit before the gateway reads them back.
 
 Scenario (synthetic): a hospital lets three claim-preparation agents read
 patient records for one batch of claims, at most four patients together.
+Some tests run two nodes for two operators, to check that the stricter
+answer wins when they differ.
 """
 
 import json
@@ -22,12 +24,13 @@ from pathlib import Path
 import pytest
 
 import tip_agentic as ta
-from tip_node import NodeUnavailable, TipNodeDirectory, limit_refusal
+from tip_node import POOL_FULL, NodeUnavailable, TipNodeDirectory, agent_reply, limit_refusal
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 HOUR = 3_600_000
 PATIENTS = "https://hospital.example/patients/"
+NOTICES = "https://hospital.example/notices/"
 PURPOSE = "claim-preparation"
 EXPOSURE = {"id": "claims-batch-17", "purpose": PURPOSE, "max_subjects": 4}
 
@@ -40,22 +43,46 @@ def now_ms() -> int:
     return int(time.time() * 1000)
 
 
-@pytest.fixture(scope="module")
-def node():
+def _start_node():
     proc = subprocess.Popen(["node", str(HERE / "local_tip_node.js"), "0"], cwd=REPO,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    line = ""
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        line = proc.stdout.readline()
+        if line.startswith("READY ") or proc.poll() is not None:
+            break
+    if not line.startswith("READY "):
+        proc.terminate()
+        raise AssertionError("local TIP node did not start")
+    return proc, f"http://127.0.0.1:{int(line.split()[1])}"
+
+
+@pytest.fixture(scope="module")
+def node():
+    proc, url = _start_node()
     try:
-        line = ""
-        deadline = time.time() + 60
-        while time.time() < deadline:
-            line = proc.stdout.readline()
-            if line.startswith("READY ") or proc.poll() is not None:
-                break
-        assert line.startswith("READY "), "local TIP node did not start"
-        yield f"http://127.0.0.1:{int(line.split()[1])}"
+        yield url
     finally:
         proc.terminate()
         proc.wait(timeout=10)
+
+
+@pytest.fixture(scope="module")
+def node_b():
+    """A second node, standing for a second operator."""
+    proc, url = _start_node()
+    try:
+        yield url
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def dead_url():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return f"http://127.0.0.1:{s.getsockname()[1]}"
 
 
 def post(url, body):
@@ -71,61 +98,73 @@ _counter = iter(range(1, 10_000))
 
 
 class Hospital:
-    """One hospital TIP-ID on the node, three agents, one site."""
+    """One hospital TIP-ID on one or two nodes, three agents, one site."""
 
-    def __init__(self, node_url):
+    def __init__(self, node_url, *others, safe_state=()):
+        self.urls = [node_url, *others]
         self.node = node_url
         n = next(_counter)
         self.seed = bytes([n % 251 + 1]) * 32
         self.tip = f"tip://id/US-{ta.shake256(f'hospital-{n}-{time.time_ns()}')[:16]}"
         self.signer = ta.Signer.from_seed(self.seed)
-        seeded = post(f"{node_url}/_harness/identity", {"tip_id": self.tip, "seed_hex": self.seed.hex()})
-        assert seeded["public_key"] == self.signer.public_key_hex  # same FIPS 204 key from the same seed
-        self.directory = TipNodeDirectory(node_url)
+        for url in self.urls:
+            seeded = post(f"{url}/_harness/identity", {"tip_id": self.tip, "seed_hex": self.seed.hex()})
+            assert seeded["public_key"] == self.signer.public_key_hex  # same FIPS 204 key from the same seed
+        self.directory = TipNodeDirectory(
+            [{"url": u, "operator": f"operator-{i + 1}"} for i, u in enumerate(self.urls)])
         self.directory.follow(self.tip, "principal")
         assert self.directory.sync(), self.directory.last_sync_error
         self.site = ta.Signer.generate()
         self.site_id = ta.tip_id("IN", self.site.public_key_hex)
         self.directory.register(self.site_id, self.site.public_key_hex)
         self.now = now_ms()
-        self.gw = ta.SiteGateway(self.site, self.site_id, self.directory, lambda: self.now)
+        self.gw = ta.SiteGateway(self.site, self.site_id, self.directory, lambda: self.now,
+                                 safe_state_actions=safe_state)
         for p in range(1, 8):
             for doc in ("summary", "bill"):
                 resource = f"{PATIENTS}p{p}/{doc}"
                 self.gw.store[resource] = f"synthetic {doc} for patient {p}".encode()
                 self.gw.subject_of[resource] = ta.shake256(f"salt-17|patient-{p}")
+        self.gw.store[NOTICES + "visiting-hours"] = b"Visiting hours: 10:00 to 18:00"
         self.agents = [ta.Signer.generate() for _ in range(3)]
         self.mandates = [self.mandate(a) for a in self.agents]
 
     def mandate(self, agent, signer=None, issued_at=None):
         return ta.issue_delegation(signer or self.signer, self.tip, agent.public_key_hex,
-                                   ta.make_scope(["read"], [PATIENTS]), self.now - HOUR, self.now + HOUR,
+                                   ta.make_scope(["read"], [PATIENTS, NOTICES]), self.now - HOUR, self.now + HOUR,
                                    issued_at=issued_at, exposure=dict(EXPOSURE))
 
-    def read(self, n, patient, doc="summary", mandate=None):
+    def read(self, n, patient, doc="summary", mandate=None, resource=None):
         self.now = max(self.now + 1, now_ms())
         mandate = mandate or self.mandates[n]
-        req = ta.make_request(self.agents[n], [ta.record_id(mandate)], "read",
-                              f"{PATIENTS}p{patient}/{doc}", self.now, purpose=PURPOSE)
+        resource = resource or f"{PATIENTS}p{patient}/{doc}"
+        purpose = PURPOSE if resource.startswith(PATIENTS) else None
+        req = ta.make_request(self.agents[n], [ta.record_id(mandate)], "read", resource, self.now,
+                              **({"purpose": purpose} if purpose else {}))
         return req, self.gw.submit(req, [mandate])
 
-    def rotate(self, new_seed):
-        effective_at = now_ms() + 300
+    def rotate(self, new_seed, on=None, delay_ms=300, wait=True):
+        """Rotate the key on the given nodes (all by default). Returns its start time."""
+        effective_at = now_ms() + delay_ms
         signed = post(f"{self.node}/_harness/sign-rotation", {
             "tip_id": self.tip, "old_seed_hex": self.seed.hex(),
             "new_seed_hex": new_seed.hex(), "effective_at": effective_at})
         quoted = urllib.parse.quote(self.tip, safe="")
-        sent = post(f"{self.node}/v1/identity/{quoted}/keys/rotate", signed)
-        assert sent["status"] == 202, sent
-        time.sleep(0.4)
-        post(f"{self.node}/_harness/commit", {})
+        for url in (on or self.urls):
+            sent = post(f"{url}/v1/identity/{quoted}/keys/rotate", signed)
+            assert sent["status"] == 202, sent
+        if wait:
+            time.sleep(delay_ms / 1000 + 0.1)
+        for url in (on or self.urls):
+            post(f"{url}/_harness/commit", {})
         return effective_at
 
-    def revoke(self):
+    def revoke(self, on=None):
         signed = post(f"{self.node}/_harness/sign-revocation", {"tip_id": self.tip})
-        sent = post(f"{self.node}/v1/revocations", signed)
-        assert sent["status"] == 202, sent
-        post(f"{self.node}/_harness/commit", {})
+        for url in (on or self.urls):
+            sent = post(f"{url}/v1/revocations", signed)
+            assert sent["status"] == 202, sent
+            post(f"{url}/_harness/commit", {})
 
 
 def decision(out):
@@ -157,15 +196,45 @@ def test_a_tip_id_the_node_does_not_know_refuses_everything(node):
 
 def test_an_unreachable_node_fails_closed(node):
     h = Hospital(node)
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        dead = s.getsockname()[1]
-    h.directory.node_url = f"http://127.0.0.1:{dead}"
+    h.directory.node_url = dead_url()
     assert h.directory.sync() is False
     assert decision(h.read(0, 1)[1]) == ("rejected", "revocation registry unavailable")
     h.directory.node_url = node
     assert h.directory.sync()
     assert decision(h.read(0, 1)[1])[0] == "committed"
+
+
+def test_declared_safe_state_actions_continue_degraded_while_the_node_is_down(node):
+    h = Hospital(node, safe_state=[("read", NOTICES)])
+    h.directory.node_url = dead_url()
+    assert h.directory.sync() is False
+    # A declared safe-state action runs on the last good copy, marked degraded.
+    _, out = h.read(0, 0, resource=NOTICES + "visiting-hours")
+    body = out["receipt"]["body"]
+    assert body["decision"] == "committed"
+    assert body["degraded"] == "revocation registry unavailable; declared safe-state action"
+    assert agent_reply(out) == {"status": 200, "receipt_id": ta.record_id(out["receipt"]), "degraded": True}
+    # A patient's record is never a safe-state action.
+    assert decision(h.read(1, 2)[1]) == ("rejected", "revocation registry unavailable")
+    # Once the node answers again, the degraded mark goes away.
+    h.directory.node_url = node
+    assert h.directory.sync()
+    _, again = h.read(0, 0, resource=NOTICES + "visiting-hours")
+    assert "degraded" not in again["receipt"]["body"]
+
+
+def test_safe_state_declarations_are_narrow():
+    gw = ta.SiteGateway(ta.Signer.generate(), "tip://site/x", ta.IdentityDirectory(), lambda: 0,
+                        safe_state_actions=[("read", NOTICES)])
+    gw.subject_of[NOTICES + "p1"] = "subject"
+    assert gw._safe_state({"action": "read", "resource": NOTICES + "a"})
+    assert not gw._safe_state({"action": "update", "resource": NOTICES + "a"})
+    assert not gw._safe_state({"action": "read", "resource": PATIENTS + "p1/summary"})
+    assert not gw._safe_state({"action": "read", "resource": NOTICES + "p1"})          # a person's record
+    assert not gw._safe_state({"action": "read", "resource": NOTICES + "a", "spend": {}})  # a spend
+    with pytest.raises(ValueError):
+        ta.SiteGateway(ta.Signer.generate(), "tip://site/x", ta.IdentityDirectory(), lambda: 0,
+                       safe_state_actions=["read"])
 
 
 def test_key_rotation_on_the_node_retires_old_mandates_but_keeps_old_evidence(node):
@@ -212,27 +281,33 @@ def test_revoking_the_tip_id_on_the_node_stops_its_agents(node):
     assert ta.verify_evidence(bundle, h.directory).status == ta.VALID
 
 
-def test_a_full_patient_pool_answers_like_the_node_email_pool(node):
+def test_a_full_patient_pool_tells_the_agent_nothing_about_the_count(node):
     h = Hospital(node)
     for agent, patient in ((0, 1), (1, 2), (2, 3), (0, 4)):
         assert decision(h.read(agent, patient)[1])[0] == "committed"
     out = h.read(1, 5)[1]
-    answer = limit_refusal(out["receipt"])
-    assert answer == {
+    # The node email pool envelope (node 2.9.10), without used, limit or pool id.
+    assert limit_refusal(out["receipt"]) == POOL_FULL == {
         "status": 429,
-        "error": "This principal's agents have reached 4 people for claim-preparation, all that the Mandate allows.",
-        "code": "agent_subject_pool_limit",
-        "details": {"used": 4, "limit": 4, "resets_at": None,
-                    "principal_tip_id": h.tip, "pool_id": "claims-batch-17"},
+        "error": "This request would go over a shared limit set by the Mandate, so it was refused.",
+        "code": "agent_pool_limit",
+        "details": {"resets_at": None},
     }
-    # Same envelope as the node's email_sign_pool_limit answer (node 2.9.10).
-    assert set(answer) == {"status", "error", "code", "details"}
-    assert {"used", "limit", "resets_at"} <= set(answer["details"])
-    # A patient already counted is still readable, and is not a refusal.
-    assert limit_refusal(h.read(2, 1, doc="bill")[1]["receipt"]) is None
+    reply = agent_reply(out)
+    assert reply == {**POOL_FULL, "receipt_id": ta.record_id(out["receipt"])}
+    assert set(reply) == {"status", "error", "code", "details", "receipt_id"}
+    assert reply["details"] == {"resets_at": None}
+    text = json.dumps(reply)
+    for leak in ('"used"', '"limit"', "subjects", "claims-batch-17", "data-subject", "people", h.tip):
+        assert leak not in text
+    # The signed Receipt keeps the counts, for the site and its auditors.
+    assert out["receipt"]["body"]["exposure"]["subjects_before"] == 4
+    # A patient already counted is still readable; the agent sees only 200.
+    allowed = h.read(2, 1, doc="bill")[1]
+    assert agent_reply(allowed) == {"status": 200, "receipt_id": ta.record_id(allowed["receipt"])}
 
 
-def test_a_full_budget_pool_answers_429_and_an_unreachable_limit_service_503():
+def test_budget_and_people_limits_give_the_agent_the_same_answer(node):
     from test_conformance import LedgerWorld
     lw = LedgerWorld()
     refused = None
@@ -242,12 +317,26 @@ def test_a_full_budget_pool_answers_429_and_an_unreachable_limit_service_503():
             refused = out
             break
     assert refused is not None
-    answer = limit_refusal(refused["receipt"])
-    assert answer["status"] == 429 and answer["code"] == "agent_budget_pool_limit"
-    assert answer["details"]["limit"] == refused["receipt"]["body"]["budget"]["total"]
+    budget_answer = limit_refusal(refused["receipt"])
+    h = Hospital(node)
+    for agent, patient in ((0, 1), (1, 2), (2, 3), (0, 4)):
+        h.read(agent, patient)
+    people_answer = limit_refusal(h.read(1, 5)[1]["receipt"])
+    assert budget_answer == people_answer == POOL_FULL
     lw.links[0].online = False
     _, down = lw.pay(0, 1)
     assert limit_refusal(down["receipt"])["status"] == 503
+
+
+def test_other_refusals_do_not_give_the_agent_the_reason(node):
+    h = Hospital(node)
+    stranger = ta.issue_delegation(ta.Signer.generate(), h.tip, h.agents[0].public_key_hex,
+                                   ta.make_scope(["read"], [PATIENTS]), h.now - HOUR, h.now + HOUR,
+                                   exposure=dict(EXPOSURE))
+    _, out = h.read(0, 1, mandate=stranger)
+    assert out["receipt"]["body"]["decision"] == "rejected"
+    assert agent_reply(out) == {"status": 403, "error": "The request was refused.",
+                                "code": "agent_request_refused", "receipt_id": ta.record_id(out["receipt"])}
 
 
 def test_a_bad_node_answer_is_never_trusted():
@@ -265,3 +354,62 @@ def test_a_bad_node_answer_is_never_trusted():
     with pytest.raises(ValueError):
         d.follow("https://not-a-tip-id")
     assert issubclass(NodeUnavailable, ConnectionError)
+
+
+def test_a_key_counts_only_from_its_start_time(node):
+    """A rotation is recorded now but starts later. Until it starts, the old
+    key is still the key and the new one does not count."""
+    h = Hospital(node)
+    new_seed = bytes([0xEC]) * 32
+    starts = h.rotate(new_seed, delay_ms=20_000, wait=False)
+    assert h.directory.sync(), h.directory.last_sync_error
+    new_signer = ta.Signer.from_seed(new_seed)
+    # The node already lists the new key; it is not in effect yet.
+    assert h.directory.key_history(h.tip)[-1]["key"] == new_signer.public_key_hex
+    assert h.directory.key_for(h.tip) == h.signer.public_key_hex
+    assert decision(h.read(0, 1)[1])[0] == "committed"
+    early = h.mandate(h.agents[1], signer=new_signer, issued_at=h.now)
+    assert decision(h.read(1, 2, mandate=early)[1])[0] == "rejected"
+    # After the start time the new key counts and the old one has stopped.
+    h.now = starts + 1
+    fresh = h.mandate(h.agents[1], signer=new_signer, issued_at=h.now)
+    assert decision(h.read(1, 2, mandate=fresh)[1])[0] == "committed"
+    assert decision(h.read(0, 3)[1])[0] == "rejected"
+
+
+def test_two_operators_are_both_read(node, node_b):
+    h = Hospital(node, node_b)
+    assert h.directory.last_sync_operators == ["operator-1", "operator-2"]
+    assert decision(h.read(0, 1)[1])[0] == "committed"
+    # With two operators configured, one answering is not enough.
+    h.directory.nodes[1]["url"] = dead_url()
+    assert h.directory.sync() is False
+    assert "2 operators required" in h.directory.last_sync_error
+    assert decision(h.read(0, 2)[1]) == ("rejected", "revocation registry unavailable")
+
+
+def test_when_nodes_differ_on_a_key_change_the_refusing_answer_wins(node, node_b):
+    h = Hospital(node, node_b)
+    new_seed = bytes([0xEB]) * 32
+    new_signer = ta.Signer.from_seed(new_seed)
+    h.rotate(new_seed, on=[node])            # only operator 1 has the key change so far
+    assert h.directory.sync()
+    fresh = h.mandate(h.agents[0], signer=new_signer, issued_at=h.now)
+    # Operator 1 refuses the old key, operator 2 refuses the new one: both refused.
+    assert decision(h.read(0, 1)[1])[0] == "rejected"
+    assert decision(h.read(0, 1, mandate=fresh)[1])[0] == "rejected"
+    assert h.directory.key_for(h.tip) is None
+    # Once operator 2 has the same change, the new key works.
+    h.rotate(new_seed, on=[node_b])
+    assert h.directory.sync()
+    fresh = h.mandate(h.agents[0], signer=new_signer, issued_at=now_ms())
+    assert decision(h.read(0, 1, mandate=fresh)[1])[0] == "committed"
+
+
+def test_a_revocation_on_either_node_stops_the_agents(node, node_b):
+    h = Hospital(node, node_b)
+    assert decision(h.read(0, 1)[1])[0] == "committed"
+    h.revoke(on=[node_b])                    # only operator 2 lists it
+    assert h.directory.sync()
+    assert h.directory.identity_revoked_at(h.tip) is not None
+    assert "was revoked" in decision(h.read(1, 2)[1])[1]

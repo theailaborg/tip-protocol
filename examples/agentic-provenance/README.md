@@ -144,8 +144,8 @@ outside the RFC process. A protocol-level version would go through an RFC.
 
 ## Reading TIP-IDs from a TIP node
 
-`tip_node.py` gives the gateway a directory backed by a running TIP node. It
-reads endpoints the node already serves, and writes nothing to the node:
+`tip_node.py` gives the gateway a directory backed by running TIP nodes. It
+reads endpoints the nodes already serve, and writes nothing to them:
 
 | Endpoint | Used for |
 |---|---|
@@ -153,22 +153,39 @@ reads endpoints the node already serves, and writes nothing to the node:
 | `GET /v1/identity/{tipId}/keys` | every key it has held, with `valid_from_ts` and `valid_to_ts` |
 | `GET /v1/revocations` | revoked TIP-IDs and when |
 
-- A root Mandate must be signed by the principal's key both when it was issued
-  and when the agent acts. After a key change on the node, Mandates signed with
+- **Two operators.** Given nodes from two or more operators, every read needs
+  answers from at least two of them. Where they differ, the stricter answer
+  wins: a key counts only while every node holds it in effect, and a TIP-ID is
+  revoked from the earliest time any node lists.
+- **Start time.** A key counts only from its start time. A rotation can be
+  recorded up to a day before it starts, and the node lists the new key as
+  active from the moment it is recorded; until the start time the old key is
+  still the key.
+- **Key change.** A root Mandate must be signed by a key in effect both when it
+  was issued and when the agent acts. After a key change, Mandates signed with
   the old key stop authorising new actions and cannot be back-dated past the
   change; actions taken before it still verify at their own time.
-- A revoked principal TIP-ID stops its agents from the revocation time.
-- If the node cannot be read, or answers inconsistently, the gateway refuses
-  every request until the next good read.
-- `limit_refusal` answers a full shared limit the way the node answers a full
-  organisation email pool (`email_sign_pool_limit`, node 2.9.10): status 429
-  with `used`, `limit` and `resets_at`. An unreachable limit service is 503.
+- **Revocation.** A revoked principal TIP-ID stops its agents from the
+  revocation time.
+- **Node unreachable.** If the nodes cannot be read, or answer inconsistently,
+  the gateway refuses everything except the site's declared safe-state actions
+  (`safe_state_actions`, as action and resource prefix). Those run on the last
+  good copy and their Receipts are marked `degraded`. A safe-state action can
+  never touch a person's record or spend a shared limit.
+- **What the agent is told.** `agent_reply` gives the agent only the decision
+  and a receipt id. A full shared limit answers 429 in the envelope of the
+  node's organisation email pool answer (`email_sign_pool_limit`, node
+  2.9.10), but with no `used`, no `limit` and no pool id, and the same answer
+  whichever limit refused, because any of those can show whether a patient was
+  already counted. An unreachable limit service answers 503. The signed
+  Receipt, with its counts, stays with the site and its auditors.
 
 `local_tip_node.js` starts the node's own HTTP API, DAG and commit handler on
-this machine, in memory, for `test_tip_node.py`. Consensus is replaced by a
-queue the test commits. `record_trace.py` writes the same scenario as a
-replayable trace; the [live proof](https://tip-research-explorer.vercel.app/proof)
-re-checks every signature in it in the browser.
+this machine, in memory, for `test_tip_node.py`; some tests start two, one per
+operator. Consensus is replaced by a queue the test commits. `record_trace.py`
+writes the scenario as a replayable trace; the
+[live proof](https://tip-research-explorer.vercel.app/proof) re-checks every
+signature in it in the browser.
 
 ```bash
 npm install                       # at the repository root, once
