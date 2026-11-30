@@ -2,9 +2,19 @@
 
 const express = require("express");
 const { asyncHandler } = require("../middleware/error-handler");
+const { countLookup } = require("./_lookup-count");
 
-function createRouter({ identityService, profileService, keyService, orgMemberService }) {
+function createRouter({ identityService, profileService, keyService, orgMemberService, lookupMeter = null }) {
   const router = express.Router();
+
+  // A lookup of this TIP-ID's own record: counted with the TIP-ID as owner
+  // when it resolves, without an owner when it fails.
+  function metered(type, req, run) {
+    let result;
+    try { result = run(); } catch (e) { countLookup(lookupMeter, type, req, null); throw e; }
+    countLookup(lookupMeter, type, req, req.params.tipId);
+    return result;
+  }
 
   router.post("/identity/register", asyncHandler(async (req, res) => {
     const result = await identityService.register(req.body);
@@ -18,7 +28,7 @@ function createRouter({ identityService, profileService, keyService, orgMemberSe
   }));
 
   router.get("/identity/:tipId", asyncHandler((req, res) => {
-    res.json(identityService.resolve(req.params.tipId));
+    res.json(metered("tipid", req, () => identityService.resolve(req.params.tipId)));
   }));
 
   // Resolve an existing tip_id from a gov-id-derived dedup_hash. Mounted
@@ -39,11 +49,11 @@ function createRouter({ identityService, profileService, keyService, orgMemberSe
   }));
 
   router.get("/identity/:tipId/history", asyncHandler((req, res) => {
-    res.json(identityService.getHistory(req.params.tipId));
+    res.json(metered("history", req, () => identityService.getHistory(req.params.tipId)));
   }));
 
   router.get("/identity/:tipId/activity", asyncHandler((req, res) => {
-    res.json(identityService.getActivity(req.params.tipId, req.query));
+    res.json(metered("history", req, () => identityService.getActivity(req.params.tipId, req.query)));
   }));
 
   // ── Profile preferences (sparse update via UPDATE_PROFILE tx) ────────

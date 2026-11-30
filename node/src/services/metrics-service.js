@@ -734,7 +734,21 @@ function textLshSection(dag) {
   return out.join("\n");
 }
 
-function createMetricsService({ dag, config, consensus, network }) {
+// Public lookups served since start, one series per type. Owners and API keys
+// stay out of the labels (unbounded); GET /metrics/lookups serves those.
+function lookupSection(meter) {
+  if (!meter || typeof meter.totalsSinceStart !== "function") return null;
+  const name = "tip_lookups_total";
+  const out = [
+    `# HELP ${name} Public lookups served since start, by type (tipid, ctid, similar, history)`,
+    `# TYPE ${name} counter`,
+  ];
+  const totals = meter.totalsSinceStart();
+  for (const type of Object.keys(totals)) out.push(line(name, totals[type], { type }));
+  return out.join("\n");
+}
+
+function createMetricsService({ dag, config, consensus, network, lookupMeter = null }) {
   /**
    * Build the full Prometheus exposition body.
    * Always returns a string (never throws — failures inside any section
@@ -771,6 +785,9 @@ function createMetricsService({ dag, config, consensus, network }) {
     }
 
     sections.push(haltSection(consensus));
+
+    const lookupBlock = lookupSection(lookupMeter);
+    if (lookupBlock) sections.push(lookupBlock);
 
     const nodeId = config.nodeRegisteredId || config.nodeId || "unknown";
     const body = injectNodeLabel(sections.join("\n"), nodeId);

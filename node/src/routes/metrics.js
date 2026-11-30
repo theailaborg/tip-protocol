@@ -33,9 +33,9 @@ function _bearerOk(header, token) {
   return crypto.timingSafeEqual(a, b);
 }
 
-function createRouter({ dag, config, consensus, network }) {
+function createRouter({ dag, config, consensus, network, lookupMeter = null }) {
   const router = express.Router();
-  const metricsService = createMetricsService({ dag, config, consensus, network });
+  const metricsService = createMetricsService({ dag, config, consensus, network, lookupMeter });
 
   router.get("/metrics", (req, res) => {
     // TIP_METRICS_TOKEN set -> scrape-only endpoint on the public API port.
@@ -44,6 +44,21 @@ function createRouter({ dag, config, consensus, network }) {
       return res.status(401).type("text/plain").send("unauthorized");
     }
     res.type("text/plain; version=0.0.4").send(metricsService.buildBody());
+  });
+
+  // Today's and yesterday's lookups by record owner and API key, for the
+  // operator's billing service. Always behind TIP_METRICS_TOKEN: unlike the
+  // totals in /metrics, it names who is looked up and which key asked.
+  router.get("/metrics/lookups", (req, res) => {
+    res.set("Cache-Control", "no-store");
+    if (!config.metricsToken) {
+      return res.status(403).json({ error: "Lookup counts need TIP_METRICS_TOKEN on this node", code: "not_configured" });
+    }
+    if (!_bearerOk(req.headers.authorization, config.metricsToken)) {
+      return res.status(401).json({ error: "unauthorized", code: "unauthorized" });
+    }
+    if (!lookupMeter) return res.status(404).json({ error: "Lookup meter is off", code: "meter_off" });
+    res.json(lookupMeter.snapshot());
   });
 
   return router;

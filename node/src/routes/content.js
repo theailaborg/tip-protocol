@@ -2,6 +2,7 @@
 
 const express = require("express");
 const { asyncHandler } = require("../middleware/error-handler");
+const { countLookup, contentOwner } = require("./_lookup-count");
 
 // GET /content/:ctid?include=fingerprints[.modality,...]&video_every=N
 // Fingerprints are opt-in so the default response (browser-extension
@@ -23,8 +24,9 @@ function _resolveOpts(q) {
   return { ...opts, includeFingerprints: true, modalities, videoEvery: Math.max(1, Number(q.video_every) || 1) };
 }
 
-function createRouter({ contentService }) {
+function createRouter({ contentService, lookupMeter = null }) {
   const router = express.Router();
+  const ownerOf = (ctid) => (typeof contentService.ownerOf === "function" ? contentService.ownerOf(ctid) : null);
 
   router.post("/content/register", asyncHandler(async (req, res) => {
     const result = await contentService.register(req.body);
@@ -44,7 +46,18 @@ function createRouter({ contentService }) {
   }));
 
   router.get("/content/:ctid", asyncHandler(async (req, res) => {
-    res.json(await contentService.resolve(req.params.ctid, _resolveOpts(req.query)));
+    const opts = _resolveOpts(req.query);
+    let rec;
+    try {
+      rec = await contentService.resolve(req.params.ctid, opts);
+    } catch (e) {
+      countLookup(lookupMeter, "ctid", req, null);
+      throw e;
+    }
+    const owner = contentOwner(rec);
+    countLookup(lookupMeter, "ctid", req, owner);
+    if (opts.includeSimilar) countLookup(lookupMeter, "similar", req, owner);
+    res.json(rec);
   }));
 
   // OG card read — slim, crawler-cacheable projection used by the Open
@@ -59,7 +72,15 @@ function createRouter({ contentService }) {
   // each as a small content card for the FE. Advisory, off-DAG. ?limit (default
   // 5, max 20).
   router.get("/content/:ctid/similar", asyncHandler(async (req, res) => {
-    res.json(await contentService.findSimilar(req.params.ctid, { limit: req.query.limit }));
+    let result;
+    try {
+      result = await contentService.findSimilar(req.params.ctid, { limit: req.query.limit });
+    } catch (e) {
+      countLookup(lookupMeter, "similar", req, null);
+      throw e;
+    }
+    countLookup(lookupMeter, "similar", req, ownerOf(req.params.ctid));
+    res.json(result);
   }));
 
   // Lightweight async-prescan poll endpoint. Clients hit this after

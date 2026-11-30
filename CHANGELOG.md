@@ -11,6 +11,84 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+**Node 2.9.16: lookups by TIP-ID and CTID read per-owner lists** (API time
+and replay speed only, no consensus change and no activation; every answer is
+unchanged, so mixed versions are safe)
+- The in-memory store (and the Postgres mirror) keeps lists of transactions by
+  TIP-ID, by subject and by CTID, and of content by author and by byline.
+  `getTxsByTipId`, `getTxsBySubject`, `getTxsByTypeAndCtid`,
+  `getContentByAuthor`, `getContentBylined`, `hasVerification` and
+  `hasDispute` read them instead of walking every row. TIP-ID, CTID, history
+  and activity lookups, Trust Score replay and platform link commits no longer
+  slow down as the network grows. On testnode (181,105 records) these lookups
+  cost 20 to 50 ms of CPU each before.
+- Each list returns rows in exactly the order of a walk over every row, which
+  Trust Score replay relies on for timestamp ties.
+- The lists are checked against one full walk when the node opens and after a
+  snapshot install. A list that disagrees is switched off until restart and
+  that kind of lookup walks every row, so answers never change.
+  `TIP_INDEX_SELFCHECK` (0 to 1, test networks only) also compares that share
+  of live lookups with the full walk.
+- A write never fails because of a list: if working out a row's owners ever
+  throws, the row is still saved, the list is marked broken and that kind of
+  lookup walks every row until restart.
+- Snapshot-install prunes (`pruneTransactionsExcept`,
+  `pruneSupersededContentTxs`, `pruneCanonicalStateExcept`) pause the lists
+  and rebuild them in one walk, so deleting many rows from long lists does not
+  block the event loop. Rows with very long `authors[]` (possible before the
+  byline cap) are indexed in one pass.
+- SQLite (local development without Docker) keeps its current queries.
+
+**Node 2.9.15: fast rosters, lookup counts, API keys, real client IPs** (API
+time only, no consensus change and no activation; mixed versions are safe)
+- Roster reads by organization, member and add tx use indexes on the in-memory
+  store (and the Postgres mirror) instead of walking every org's rows, and
+  return rows in the same order as before. SQLite already reads by index.
+- An organization's email pool is counted in one pass over content and one over
+  the mempool (`countEmailsByAuthors` on every store) instead of a full content
+  summary per member, with the same totals.
+- `GET /identity/:org/members` takes optional `limit` (1 to 500) and `offset`;
+  without them the whole roster comes back as before.
+- Lookup meter: TIP-ID resolution, CTID resolution, near-similar search and
+  identity history/activity are counted per UTC day by record owner and API
+  key, node-local and off the DAG. `tip_lookups_total{type}` in `/metrics`;
+  `GET /metrics/lookups` (always behind `TIP_METRICS_TOKEN`) for the
+  operator's billing service. Saved under the data dir every 5 minutes and on
+  shutdown. Nothing about the person checking is kept. The data folder must be
+  writable by the node's user (Docker: `sudo chown 1001:1001 data` on the
+  host, since the compose bind mount is root-owned); otherwise the node warns
+  once and counts in memory.
+- Optional `X-TIP-API-Key`: checked by the operator's billing service
+  (`POST /api/api-keys/check`, SHA-256 of the key only), cached; a valid key
+  gets its own rate-limit bucket (`TIP_API_KEY_RATE_LIMIT_MAX`, default 6000
+  per window, or the key's own limit); a refused key is `401 api_key_invalid`;
+  a key that cannot be checked is ignored. Keyless requests keep the per-IP
+  limit.
+- `TIP_TRUST_PROXY` (hop count or proxy addresses) lets the limiter see the
+  real client behind a proxy. Unset keeps today's behavior; `true` is refused.
+- docs/API.md: the rate-limit section now matches the code, plus API keys,
+  lookup counts and roster paging.
+
+**Node 2.9.14: up to 25,000 team members, with absolute invite caps** (commit
+rule, gated on `ORG_MEMBERS.SEATS_V2_ACTIVATION_MS` = 2026-11-30 16:00 UTC;
+every node, partners included, on 2.9.14)
+- Consensus seat ceiling: 1 member before `SEATS_ACTIVATION_MS`, 250
+  (`MAX_MEMBER_LIMIT`) from it, and 25,000 (`SEATS_V2_MAX_MEMBER_LIMIT`) from
+  `SEATS_V2_ACTIVATION_MS`, decided by the tx timestamp. The second step only
+  applies once the first has, so a cluster pinned before the first stays at 1.
+- Invites are capped in absolute numbers on top of the multipliers:
+  `MAX_INVITES_PER_DAY` (2,500 in a rolling 24 h) and `MAX_OPEN_INVITES`
+  (5,000). At every ceiling up to 250 these equal the multiplied values (250 x
+  10 and 250 x 3 stay under them), so they only bind above 250. The API's own
+  open-invite check uses the same cap.
+- Seats inside the ceiling stay operator policy (`/api/team-seats/check`).
+  A node still on 2.9.13 after the activation rejects a 251st member, so it
+  only diverges if an organization actually passes 250 members. Operators keep
+  every organization's allowance at 250 or below until all nodes run 2.9.14.
+- `TIP_ORG_SEATS_V2_ACTIVATION_MS` overrides the second step on an isolated
+  cluster only, like `TIP_ORG_SEATS_ACTIVATION_MS`; a malformed value refuses to
+  boot. Both are now listed in `.env.example`.
+
 **Node 2.9.13: a retraction costs 10 points, down from 50** (API time only, no
 consensus change and no activation; mixed versions are safe)
 - A voluntary retraction now takes 10 points off the author's Trust Score
