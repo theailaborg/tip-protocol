@@ -365,6 +365,30 @@ describe("similar", () => {
     expect(shared.score).toBeLessThan(alone.score);
   });
 
+  test("one shared paragraph key is not a match, two are", async () => {
+    const fx = setup({ routes: { [route(real)]: real.bytes } });
+    const tx = await commitSnapshot(fx, real);
+    const line = LINES.find((l) => l.paragraph_keys.length >= 20);
+    const key = pageKeyFor(tx.tx_id, line.url);
+    expect((await matchSitePassages(fx.dag, line.paragraph_keys.slice(0, 1), POSTER)).find((h) => h.ctid === key)).toBeUndefined();
+    expect((await matchSitePassages(fx.dag, line.paragraph_keys.slice(0, 2), POSTER)).find((h) => h.ctid === key))
+      .toEqual(expect.objectContaining({ modality: "site_text", shared_keys: 2, weighted: 2 }));
+  });
+
+  test("a key a page's pack lists twice is stored once, so it still counts as one shared key", async () => {
+    let target = null;
+    const dup = repack({ mutate: (lines) => {
+      target = lines.find((l) => l.paragraph_keys && l.paragraph_keys.length >= 20);
+      target.paragraph_keys = [target.paragraph_keys[0], ...target.paragraph_keys];
+      return lines;
+    } });
+    const fx = setup({ routes: { [route(dup)]: dup.bytes } });
+    const tx = await commitSnapshot(fx, dup);
+    const key = pageKeyFor(tx.tx_id, target.url);
+    expect(await fx.dag.getSitePage(key)).toEqual(expect.objectContaining({ paragraph_keys: target.paragraph_keys.slice(1).join(" ") }));
+    expect((await matchSitePassages(fx.dag, [target.paragraph_keys[0]], POSTER)).find((h) => h.ctid === key)).toBeUndefined();
+  });
+
   test("a post with a page's text is warned at registration with the archived page", async () => {
     const fx = setup({ routes: { [route(real)]: real.bytes } });
     const tx = await commitSnapshot(fx, real);

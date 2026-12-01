@@ -105,7 +105,8 @@ upgrades before it; `TIP_SITE_SNAPSHOT_ACTIVATION_MS` overrides it outside produ
   without one so they are rebuilt) instead of rebuilding the tree. A snapshot holds at
   most 20,000 pages.
 - Similar search: archived pages are found by text and pictures, and by documents
-  through paragraph keys weighted by how many site owners hold them; returned apart from
+  through paragraph keys weighted by how many site owners hold them, needing at least 2
+  distinct shared keys so one common phrase alone does not match; returned apart from
   content as `sites` (`GET /v1/content/:ctid/similar`) and `near_duplicate_sites`
   (`POST /v1/content/register`).
 - tip-content-fingerprint 2.9.0 (`cf-web-1`, the v2.9.0 release tarball, SHAKE-256

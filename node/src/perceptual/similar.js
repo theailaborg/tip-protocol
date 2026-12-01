@@ -47,7 +47,8 @@ async function matchSitePassages(dag, keys, owner) {
       cands.set(r.ctid, c);
     }
   }
-  const ranked = [...cands.values()].filter((c) => c.weighted >= 1)
+  // shared counts distinct keys: a page stores each paragraph key once and every query key sits in one group.
+  const ranked = [...cands.values()].filter((c) => c.weighted >= 1 && c.shared >= SITE_INGEST.MIN_SHARED_KEYS)
     .sort((a, b) => (b.weighted - a.weighted) || (a.ctid < b.ctid ? -1 : 1))
     .slice(0, DOCUMENT_MATCH.MAX_CANDIDATES);
   const hits = [];

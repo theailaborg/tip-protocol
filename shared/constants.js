@@ -1230,6 +1230,7 @@ const DOMAIN_QUORUM = Object.freeze({
 const SITE_INGEST = Object.freeze({
   PAGE_KEY_PREFIX: "site:",              // perceptual-index key: site:<snapshot tx_id>:<16 hex of SHAKE-256(url)>
   PASSAGE_PROFILE: "cf-web-1",           // document_passage profile for site paragraph keys
+  MIN_SHARED_KEYS: 2,                    // distinct paragraph keys a page must share with a document to match
   MAX_PACK_BYTES: 64 * 1024 * 1024,      // downloaded (gzip) bytes; readPack caps the unpacked size
   FETCH_TIMEOUT_MS: 60 * 1000,
   RETRY_BASE_MS: 60 * 1000,              // doubles per failed attempt
