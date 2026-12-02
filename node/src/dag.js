@@ -258,6 +258,17 @@ function _canonPlatformLink(r) {
     tx_id: r.tx_id,
   };
 }
+// TIP_INDEX_SELFCHECK: share of list lookups (0 to 1) also compared with the
+// full walk, for test networks. Unset or 0 in production.
+function _indexSelfCheckRate() {
+  const n = Number(process.env.TIP_INDEX_SELFCHECK || 0);
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 1) : 0;
+}
+function _sameRows(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
 // Byline test shared by the stores: in authors[] but not the owning author.
 function _isBylined(c, tipId) {
   return c.author_tip_id !== tipId && Array.isArray(c.authors) && c.authors.some(a => a && a.tip_id === tipId);
@@ -566,29 +577,177 @@ class SmtMap extends Map {
   }
 }
 
+// Rows by owner, in the map's own order, so a lookup by TIP-ID or CTID reads
+// one owner's keys instead of walking every row (2.9.16). The order must match
+// a filter over the whole map exactly: Trust Score replay keeps timestamp ties
+// in read order, so a different order could change a score on one node.
+// A new key goes last, as it does in the map. An overwrite keeps the key's
+// place in the map, so an owner it gains is rebuilt from the map (owners of a
+// row almost never change). Lists are arrays: a Set per owner costs far more.
+class OwnerIndex {
+  constructor(ownersOf) { this._ownersOf = ownersOf; this._lists = new Map(); this.broken = false; }
+  // A write must never throw because of a list. If working out a row's owners
+  // ever fails, the list is marked broken and its lookups walk every row.
+  _owners(v) {
+    try { return this._ownersOf(v); } catch (e) {
+      if (!this.broken) log.warn(`lookup lists: could not index a row (${e && e.message}); using the full walk until restart`);
+      this.broken = true;
+      return _NO_KEYS;
+    }
+  }
+  onSet(map, k, prev, v, isNew) {
+    if (isNew) { for (const o of this._owners(v)) this._push(o, k); return; }
+    const before = this._owners(prev), after = this._owners(v);
+    for (const o of before) if (!after.includes(o)) this._remove(o, k);
+    for (const o of after) if (!before.includes(o)) this._rebuild(map, o);
+  }
+  onDelete(k, prev) { for (const o of this._owners(prev)) this._remove(o, k); }
+  clear() { this._lists.clear(); }
+  // One walk of the map, for bulk deletes (snapshot install) where removing
+  // keys one by one from long lists would be slow.
+  rebuildAll(map) { this._lists = this._fresh(map); }
+  keys(owner) { return this._lists.get(owner) || _NO_KEYS; }
+  count(owner) { const a = this._lists.get(owner); return a ? a.length : 0; }
+  // True when every list matches a fresh walk of the map, key for key.
+  matches(map) {
+    if (this.broken) return false;
+    const fresh = this._fresh(map);
+    if (this.broken || fresh.size !== this._lists.size) return false;
+    for (const [o, a] of fresh) {
+      const b = this._lists.get(o);
+      if (!b || b.length !== a.length) return false;
+      for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+  _fresh(map) {
+    const fresh = new Map();
+    for (const [k, v] of Map.prototype.entries.call(map)) {
+      for (const o of this._owners(v)) { const a = fresh.get(o); if (a) a.push(k); else fresh.set(o, [k]); }
+    }
+    return fresh;
+  }
+  _push(o, k) { const a = this._lists.get(o); if (a) a.push(k); else this._lists.set(o, [k]); }
+  _remove(o, k) {
+    const a = this._lists.get(o);
+    if (!a) return;
+    const i = a.lastIndexOf(k);
+    if (i >= 0) a.splice(i, 1);
+    if (!a.length) this._lists.delete(o);
+  }
+  _rebuild(map, o) {
+    const out = [];
+    for (const [k, v] of Map.prototype.entries.call(map)) if (this._owners(v).includes(o)) out.push(k);
+    if (out.length) this._lists.set(o, out); else this._lists.delete(o);
+  }
+}
+const _NO_KEYS = Object.freeze([]);
+// Distinct non-empty strings, first seen first. Takes an array (no spread, so
+// a row with a very long authors[] from before the byline cap is fine) and
+// dedupes with a Set once the list is long.
+function _strOwners(ids) {
+  const out = [];
+  if (ids.length > 16) {
+    const seen = new Set();
+    for (const id of ids) if (typeof id === "string" && id && !seen.has(id)) { seen.add(id); out.push(id); }
+    return out;
+  }
+  for (const id of ids) if (typeof id === "string" && id && !out.includes(id)) out.push(id);
+  return out;
+}
+// Same fields getTxsByTipId and getContentByAuthor/getContentBylined match.
+// Stored rows must never be edited in place (saveTx and saveContent copy only
+// the top level); a list is built when a row is written.
+const _contentAuthor = (c) => (c ? _strOwners([c.author_tip_id]) : _NO_KEYS);
+const _contentBylines = (c) => {
+  if (!c || !Array.isArray(c.authors)) return _NO_KEYS;
+  const ids = [];
+  for (const a of c.authors) { const id = a && a.tip_id; if (id !== c.author_tip_id) ids.push(id); }
+  return _strOwners(ids);
+};
+const _txTipIds = (t) => (t && t.data ? _strOwners([t.data.tip_id, t.data.signer_tip_id, t.data.author_tip_id]) : _NO_KEYS);
+const _txSubjects = (t) => (t ? _strOwners(subjectTipIds(t)) : _NO_KEYS);
+const _txCtid = (t) => (t && t.data ? _strOwners([t.data.ctid]) : _NO_KEYS);
+
+// Transactions by TIP-ID, by subject and by CTID (2.9.16). Not part of the
+// state root: the map and its lists live in memory only.
+class TxMap extends Map {
+  constructor() {
+    super();
+    this._byTipId = new OwnerIndex(_txTipIds);
+    this._bySubject = new OwnerIndex(_txSubjects);
+    this._byCtid = new OwnerIndex(_txCtid);
+  }
+  set(k, v) {
+    const isNew = !super.has(k);
+    const prev = super.get(k);
+    super.set(k, v);
+    if (!this._bulk) for (const ix of this._indexes()) ix.onSet(this, k, prev, v, isNew);
+    return this;
+  }
+  delete(k) {
+    const prev = super.get(k);
+    const r = super.delete(k);
+    if (r && !this._bulk) for (const ix of this._indexes()) ix.onDelete(k, prev);
+    return r;
+  }
+  clear() { super.clear(); for (const ix of this._indexes()) ix.clear(); }
+  // Runs fn with the lists paused, then rebuilds them in one walk. fn is
+  // synchronous, so no lookup can read a paused list.
+  bulk(fn) {
+    this._bulk = true;
+    try { return fn(); } finally { this._bulk = false; for (const ix of this._indexes()) ix.rebuildAll(this); }
+  }
+  healthy() { return this._indexes().every(ix => !ix.broken); }
+  byTipId(id) { return this._rows(this._byTipId.keys(id)); }
+  bySubject(id) { return this._rows(this._bySubject.keys(id)); }
+  byCtid(ctid) { return this._rows(this._byCtid.keys(ctid)); }
+  indexesMatch() { return this._indexes().every(ix => ix.matches(this)); }
+  _indexes() { return [this._byTipId, this._bySubject, this._byCtid]; }
+  _rows(keys) { const out = new Array(keys.length); for (let i = 0; i < keys.length; i++) out[i] = super.get(keys[i]); return out; }
+}
+
 // Exact-hash lookups run on every registration commit and a public endpoint,
 // so they read this index instead of walking every record. A hash almost
 // always has one record, so its ctid is stored bare (a Set per hash costs
 // ~200 MB per million records); a Set only once a hash repeats.
 class ContentMap extends SmtMap {
-  constructor(owner, table) { super(owner, table); this._byHash = new Map(); }
+  constructor(owner, table) {
+    super(owner, table);
+    this._byHash = new Map();
+    this._byAuthor = new OwnerIndex(_contentAuthor);     // 2.9.16
+    this._byByline = new OwnerIndex(_contentBylines);
+  }
   set(k, v) {
+    const isNew = !super.has(k);
     const prev = super.get(k);
     super.set(k, v);
     if (prev && prev.content_hash !== v?.content_hash) this._unindex(k, prev.content_hash);
     if (v?.content_hash) this._index(k, v.content_hash);
+    if (!this._bulk) { this._byAuthor.onSet(this, k, prev, v, isNew); this._byByline.onSet(this, k, prev, v, isNew); }
     return this;
   }
   delete(k) {
     const prev = super.get(k);
     const r = super.delete(k);
     if (r && prev) this._unindex(k, prev.content_hash);
+    if (r && !this._bulk) { this._byAuthor.onDelete(k, prev); this._byByline.onDelete(k, prev); }
     return r;
   }
   clear() {
     super.clear();
     this._byHash.clear();
+    this._byAuthor.clear();
+    this._byByline.clear();
   }
+  byAuthor(tipId) { return this._byAuthor.keys(tipId).map(k => super.get(k)); }
+  bylined(tipId) { return this._byByline.keys(tipId).map(k => super.get(k)); }
+  ownerIndexesMatch() { return this._byAuthor.matches(this) && this._byByline.matches(this); }
+  bulk(fn) {
+    this._bulk = true;
+    try { return fn(); } finally { this._bulk = false; this._byAuthor.rebuildAll(this); this._byByline.rebuildAll(this); }
+  }
+  healthy() { return !this._byAuthor.broken && !this._byByline.broken; }
   ctidsByHash(h) {
     const cur = this._byHash.get(h);
     if (cur === undefined) return [];
@@ -612,10 +771,80 @@ class ContentMap extends SmtMap {
   }
 }
 
+// Roster reads run on every invite, accept, email signature and org-signed
+// post view, so they read these indexes instead of walking every org's rows.
+// Rows come back in the same order as a filter over the whole map: a key's
+// org and member never change, so each index keeps the map's insertion order.
+class OrgMemberMap extends SmtMap {
+  constructor(owner, table) {
+    super(owner, table);
+    this._byOrg = new Map();      // org_tip_id -> Set<invite_tx_id>
+    this._byMember = new Map();   // member_tip_id -> Set<invite_tx_id>
+    this._byAddTx = new Map();    // add_tx_id -> invite_tx_id
+  }
+  set(k, v) {
+    const prev = super.get(k);
+    super.set(k, v);
+    this._move(this._byOrg, k, prev && prev.org_tip_id, v && v.org_tip_id);
+    this._move(this._byMember, k, prev && prev.member_tip_id, v && v.member_tip_id);
+    if (prev && prev.add_tx_id && prev.add_tx_id !== (v && v.add_tx_id) && this._byAddTx.get(prev.add_tx_id) === k) {
+      this._byAddTx.delete(prev.add_tx_id);
+    }
+    if (v && v.add_tx_id && !this._byAddTx.has(v.add_tx_id)) this._byAddTx.set(v.add_tx_id, k);
+    return this;
+  }
+  delete(k) {
+    const prev = super.get(k);
+    const r = super.delete(k);
+    if (r && prev) {
+      this._move(this._byOrg, k, prev.org_tip_id, undefined);
+      this._move(this._byMember, k, prev.member_tip_id, undefined);
+      if (prev.add_tx_id && this._byAddTx.get(prev.add_tx_id) === k) this._byAddTx.delete(prev.add_tx_id);
+    }
+    return r;
+  }
+  clear() {
+    super.clear();
+    this._byOrg.clear();
+    this._byMember.clear();
+    this._byAddTx.clear();
+  }
+  byOrg(orgTipId) { return this._rows(this._byOrg.get(orgTipId)); }
+  byMember(memberTipId) { return this._rows(this._byMember.get(memberTipId)); }
+  byAddTx(addTxId) {
+    const k = this._byAddTx.get(addTxId);
+    const hit = k === undefined ? null : super.get(k);
+    if (hit && hit.add_tx_id === addTxId) return hit;
+    // Not indexed (or the indexed row moved on): fall back to the full walk.
+    for (const [key, r] of super.entries()) {
+      if (r.add_tx_id === addTxId) { this._byAddTx.set(addTxId, key); return r; }
+    }
+    return null;
+  }
+  _rows(keys) {
+    if (!keys) return [];
+    const out = [];
+    for (const k of keys) { const r = super.get(k); if (r) out.push(r); }
+    return out;
+  }
+  _move(index, k, from, to) {
+    if (from === to) return;
+    if (from !== undefined && from !== null) {
+      const s = index.get(from);
+      if (s) { s.delete(k); if (!s.size) index.delete(from); }
+    }
+    if (to !== undefined && to !== null) {
+      if (!index.has(to)) index.set(to, new Set());
+      index.get(to).add(k);
+    }
+  }
+}
+
 class MemoryStore {
   constructor() {
     this._smt = createSMT();   // #88 , must exist before any canonical map
-    this._txs = new Map();  // tx_id -> tx
+    this._txs = new TxMap();  // tx_id -> tx, with lists by TIP-ID, subject and CTID (2.9.16)
+    this._lookupIndexOk = { content: true, txs: true };  // false: use the full walk (see verifyLookupIndexes)
     this._identities = new SmtMap(this, "identities");  // tip_id -> record (no public_key — see entity_keys)
     this._content = new ContentMap(this, "content");  // ctid -> record
     this._scores = new SmtMap(this, "scores");  // tip_id -> { score, offense_count, last_updated }
@@ -667,7 +896,7 @@ class MemoryStore {
     this._documentPassages = new Map();         // `${profile}|${passage_key}` -> document_passage rows
     this._domainPending = new Map();  // domain -> pending claim record (local-only, NOT canonical)
     this._platformLinks = new SmtMap(this, "platform_links"); // key: `${tip_id}::${platform}` (== row.id)
-    this._orgMembers = new SmtMap(this, "org_members"); // invite_tx_id -> roster row (canonical)
+    this._orgMembers = new OrgMemberMap(this, "org_members"); // invite_tx_id -> roster row (canonical)
   }
 
   // ── Transactions ─────────────────────────────────────────────────────────
@@ -676,6 +905,37 @@ class MemoryStore {
   // (jurors, verifiers, etc.) is implemented in subjectTipId — this
   // keeps both stores in lockstep with one helper.
   saveTx(tx) { this._txs.set(tx.tx_id, { ...tx, subject_tip_id: subjectTipId(tx) }); }
+
+  // ── Lookup lists (2.9.16) ─────────────────────────────────────────────────
+  // Reads by TIP-ID and CTID use the lists on TxMap and ContentMap. A list
+  // that ever disagrees with the full walk is switched off for that kind until
+  // restart, so a missed write path can slow a lookup but never change it.
+  _lookup(kind, name, fast, full) {
+    if (!this._lookupIndexOk[kind]) return full();
+    if (!(kind === "txs" ? this._txs : this._content).healthy()) { this._lookupIndexOk[kind] = false; return full(); }
+    const rows = fast();
+    const rate = _indexSelfCheckRate();
+    if (rate > 0 && Math.random() < rate) {
+      const want = full();
+      if (!_sameRows(rows, want)) {
+        this._lookupIndexOk[kind] = false;
+        log.warn(`lookup lists: ${name} disagreed with the full walk; ${kind} lookups use the full walk until restart`);
+        return want;
+      }
+    }
+    return rows;
+  }
+  // Checks every list against one walk of the map. Run after startup and
+  // after a snapshot install; returns { content, txs } (true = in use).
+  verifyLookupIndexes() {
+    const content = this._content.ownerIndexesMatch();
+    const txs = this._txs.indexesMatch();
+    this._lookupIndexOk = { content, txs };
+    if (!content || !txs) {
+      log.warn(`lookup lists: ${[!content && "content", !txs && "transactions"].filter(Boolean).join(" and ")} did not match the full walk; using the full walk until restart`);
+    }
+    return { ...this._lookupIndexOk };
+  }
   getTx(id) { return this._txs.get(id) || null; }
   getAllTxs() { return [...this._txs.values()]; }
   count() { return this._txs.size; }
@@ -696,18 +956,22 @@ class MemoryStore {
     return [...this._txs.values()].filter(t => t.tx_type === type);
   }
   getTxsByTypeAndCtid(type, ctid) {
-    return [...this._txs.values()].filter(t => t.tx_type === type && t.data?.ctid === ctid);
+    const full = () => [...this._txs.values()].filter(t => t.tx_type === type && t.data?.ctid === ctid);
+    if (typeof ctid !== "string" || !ctid) return full();
+    return this._lookup("txs", "getTxsByTypeAndCtid", () => this._txs.byCtid(ctid).filter(t => t.tx_type === type), full);
   }
   // Narrow OR-pattern lookup (scoring scope). Matches the canonical
   // tip-id field for each tx type: `tip_id` (REGISTER_IDENTITY, SCORE_UPDATE…),
   // `signer_tip_id` (REGISTER_CONTENT — CNA-2.2 canonical), or
   // `author_tip_id` (UPDATE_ORIGIN / CONTENT_RETRACTED / ADJUDICATION_RESULT).
   getTxsByTipId(tipId) {
-    return [...this._txs.values()].filter(t =>
+    const full = () => [...this._txs.values()].filter(t =>
       t.data?.tip_id === tipId
       || t.data?.signer_tip_id === tipId
       || t.data?.author_tip_id === tipId
     );
+    if (typeof tipId !== "string" || !tipId) return full();
+    return this._lookup("txs", "getTxsByTipId", () => this._txs.byTipId(tipId), full);
   }
   // Broad role-aware lookup via the denormalised subject_tip_id column.
   // Mirrors SQLiteStore.getTxsBySubject — used by the activity feed.
@@ -720,8 +984,10 @@ class MemoryStore {
     // #40 — match ANY party (recomputed live from tx data), so multi-party
     // disputes/appeals surface in both the author's and disputer's feed, not
     // just the actor's. No persisted multi-subject index to drift/backfill.
-    return [...this._txs.values()]
-      .filter(t => subjectTipIds(t).includes(tipId))
+    const full = () => [...this._txs.values()].filter(t => subjectTipIds(t).includes(tipId));
+    const rows = (typeof tipId !== "string" || !tipId) ? full()
+      : this._lookup("txs", "getTxsBySubject", () => this._txs.bySubject(tipId), full);
+    return rows
       .sort((a, b) => {
         // Coerce — guards against any DB driver that returns timestamps
         // as strings (PG's node-pg returns bigint as string by default).
@@ -826,6 +1092,19 @@ class MemoryStore {
   // the reader's time zone, posts and emails apart. Unfiltered on purpose;
   // it is the index the filters navigate. lib/month-buckets does the
   // counting for every store, so they cannot disagree.
+  // Email records per author in [fromMs, toMs), for many authors in one pass
+  // (an organization's email pool). Same email test as summarizeContent.
+  countEmailsByAuthors(authors, fromMs, toMs) {
+    const out = new Map();
+    const want = new Set(authors);
+    if (!want.size) return out;
+    for (const c of this._content.values()) {
+      if (!want.has(c.author_tip_id) || !_isEmailRec(c)) continue;
+      if (!(c.registered_at >= fromMs && c.registered_at < toMs)) continue;
+      out.set(c.author_tip_id, (out.get(c.author_tip_id) || 0) + 1);
+    }
+    return out;
+  }
   summarizeContent({ author, tz = "UTC" }) {
     const rows = [];
     for (const c of this._content.values()) {
@@ -901,12 +1180,16 @@ class MemoryStore {
       .map(id => id.tip_id);
   }
   getContentByAuthor(tipId) {
-    return [...this._content.values()].filter(c => c.author_tip_id === tipId);
+    const full = () => [...this._content.values()].filter(c => c.author_tip_id === tipId);
+    if (typeof tipId !== "string" || !tipId) return full();
+    return this._lookup("content", "getContentByAuthor", () => this._content.byAuthor(tipId), full);
   }
   // Content that credits tipId in authors[] without being its author_tip_id
   // (an org post carrying a member's byline).
   getContentBylined(tipId) {
-    return [...this._content.values()].filter(c => _isBylined(c, tipId));
+    const full = () => [...this._content.values()].filter(c => _isBylined(c, tipId));
+    if (typeof tipId !== "string" || !tipId) return full();
+    return this._lookup("content", "getContentBylined", () => this._content.bylined(tipId), full);
   }
   // Register-time near-duplicate warning: all content rows sharing an exact
   // (normalized) content_hash. Same content by a different author/origin gets
@@ -917,19 +1200,13 @@ class MemoryStore {
   }
 
   hasVerification(ctid, tipId) {
-    for (const tx of this._txs.values()) {
-      if (tx.tx_type === "CONTENT_VERIFIED" &&
-        tx.data?.ctid === ctid && tx.data?.verifier_tip_id === tipId) return true;
-    }
-    return false;
+    const hit = (tx) => tx.tx_type === "CONTENT_VERIFIED" && tx.data?.ctid === ctid && tx.data?.verifier_tip_id === tipId;
+    return this.getTxsByTypeAndCtid("CONTENT_VERIFIED", ctid).some(hit);
   }
 
   hasDispute(ctid, tipId) {
-    for (const tx of this._txs.values()) {
-      if (tx.tx_type === "CONTENT_DISPUTED" &&
-        tx.data?.ctid === ctid && tx.data?.disputer_tip_id === tipId) return true;
-    }
-    return false;
+    const hit = (tx) => tx.tx_type === "CONTENT_DISPUTED" && tx.data?.ctid === ctid && tx.data?.disputer_tip_id === tipId;
+    return this.getTxsByTypeAndCtid("CONTENT_DISPUTED", ctid).some(hit);
   }
 
   // ── Scores ────────────────────────────────────────────────────────────────
@@ -1038,14 +1315,13 @@ class MemoryStore {
     return this._orgMembers.get(inviteTxId) || null;
   }
   getOrgMemberByAddTxId(addTxId) {
-    for (const r of this._orgMembers.values()) if (r.add_tx_id === addTxId) return r;
-    return null;
+    return this._orgMembers.byAddTx(addTxId);
   }
   getOrgMembersByOrg(orgTipId) {
-    return [...this._orgMembers.values()].filter(r => r.org_tip_id === orgTipId);
+    return this._orgMembers.byOrg(orgTipId);
   }
   getOrgMembersByMember(memberTipId) {
-    return [...this._orgMembers.values()].filter(r => r.member_tip_id === memberTipId);
+    return this._orgMembers.byMember(memberTipId);
   }
 
   // ── Domain pending claims (local-only; NOT canonical, NOT in merkle root) ─
@@ -1298,7 +1574,7 @@ class MemoryStore {
   }
 
   pruneCanonicalStateExcept(keepByTable) {
-    return _pruneCanonicalStateExcept(this, keepByTable);
+    return this._content.bulk(() => _pruneCanonicalStateExcept(this, keepByTable));
   }
 
   // ── Certificates (Narwhal consensus) ──────────────────────────────────
@@ -1983,8 +2259,9 @@ class MemoryStore {
       const ctid = tx.data && tx.data.ctid;
       if (!ctid) continue;
       const rec = this._content.get(ctid);
-      if (rec && rec.tx_id && rec.tx_id !== txId) { this._txs.delete(txId); removed.push(txId); }
+      if (rec && rec.tx_id && rec.tx_id !== txId) removed.push(txId);
     }
+    if (removed.length) this._txs.bulk(() => { for (const id of removed) this._txs.delete(id); });
     return removed;
   }
   // Snapshot install: drop tx rows the attested history lacks. Catch-up skips a tx it already holds
@@ -1998,7 +2275,7 @@ class MemoryStore {
   }
   pruneTransactionsExcept(keepIds) {
     const removed = [...this._txs.keys()].filter(id => !keepIds.has(id));
-    for (const id of removed) this._txs.delete(id);
+    if (removed.length) this._txs.bulk(() => { for (const id of removed) this._txs.delete(id); });
     return removed;
   }
   clearStaleMempoolTxs() { /* no-op for in-memory tests */ }
@@ -3721,6 +3998,21 @@ class SQLiteStore {
       .all(author).map(r => ({ t: r.t, e: r.e === 1 }));
     return monthBuckets.summarize(rows, tz);
   }
+  // See MemoryStore.countEmailsByAuthors. Authors go in chunks so a large
+  // team stays under SQLite's bound-parameter limit.
+  countEmailsByAuthors(authors, fromMs, toMs) {
+    const out = new Map();
+    const list = [...new Set(authors)];
+    for (let i = 0; i < list.length; i += 500) {
+      const chunk = list.slice(i, i + 500);
+      const rows = this.db.prepare(
+        `SELECT author_tip_id AS a, COUNT(*) AS n FROM content WHERE author_tip_id IN (${chunk.map(() => "?").join(",")})
+          AND registered_at >= ? AND registered_at < ? AND ${SQL_IS_EMAIL} = 1 GROUP BY author_tip_id`)
+        .all(...chunk, fromMs, toMs);
+      for (const r of rows) out.set(r.a, r.n);
+    }
+    return out;
+  }
   // M6 — content rows registered before `cutoffMs` that carry media[].
   getContentWithMediaBefore(cutoffMs) {
     return this._stmts.contentWithMediaBefore.all(cutoffMs).map(r => this._hydrateContent(r));
@@ -5093,6 +5385,7 @@ function _buildDagHandle(store, config) {
     getContentByHash: (h) => store.getContentByHash(h),
     listContent: (opts) => store.listContent(opts),
     summarizeContent: (opts) => store.summarizeContent(opts),
+    countEmailsByAuthors: (authors, fromMs, toMs) => store.countEmailsByAuthors(authors, fromMs, toMs),
     // M6 — used by the periodic media-retention sweep.
     getContentWithMediaBefore: (cutoffMs) => store.getContentWithMediaBefore(cutoffMs),
     getReferencedMediaIds: () => store.getReferencedMediaIds(),
@@ -5382,7 +5675,17 @@ function _buildDagHandle(store, config) {
   // SQLite path keeps its single-transaction install unchanged.
   if (typeof store.beginBulkInstall === "function") {
     dag.beginBulkInstall = () => store.beginBulkInstall();
-    dag.endBulkInstall = () => store.endBulkInstall();
+    dag.endBulkInstall = () => {
+      const r = store.endBulkInstall();
+      if (typeof store.verifyLookupIndexes === "function") store.verifyLookupIndexes();
+      return r;
+    };
+  }
+
+  // Lookup lists (2.9.16): check them once against the loaded data.
+  if (typeof store.verifyLookupIndexes === "function") {
+    dag.verifyLookupIndexes = () => store.verifyLookupIndexes();
+    store.verifyLookupIndexes();
   }
 
   return dag;
@@ -5676,4 +5979,4 @@ function _writeGenesisBlock(store, config) {
   if (ringKeys.length > 0) log.info(`Genesis ring: ${ringKeys.length} founding identities`);
 }
 
-module.exports = { initDAG, initDAGAsync, MemoryStore, SQLiteStore, canonicalPk, _computeExpectedOwnerHead, _computePrevFor, _noteSealedTx };
+module.exports = { initDAG, initDAGAsync, MemoryStore, SQLiteStore, canonicalPk, _computeExpectedOwnerHead, _computePrevFor, _noteSealedTx, _lookupLists: { OwnerIndex, TxMap, ContentMap } };

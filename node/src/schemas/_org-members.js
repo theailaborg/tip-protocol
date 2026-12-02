@@ -82,7 +82,8 @@ function invitesInLastDay(dag, orgTipId, atMs) {
 }
 
 function dayInviteLimit(dag, orgTipId, atMs) {
-  return memberLimit(dag, orgTipId, atMs) * ORG_MEMBERS.INVITES_PER_DAY_MULTIPLIER;
+  return Math.min(memberLimit(dag, orgTipId, atMs) * ORG_MEMBERS.INVITES_PER_DAY_MULTIPLIER,
+    ORG_MEMBERS.MAX_INVITES_PER_DAY);
 }
 
 function isInviteExpired(row, atMs) {
@@ -128,30 +129,36 @@ function openInvitesFor(dag, memberTipId, atMs) {
 // operator policy enforced at the API (seat-allowance-client.js), never here:
 // a billing lookup at commit would let nodes disagree. Every limit check in
 // the roster schemas goes through this one function.
-const SEATS_ACTIVATION_MS = (() => {
-  const raw = process.env.TIP_ORG_SEATS_ACTIVATION_MS;
-  if (raw === undefined || raw === "") return ORG_MEMBERS.SEATS_ACTIVATION_MS;
+function seatGate(envName, fleetValue) {
+  const raw = process.env[envName];
+  if (raw === undefined || raw === "") return fleetValue;
   const n = parseInt(raw, 10);
   if (!Number.isFinite(n) || String(n) !== raw.trim()) {
-    throw new Error(`TIP_ORG_SEATS_ACTIVATION_MS must be an integer epoch-ms value, got "${raw}"`);
+    throw new Error(`${envName} must be an integer epoch-ms value, got "${raw}"`);
   }
   // A consensus gate: a value that differs from the fleet's forks this node at
   // that time. Say so loudly on every start (tests set it on purpose).
-  if (n !== ORG_MEMBERS.SEATS_ACTIVATION_MS && process.env.NODE_ENV !== "test") {
-    console.warn(`[tip.org.seats] TIP_ORG_SEATS_ACTIVATION_MS=${n} overrides the network seat activation ` +
-      `(${ORG_MEMBERS.SEATS_ACTIVATION_MS}). Every node must use the same value or this node forks. ` +
+  if (n !== fleetValue && process.env.NODE_ENV !== "test") {
+    console.warn(`[tip.org.seats] ${envName}=${n} overrides the network seat activation ` +
+      `(${fleetValue}). Every node must use the same value or this node forks. ` +
       "Unset it on mainnet.");
   }
   return n;
-})();
+}
+const SEATS_ACTIVATION_MS = seatGate("TIP_ORG_SEATS_ACTIVATION_MS", ORG_MEMBERS.SEATS_ACTIVATION_MS);
+const SEATS_V2_ACTIVATION_MS = seatGate("TIP_ORG_SEATS_V2_ACTIVATION_MS", ORG_MEMBERS.SEATS_V2_ACTIVATION_MS);
 
+// One step per activation, decided by the tx timestamp. The second step only
+// applies once the first has, so a cluster pinned before the first stays there.
 function memberLimit(_dag, _orgTipId, atMs) {
   const t = Number.isFinite(atMs) ? atMs : nowMs();
-  return t >= SEATS_ACTIVATION_MS ? ORG_MEMBERS.MAX_MEMBER_LIMIT : ORG_MEMBERS.LEGACY_MEMBER_LIMIT;
+  if (t < SEATS_ACTIVATION_MS) return ORG_MEMBERS.LEGACY_MEMBER_LIMIT;
+  return t >= SEATS_V2_ACTIVATION_MS ? ORG_MEMBERS.SEATS_V2_MAX_MEMBER_LIMIT : ORG_MEMBERS.MAX_MEMBER_LIMIT;
 }
 
 function openInviteLimit(dag, orgTipId, atMs) {
-  return memberLimit(dag, orgTipId, atMs) * ORG_MEMBERS.OPEN_INVITE_MULTIPLIER;
+  return Math.min(memberLimit(dag, orgTipId, atMs) * ORG_MEMBERS.OPEN_INVITE_MULTIPLIER,
+    ORG_MEMBERS.MAX_OPEN_INVITES);
 }
 
 /** Registered, unrevoked identity of the expected type, or a failed result. */
