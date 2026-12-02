@@ -37,6 +37,7 @@
 "use strict";
 
 const zlib = require("zlib");
+const web = require("tip-content-fingerprint/src/web");
 const {
   payloadHashHex, signPayload, verifyPayload, schemaError, canonicalJson, assertBounded,
 } = require("./_common");
@@ -52,8 +53,8 @@ const {
   TX_TYPES, ORIGIN, CNA_VERSIONS, CNA22_AUTHOR_KEYS, MAX_AUTHORS_PER_POST, TIP_ID_TYPES, ORG_MEMBER_ROLES,
   AUTHOR_EXTRA_ROLES, ATTRIBUTION_MODES, ATTRIBUTION_MODE_VALUES,
   SIGNATURE_SCOPE, SIGNED_BY_KIND, TIP_ID_FIELDS,
-  PERCEPTUAL_FINGERPRINT_KIND_VALUES, PERCEPTUAL_FINGERPRINT_MAX_COMPONENTS,
-  PERCEPTUAL_FINGERPRINTS_PROFILE, PERCEPTUAL_FINGERPRINTS_ENCODINGS, TEXT_LSH, DOCUMENT_FINGERPRINT,
+  PERCEPTUAL_FINGERPRINT_KINDS, PERCEPTUAL_FINGERPRINT_KIND_VALUES, PERCEPTUAL_FINGERPRINT_MAX_COMPONENTS,
+  PERCEPTUAL_FINGERPRINTS_PROFILE, PERCEPTUAL_FINGERPRINTS_ENCODINGS, TEXT_LSH, DOCUMENT_FINGERPRINT, WEB_PAGE_FINGERPRINT,
 } = require("../../../shared/constants");
 const { shake256 } = require("../../../shared/crypto");
 const { nowMs } = require("../../../shared/time");
@@ -338,7 +339,7 @@ function validateRequest(body, deps) {
     if (typeof body.fingerprint_commit !== "string" || !/^[0-9a-f]{64}$/.test(body.fingerprint_commit)) {
       throw schemaError(400, "fingerprint_commit must be a 64-char lowercase hex string", "fingerprint_commit_invalid");
     }
-    _validateFingerprintsEnvelope(body.fingerprints);
+    _validateFingerprintsEnvelope(body.fingerprints, { registeredUrls: body.registered_urls });
     // Bind check: the SIGNED commit must equal the hash of the recovered bytes
     // (the envelope's own `commit` is only a convenience copy; trust the signed
     // top-level value).
@@ -818,7 +819,7 @@ function parseFingerprintItems(fingerprints) {
 // Envelope-shape + decoded-item validation (advisory; deep per-modality fields
 // are validated by the ingest layer). Throws a structured schemaError. Returns
 // the parsed items so the caller doesn't decode twice.
-function _validateFingerprintsEnvelope(fingerprints) {
+function _validateFingerprintsEnvelope(fingerprints, { registeredUrls = null } = {}) {
   if (!fingerprints || typeof fingerprints !== "object" || Array.isArray(fingerprints)) {
     throw schemaError(400, "fingerprints must be an object", "fingerprints_invalid");
   }
@@ -842,7 +843,7 @@ function _validateFingerprintsEnvelope(fingerprints) {
       throw schemaError(400, `fingerprints item ${i} missing perceptual object`, "fingerprint_perceptual_invalid");
     }
     if (!PERCEPTUAL_FINGERPRINT_KIND_VALUES.has(p.kind)) {
-      throw schemaError(400, `fingerprints item ${i} kind must be one of text/image/video/audio/document`, "fingerprint_kind_invalid");
+      throw schemaError(400, `fingerprints item ${i} kind must be one of ${PERCEPTUAL_FINGERPRINT_KINDS.join("/")}`, "fingerprint_kind_invalid");
     }
     // A reject item (the package couldn't fingerprint this component) is a
     // legitimate, non-indexable placeholder — accept it (ingest skips it). It
@@ -856,6 +857,7 @@ function _validateFingerprintsEnvelope(fingerprints) {
       throw schemaError(400, `fingerprints item ${i} text minhash must be ${TEXT_LSH.MINHASH_K} unsigned 32-bit integers`, "fingerprint_text_invalid");
     }
     if (p.kind === "document") _validateDocumentItem(p, i);
+    if (p.kind === "web-page") _validateWebPageItem(p, i, registeredUrls);
   }
   return items;
 }
@@ -954,12 +956,43 @@ function _validateDocumentItem(p, i) {
 
 // A document's own text fingerprint feeds the shared text bands, so it must be a
 // real cf-text-3 fingerprint: MinHash of K uint32 values, or the micro-tier exact hash.
-function _validateDocumentText(t, i) {
-  if (t === null) return;
-  const D = DOCUMENT_FINGERPRINT;
-  const ok = t && typeof t === "object" && t.kind === "text" && t.profile === D.TEXT_PROFILE && (
+function _isTextFingerprint(t) {
+  return !!t && typeof t === "object" && t.kind === "text" && t.profile === DOCUMENT_FINGERPRINT.TEXT_PROFILE && (
     t.tier === "char" ? _isMinhash(t.minhash) : t.tier === "micro" && _isHex(t.exact, 32));
-  if (!ok) throw _docInvalid(i, `text must be null or a ${D.TEXT_PROFILE} fingerprint`);
+}
+
+function _validateDocumentText(t, i) {
+  if (t !== null && !_isTextFingerprint(t)) throw _docInvalid(i, `text must be null or a ${DOCUMENT_FINGERPRINT.TEXT_PROFILE} fingerprint`);
+}
+
+function _webInvalid(i, what) {
+  return schemaError(400, `fingerprints item ${i} (web-page): ${what}`, "fingerprint_web_page_invalid");
+}
+
+// A signed page's keys and text are indexed as that page's, so the item must name one
+// of the URLs this record signs; otherwise a record could carry another site's page.
+function _validateWebPageItem(p, i, registeredUrls) {
+  const W = WEB_PAGE_FINGERPRINT;
+  if (p.profile !== W.PROFILE) {
+    throw schemaError(400, `fingerprints item ${i} web-page profile must be ${W.PROFILE}`, "fingerprint_web_page_profile_unsupported");
+  }
+  let canonical = null;
+  try { canonical = typeof p.url === "string" && /^https?:\/\//.test(p.url) ? web.canonicalUrl(p.url) : null; } catch { canonical = null; }
+  if (canonical === null || canonical !== p.url) throw _webInvalid(i, "url must be an http(s) URL in web.canonicalUrl form");
+  const signed = new Set();
+  for (const u of Array.isArray(registeredUrls) ? registeredUrls : []) {
+    try { if (typeof u === "string") signed.add(web.canonicalUrl(u)); } catch { /* registered_urls is validated on its own */ }
+  }
+  if (!signed.has(p.url)) {
+    throw schemaError(400, `fingerprints item ${i} (web-page): url must be one of the record's registered_urls`, "fingerprint_web_page_url_not_registered");
+  }
+  if (!_isHex(p.text_hash, 32) || !_isHex(p.page_hash, 32)) throw _webInvalid(i, "text_hash and page_hash must be 64 lowercase hex characters");
+  if (p.template_hash !== null && !_isHex(p.template_hash, 32)) throw _webInvalid(i, "template_hash must be null or 64 lowercase hex characters");
+  if (p.text !== null && !_isTextFingerprint(p.text)) throw _webInvalid(i, `text must be null or a ${DOCUMENT_FINGERPRINT.TEXT_PROFILE} fingerprint`);
+  const keys = p.paragraph_keys;
+  if (!Array.isArray(keys) || keys.length > W.MAX_PARAGRAPH_KEYS || !keys.every((k) => typeof k === "string" && W.KEY_PATTERN.test(k)) || new Set(keys).size !== keys.length) {
+    throw _webInvalid(i, `paragraph_keys must be at most ${W.MAX_PARAGRAPH_KEYS} distinct keys of 12 lowercase hex characters`);
+  }
 }
 
 function _isMinhash(m) {

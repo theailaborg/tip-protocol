@@ -40,6 +40,7 @@ const { createContentService } = require(path.join(SRC, "services", "content-ser
 const { createSiteIngest, pageKeyFor, checkPack } = require(path.join(SRC, "perceptual", "site-ingest"));
 const { pageProofs, decodeProof } = require(path.join(SRC, "perceptual", "site-pack"));
 const { matchSitePassages } = require(path.join(SRC, "perceptual", "similar"));
+const { matchText } = require(path.join(SRC, "perceptual", "matcher"));
 const snapshotSchema = require(path.join(SRC, "schemas", "site-snapshot"));
 const contentSchema = require(path.join(SRC, "schemas", "content-register"));
 
@@ -82,7 +83,7 @@ function repack({ seq = 1, domain = SITE, mutate = (lines) => lines } = {}) {
   const { bytes, hash } = web.buildPack({ domain, seq, pages: lines });
   let root = null;   // null when the library refuses the pages (a URL twice)
   try { root = web.packRoot(lines); } catch { /* the test signs a root of its own */ }
-  return { bytes, hash, root, page_count: lines.filter((l) => !l.skipped).length, lines };
+  return { bytes, hash, root, page_count: lines.filter((l) => !l.skipped).length, lines, profile: web.readPack(bytes).header.web_profile };
 }
 
 // Serves `routes` (pack hash -> bytes, or a status number) for each source in order.
@@ -129,10 +130,10 @@ function setup({ routes = {}, sources = [SOURCE], clock = null, keep = undefined
 
 let round = 10;
 // Commits a snapshot of `pack` (bytes + root + page_count) and waits for its ingest.
-async function commitSnapshot(fx, pack, { seq = 1, prev = null, ts = nowMs(), cert = ts, capturedAt = ts - MIN, root = pack.root, visibility = null, wait = true, signer = OWNER } = {}) {
+async function commitSnapshot(fx, pack, { seq = 1, prev = null, ts = nowMs(), cert = ts, capturedAt = ts - MIN, root = pack.root, visibility = null, wait = true, signer = OWNER, profile = pack.profile } = {}) {
   const p = snapshotSchema.buildSigningPayload({
     domain: SITE, seq, prev_snapshot_tx: prev, root, page_count: pack.page_count,
-    template_hash: TEST1.template_hash, profile: "cf-web-1", wacz_hash: hex("c"),
+    template_hash: TEST1.template_hash, profile, wacz_hash: hex("c"),
     pack_hash: shake256(pack.bytes), ai_signals_hash: hex("e"), captured_at: capturedAt, signer_tip_id: signer, visibility,
   });
   const kp = signer === POSTER ? fx.keys.poster : fx.keys.owner;
@@ -144,7 +145,7 @@ async function commitSnapshot(fx, pack, { seq = 1, prev = null, ts = nowMs(), ce
 }
 
 const base = repack();
-const real = { bytes: base.bytes, root: base.root, page_count: base.page_count };
+const real = { bytes: base.bytes, root: base.root, page_count: base.page_count, profile: base.profile };
 const LINES = base.lines;
 const firstUrl = LINES[0].url;
 const route = (pack) => `${SOURCE}/api/archive/pack/${shake256(pack.bytes)}`;
@@ -154,12 +155,13 @@ const route = (pack) => `${SOURCE}/api/archive/pack/${shake256(pack.bytes)}`;
 describe("pack checks and indexing", () => {
   test("the archiver's Test 1 pack matches its theailab.org record: hash, header, 30 pages, golden root", () => {
     expect(shake256(PACK)).toBe(TEST1.pack_hash);
-    const record = { domain: "theailab.org", seq: 1, pack_hash: TEST1.pack_hash, root: TEST1.root, page_count: 30 };
+    const record = { domain: "theailab.org", seq: 1, pack_hash: TEST1.pack_hash, root: TEST1.root, page_count: 30, profile: "cf-web-1" };
     expect(checkPack(record, PACK)).toHaveLength(30);
     const code = (r) => { try { checkPack(r, PACK); return null; } catch (e) { return [e.code, e.permanent]; } };
     expect(code({ ...record, pack_hash: hex("0") })).toEqual(["pack_hash_mismatch", false]);
     expect(code({ ...record, seq: 2 })).toEqual(["pack_header_mismatch", true]);
     expect(code({ ...record, domain: SITE })).toEqual(["pack_header_mismatch", true]);
+    expect(code({ ...record, profile: "cf-web-2" })).toEqual(["pack_header_mismatch", true]);
     expect(code({ ...record, page_count: 29 })).toEqual(["pack_root_mismatch", true]);
     expect(code({ ...record, root: hex("a") })).toEqual(["pack_root_mismatch", true]);
   });
@@ -181,6 +183,21 @@ describe("pack checks and indexing", () => {
 
     const key = pageKeyFor(tx.tx_id, firstUrl);
     expect(JSON.parse((await fx.dag.getPerceptualFingerprint(key, 0)).fingerprint).profile).toBe("cf-text-3");
+  });
+
+  test("a cf-web-1 pack still ingests after the upgrade; a pack under the other profile than the record signs is refused for good", async () => {
+    const { buildPack: buildPackAs } = require("tip-content-fingerprint/src/web/pack");
+    const lines = _rename(PACK_LINES.map((l) => JSON.parse(JSON.stringify(l))));
+    const v1 = { ...real, bytes: buildPackAs({ domain: SITE, seq: 1, webProfile: "cf-web-1", pages: lines }).bytes, profile: "cf-web-1" };
+    expect(real.profile).toBe("cf-web-2");
+    const old = setup({ routes: { [route(v1)]: v1.bytes } });
+    const t1 = await commitSnapshot(old, v1);
+    expect(await old.dag.getSiteIngest(t1.tx_id)).toEqual(expect.objectContaining({ state: "done", pages: 30 }));
+
+    const fx = setup({ routes: { [route(real)]: real.bytes } });
+    const t2 = await commitSnapshot(fx, real, { profile: "cf-web-1" });
+    expect(await fx.dag.getSiteIngest(t2.tx_id)).toEqual(expect.objectContaining({ state: "mismatch", last_error: expect.stringContaining("pack_header_mismatch") }));
+    expect(await fx.dag.listSitePages(t2.tx_id)).toHaveLength(0);
   });
 
   test("a source that is down or serves other bytes is skipped for the next one", async () => {
@@ -244,7 +261,7 @@ describe("pack checks and indexing", () => {
     const t = nowMs();
     fx.dag.saveSiteSnapshot({
       tx_id: hex("4"), domain: SITE, seq: 1, prev_snapshot_tx: null, root: real.root, page_count: 30,
-      template_hash: TEST1.template_hash, profile: "cf-web-1", wacz_hash: hex("c"), pack_hash: shake256(real.bytes),
+      template_hash: TEST1.template_hash, profile: real.profile, wacz_hash: hex("c"), pack_hash: shake256(real.bytes),
       ai_signals_hash: hex("e"), captured_at: t - MIN, signer_tip_id: OWNER, witness_vp_id: null, registered_at: t,
     });
     await fx.siteIngest.reconcile();
@@ -313,7 +330,7 @@ describe("versions", () => {
     const t = nowMs();
     const save = (txId, seq, prev, pack, at) => fx.dag.saveSiteSnapshot({
       tx_id: txId, domain: SITE, seq, prev_snapshot_tx: prev, root: pack.root, page_count: pack.page_count,
-      template_hash: TEST1.template_hash, profile: "cf-web-1", wacz_hash: hex("c"), pack_hash: shake256(pack.bytes),
+      template_hash: TEST1.template_hash, profile: pack.profile, wacz_hash: hex("c"), pack_hash: shake256(pack.bytes),
       ai_signals_hash: hex("e"), captured_at: at - MIN, signer_tip_id: OWNER, witness_vp_id: null, registered_at: at,
     });
     const tx1 = hex("9"), tx2 = hex("1");
@@ -403,27 +420,115 @@ describe("similar", () => {
 });
 
 // A post by POSTER whose text fingerprint is `line`'s.
-async function registerPost(fx, line) {
+async function registerWith(fx, { items, urls, content, signer = POSTER }) {
   const scoring = initScoring(fx.dag, {});
   const contentService = createContentService({
     dag: fx.dag, scoring,
     config: { nodeId: NODE_ID, nodeRegisteredId: NODE_ID, nodePrivateKey: fx.keys.node.privateKey, mediaLimits: { max_text_bytes: 1_000_000, max_image_bytes: 0, max_video_bytes: 0, max_audio_bytes: 0 } },
-    submitTx: (t) => { fx.dag.addTx(t); fx.dag.saveMempoolTx(t); },
+    submitTx: (t) => { (fx.submitted = fx.submitted || []).push(t); fx.dag.saveMempoolTx(t); },
   });
-  const items = [{ kind: "text", role: "caption", perceptual: line.text }];
-  const fingerprints = { profile: "cf-fingerprints-1", count: 1, encoding: "gzip+base64", data: zlib.gzipSync(Buffer.from(JSON.stringify(items))).toString("base64") };
-  const content = "A post that reposts a theailab.org page.";
+  const fingerprints = { profile: "cf-fingerprints-1", count: items.length, encoding: "gzip+base64", data: zlib.gzipSync(Buffer.from(JSON.stringify(items))).toString("base64") };
   const fields = {
-    origin_code: "OH", registered_urls: ["https://blog.example.net/copy/"], extras: {},
-    authors: [{ key_mode: "attribution", role: "byline", signed: false, tip_id: POSTER, tip_id_type: "personal" }],
-    signer_tip_id: POSTER, attribution_mode: "self", fingerprint_commit: contentSchema.fingerprintsCommit(fingerprints),
+    origin_code: "OH", registered_urls: urls, extras: {},
+    authors: [{ key_mode: "attribution", role: "byline", signed: false, tip_id: signer, tip_id_type: "personal" }],
+    signer_tip_id: signer, attribution_mode: "self", fingerprint_commit: contentSchema.fingerprintsCommit(fingerprints),
   };
   const payload = contentSchema.buildSigningPayload(fields, shake256(tipNormalize(content)));
+  const kp = signer === OWNER ? fx.keys.owner : fx.keys.poster;
   return contentService.register({
     ...fields, cna_version: contentSchema.CURRENT_CNA_VERSION, content, content_type: "text",
-    signature: contentSchema.sign(payload, fx.keys.poster.privateKey), fingerprints,
+    signature: contentSchema.sign(payload, kp.privateKey), fingerprints,
   });
 }
+
+function registerPost(fx, line) {
+  return registerWith(fx, { items: [{ kind: "text", role: "caption", perceptual: line.text }], urls: ["https://blog.example.net/copy/"], content: "A post that reposts a theailab.org page." });
+}
+
+// The web-page item a signed page carries: the fields of the page's line in a snapshot pack.
+const webPageItem = (line, url = line.url) => ({
+  kind: "web-page", role: "page",
+  perceptual: { profile: "cf-web-2", kind: "web-page", url, text_hash: line.text_hash, page_hash: line.page_hash, text: line.text, paragraph_keys: [...new Set(line.paragraph_keys)], template_hash: null },
+});
+
+async function indexed(fx, ctid) {
+  for (let i = 0; i < 100; i++) {
+    if (await fx.dag.getPerceptualFingerprint(ctid, 0)) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  throw new Error(`fingerprints of ${ctid} never indexed`);
+}
+
+function commitRegistration(fx, out) {
+  const tx = fx.submitted.find((t) => t.tx_id === out.tx_id);
+  const res = fx.handler.commitOrderedTxs([tx], round++, { certTimestamp: tx.timestamp });
+  if (res.committed !== 1) throw new Error(`registration not committed: ${JSON.stringify(fx.dag.getTxRejection(tx.tx_id))}`);
+}
+
+describe("signed pages (web-page items)", () => {
+  const THIRD = "tip://id/US-dddddddddddddddd";
+  const pick = () => LINES.find((l) => l.paragraph_keys.length >= 20 && l.text && l.text.tier === "char");
+
+  test("a signed page's keys sit beside the snapshot pages' keys, and its text is found by text match", async () => {
+    const fx = setup({ routes: { [route(real)]: real.bytes } });
+    const tx = await commitSnapshot(fx, real);
+    const line = pick();
+    const out = await registerWith(fx, { items: [webPageItem(line)], urls: [line.url], content: "The signed page.", signer: OWNER });
+    await indexed(fx, out.ctid);
+    commitRegistration(fx, out);
+    expect((await fx.dag.getPerceptualFingerprint(out.ctid, 0)).modality).toBe("web-page");
+
+    const hits = await matchSitePassages(fx.dag, line.paragraph_keys.slice(0, 5), THIRD);
+    expect(hits.find((h) => h.ctid === pageKeyFor(tx.tx_id, line.url))).toEqual(expect.objectContaining({ modality: "site_text", shared_keys: 5 }));
+    expect(hits.find((h) => h.ctid === out.ctid)).toEqual(expect.objectContaining({ modality: "web_page", shared_keys: 5, page_keys: new Set(line.paragraph_keys).size }));
+    expect((await matchSitePassages(fx.dag, line.paragraph_keys.slice(0, 1), THIRD)).find((h) => h.ctid === out.ctid)).toBeUndefined();
+    expect((await matchText(fx.dag, line.text, {})).map((h) => h.ctid)).toContain(out.ctid);
+  });
+
+  test("a web-page item must name a URL the record signs", async () => {
+    const fx = setup();
+    const line = pick();
+    await expect(registerWith(fx, { items: [webPageItem(line, "https://blog.example.net/someone-elses-page")], urls: ["https://blog.example.net/my-page"], content: "Not that page." }))
+      .rejects.toMatchObject({ status: 400, code: "fingerprint_web_page_url_not_registered" });
+  });
+
+  test.each([
+    ["the old web profile", (p) => ({ ...p, profile: "cf-web-1" }), "fingerprint_web_page_profile_unsupported"],
+    ["a URL not in canonical form", (p) => ({ ...p, url: p.url.replace("https://blog", "https://BLOG") }), "fingerprint_web_page_invalid"],
+    ["a key twice", (p) => ({ ...p, paragraph_keys: [p.paragraph_keys[0], ...p.paragraph_keys] }), "fingerprint_web_page_invalid"],
+    ["a key that is not 12 hex characters", (p) => ({ ...p, paragraph_keys: ["XYZ", ...p.paragraph_keys.slice(1)] }), "fingerprint_web_page_invalid"],
+    ["a text that is not a cf-text fingerprint", (p) => ({ ...p, text: { kind: "text", profile: "cf-text-9" } }), "fingerprint_web_page_invalid"],
+    ["a short page_hash", (p) => ({ ...p, page_hash: "ab" }), "fingerprint_web_page_invalid"],
+  ])("refuses a web-page item with %s", async (_name, mutate, code) => {
+    const fx = setup();
+    const url = "https://blog.example.net/page";
+    const item = webPageItem(pick(), url);
+    await expect(registerWith(fx, { items: [{ ...item, perceptual: mutate(item.perceptual) }], urls: [url], content: "A page." }))
+      .rejects.toMatchObject({ status: 400, code });
+  });
+
+  test("registering a copy with its web-page item lists the archived page it copies", async () => {
+    const fx = setup({ routes: { [route(real)]: real.bytes } });
+    const tx = await commitSnapshot(fx, real);
+    const line = pick();
+    const url = "https://blog.example.net/copy";
+    const out = await registerWith(fx, { items: [webPageItem(line, url)], urls: [url], content: "A copied page." });
+    expect(out.near_duplicate_sites).toEqual(expect.arrayContaining([expect.objectContaining({ domain: SITE, url: line.url, snapshot_tx: tx.tx_id })]));
+  });
+
+  test("the library's own pageFingerprint output validates and is indexed", async () => {
+    const fx = setup();
+    const url = web.canonicalUrl("https://blog.example.net/essay");
+    const text = Array.from({ length: 6 }, (_, i) => `Paragraph ${i + 1} of the essay talks about archive number ${i * 37 + 11}, with enough distinct words in it to sample its passages well.`).join("\n");
+    const fp = web.pageFingerprint({ url, text });
+    expect(fp.paragraph_keys.length).toBeGreaterThanOrEqual(2);
+    const out = await registerWith(fx, { items: [{ kind: "web-page", role: "page", perceptual: fp }], urls: [url], content: text });
+    await indexed(fx, out.ctid);
+    commitRegistration(fx, out);
+    const hits = await matchSitePassages(fx.dag, fp.paragraph_keys, THIRD);
+    expect(hits).toEqual([expect.objectContaining({ ctid: out.ctid, modality: "web_page", shared_keys: fp.paragraph_keys.length })]);
+  });
+});
 
 describe("unchanged pages across snapshots", () => {
   test("an unchanged page reuses the earlier version's index rows; a changed page is indexed again", async () => {

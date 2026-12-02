@@ -378,7 +378,7 @@ const ATTRIBUTION_MODE_VALUES = Object.freeze(Object.values(ATTRIBUTION_MODES));
 // formatting, so client and server must hash the exact same bytes. See the
 // envelope shape below and NODE_FINGERPRINT_CONTRACT.md. These are the modality
 // kinds the index recognises and the per-content component cap.
-const PERCEPTUAL_FINGERPRINT_KINDS = Object.freeze(["text", "image", "video", "audio", "document"]);
+const PERCEPTUAL_FINGERPRINT_KINDS = Object.freeze(["text", "image", "video", "audio", "document", "web-page"]);
 const PERCEPTUAL_FINGERPRINT_KIND_VALUES = Object.freeze(new Set(PERCEPTUAL_FINGERPRINT_KINDS));
 const PERCEPTUAL_FINGERPRINT_MAX_COMPONENTS = 256;
 // The client packs the per-component fingerprints into a versioned envelope
@@ -389,6 +389,14 @@ const PERCEPTUAL_FINGERPRINTS_ENCODINGS = Object.freeze(new Set(["gzip+base64", 
 
 // Bounds a cf-doc-1 document item must meet: the library's own limits for that
 // profile (a test pins them to the vendored library), plus a cap on the item.
+// A signed page's web-page item (tip-content-fingerprint web.pageFingerprint): the
+// fields of that page's line in a snapshot pack, so both share one passage index.
+const WEB_PAGE_FINGERPRINT = Object.freeze({
+  PROFILE: "cf-web-2",
+  KEY_PATTERN: /^[0-9a-f]{12}$/,   // a paragraph key: 6 bytes in hex, as web.paragraphKeys gives it
+  MAX_PARAGRAPH_KEYS: 10000,
+});
+
 const DOCUMENT_FINGERPRINT = Object.freeze({
   PROFILE: "cf-doc-1",
   MAX_ITEM_BYTES: 1.5 * 1024 * 1024,
@@ -1206,7 +1214,7 @@ const SITE_SNAPSHOT = Object.freeze({
   // Optional signed field. A private snapshot's pack stays with the owner:
   // nodes keep the record but never fetch or index its pages.
   VISIBILITY: Object.freeze({ PRIVATE: "private" }),
-  PROFILES: Object.freeze(["cf-web-1"]),
+  PROFILES: Object.freeze(["cf-web-1", "cf-web-2"]),
   HASH_PATTERN: /^[0-9a-f]{64}$/,        // SHAKE-256, 32 bytes, lowercase hex
   TX_ID_PATTERN: /^[0-9a-f]{64}$/,
   VP_ID_PATTERN: /^tip:\/\/vp\/[A-Za-z0-9._-]{1,128}$/,
@@ -1523,6 +1531,7 @@ module.exports = {
   PERCEPTUAL_FINGERPRINT_KIND_VALUES,
   PERCEPTUAL_FINGERPRINT_MAX_COMPONENTS,
   DOCUMENT_FINGERPRINT,
+  WEB_PAGE_FINGERPRINT,
   DOCUMENT_PAGES,
   DOCUMENT_MATCH,
   PERCEPTUAL_FINGERPRINTS_PROFILE,

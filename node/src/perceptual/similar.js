@@ -27,7 +27,8 @@ function _ownerBucket(n) {
 // (the query's own excluded) weighs 1/n, so text many sites carry (an embedded
 // player's help, ad copy) counts for little. Score: the weighted share of the
 // page's keys found in the query.
-async function matchSitePassages(dag, keys, owner) {
+// Paragraph keys in the snapshot-page index: snapshot pages and signed pages' web-page items.
+async function matchSitePassages(dag, keys, owner, { excludeCtid = null } = {}) {
   if (!keys.length || typeof dag.countDocumentPassageOwners !== "function") return [];
   const profile = SITE_INGEST.PASSAGE_PROFILE;
   const groups = new Map();
@@ -41,10 +42,12 @@ async function matchSitePassages(dag, keys, owner) {
   const cands = new Map();
   for (const [n, group] of groups) {
     for (const r of await dag.findDocumentPassageCandidates(profile, group)) {
-      const c = cands.get(r.ctid) || { ctid: r.ctid, shared: 0, weighted: 0 };
+      if (r.ctid === excludeCtid) continue;
+      const id = `${r.ctid}|${r.component_idx}`;
+      const c = cands.get(id) || { ctid: r.ctid, component_idx: r.component_idx, shared: 0, weighted: 0 };
       c.shared += r.shared;
       c.weighted += r.shared / n;
-      cands.set(r.ctid, c);
+      cands.set(id, c);
     }
   }
   // shared counts distinct keys: a page stores each paragraph key once and every query key sits in one group.
@@ -53,16 +56,32 @@ async function matchSitePassages(dag, keys, owner) {
     .slice(0, DOCUMENT_MATCH.MAX_CANDIDATES);
   const hits = [];
   for (const c of ranked) {
-    const page = await dag.getSitePage(c.ctid);
-    if (!page || Number(page.offsite)) continue;
-    const total = page.paragraph_keys ? page.paragraph_keys.split(" ").filter(Boolean).length : 0;
+    const total = isSitePageKey(c.ctid) ? await _sitePageKeyCount(dag, c.ctid) : await _webPageKeyCount(dag, c.ctid, c.component_idx);
     if (!total) continue;
     hits.push({
-      ctid: c.ctid, modality: "site_text", score: Math.min(1, c.weighted / total),
+      ctid: c.ctid, modality: isSitePageKey(c.ctid) ? "site_text" : "web_page", score: Math.min(1, c.weighted / total),
       shared_keys: c.shared, page_keys: total, weighted: Math.round(c.weighted * 1000) / 1000,
     });
   }
   return hits;
+}
+
+async function _sitePageKeyCount(dag, key) {
+  const page = await dag.getSitePage(key);
+  if (!page || Number(page.offsite)) return 0;
+  return page.paragraph_keys ? page.paragraph_keys.split(" ").filter(Boolean).length : 0;
+}
+
+async function _webPageKeyCount(dag, ctid, componentIdx) {
+  if (!dag.getContent(ctid)) return 0;
+  const row = await dag.getPerceptualFingerprint(ctid, componentIdx);
+  if (!row || row.modality !== "web-page") return 0;
+  try {
+    const fp = JSON.parse(row.fingerprint);
+    return Array.isArray(fp.paragraph_keys) ? fp.paragraph_keys.length : 0;
+  } catch {
+    return 0;
+  }
 }
 
 // Map each modality's native metric onto a common 0-1 "more similar = higher"
@@ -76,7 +95,7 @@ function _normScore(modality, hit) {
   if (modality === "video") return hit.targetMatchPct / 100;                        // % -> 0-1
   if (modality === "audio") return Math.min(1, hit.scoreRatio);                     // ratio (already 0-1)
   if (modality === "document") return hit.score;                                    // documentScore (already 0-1)
-  if (modality === "site_text") return hit.score;                                   // weighted key containment (0-1)
+  if (modality === "site_text" || modality === "web_page") return hit.score;        // weighted key containment (0-1)
   return 0;
 }
 
@@ -101,7 +120,7 @@ function _rawMetric(modality, hit) {
       units: c.units && { a: c.units.a, b: c.units.b, shared: c.units.shared, reordered: c.units.reordered },
     };
   }
-  if (modality === "site_text") return { shared_keys: hit.shared_keys, page_keys: hit.page_keys, weighted: hit.weighted };
+  if (modality === "site_text" || modality === "web_page") return { shared_keys: hit.shared_keys, page_keys: hit.page_keys, weighted: hit.weighted };
   return {};
 }
 
@@ -116,8 +135,13 @@ async function _matchFor(dag, modality, fp, ctid, owner) {
   if (modality === "document") {
     const docs = await matchDocument(dag, fp, { excludeCtid: ctid, owner });
     const texts = fp.text ? await matchText(dag, fp.text, { ...opts, documents: false }) : [];
-    const pages = fp.passages ? await matchSitePassages(dag, [...new Set(sampleKeys(fp.passages))], owner) : [];
+    const pages = fp.passages ? await matchSitePassages(dag, [...new Set(sampleKeys(fp.passages))], owner, { excludeCtid: ctid }) : [];
     return [...docs, ...texts.map((h) => ({ ...h, modality: "text" })), ...pages];
+  }
+  if (modality === "web-page") {
+    const texts = fp.text ? await matchText(dag, fp.text, opts) : [];
+    const pages = Array.isArray(fp.paragraph_keys) ? await matchSitePassages(dag, [...new Set(fp.paragraph_keys)], owner, { excludeCtid: ctid }) : [];
+    return [...texts.map((h) => ({ ...h, modality: "text" })), ...pages];
   }
   return [];
 }

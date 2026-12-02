@@ -25,6 +25,7 @@ const { PROFILE: IMAGE_PROFILE } = require("tip-content-fingerprint/src/image");
 const { passageKeys } = require("tip-content-fingerprint/src/document/passages");
 const PKG_VERSION = require("tip-content-fingerprint/package.json").version;
 const textIndex = require("./text-index");
+const { SITE_INGEST } = require("../../../shared/constants");
 
 function buildIngestRows(fp, opts) {
   opts = opts || {};
@@ -82,6 +83,11 @@ function buildIngestRows(fp, opts) {
     const images = [...(fp.images || []), ...(fp.textless_pages || []).filter((p) => p.pdq)];
     images.forEach((p, frame) => codes.push(phashRow(ctid, componentIdx, IMAGE_PROFILE, "image", frame, null, p.quality, p.pdq)));
     document = documentRows(fp, ctid, componentIdx, opts.owner);
+  } else if (fp.kind === "web-page") {
+    if (fp.text && fp.text.tier === "char" && Array.isArray(fp.text.minhash)) {
+      for (const b of textIndex.bandRows(fp.text, ctid, opts.schemes || textIndex.ingestSchemes())) bands.push(b);
+    }
+    document = webPageRows(fp, ctid, componentIdx, opts.owner);
   } else if (fp.kind === "audio") {
     // Index the landmark set as-is. §8.1 lever 2 (cap N/sec, keep loudest peaks)
     // is a future subset-cap here; the full set always lives in `fingerprint`.
@@ -111,6 +117,17 @@ function documentRows(fp, ctid, componentIdx, owner) {
     seen.add(key);
     passages.push({ profile: fp.profile, passage_key: key, owner, ctid, component_idx: componentIdx, unit: at });
   }
+  return { text, passages };
+}
+
+// A signed page: its text sits beside documents' own text (read by text match and
+// the band rebuild), its paragraph keys beside snapshot pages' keys.
+function webPageRows(fp, ctid, componentIdx, owner) {
+  if (!owner) throw new Error("perceptual ingest: a web page needs its record's owner");
+  // chars: the item carries no character count; only the text fingerprint is read.
+  const text = fp.text ? { ctid, component_idx: componentIdx, profile: fp.profile, text_hash: fp.text_hash, chars: 0, text: JSON.stringify(fp.text) } : null;
+  const passages = [...new Set(fp.paragraph_keys || [])].map((k) => (
+    { profile: SITE_INGEST.PASSAGE_PROFILE, passage_key: k, owner, ctid, component_idx: componentIdx, unit: null }));
   return { text, passages };
 }
 

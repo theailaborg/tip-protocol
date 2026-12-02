@@ -43,7 +43,7 @@ const _yield = () => new Promise((resolve) => setImmediate(resolve));
 async function* _packBatches(record, bytes, onWorker) {
   const worker = new Worker(WORKER_FILE, {
     workerData: {
-      record: { domain: record.domain, seq: Number(record.seq), page_count: Number(record.page_count), root: record.root },
+      record: { domain: record.domain, seq: Number(record.seq), page_count: Number(record.page_count), root: record.root, profile: record.profile },
       bytes,
       batchPages: SITE_INGEST.PACK_BATCH_PAGES,
     },

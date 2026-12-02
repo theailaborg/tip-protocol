@@ -195,6 +195,12 @@ describe("signed payload", () => {
     expectRefused(() => schema.buildSigningPayload({ ...FIXED, ...over }), 400, code);
   });
 
+  test("signs either web profile: cf-web-1 snapshots stay valid and cf-web-2 is accepted", () => {
+    expect(schema.buildSigningPayload({ ...FIXED, profile: "cf-web-1" }).profile).toBe("cf-web-1");
+    expect(schema.buildSigningPayload({ ...FIXED, profile: "cf-web-2" }).profile).toBe("cf-web-2");
+    expectRefused(() => schema.buildSigningPayload({ ...FIXED, profile: "cf-web-3" }), 400, "profile_invalid");
+  });
+
   test("visibility is signed only when private: absent or null keeps the 12-field bytes", () => {
     const base = schema.buildSigningPayload(FIXED);
     expect(schema.buildSigningPayload({ ...FIXED, visibility: null })).toEqual(base);

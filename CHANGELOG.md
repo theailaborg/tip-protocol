@@ -130,7 +130,7 @@ change behind `SITE_SNAPSHOT.ACTIVATION_MS`, provisional 2026-12-15 00:00 UTC; e
 upgrades before it; `TIP_SITE_SNAPSHOT_ACTIVATION_MS` overrides it outside production)
 - New tx type `SITE_SNAPSHOT`: the site's owner, or an active member of the owning
   organization, signs 12 fields (domain, seq, prev_snapshot_tx, root, page_count,
-  template_hash, profile `cf-web-1`, wacz_hash, pack_hash, ai_signals_hash, captured_at,
+  template_hash, profile `cf-web-1` or `cf-web-2`, wacz_hash, pack_hash, ai_signals_hash, captured_at,
   signer_tip_id). Every hash is SHAKE-256. An optional witness is the capturing VP's
   ML-DSA-65 signature over the same payload, carried as a VP cosignature.
 - Commit rules, judged at max(tx time, certificate time): live binding and owner or
@@ -187,9 +187,18 @@ upgrades before it; `TIP_SITE_SNAPSHOT_ACTIVATION_MS` overrides it outside produ
   distinct shared keys so one common phrase alone does not match; returned apart from
   content as `sites` (`GET /v1/content/:ctid/similar`) and `near_duplicate_sites`
   (`POST /v1/content/register`).
-- tip-content-fingerprint 2.9.0 (`cf-web-1`, the v2.9.0 release tarball, SHAKE-256
-  `3b963bbf1959b664f1ba1253dd634ed6890720c8f623c897a6a3ca0d6854929f`); 2.7.1 to 2.9.0
-  changes nothing the node already used. Page proofs come from its `web.merkleTree`.
+- Page signing: a registration may carry a `cf-web-2` web-page item (`web.pageFingerprint`,
+  the fields of that page's line in a snapshot pack) whose `url` is one of its
+  `registered_urls`. Its text joins text match and its paragraph keys sit beside the
+  snapshot pages' keys, so a partial copy finds the signed page (`web_page` cards, the same
+  2-key minimum). Checked and indexed on the node that takes the registration; no
+  consensus change.
+- Pack ingest refuses a pack whose `web_profile` is not the profile the record signs.
+- tip-content-fingerprint 2.10.0 (`cf-web-2`, the v2.10.0 release tarball, SHAKE-256
+  `cd1581452501ecad2c823ffbad9d583e2bbc907788550954b51d497c7b148128`). New packs are
+  `cf-web-2`; only the page-text source changed, so `cf-web-1` snapshots still verify and
+  both share one paragraph-key index. Adds parse5 7.3.0, loaded only by its HTML module,
+  which the node does not use. Page proofs come from its `web.merkleTree`.
 **Node 2.9.12: several roles for one person on a post** (commit rule, gated on
 `AUTHOR_EXTRA_ROLES.ACTIVATION_MS` = 2026-11-29 04:15 UTC; every node, partners included,
 on 2.9.12 before it)

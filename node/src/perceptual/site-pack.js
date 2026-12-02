@@ -29,6 +29,9 @@ function checkPackBody(record, bytes) {
   if (header.domain !== record.domain || header.seq !== record.seq) {
     throw packError(`pack is for ${header.domain} seq ${header.seq}, not ${record.domain} seq ${record.seq}`, "pack_header_mismatch", true);
   }
+  if (header.web_profile !== record.profile) {
+    throw packError(`pack was made under ${header.web_profile}, the record signs ${record.profile}`, "pack_header_mismatch", true);
+  }
   const leaves = pages.filter((p) => !p.skipped);
   if (leaves.length !== record.page_count) {
     throw packError(`pack has ${leaves.length} pages, the record ${record.page_count}`, "pack_root_mismatch", true);

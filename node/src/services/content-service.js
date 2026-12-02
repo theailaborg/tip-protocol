@@ -223,12 +223,12 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
 
   // An email's text never enters the text indexes. Clients send no text
   // fingerprint for email; one that arrives anyway (a text item, or a
-  // document item, which carries text and passages) is dropped here. Its slot
+  // document or web-page item, which carry text and passages) is dropped here. Its slot
   // becomes null so the remaining items keep their component index.
   function _withoutTextItems(items) {
     return items.map(it => {
       const kind = it && it.perceptual && it.perceptual.kind;
-      return kind === "text" || kind === "document" ? null : it;
+      return kind === "text" || kind === "document" || kind === "web-page" ? null : it;
     });
   }
 
@@ -260,7 +260,7 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
       return;
     }
     if (email) items = _withoutTextItems(items);
-    const mediaFps = items.filter(it => it?.perceptual && it.perceptual.kind !== "text").length;
+    const mediaFps = items.filter(it => it?.perceptual && it.perceptual.kind !== "text" && it.perceptual.kind !== "web-page").length;
     if (mediaCount > mediaFps) {
       log.warn(`perceptual: ${ctid} has ${mediaCount} media but only ${mediaFps} media fingerprint(s) — ${mediaCount - mediaFps} dropped`);
     }
