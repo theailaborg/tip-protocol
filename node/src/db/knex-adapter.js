@@ -895,6 +895,7 @@ class KnexAdapter {
   getTxsByTypeAndCtid(t, c) { return this.mirror.getTxsByTypeAndCtid(t, c); }
   getTxsByTipId(id) { return this.mirror.getTxsByTipId(id); }
   getTxsBySubject(id) { return this.mirror.getTxsBySubject(id); }
+  verifyLookupIndexes() { return this.mirror.verifyLookupIndexes(); }
   getRecentPrev() { return this.mirror.getRecentPrev ? this.mirror.getRecentPrev() : []; }
 
   *iterateAllTransactions() { yield* this.mirror.iterateAllTransactions(); }
@@ -1039,6 +1040,7 @@ class KnexAdapter {
   getReferencedMediaIds() { return this.mirror.getReferencedMediaIds(); }
   listContent(opts) { return this.mirror.listContent(opts); }
   summarizeContent(opts) { return this.mirror.summarizeContent(opts); }
+  countEmailsByAuthors(authors, fromMs, toMs) { return this.mirror.countEmailsByAuthors(authors, fromMs, toMs); }
   getContentByAuthor(id) { return this.mirror.getContentByAuthor(id); }
   getContentBylined(id) { return this.mirror.getContentBylined(id); }
   getContentByHash(h) { return this.mirror.getContentByHash(h); }

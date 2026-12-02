@@ -12,6 +12,8 @@
 // Must be set before _org-members loads.
 const ACTIVATED_AT = 1_000_000_000_000;
 process.env.TIP_ORG_SEATS_ACTIVATION_MS = String(ACTIVATED_AT);
+// The second step (25,000) is covered in org-seats-v2.test.js; this suite stays on 250.
+process.env.TIP_ORG_SEATS_V2_ACTIVATION_MS = String(Number.MAX_SAFE_INTEGER);
 
 const path = require("path");
 const SHARED = path.resolve(__dirname, "../../../shared");

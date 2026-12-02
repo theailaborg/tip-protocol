@@ -44,6 +44,9 @@ const { createChunkedUploadService } = require("./services/chunked-upload-servic
 const { createMediaQuotaClient } = require("./services/media-quota-client");
 const { createSeatAllowanceClient } = require("./services/seat-allowance-client");
 const { createWebsitePagesClient } = require("./services/website-pages-client");
+const { createLookupMeter } = require("./services/lookup-meter");
+const { createApiKeyClient } = require("./services/api-key-client");
+const { createApiKeyMiddleware } = require("./middleware/api-key");
 
 // Routes
 const healthRoutes = require("./routes/health");
@@ -79,6 +82,18 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
 
   // Monthly media allowance: disabled unless config.mediaQuota has url + key.
   const mediaQuota = createMediaQuotaClient({ ...config.mediaQuota, log: getLogger("tip.media.quota") });
+
+  // Public lookups counted by type, record owner and API key (node-local).
+  // Saved under the data dir, never during tests.
+  const lookupMeter = createLookupMeter({
+    dataDir: process.env.NODE_ENV === "test" ? null : config.dataDir,
+    log: getLogger("tip.lookups"),
+  });
+  lookupMeter.start();
+
+  // API keys for automated lookups: checked by the operator's billing service
+  // when one is configured, otherwise a sent key is ignored.
+  const apiKeyClient = createApiKeyClient({ ...(config.apiKeys || {}), log: getLogger("tip.api.keys") });
 
   const chunkedUploadService = createChunkedUploadService({
     storage: mediaStorage,
@@ -128,6 +143,9 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
 
   // ── Build Express app ──────────────────────────────────────────────────────
   const app = express();
+  // Proxy hops in front of the node (TIP_TRUST_PROXY), so req.ip and the
+  // rate limiter see the real client. Unset keeps the socket address.
+  if (config.trustProxy) app.set("trust proxy", config.trustProxy);
 
   // CORS (before all routes including static)
   app.use(cors({ origin: config.corsOrigins, methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"] }));
@@ -172,8 +190,14 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
   //   - outgoing: integer ms in response bodies → ISO 8601
   app.use(createTimestampFormat({ outgoing: true, incoming: true }));
 
+  // Optional API key (X-TIP-API-Key), checked before the limiter so a valid
+  // key gets its own bucket. Keyless requests keep the per-IP limit.
+  app.use("/v1/", createApiKeyMiddleware({ client: apiKeyClient }));
+
   const limiter = rateLimit({
-    windowMs: config.rateLimitWindow, max: config.rateLimitMax,
+    windowMs: config.rateLimitWindow,
+    max: (req) => (req.tipApiKey ? (req.tipApiKey.limit || config.apiKeyRateLimitMax) : config.rateLimitMax),
+    keyGenerator: (req) => (req.tipApiKey ? `key:${req.tipApiKey.id}` : req.ip),
     standardHeaders: true, legacyHeaders: false,
     handler: (req, res) => {
       res.status(429).json({
@@ -223,7 +247,7 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
   // convention. Mounted before the consensus gate so the endpoint is
   // ALWAYS scrapable even while /v1/* writes are 503'd; halt itself is
   // visible via the tip_consensus_halted gauge.
-  app.use(metricsRoutes.createRouter({ dag, config, consensus: consensusRef, network: networkRef }));
+  app.use(metricsRoutes.createRouter({ dag, config, consensus: consensusRef, network: networkRef, lookupMeter }));
 
   // Consensus-halt gate — 503s write requests (POST/PUT/PATCH/DELETE) when
   // the network is sub-quorum. Reads stay open. Mounted AFTER health + stats
@@ -232,8 +256,8 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
   app.use(API_VERSION, createConsensusGate({ consensusRef }));
 
   // All API routes under /v1
-  app.use(API_VERSION, identityRoutes.createRouter({ identityService, profileService, keyService, orgMemberService }));
-  app.use(API_VERSION, contentRoutes.createRouter({ contentService }));
+  app.use(API_VERSION, identityRoutes.createRouter({ identityService, profileService, keyService, orgMemberService, lookupMeter }));
+  app.use(API_VERSION, contentRoutes.createRouter({ contentService, lookupMeter }));
   app.use(API_VERSION, disputeRoutes.createRouter({ disputeService }));
   app.use(API_VERSION, disputeDetailsRoutes.createRouter({ disputeDetailsService }));
   app.use(API_VERSION, revocationRoutes.createRouter({ revocationService }));
@@ -271,6 +295,7 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
   app.locals.governanceService = governanceService;
   app.locals.chunkedUploadService = chunkedUploadService;
   app.locals.cryptoPoolRef = cryptoPoolRef;
+  app.locals.lookupMeter = lookupMeter;
 
   return app;
 }
