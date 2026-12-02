@@ -24,7 +24,8 @@ from pathlib import Path
 import pytest
 
 import tip_agentic as ta
-from tip_node import POOL_FULL, NodeUnavailable, TipNodeDirectory, agent_reply, limit_refusal
+from tip_node import (POOL_FULL, NodeKeyRefused, NodeRateLimited, NodeUnavailable, TipNodeDirectory,
+                      agent_reply, limit_refusal)
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -33,6 +34,10 @@ PATIENTS = "https://hospital.example/patients/"
 NOTICES = "https://hospital.example/notices/"
 PURPOSE = "claim-preparation"
 EXPOSURE = {"id": "claims-batch-17", "purpose": PURPOSE, "max_subjects": 4}
+# Test keys known to local_tip_node.js's stand-in billing service (not real keys).
+HARNESS_KEY = "tipk_" + "harness0" * 4          # normal per-minute limit
+HARNESS_TINY_KEY = "tipk_" + "tinylimit" * 4    # limit of 2 requests a minute
+UNKNOWN_KEY = "tipk_" + "unknown0" * 4          # well formed, not issued
 
 pytestmark = pytest.mark.skipif(
     shutil.which("node") is None or not (REPO / "node_modules").is_dir(),
@@ -100,7 +105,7 @@ _counter = iter(range(1, 10_000))
 class Hospital:
     """One hospital TIP-ID on one or two nodes, three agents, one site."""
 
-    def __init__(self, node_url, *others, safe_state=()):
+    def __init__(self, node_url, *others, safe_state=(), api_key=None):
         self.urls = [node_url, *others]
         self.node = node_url
         n = next(_counter)
@@ -111,7 +116,7 @@ class Hospital:
             seeded = post(f"{url}/_harness/identity", {"tip_id": self.tip, "seed_hex": self.seed.hex()})
             assert seeded["public_key"] == self.signer.public_key_hex  # same FIPS 204 key from the same seed
         self.directory = TipNodeDirectory(
-            [{"url": u, "operator": f"operator-{i + 1}"} for i, u in enumerate(self.urls)])
+            [{"url": u, "operator": f"operator-{i + 1}"} for i, u in enumerate(self.urls)], api_key=api_key)
         self.directory.follow(self.tip, "principal")
         assert self.directory.sync(), self.directory.last_sync_error
         self.site = ta.Signer.generate()
@@ -413,3 +418,66 @@ def test_a_revocation_on_either_node_stops_the_agents(node, node_b):
     assert h.directory.sync()
     assert h.directory.identity_revoked_at(h.tip) is not None
     assert "was revoked" in decision(h.read(1, 2)[1])[1]
+
+
+# -- API keys (node 2.9.15) --------------------------------------------------
+
+def test_reads_with_an_api_key_are_served(node):
+    h = Hospital(node, api_key=HARNESS_KEY)
+    assert h.directory.last_sync_failures == []
+    assert decision(h.read(0, 1)[1])[0] == "committed"
+
+
+def test_a_refused_api_key_fails_closed_and_says_so_without_the_key(node):
+    h = Hospital(node)
+    h.directory = TipNodeDirectory(node, api_key=UNKNOWN_KEY)
+    h.directory.follow(h.tip, "principal")
+    h.directory.register(h.site_id, h.site.public_key_hex)
+    h.gw.directory = h.directory
+    assert h.directory.sync() is False
+    assert h.directory.last_sync_failures == [{"operator": "operator-1", "kind": "api_key_refused"}]
+    assert UNKNOWN_KEY not in (h.directory.last_sync_error or "")
+    assert decision(h.read(0, 1)[1]) == ("rejected", "revocation registry unavailable")
+
+
+def test_a_rate_limited_node_is_told_apart_from_a_node_that_is_down(node):
+    h = Hospital(node, safe_state=[("read", NOTICES)])
+    limited = TipNodeDirectory(node, api_key=HARNESS_TINY_KEY)
+    limited.follow(h.tip, "principal")
+    # Each sync makes three reads; the key allows two a minute.
+    assert limited.sync() is False
+    assert limited.last_sync_failures == [{"operator": "operator-1", "kind": "rate_limited"}]
+    assert "rate limit" in limited.last_sync_error and HARNESS_TINY_KEY not in limited.last_sync_error
+    # A node that cannot be reached at all is "unavailable", not "rate_limited".
+    down = TipNodeDirectory(dead_url())
+    down.follow(h.tip)
+    assert down.sync() is False
+    assert down.last_sync_failures == [{"operator": "operator-1", "kind": "unavailable"}]
+    # Either way the gateway fails closed, and declared safe-state actions run degraded.
+    h.directory._custom_fetch = lambda url: {"ok": False, "status": 429,
+                                             "error": {"message": "Rate limit exceeded.", "code": "RATE_LIMITED"}}
+    assert h.directory.sync() is False and h.directory.last_sync_failures[0]["kind"] == "rate_limited"
+    assert decision(h.read(0, 1)[1]) == ("rejected", "revocation registry unavailable")
+    assert h.read(0, 0, resource=NOTICES + "visiting-hours")[1]["receipt"]["body"]["decision"] == "committed"
+
+
+def test_api_keys_are_checked_before_use_and_stay_in_the_header(node):
+    with pytest.raises(ValueError):
+        TipNodeDirectory(node, api_key="not-a-key")
+    with pytest.raises(ValueError):
+        TipNodeDirectory([{"url": node, "operator": "a", "api_key": "tipk_short"}])
+    seen = []
+    import tip_node
+    real = tip_node._http_get_json
+    tip_node._http_get_json = lambda url, timeout, headers=None: (seen.append((url, headers)), real(url, timeout, headers))[1]
+    try:
+        h = Hospital(node, api_key=HARNESS_KEY)
+    finally:
+        tip_node._http_get_json = real
+    assert seen and all(HARNESS_KEY not in url for url, _ in seen)
+    assert all(headers == {"X-TIP-API-Key": HARNESS_KEY} for _, headers in seen)
+    # Moving the first node keeps its key.
+    h.directory.node_url = node + "/"
+    assert h.directory._api_keys[node] == HARNESS_KEY
+    assert NodeRateLimited.kind == "rate_limited" and NodeKeyRefused.kind == "api_key_refused"
+    assert issubclass(NodeRateLimited, NodeUnavailable) and issubclass(NodeKeyRefused, NodeUnavailable)

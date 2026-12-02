@@ -23,8 +23,13 @@
 
 "use strict";
 
+const crypto = require("crypto");
 const path = require("path");
 const express = require("express");
+
+// Test API keys for this local node only (not real keys).
+const HARNESS_KEY = "tipk_" + "harness0".repeat(4);
+const HARNESS_TINY_KEY = "tipk_" + "tinylimit".repeat(4);
 
 const ROOT = path.resolve(__dirname, "..", "..");
 const SHARED = path.join(ROOT, "shared");
@@ -69,10 +74,26 @@ async function main() {
     public_key: vpKp.publicKey, status: "active", registered_at: T0,
   });
 
+  // API keys (node 2.9.15): the node checks a key's SHA-256 with the
+  // operator's billing service. Here a stand-in for that service knows two
+  // test keys: one with a normal per-minute limit, one whose limit is 2, so a
+  // test can see the node's own rate-limit answer. Any other well-formed key
+  // is answered invalid.
+  const keyLimits = new Map([
+    [crypto.createHash("sha256").update(HARNESS_KEY).digest("hex"), { key_id: "harness", rate_limit_per_min: 100000 }],
+    [crypto.createHash("sha256").update(HARNESS_TINY_KEY).digest("hex"), { key_id: "harness_tiny", rate_limit_per_min: 2 }],
+  ]);
+  const billing = async (_url, init) => {
+    const known = keyLimits.get(JSON.parse(init.body).key_hash);
+    const body = JSON.stringify(known ? { valid: true, org_tip_id: null, ...known } : { valid: false });
+    return { ok: true, status: 200, text: async () => body };
+  };
+
   const config = {
     ...loadConfig(),
     nodeId: NODE_ID, nodeRegisteredId: NODE_ID, nodePrivateKey: nodeKp.privateKey,
     rateLimitMax: 100000,
+    apiKeys: { url: "http://billing.harness.invalid", key: "harness", fetch: billing, log: { warn() {} } },
   };
   const scoring = initScoring(dag, config);
 

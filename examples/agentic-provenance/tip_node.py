@@ -18,6 +18,11 @@ a later sync succeeds. With nodes from two or more operators, each sync reads
 at least two of them and the stricter answer wins. Agent Records, Mandate revocations and Stop All
 records stay where they were: they are not TIP transactions yet.
 
+Reads can carry an API key (X-TIP-API-Key, node 2.9.15) so they count
+against the key's own rate limit. A sync that fails says why, per node, in
+`last_sync_failures`: the node was unavailable, it rate limited the reads, or
+it refused the API key. All three fail closed in the same way.
+
 `agent_reply` is what the agent is told for each request. A full shared
 limit answers 429 in the envelope of the node's organisation email pool
 answer (node 2.9.10, `email_sign_pool_limit`), but without `used`, `limit` or
@@ -30,6 +35,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -43,10 +49,32 @@ import tip_agentic as ta
 class NodeUnavailable(ConnectionError):
     """The node could not be reached or gave an answer this code cannot read."""
 
+    kind = "unavailable"
 
-def _http_get_json(url: str, timeout: float) -> dict:
+
+class NodeRateLimited(NodeUnavailable):
+    """The node answered 429 RATE_LIMITED: it is up, but this caller (its IP,
+    or its API key's bucket) has used its requests for the current minute."""
+
+    kind = "rate_limited"
+
+
+class NodeKeyRefused(NodeUnavailable):
+    """The node answered 401 api_key_invalid: the API key sent is not one the
+    node's operator accepts. Fix the key or remove it; retrying will not help."""
+
+    kind = "api_key_refused"
+
+
+# Node 2.9.15: X-TIP-API-Key, "tipk_" and 32 to 64 letters or digits.
+API_KEY_HEADER = "X-TIP-API-Key"
+API_KEY_RE = re.compile(r"tipk_[A-Za-z0-9]{32,64}")
+
+
+def _http_get_json(url: str, timeout: float, headers: dict | None = None) -> dict:
+    request = urllib.request.Request(url, headers=headers or {})
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310 (node URL is configured)
+        with urllib.request.urlopen(request, timeout=timeout) as resp:  # noqa: S310 (node URL is configured)
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         try:
@@ -74,22 +102,41 @@ class TipNodeDirectory(ta.IdentityDirectory):
     them, and where their answers differ the stricter one wins: a key counts
     only while every node holds it in effect, and a TIP-ID is revoked from the
     earliest time any node lists.
+
+    `api_key` (or an "api_key" in a node entry, for keys issued per operator)
+    is sent as X-TIP-API-Key, so reads count against the key's own rate limit
+    instead of the per-IP one (node 2.9.15). The key goes only in that header,
+    never in a URL, an error or `last_sync_failures`. Without a key the node
+    serves the reads as before. A custom `fetch` receives only the URL and
+    does not send keys.
     """
 
     def __init__(self, nodes, fetch: Callable[[str], dict] | None = None,
-                 timeout: float = 5.0, clock: Callable[[], int] | None = None) -> None:
+                 timeout: float = 5.0, clock: Callable[[], int] | None = None,
+                 api_key: str | None = None) -> None:
         super().__init__()
         if isinstance(nodes, str):
             nodes = [{"url": nodes, "operator": "operator-1"}]
         self.nodes = [{"url": n["url"].rstrip("/"), "operator": n["operator"]} for n in nodes]
         if not self.nodes or any(not isinstance(n["operator"], str) or not n["operator"] for n in self.nodes):
             raise ValueError("each node needs a url and an operator name")
-        self._fetch = fetch or (lambda url: _http_get_json(url, timeout))
+        self._api_keys: dict[str, str | None] = {}
+        for entry, node in zip(nodes, self.nodes):
+            key = entry.get("api_key", api_key) if isinstance(entry, dict) else api_key
+            if key is not None and (not isinstance(key, str) or not API_KEY_RE.fullmatch(key)):
+                raise ValueError("an API key is tipk_ followed by 32 to 64 letters or digits")
+            self._api_keys[node["url"]] = key
+        self._custom_fetch = fetch
+        self._timeout = timeout
         self._clock = clock or (lambda: int(time.time() * 1000))
         self._followed: dict[str, str | None] = {}
         self._histories: dict[str, list[list[dict]]] = {}  # per TIP-ID, one history per node read
         self._tip_revoked: dict[str, int] = {}
         self.last_sync_error: str | None = None
+        # One {"operator", "kind"} per node that could not be read on the last
+        # sync: "unavailable", "rate_limited" or "api_key_refused". All three
+        # fail closed the same way; the kind tells the operator what to fix.
+        self.last_sync_failures: list[dict] = []
         self.last_sync_operators: list[str] = []
         self.registry_available = False  # nothing read yet
 
@@ -100,7 +147,9 @@ class TipNodeDirectory(ta.IdentityDirectory):
 
     @node_url.setter
     def node_url(self, url: str) -> None:
+        key = self._api_keys.pop(self.nodes[0]["url"], None)
         self.nodes[0]["url"] = url.rstrip("/")
+        self._api_keys[self.nodes[0]["url"]] = key
 
     # -- reading the nodes --------------------------------------------------
 
@@ -110,12 +159,27 @@ class TipNodeDirectory(ta.IdentityDirectory):
             raise ValueError("only TIP identities are read from the node")
         self._followed[tip_identity] = role
 
+    def _fetch(self, base: str, path: str) -> dict:
+        if self._custom_fetch is not None:
+            return self._custom_fetch(base + path)
+        key = self._api_keys.get(base)
+        headers = {API_KEY_HEADER: key} if key else None
+        return _http_get_json(base + path, self._timeout, headers)
+
     def _get(self, base: str, path: str) -> dict:
-        answer = self._fetch(base + path)
+        answer = self._fetch(base, path)
         if not isinstance(answer, dict):
             raise NodeUnavailable(f"unexpected answer for {path}")
         if answer.get("ok") is False or "data" not in answer:
-            raise NodeUnavailable(f"node refused {path}: {answer.get('error') or answer.get('status')}")
+            error = answer.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            if answer.get("status") == 429 or code == "RATE_LIMITED":
+                raise NodeRateLimited(f"node rate limit reached reading {path}")
+            if answer.get("status") == 401 and code == "api_key_invalid":
+                raise NodeKeyRefused("node refused the API key")
+            detail = error.get("message") if isinstance(error, dict) else error
+            raise NodeUnavailable(f"node refused {path}: {detail or answer.get('status')}"
+                                  + (f" ({code})" if code else ""))
         return answer["data"]
 
     def _read_node(self, base: str, now: int) -> tuple[dict, dict]:
@@ -167,12 +231,14 @@ class TipNodeDirectory(ta.IdentityDirectory):
         now = self._clock()
         operators = {n["operator"] for n in self.nodes}
         needed = min(2, len(operators))
-        reads, errors = [], []
+        reads, errors, failures = [], [], []
         for node in self.nodes:
             try:
                 reads.append((node["operator"], *self._read_node(node["url"], now)))
             except NodeUnavailable as exc:
                 errors.append(f"{node['operator']}: {exc}")
+                failures.append({"operator": node["operator"], "kind": exc.kind})
+        self.last_sync_failures = failures
         read_operators = sorted({op for op, _, _ in reads})
         if len(read_operators) < needed:
             self.last_sync_error = ("; ".join(errors) or "no node answered") + (
