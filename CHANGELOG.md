@@ -199,7 +199,7 @@ upgrades before it; `TIP_SITE_SNAPSHOT_ACTIVATION_MS` overrides it outside produ
   consensus change.
 - Pack ingest refuses a pack whose `web_profile` is not the profile the record signs.
 - tip-content-fingerprint 2.11.1 (`cf-web-2`, the v2.11.1 release tarball, SHAKE-256
-  `731f7491f705b0ba15b436267f4b22a064140c65c8f07c055d496acd12c0ab3f`). New packs are
+  `466f00dc5a15ebf4ab7ad2054c1810f4d4f06d3b8ba5f47ff24b6ae1a8739611`). New packs are
   `cf-web-2`; only the page-text source changed, so `cf-web-1` snapshots still verify and
   both share one paragraph-key index. Adds parse5 7.3.0, loaded only by its HTML module,
   which the node does not use. Page proofs come from its `web.merkleTree`.
