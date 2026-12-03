@@ -950,6 +950,25 @@ describe("URL lookups", () => {
     expect(await svc.listWithSitePage({ author: OWNER })).not.toHaveProperty("site_page");
   });
 
+  test("the next snapshot decides the badge: an added page shows, a removed page no longer does, a kept page moves to the new version", async () => {
+    const l = line();
+    const kept = LINES.find((x) => x.url !== l.url && x.text && x.text.tier === "char");
+    const added = `https://${SITE}/a-new-page`;
+    const next = repack({ seq: 2, mutate: (lines) => [...lines.filter((x) => x.url !== l.url), { ...lines.find((x) => x.url === kept.url), url: added }] });
+    const fx = setup({ routes: { [route(real)]: real.bytes, [route(next)]: next.bytes } });
+    const t0 = nowMs() - 30 * MIN;
+    const first = await commitSnapshot(fx, real, { ts: t0 });
+    const svc = contentServiceFor(fx);
+    const before = (await svc.listByUrls({ urls: [l.url, added] })).results.map((r) => r.site_page && r.site_page.seq);
+    expect(before).toEqual([1, null]);
+
+    const second = await commitSnapshot(fx, next, { seq: 2, prev: first.tx_id, ts: t0 + 15 * MIN });
+    const after = (await svc.listByUrls({ urls: [l.url, added, kept.url] })).results.map((r) => r.site_page);
+    expect(after[0]).toBeNull();
+    expect(after[1]).toEqual(expect.objectContaining({ url: added, seq: 2, snapshot_tx: second.tx_id }));
+    expect(after[2]).toEqual(expect.objectContaining({ url: kept.url, seq: 2, snapshot_tx: second.tx_id }));
+  });
+
   test("a newer private snapshot leaves the lookup on the newest public one this node indexed", async () => {
     const fx = setup({ routes: { [route(real)]: real.bytes } });
     const t0 = nowMs() - 30 * MIN;
