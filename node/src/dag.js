@@ -828,8 +828,7 @@ class ContentMap extends SmtMap {
   }
 }
 
-// Site snapshots keyed by tx_id, with a per-domain seq index so the chain
-// head is found without walking every snapshot of every site.
+// Domain attestations keyed by domain and node, with a per-domain index.
 class DomainAttestationMap extends SmtMap {
   constructor(owner, table) { super(owner, table); this._byDomain = new Map(); }
   set(k, v) {
@@ -857,6 +856,8 @@ class DomainAttestationMap extends SmtMap {
   }
 }
 
+// Site snapshots keyed by tx_id, with a per-domain seq index so the chain
+// head is found without walking every snapshot of every site.
 class SiteSnapshotMap extends SmtMap {
   constructor(owner, table) { super(owner, table); this._byDomain = new Map(); }
   set(k, v) {
@@ -1461,8 +1462,8 @@ class MemoryStore {
     return this._orgMembers.byMember(memberTipId);
   }
 
-  // ── Site snapshots (canonical, in state_merkle_root) ──────────────────────
-  // Rows never change once written: first write wins, as INSERT OR IGNORE.
+  // ── Domain attestations and site snapshots (canonical, in state_merkle_root) ──
+  // Attestations: one row per (domain, node), replaced by that node's newer one.
   saveDomainAttestation(rec) {
     const row = _canonDomainAttestation(rec);
     this._domainAttestations.set(_attestationKey(row), row);

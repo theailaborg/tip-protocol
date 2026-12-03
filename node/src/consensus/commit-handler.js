@@ -1450,10 +1450,6 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
     return { activationMs: config ? config.orgMembersActivationMs : undefined };
   }
 
-  /**
-   * Apply derived state updates for a committed transaction.
-   * Handles all tx types — identity, content, dispute, jury, appeal, revocation, governance.
-   */
   // Quorum rule: record this node's attestation; the binding (or its renewal)
   // applies once ceil(2n/3) of the committee have attested the same claim.
   // `at` is the certificate time, so the window cannot be stretched by a node.
@@ -1496,6 +1492,10 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
     if (typeof dag.deletePendingDomainClaim === "function") dag.deletePendingDomainClaim(d.domain);
   }
 
+  /**
+   * Apply derived state updates for a committed transaction.
+   * Handles all tx types — identity, content, dispute, jury, appeal, revocation, governance.
+   */
   function _applyDerivedState(tx, _committedCertTimestamp = 0, round = 0) {
     const d = tx.data || {};
 
@@ -1990,7 +1990,8 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         break;
       }
 
-      // registered_at is the tx envelope time, so every node writes the same row.
+      // registered_at is max(tx time, certificate time): the same on every node, and a
+      // proposer's backdated tx.timestamp cannot shorten SITE_SNAPSHOT.MIN_INTERVAL_MS.
       case TX_TYPES.SITE_SNAPSHOT:
         dag.saveSiteSnapshot({
           tx_id: tx.tx_id,
@@ -2008,7 +2009,7 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
           signer_tip_id: d.signer_tip_id,
           witness_vp_id: d.witness_vp_id ?? null,
           visibility: d.visibility ?? null,
-          registered_at: tx.timestamp,
+          registered_at: _siteAt(Number(tx.timestamp), _committedCertTimestamp),
         });
         // Off-DAG pack ingest runs later and never touches consensus.
         if (siteIngest) {

@@ -120,7 +120,9 @@ overrides it outside production)
   have attested the same claim within an hour of the certificate time (4 of 5 today); the
   signed bytes are unchanged. Until now one node's check bound a site.
 - Every node checks claims other nodes attested and attests too when the proof holds
-  (`node/src/domain/co-attest.js`, retries within the hour, reconcile at start).
+  (`node/src/domain/co-attest.js`, retries within the hour, reconcile at start). A check
+  or submit that fails (a full mempool) retries too, and committee membership is read for
+  the latest round on every store.
 - Canonical table `domain_attestations` (migration `019_domain_attestations`, keyed by
   domain and node, in the state root and snapshot install), on every store.
 - `verify` / `renew` answers and `GET /v1/domain/:domain` show the attestations so far.
@@ -137,7 +139,9 @@ upgrades before it; `TIP_SITE_SNAPSHOT_ACTIVATION_MS` overrides it outside produ
   member, chain (`prev_snapshot_tx` is the domain's latest, `seq` + 1, first wins, the
   loser is `site_snapshot_stale`), at least 10 minutes after the previous snapshot,
   `captured_at` later than the previous and not ahead of the commit time, witness VP
-  registered and active (`site_snapshot_witness_invalid`).
+  registered and active (`site_snapshot_witness_invalid`). A snapshot's `registered_at`,
+  which the 10-minute rule counts from, is the later of the tx time and its certificate
+  time, so a backdated tx time cannot shorten the gap.
 - Canonical table `site_snapshots` (migration `017_site_snapshots`, in the state root
   and snapshot install), on every store.
 - `POST /v1/site/snapshot`, `GET /v1/site/:domain/snapshots`, `GET /v1/site/snapshot/:tx`
@@ -194,11 +198,15 @@ upgrades before it; `TIP_SITE_SNAPSHOT_ACTIVATION_MS` overrides it outside produ
   2-key minimum). Checked and indexed on the node that takes the registration; no
   consensus change.
 - Pack ingest refuses a pack whose `web_profile` is not the profile the record signs.
-- tip-content-fingerprint 2.10.0 (`cf-web-2`, the v2.10.0 release tarball, SHAKE-256
-  `cd1581452501ecad2c823ffbad9d583e2bbc907788550954b51d497c7b148128`). New packs are
+- tip-content-fingerprint 2.11.1 (`cf-web-2`, the v2.11.1 release tarball, SHAKE-256
+  `731f7491f705b0ba15b436267f4b22a064140c65c8f07c055d496acd12c0ab3f`). New packs are
   `cf-web-2`; only the page-text source changed, so `cf-web-1` snapshots still verify and
   both share one paragraph-key index. Adds parse5 7.3.0, loaded only by its HTML module,
   which the node does not use. Page proofs come from its `web.merkleTree`.
+- A pack page's `extras` (text that loaded after the server HTML, library 2.11.0, outside
+  the leaf) is searched as that page's: its paragraph keys sit beside the page's own and
+  its text joins text match. The page's key total, its score for a copy of the signed
+  text and `kept` count only the signed text. A page without extras keeps its index rows.
 **Node 2.9.12: several roles for one person on a post** (commit rule, gated on
 `AUTHOR_EXTRA_ROLES.ACTIVATION_MS` = 2026-11-29 04:15 UTC; every node, partners included,
 on 2.9.12 before it)

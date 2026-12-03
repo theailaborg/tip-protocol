@@ -78,7 +78,8 @@ function pageProofs(record, leaves) {
 // in consecutive snapshots let the node reuse the earlier index rows.
 function pageContentHash(p) {
   const images = (Array.isArray(p.images) ? p.images : []).map((i) => ({ media_id: i.media_id ?? null, pdq: i.pdq ?? null, quality: i.quality ?? null }));
-  return shake256(canonicalJson({ images, paragraph_keys: Array.isArray(p.paragraph_keys) ? p.paragraph_keys : [], text: p.text ?? null }));
+  // extras only when present, so a page without them keeps the hash it had before 2.11.0 packs.
+  return shake256(canonicalJson({ images, paragraph_keys: Array.isArray(p.paragraph_keys) ? p.paragraph_keys : [], text: p.text ?? null, ...(p.extras ? { extras: p.extras } : {}) }));
 }
 
 function checkPack(record, bytes) {

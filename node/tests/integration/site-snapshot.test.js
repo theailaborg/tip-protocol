@@ -242,10 +242,11 @@ describe("API and commit", () => {
     const out = await fx.siteService.submitSnapshot(bodyFor(fx.keys.owner, p));
     expect(out).toEqual(expect.objectContaining({ domain: SITE, seq: 1, confirmation: "proposed", witness_vp_id: null }));
     const tx = fx.submitted[0];
-    expect(commit(fx, [tx]).committed).toBe(1);
+    const cert = nowMs();
+    expect(commit(fx, [tx], cert).committed).toBe(1);
 
     const row = fx.dag.getSiteSnapshot(tx.tx_id);
-    expect(row).toEqual({ ...p, tx_id: tx.tx_id, witness_vp_id: null, registered_at: tx.timestamp });
+    expect(row).toEqual({ ...p, tx_id: tx.tx_id, witness_vp_id: null, registered_at: Math.max(tx.timestamp, cert) });
     expect(await fx.siteService.getSnapshot(tx.tx_id)).toEqual(expect.objectContaining({ seq: 1, signature: tx.signature, witness: null }));
     expect(fx.siteService.listSnapshots("WWW.MyBlog.example")).toEqual({
       domain: SITE, next_before: null,
@@ -260,8 +261,9 @@ describe("API and commit", () => {
     await fx.siteService.submitSnapshot(bodyFor(fx.keys.owner, p));
     const tx = fx.submitted[0];
     expect(tx.data.visibility).toBe("private");
-    expect(commit(fx, [tx]).committed).toBe(1);
-    expect(fx.dag.getSiteSnapshot(tx.tx_id)).toEqual({ ...p, tx_id: tx.tx_id, witness_vp_id: null, registered_at: tx.timestamp });
+    const cert = nowMs();
+    expect(commit(fx, [tx], cert).committed).toBe(1);
+    expect(fx.dag.getSiteSnapshot(tx.tx_id)).toEqual({ ...p, tx_id: tx.tx_id, witness_vp_id: null, registered_at: Math.max(tx.timestamp, cert) });
     expect((await fx.siteService.getSnapshot(tx.tx_id)).visibility).toBe("private");
     expect(verifyStateRootConsistency(fx.dag).consistent).toBe(true);
 
@@ -354,6 +356,18 @@ describe("API and commit", () => {
     expect(detailOf(fx, future)).toContain("captured_at is in the future");
     const ok = snapshotTx(fx, next({ captured_at: t0 + 19 * MIN }), fx.keys.owner, { ts: t0 + 20 * MIN });
     expect(commit(fx, [ok], t0 + 20 * MIN).committed).toBe(1);
+  });
+
+  test("a backdated tx.timestamp cannot shorten the 10-minute gap: registered_at is the certificate time", () => {
+    const fx = setup();
+    const t0 = nowMs() - 5 * MIN;
+    const tx1 = snapshotTx(fx, payload({ captured_at: t0 - 3 * 60 * MIN }), fx.keys.owner, { ts: t0 - 2 * 60 * MIN });
+    expect(commit(fx, [tx1], t0).committed).toBe(1);
+    expect(fx.dag.getSiteSnapshot(tx1.tx_id).registered_at).toBe(t0);
+
+    const soon = snapshotTx(fx, payload({ seq: 2, prev_snapshot_tx: tx1.tx_id, captured_at: t0 + MIN, root: hex("f") }), fx.keys.owner, { ts: t0 + 2 * MIN });
+    expect(commit(fx, [soon], t0 + 2 * MIN).committed).toBe(0);
+    expect(detailOf(fx, soon)).toContain("less than 10 minutes ago");
   });
 
   test("before activation it is refused at the API and at commit, judged at max(tx time, certificate time)", () => {

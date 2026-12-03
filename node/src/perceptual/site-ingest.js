@@ -19,6 +19,7 @@ const { checkPack, packError: _fail } = require("./site-pack");
 
 const { PENDING, INDEXING, DONE, FAILED, MISMATCH, PRIVATE, PRUNED } = SITE_INGEST.STATES;
 const WORKER_FILE = path.join(__dirname, "site-pack-worker.js");
+const NO_SOURCE = "no archive source configured";
 
 function pageKeyFor(snapshotTx, url) {
   return `${SITE_INGEST.PAGE_KEY_PREFIX}${snapshotTx}:${shake256(url).slice(0, 16)}`;
@@ -105,6 +106,8 @@ function pageChange(prev, pageHash, keys) {
 
 function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log = console, now = nowMs, keepSnapshots = SITE_INGEST.KEEP_SNAPSHOTS } = {}) {
   const urls = sources.map((s) => String(s).replace(/\/+$/, "")).filter(Boolean);
+  // A snapshot parked for want of a source is due as soon as one is configured.
+  const waiting = (st) => Number(st.next_attempt_at) > now() && !(urls.length && st.last_error === NO_SOURCE);
   const queue = [];
   const queued = new Set();
   const known = new Set();   // snapshot tx ids already done or queued, so reconcile skips them
@@ -332,6 +335,12 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
         if (stopped) throw _fail("ingest stopped", "ingest_stopped");
         const key = pageKeyFor(record.tx_id, p.url);
         const keys = Array.isArray(p.paragraph_keys) ? [...new Set(p.paragraph_keys.filter((k) => typeof k === "string" && k.length <= 16))] : [];
+        // Extras (text loaded after the server HTML) are searched as this page's, but stay out of
+        // its key total, so a score and `kept` describe the signed text.
+        const extras = p.extras && typeof p.extras === "object" ? p.extras : null;
+        const own = new Set(keys);
+        const extraKeys = extras && Array.isArray(extras.paragraph_keys)
+          ? [...new Set(extras.paragraph_keys.filter((k) => typeof k === "string" && k.length <= 16 && !own.has(k)))] : [];
         const away = !onSite(p.url, record.domain);
         const prev = prevByUrl.get(p.url);
         // A page whose indexed content and owner match the previous snapshot reuses
@@ -357,7 +366,8 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
             if (typeof img.pdq !== "string") continue;
             addFingerprint({ kind: "image", profile: IMAGE_PROFILE, pdq: img.pdq, quality: img.quality ?? null, media_id: img.media_id ?? null }, key, component++);
           }
-          for (const k of keys) {
+          if (extras && extras.text && extras.text.kind === "text" && extras.text.tier === "char") addFingerprint(extras.text, key, component++);
+          for (const k of [...keys, ...extraKeys]) {
             pending.passages.push({ profile: SITE_INGEST.PASSAGE_PROFILE, passage_key: k, owner, ctid: key, component_idx: 0, unit: null });
           }
         }
@@ -381,7 +391,7 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
     if (!record) return null;
     const prior = await dag.getSiteIngest(snapshotTx);
     if (prior && (prior.state === DONE || prior.state === MISMATCH || prior.state === PRIVATE || prior.state === PRUNED)) return prior;
-    if (prior && Number(prior.next_attempt_at) > now()) return prior;
+    if (prior && waiting(prior)) return prior;
     const base = {
       snapshot_tx: snapshotTx, domain: record.domain, seq: record.seq,
       attempts: (prior ? Number(prior.attempts) : 0) + 1, updated_at: now(),
@@ -394,7 +404,7 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
     if (!urls.length) {
       if (!warnedNoSource) log.warn?.("site ingest: TIP_SITE_ARCHIVE_URLS is empty, snapshots are recorded but not indexed");
       warnedNoSource = true;
-      const row = { ...base, attempts: base.attempts - 1, state: PENDING, next_attempt_at: now() + SITE_INGEST.RETRY_MAX_MS, last_error: "no archive source configured" };
+      const row = { ...base, attempts: base.attempts - 1, state: PENDING, next_attempt_at: now() + SITE_INGEST.RETRY_MAX_MS, last_error: NO_SOURCE };
       dag.saveSiteIngest(row);
       return row;
     }
@@ -449,7 +459,7 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
         if (known.has(r.tx_id)) continue;
         const st = await dag.getSiteIngest(r.tx_id);
         if (st && (st.state === DONE || st.state === MISMATCH || st.state === PRIVATE || st.state === PRUNED)) { known.add(r.tx_id); continue; }
-        if (!st || Number(st.next_attempt_at) <= now()) due.push({ tx_id: r.tx_id, domain: r.domain, seq: Number(r.seq) });
+        if (!st || !waiting(st)) due.push({ tx_id: r.tx_id, domain: r.domain, seq: Number(r.seq) });
       }
       after = batch[batch.length - 1].tx_id;
       await _yield();

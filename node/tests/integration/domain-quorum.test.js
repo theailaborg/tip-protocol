@@ -271,7 +271,7 @@ describe("API", () => {
 });
 
 describe("co-attest", () => {
-  function coFx({ verified = true, self = NODES[1] } = {}) {
+  function coFx({ verified = true, self = NODES[1], submitFails = 0 } = {}) {
     const fx = setup();
     const submitted = [];
     const calls = [];
@@ -281,7 +281,11 @@ describe("co-attest", () => {
     const timers = [];
     const co = createCoAttest({
       dag: fx.dag, config: { nodeId: self, nodeRegisteredId: self, nodePrivateKey: fx.keys[self].privateKey },
-      submitTx: (tx) => submitted.push(tx), verifier, log: { info() {}, warn() {} },
+      submitTx: (tx) => {
+        if (submitFails-- > 0) throw { status: 503, error: "Transaction not accepted: mempool full" };
+        submitted.push(tx);
+      },
+      verifier, log: { info() {}, warn() {} },
       setTimer: (fn, ms) => { const t = { fn, ms, unref() {} }; timers.push(t); return t; }, clearTimer: () => {},
     });
     return { ...fx, co, submitted, calls, timers };
@@ -330,6 +334,21 @@ describe("co-attest", () => {
     expect(fx.timers.map(t => t.ms)).toEqual([DOMAIN_QUORUM.RETRY_DELAYS_MS[0]]);
     expect(await fx.co.check(c, DOMAIN_QUORUM.RETRY_DELAYS_MS.length)).toBe("not_seen");
     expect(fx.submitted).toEqual([]);
+  });
+
+  test("a check whose submit throws (a full mempool) retries instead of staying stuck", async () => {
+    const fx = coFx({ submitFails: 1 });
+    const now = nowMs();
+    const claim = claimOf(fx, { claimedAt: now - 2 * MIN });
+    const first = attest(fx, NODES[0], claim, now - 5000);
+    expect(fx.commit([first], now).committed).toBe(1);
+    fx.co.enqueue(first.tx_id);
+    await fx.co.idle();
+    expect(fx.submitted).toEqual([]);
+    expect(fx.timers.map((t) => t.ms)).toEqual([DOMAIN_QUORUM.RETRY_DELAYS_MS[0]]);
+    fx.timers[0].fn();
+    await fx.co.idle();
+    expect(fx.submitted).toHaveLength(1);
   });
 
   test("reconcile picks up a claim still open in the window", async () => {

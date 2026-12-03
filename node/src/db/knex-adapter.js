@@ -1673,8 +1673,8 @@ class KnexAdapter {
   getOrgMembersByOrg(orgTipId) { return this.mirror.getOrgMembersByOrg(orgTipId); }
   getOrgMembersByMember(memberTipId) { return this.mirror.getOrgMembersByMember(memberTipId); }
 
-  // ── Site snapshots (canonical, in state_merkle_root) ──────────────────────
-  // Rows never change once written, so a repeat insert is ignored.
+  // ── Domain attestations and site snapshots (canonical, in state_merkle_root) ──
+  // Attestations: one row per (domain, node), replaced by that node's newer one.
   saveDomainAttestation(rec) {
     this.mirror.saveDomainAttestation(rec);
     this._ff(() => this._dbInsert("domain_attestations", ["domain", "node_id"], this.mirror.getDomainAttestation(rec.domain, rec.node_id), "merge"));

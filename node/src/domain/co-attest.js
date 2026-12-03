@@ -15,7 +15,7 @@ const claimKey = (c) => `${c.domain}\x00${c.tip_id}\x00${c.claimed_at}`;
 
 function createCoAttest({
   dag, config, submitTx, verifier = domainVerifier, log = console, now = nowMs,
-  committee = () => require("../consensus/participants").getActiveCommittee(dag),
+  committee = () => { const p = require("../consensus/participants"); return p.getActiveCommittee(dag, p.LATEST_ROUND); },
   setTimer = setTimeout, clearTimer = clearTimeout,
 }) {
   const scheduled = new Map();   // claim key -> { claim, attempt, timer }
@@ -79,7 +79,10 @@ function createCoAttest({
       if (!entry) continue;
       running++;
       check(entry.claim, entry.attempt)
-        .catch(err => log.warn?.(`co-attest ${entry.claim.domain}: ${err.message}`))
+        .catch(err => {
+          if (scheduled.get(key) === entry) scheduled.delete(key);
+          log.warn?.(`co-attest ${entry.claim.domain}: ${err.message || err.error || err}`);
+        })
         .finally(() => { running--; _drain(); });
     }
   }
@@ -100,12 +103,19 @@ function createCoAttest({
       scheduled.delete(key);
       return "claimant_invalid";
     }
-    const result = await verifier.verify(DOMAIN_VERIFICATION_METHODS.AUTO, claim.domain, claim.tip_id, { expectedPublicKey: identity.public_key });
-    if (result.verified) {
-      submitTx(buildAttestationTx({ dag, config, claim, domain: claim.domain, result }));
-      scheduled.delete(key);
-      log.info?.(`co-attest: ${claim.domain} -> ${claim.tip_id} proof seen (${result.method}), attestation submitted`);
-      return "attested_now";
+    // A check or submit that throws (a full mempool answers 503) retries like an unseen proof.
+    let result;
+    try {
+      result = await verifier.verify(DOMAIN_VERIFICATION_METHODS.AUTO, claim.domain, claim.tip_id, { expectedPublicKey: identity.public_key });
+      if (result.verified) {
+        submitTx(buildAttestationTx({ dag, config, claim, domain: claim.domain, result }));
+        scheduled.delete(key);
+        log.info?.(`co-attest: ${claim.domain} -> ${claim.tip_id} proof seen (${result.method}), attestation submitted`);
+        return "attested_now";
+      }
+    } catch (err) {
+      result = { verified: false, error: { code: err.code || (err.status ? `http_${err.status}` : "check_failed") } };
+      log.warn?.(`co-attest: ${claim.domain} check failed (${err.message || err.error || err})`);
     }
     const next = DOMAIN_QUORUM.RETRY_DELAYS_MS[attempt];
     if (next == null || now() + next > claim.first_at + DOMAIN_QUORUM.WINDOW_MS) {

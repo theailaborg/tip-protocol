@@ -23,11 +23,10 @@ function _ownerBucket(n) {
   return n <= 16 ? n : 2 ** Math.floor(Math.log2(n));
 }
 
-// Site pages that hold the query's paragraph keys. A key held by n site owners
-// (the query's own excluded) weighs 1/n, so text many sites carry (an embedded
-// player's help, ad copy) counts for little. Score: the weighted share of the
-// page's keys found in the query.
-// Paragraph keys in the snapshot-page index: snapshot pages and signed pages' web-page items.
+// Pages that hold the query's paragraph keys: snapshot pages and signed pages' web-page
+// items. A key held by n owners (the query's own excluded) weighs 1/n, so text many sites
+// carry (an embedded player's help, ad copy) counts for little. Score: the weighted share
+// of the page's keys found in the query.
 async function matchSitePassages(dag, keys, owner, { excludeCtid = null } = {}) {
   if (!keys.length || typeof dag.countDocumentPassageOwners !== "function") return [];
   const profile = SITE_INGEST.PASSAGE_PROFILE;
@@ -56,8 +55,10 @@ async function matchSitePassages(dag, keys, owner, { excludeCtid = null } = {}) 
     .slice(0, DOCUMENT_MATCH.MAX_CANDIDATES);
   const hits = [];
   for (const c of ranked) {
-    const total = isSitePageKey(c.ctid) ? await _sitePageKeyCount(dag, c.ctid) : await _webPageKeyCount(dag, c.ctid, c.component_idx);
-    if (!total) continue;
+    const keyCount = isSitePageKey(c.ctid) ? await _sitePageKeyCount(dag, c.ctid) : await _webPageKeyCount(dag, c.ctid, c.component_idx);
+    if (keyCount === null) continue;
+    // A page's own keys are the total; hits on its extras keys can exceed them.
+    const total = Math.max(keyCount, c.shared);
     hits.push({
       ctid: c.ctid, modality: isSitePageKey(c.ctid) ? "site_text" : "web_page", score: Math.min(1, c.weighted / total),
       shared_keys: c.shared, page_keys: total, weighted: Math.round(c.weighted * 1000) / 1000,
@@ -66,21 +67,22 @@ async function matchSitePassages(dag, keys, owner, { excludeCtid = null } = {}) 
   return hits;
 }
 
+// null: not a page this index may list (gone, off-site, not a web-page row).
 async function _sitePageKeyCount(dag, key) {
   const page = await dag.getSitePage(key);
-  if (!page || Number(page.offsite)) return 0;
+  if (!page || Number(page.offsite)) return null;
   return page.paragraph_keys ? page.paragraph_keys.split(" ").filter(Boolean).length : 0;
 }
 
 async function _webPageKeyCount(dag, ctid, componentIdx) {
-  if (!dag.getContent(ctid)) return 0;
+  if (!dag.getContent(ctid)) return null;
   const row = await dag.getPerceptualFingerprint(ctid, componentIdx);
-  if (!row || row.modality !== "web-page") return 0;
+  if (!row || row.modality !== "web-page") return null;
   try {
     const fp = JSON.parse(row.fingerprint);
     return Array.isArray(fp.paragraph_keys) ? fp.paragraph_keys.length : 0;
   } catch {
-    return 0;
+    return null;
   }
 }
 

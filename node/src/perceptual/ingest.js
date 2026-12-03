@@ -124,8 +124,9 @@ function documentRows(fp, ctid, componentIdx, owner) {
 // the band rebuild), its paragraph keys beside snapshot pages' keys.
 function webPageRows(fp, ctid, componentIdx, owner) {
   if (!owner) throw new Error("perceptual ingest: a web page needs its record's owner");
-  // chars: the item carries no character count; only the text fingerprint is read.
-  const text = fp.text ? { ctid, component_idx: componentIdx, profile: fp.profile, text_hash: fp.text_hash, chars: 0, text: JSON.stringify(fp.text) } : null;
+  // Only a MinHash text is ever read (text match, band rebuild). chars: the item carries no count.
+  const hasMinhash = fp.text && fp.text.tier === "char" && Array.isArray(fp.text.minhash);
+  const text = hasMinhash ? { ctid, component_idx: componentIdx, profile: fp.profile, text_hash: fp.text_hash, chars: 0, text: JSON.stringify(fp.text) } : null;
   const passages = [...new Set(fp.paragraph_keys || [])].map((k) => (
     { profile: SITE_INGEST.PASSAGE_PROFILE, passage_key: k, owner, ctid, component_idx: componentIdx, unit: null }));
   return { text, passages };

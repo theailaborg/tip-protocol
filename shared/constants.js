@@ -387,8 +387,6 @@ const PERCEPTUAL_FINGERPRINT_MAX_COMPONENTS = 256;
 const PERCEPTUAL_FINGERPRINTS_PROFILE = "cf-fingerprints-1";
 const PERCEPTUAL_FINGERPRINTS_ENCODINGS = Object.freeze(new Set(["gzip+base64", "identity"]));
 
-// Bounds a cf-doc-1 document item must meet: the library's own limits for that
-// profile (a test pins them to the vendored library), plus a cap on the item.
 // A signed page's web-page item (tip-content-fingerprint web.pageFingerprint): the
 // fields of that page's line in a snapshot pack, so both share one passage index.
 const WEB_PAGE_FINGERPRINT = Object.freeze({
@@ -397,6 +395,8 @@ const WEB_PAGE_FINGERPRINT = Object.freeze({
   MAX_PARAGRAPH_KEYS: 10000,
 });
 
+// Bounds a cf-doc-1 document item must meet: the library's own limits for that
+// profile (a test pins them to the vendored library), plus a cap on the item.
 const DOCUMENT_FINGERPRINT = Object.freeze({
   PROFILE: "cf-doc-1",
   MAX_ITEM_BYTES: 1.5 * 1024 * 1024,

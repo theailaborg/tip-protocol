@@ -27,7 +27,7 @@ const SHARED = path.resolve(__dirname, "../../../shared");
 const SRC = path.resolve(__dirname, "../../src");
 
 const web = require("tip-content-fingerprint/src/web");
-const { initCrypto, generateMLDSAKeypair, shake256, tipNormalize } = require(path.join(SHARED, "crypto"));
+const { initCrypto, generateMLDSAKeypair, shake256, tipNormalize, canonicalJson } = require(path.join(SHARED, "crypto"));
 const { nowMs } = require(path.join(SHARED, "time"));
 const { TIP_ID_TYPES, DOMAIN_HEALTHY_EXPIRY_MS, TX_TYPES, SITE_INGEST } = require(path.join(SHARED, "constants"));
 const { seedAnchorTx } = require(path.join(__dirname, "..", "helpers", "seed-anchor-tx"));
@@ -38,7 +38,7 @@ const { withTxId } = require(path.join(SRC, "services", "helpers"));
 const { createSiteService } = require(path.join(SRC, "services", "site-service"));
 const { createContentService } = require(path.join(SRC, "services", "content-service"));
 const { createSiteIngest, pageKeyFor, checkPack } = require(path.join(SRC, "perceptual", "site-ingest"));
-const { pageProofs, decodeProof } = require(path.join(SRC, "perceptual", "site-pack"));
+const { pageProofs, decodeProof, pageContentHash } = require(path.join(SRC, "perceptual", "site-pack"));
 const { matchSitePassages } = require(path.join(SRC, "perceptual", "similar"));
 const { matchText } = require(path.join(SRC, "perceptual", "matcher"));
 const snapshotSchema = require(path.join(SRC, "schemas", "site-snapshot"));
@@ -256,6 +256,16 @@ describe("pack checks and indexing", () => {
     expect(await fx.dag.getSiteIngest(tx.tx_id)).toEqual(expect.objectContaining({ state: "done", attempts: 2, pages: 30 }));
   });
 
+  test("a snapshot recorded while no archive source was configured is fetched as soon as a restart brings one", async () => {
+    const fx = setup({ routes: { [route(real)]: real.bytes }, sources: [] });
+    const tx = await commitSnapshot(fx, real);
+    expect(await fx.dag.getSiteIngest(tx.tx_id)).toEqual(expect.objectContaining({ state: "pending", last_error: "no archive source configured" }));
+    const restarted = createSiteIngest({ dag: fx.dag, sources: [SOURCE], fetchImpl: fx.fetchImpl, log: fx.log });
+    await restarted.reconcile();
+    await restarted.idle();
+    expect(await fx.dag.getSiteIngest(tx.tx_id)).toEqual(expect.objectContaining({ state: "done", pages: 30 }));
+  });
+
   test("a snapshot installed without passing this node's commit path is found by reconcile", async () => {
     const fx = setup({ routes: { [route(real)]: real.bytes } });
     const t = nowMs();
@@ -380,6 +390,38 @@ describe("similar", () => {
     const shared = (await matchSitePassages(fx.dag, copied, POSTER)).find((h) => h.ctid === key);
     expect(shared.weighted).toBe(8);   // 6 keys only this site holds + 4 keys two sites hold at 1/2
     expect(shared.score).toBeLessThan(alone.score);
+  });
+
+  test("text loaded after the server HTML (extras) is searched as the page's, but stays out of its key total", async () => {
+    let target = null;
+    let other = null;
+    const pack = repack({ mutate: (lines) => {
+      target = lines.find((l) => l.paragraph_keys && l.paragraph_keys.length >= 20);
+      other = lines.find((l) => l !== target && l.paragraph_keys && l.paragraph_keys.length >= 10 && l.text && l.text.tier === "char");
+      target.extras = { paragraph_keys: other.paragraph_keys.slice(0, 6), text: other.text };
+      target.text_source = "raw-html";
+      return lines;
+    } });
+    const fx = setup({ routes: { [route(pack)]: pack.bytes } });
+    const tx = await commitSnapshot(fx, pack);
+    const key = pageKeyFor(tx.tx_id, target.url);
+    const own = [...new Set(target.paragraph_keys)];
+    expect((await fx.dag.getSitePage(key)).paragraph_keys.split(" ")).toEqual(own);
+
+    const extraOnly = other.paragraph_keys.slice(0, 6).filter((k) => !own.includes(k)).slice(0, 3);
+    expect(extraOnly).toHaveLength(3);
+    expect((await matchSitePassages(fx.dag, extraOnly, POSTER)).find((h) => h.ctid === key))
+      .toEqual(expect.objectContaining({ modality: "site_text", shared_keys: 3, page_keys: own.length }));
+    expect((await matchSitePassages(fx.dag, own.slice(0, 5), POSTER)).find((h) => h.ctid === key))
+      .toEqual(expect.objectContaining({ shared_keys: 5, page_keys: own.length, score: 5 / own.length }));
+    expect((await matchText(fx.dag, other.text, {})).map((h) => h.ctid)).toContain(key);
+  });
+
+  test("a page without extras keeps the content hash it had before extras, so an upgrade re-indexes nothing", () => {
+    const p = { paragraph_keys: ["0123456789ab"], text: { kind: "text", tier: "char" }, images: [] };
+    expect(pageContentHash(p)).toBe(shake256(canonicalJson({ images: [], paragraph_keys: p.paragraph_keys, text: p.text })));
+    expect(pageContentHash({ ...p, extras: null })).toBe(pageContentHash(p));
+    expect(pageContentHash({ ...p, extras: { paragraph_keys: ["abcdef012345"], text: null } })).not.toBe(pageContentHash(p));
   });
 
   test("one shared paragraph key is not a match, two are", async () => {
@@ -514,6 +556,28 @@ describe("signed pages (web-page items)", () => {
     const url = "https://blog.example.net/copy";
     const out = await registerWith(fx, { items: [webPageItem(line, url)], urls: [url], content: "A copied page." });
     expect(out.near_duplicate_sites).toEqual(expect.arrayContaining([expect.objectContaining({ domain: SITE, url: line.url, snapshot_tx: tx.tx_id })]));
+  });
+
+  test("pages at every text tier the library gives are accepted: char, micro (a short page) and reject (a page of numbers)", async () => {
+    const fx = setup();
+    const pages = {
+      char: "A normal page paragraph with plenty of real words in it to give a proper fingerprint.\nA second paragraph with more distinct words, so the minhash has shingles to sample.",
+      micro: "Hi",
+      reject: "1234 5678 9012 3456 7890 1234 5678 9012 3456\n$19.99 $29.99 $39.99 $49.99 $59.99 $69.99",
+    };
+    for (const [tier, text] of Object.entries(pages)) {
+      const url = web.canonicalUrl(`https://blog.example.net/${tier}`);
+      const fp = web.pageFingerprint({ url, text });
+      expect(fp.text.tier).toBe(tier);
+      const out = await registerWith(fx, { items: [{ kind: "web-page", role: "page", perceptual: fp }], urls: [url], content: text });
+      await indexed(fx, out.ctid);
+      expect((await fx.dag.getPerceptualFingerprint(out.ctid, 0)).modality).toBe("web-page");
+      const docText = (await fx.dag.getDocumentTextsByCtids([out.ctid])).length;
+      expect(docText).toBe(tier === "char" ? 1 : 0);
+      if (fp.paragraph_keys.length) {
+        expect((await fx.dag.findDocumentPassageCandidates(SITE_INGEST.PASSAGE_PROFILE, fp.paragraph_keys)).map((r) => r.ctid)).toContain(out.ctid);
+      }
+    }
   });
 
   test("the library's own pageFingerprint output validates and is indexed", async () => {

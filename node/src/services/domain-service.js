@@ -38,6 +38,7 @@ const { withTxId } = require("./helpers");
 const domainVerifier = require("../domain/verifier");
 const { websiteProtectionOn, domainReleaseOn, domainQuorumOn, RELEASE_MS } = require("../validators/website-gate");
 const { buildAttestationTx } = require("../domain/attest");
+const { LATEST_ROUND } = require("../consensus/participants");
 const { log } = require("../logger");
 
 /**
@@ -188,7 +189,7 @@ function createDomainService({ dag, config, submitTx, verifier = domainVerifier,
     // Quorum rule: this is one attestation; the binding applies once enough of
     // the committee have checked the proof too (they do so on their own).
     if (domainQuorumOn(nowMs())) {
-      const q = bindDomainSchema.attestationQuorum(dag, { domain, tip_id: claim.tip_id, claimed_at: claim.claimed_at }, nowMs());
+      const q = bindDomainSchema.attestationQuorum(dag, { domain, tip_id: claim.tip_id, claimed_at: claim.claimed_at }, nowMs(), LATEST_ROUND);
       out.attestations = { have: q.have, need: q.need };
     }
     return out;
@@ -216,7 +217,7 @@ function createDomainService({ dag, config, submitTx, verifier = domainVerifier,
     const rows = dag.listDomainAttestations(domain).filter(r => r.verified_at >= since);
     if (!rows.length) return null;
     const newest = rows.reduce((a, b) => (b.verified_at > a.verified_at ? b : a));
-    const q = bindDomainSchema.attestationQuorum(dag, newest, now);
+    const q = bindDomainSchema.attestationQuorum(dag, newest, now, LATEST_ROUND);
     return { tip_id: newest.tip_id, claimed_at: newest.claimed_at, have: q.have, need: q.need, nodes: q.rows.map(r => r.node_id) };
   }
 

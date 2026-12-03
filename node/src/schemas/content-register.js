@@ -965,6 +965,13 @@ function _validateDocumentText(t, i) {
   if (t !== null && !_isTextFingerprint(t)) throw _docInvalid(i, `text must be null or a ${DOCUMENT_FINGERPRINT.TEXT_PROFILE} fingerprint`);
 }
 
+// A page's text is fingerprinted at whatever tier the library gives: char (MinHash),
+// micro (a short text, exact hash) or reject (mostly digits or symbols, no MinHash).
+function _isWebPageText(t) {
+  if (t === null || _isTextFingerprint(t)) return true;
+  return !!t && typeof t === "object" && t.kind === "text" && t.profile === DOCUMENT_FINGERPRINT.TEXT_PROFILE && t.tier === "reject" && t.minhash === undefined;
+}
+
 function _webInvalid(i, what) {
   return schemaError(400, `fingerprints item ${i} (web-page): ${what}`, "fingerprint_web_page_invalid");
 }
@@ -988,7 +995,7 @@ function _validateWebPageItem(p, i, registeredUrls) {
   }
   if (!_isHex(p.text_hash, 32) || !_isHex(p.page_hash, 32)) throw _webInvalid(i, "text_hash and page_hash must be 64 lowercase hex characters");
   if (p.template_hash !== null && !_isHex(p.template_hash, 32)) throw _webInvalid(i, "template_hash must be null or 64 lowercase hex characters");
-  if (p.text !== null && !_isTextFingerprint(p.text)) throw _webInvalid(i, `text must be null or a ${DOCUMENT_FINGERPRINT.TEXT_PROFILE} fingerprint`);
+  if (!_isWebPageText(p.text)) throw _webInvalid(i, `text must be a ${DOCUMENT_FINGERPRINT.TEXT_PROFILE} fingerprint (char, micro or reject) or null`);
   const keys = p.paragraph_keys;
   if (!Array.isArray(keys) || keys.length > W.MAX_PARAGRAPH_KEYS || !keys.every((k) => typeof k === "string" && W.KEY_PATTERN.test(k)) || new Set(keys).size !== keys.length) {
     throw _webInvalid(i, `paragraph_keys must be at most ${W.MAX_PARAGRAPH_KEYS} distinct keys of 12 lowercase hex characters`);
