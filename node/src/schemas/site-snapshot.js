@@ -8,11 +8,13 @@
  * over the same payload, carried as a VP cosignature (`witness_vp_id` +
  * `cosignatures`), outside the owner's signed bytes.
  *
- * Signed canonical payload (12 fields): ai_signals_hash, captured_at, domain,
- * page_count, pack_hash, prev_snapshot_tx (null for seq 1), profile, root,
- * seq, signer_tip_id, template_hash, wacz_hash. Every hash is SHAKE-256 hex.
- * Optional 13th, signed only when present: visibility ("private"), for a
- * snapshot whose pack stays with the owner and is never indexed by nodes.
+ * Signed canonical payload (10 fields): captured_at, domain, page_count,
+ * pack_hash, prev_snapshot_tx (null for seq 1), profile, root, seq,
+ * signer_tip_id, template_hash. Every hash is SHAKE-256 hex. Optional, each
+ * signed only when present: wacz_hash and ai_signals_hash (a snapshot built
+ * from page fingerprints alone has no replay archive or AI-signals file),
+ * origin_code (the owner's origin statement for every page), and visibility
+ * ("private", a snapshot whose pack stays with the owner and is never indexed).
  *
  * © 2026 The AI Lab Intelligence Unobscured, Inc.
  * License: TIPCL-1.0
@@ -23,7 +25,7 @@
 const { signPayload, verifyPayload, schemaError, canonicalJson, assertBounded } = require("./_common");
 const { DOMAIN_SPEC } = require("./bind-domain");
 const {
-  TX_TYPES, SIGNATURE_SCOPE, SIGNED_BY_KIND, TIP_ID_FIELDS, SITE_SNAPSHOT,
+  TX_TYPES, SIGNATURE_SCOPE, SIGNED_BY_KIND, TIP_ID_FIELDS, SITE_SNAPSHOT, ORIGIN_LABELS,
 } = require("../../../shared/constants");
 const { isValidMs, nowMs, toIso } = require("../../../shared/time");
 const { siteSnapshotOn, SITE_SNAPSHOT_MS } = require("../validators/website-gate");
@@ -34,7 +36,8 @@ const SIGNATURE_SCOPE_VALUE = SIGNATURE_SCOPE.BODY;
 const SIGNED_BY = SIGNED_BY_KIND.SUBJECT;
 const SUBJECT_TIP_ID_FIELD = TIP_ID_FIELDS.SIGNER_TIP_ID;
 
-const HASH_FIELDS = Object.freeze(["root", "template_hash", "wacz_hash", "pack_hash", "ai_signals_hash"]);
+const HASH_FIELDS = Object.freeze(["root", "template_hash", "pack_hash"]);
+const OPTIONAL_HASH_FIELDS = Object.freeze(["wacz_hash", "ai_signals_hash"]);
 const TIP_ID_SPEC = Object.freeze({ field: "signer_tip_id", max: 512, pattern: /^tip:\/\/id\//, describe: "a tip://id/... string" });
 const SIGNATURE_MAX = 16384;
 const SIGNATURE_PATTERN = /^[0-9a-f]+$/;
@@ -74,6 +77,23 @@ function buildSigningPayload(input) {
       throw schemaError(400, `${f} must be 64 lowercase hex characters (SHAKE-256)`, `${f}_invalid`);
     }
   }
+  // Strip rule, as visibility: null or absent leaves the field out of the signed bytes.
+  const optional = {};
+  for (const f of OPTIONAL_HASH_FIELDS) {
+    const v = input[f] ?? null;
+    if (v === null) continue;
+    if (typeof v !== "string" || !SITE_SNAPSHOT.HASH_PATTERN.test(v)) {
+      throw schemaError(400, `${f} must be 64 lowercase hex characters (SHAKE-256), or absent`, `${f}_invalid`);
+    }
+    optional[f] = v;
+  }
+  const origin = input.origin_code ?? null;
+  if (origin !== null) {
+    if (typeof origin !== "string" || !Object.prototype.hasOwnProperty.call(ORIGIN_LABELS, origin)) {
+      throw schemaError(400, `origin_code must be one of ${Object.keys(ORIGIN_LABELS).join(", ")}, or absent`, "origin_code_invalid");
+    }
+    optional.origin_code = origin;
+  }
   if (!Number.isSafeInteger(input.page_count) || input.page_count < 1 || input.page_count > SITE_SNAPSHOT.MAX_PAGES) {
     throw schemaError(400, `page_count must be an integer from 1 to ${SITE_SNAPSHOT.MAX_PAGES}`, "page_count_invalid");
   }
@@ -90,7 +110,6 @@ function buildSigningPayload(input) {
     throw schemaError(400, `visibility must be "${SITE_SNAPSHOT.VISIBILITY.PRIVATE}" or absent`, "visibility_invalid");
   }
   return {
-    ai_signals_hash: input.ai_signals_hash,
     captured_at: input.captured_at,
     domain: input.domain,
     page_count: input.page_count,
@@ -101,8 +120,8 @@ function buildSigningPayload(input) {
     seq: input.seq,
     signer_tip_id: input.signer_tip_id,
     template_hash: input.template_hash,
+    ...optional,
     ...(visibility ? { visibility } : {}),
-    wacz_hash: input.wacz_hash,
   };
 }
 
@@ -195,7 +214,7 @@ function buildTxData(payload, witness) {
 /**
  * Request validator for POST /v1/site/snapshot.
  *
- * Body: the 12 signed fields (plus `visibility` for a private snapshot),
+ * Body: the 10 signed fields, plus any of wacz_hash, ai_signals_hash, origin_code and visibility,
  * `signature` (the signer's, over the payload),
  * and optionally `witness: { vp_id, signature }` (the capturing VP's, over the
  * same payload). deps: { dag, now? }. Returns { payload, witness }.

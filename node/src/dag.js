@@ -332,9 +332,11 @@ function _canonSiteSnapshot(r) {
     page_count: Number(r.page_count),
     template_hash: r.template_hash,
     profile: r.profile,
-    wacz_hash: r.wacz_hash,
+    // Optional columns are left out when empty, so every backend hashes the same leaf.
+    ...(r.wacz_hash ? { wacz_hash: r.wacz_hash } : {}),
     pack_hash: r.pack_hash,
-    ai_signals_hash: r.ai_signals_hash,
+    ...(r.ai_signals_hash ? { ai_signals_hash: r.ai_signals_hash } : {}),
+    ...(r.origin_code ? { origin_code: r.origin_code } : {}),
     captured_at: Number(r.captured_at),
     signer_tip_id: r.signer_tip_id,
     witness_vp_id: r.witness_vp_id ?? null,
@@ -3458,9 +3460,9 @@ class SQLiteStore {
       saveSiteSnapshot: this.db.prepare(
         `INSERT OR IGNORE INTO site_snapshots
          (tx_id, domain, seq, prev_snapshot_tx, root, page_count, template_hash, profile,
-          wacz_hash, pack_hash, ai_signals_hash, captured_at, signer_tip_id, witness_vp_id, registered_at, visibility)
+          wacz_hash, pack_hash, ai_signals_hash, origin_code, captured_at, signer_tip_id, witness_vp_id, registered_at, visibility)
          VALUES (@tx_id, @domain, @seq, @prev_snapshot_tx, @root, @page_count, @template_hash, @profile,
-                 @wacz_hash, @pack_hash, @ai_signals_hash, @captured_at, @signer_tip_id, @witness_vp_id, @registered_at, @visibility)`
+                 @wacz_hash, @pack_hash, @ai_signals_hash, @origin_code, @captured_at, @signer_tip_id, @witness_vp_id, @registered_at, @visibility)`
       ),
       getSiteSnapshot: this.db.prepare("SELECT * FROM site_snapshots WHERE tx_id=?"),
       saveDomainAttestation: this.db.prepare(
@@ -4490,7 +4492,9 @@ class SQLiteStore {
   }
   listDomainAttestations(domain) { return this._stmts.listDomainAttestations.all(domain).map(_canonDomainAttestation); }
   listDomainAttestationsSince(atMs) { return this._stmts.listDomainAttestationsSince.all(atMs).map(_canonDomainAttestation); }
-  saveSiteSnapshot(rec) { this._stmts.saveSiteSnapshot.run({ visibility: null, ..._canonSiteSnapshot(rec) }); }
+  saveSiteSnapshot(rec) {
+    this._stmts.saveSiteSnapshot.run({ wacz_hash: null, ai_signals_hash: null, origin_code: null, visibility: null, ..._canonSiteSnapshot(rec) });
+  }
   getSiteSnapshot(txId) {
     const r = this._stmts.getSiteSnapshot.get(txId);
     return r ? _canonSiteSnapshot(r) : null;

@@ -22,7 +22,15 @@ function makeClock(start = 1779800000000) {
 
 function makeSubmitter() {
   const txs = [];
-  return { submitTx: (tx) => { txs.push(tx); return { tx_id: tx.tx_id }; }, txs };
+  const s = {
+    txs, busyFor: 0,
+    submitTx: (tx) => {
+      if (s.busyFor > 0) { s.busyFor--; throw { status: 503, error: "Transaction not accepted: persistence_backpressure", code: "persistence_backpressure" }; }
+      txs.push(tx);
+      return { tx_id: tx.tx_id };
+    },
+  };
+  return s;
 }
 
 // Build a classifier-client mock from a single response generator. The
@@ -976,6 +984,21 @@ describe("tick: email registrations are not scanned", () => {
       modality_results: [], classifier_providers_used: "skipped_locally",
     });
     expect(prescanCompletedSchema.verifyTx(submitter.txs[0], dag)).toEqual({ ok: true });
+    expect(jobs.getByCtid(CTID)).toBeNull();
+  });
+
+  test("a verdict the busy node refuses (503) puts the job back instead of failing it; the next run completes it", async () => {
+    const clock = makeClock();
+    const { jobs, submitter, worker } = await setup({ now: clock.now, classifierHandler: () => R({ modalities: [] }) });
+    jobs.enqueue({ ctid: CTID, payload: { text: "", site_page: true, origin_code: "OH", content_type: "text" } });
+    submitter.busyFor = 1;
+    expect((await worker.tick()).outcome).toBe("deferred");
+    expect(submitter.txs).toHaveLength(0);
+    expect(jobs.getByCtid(CTID)).toEqual(expect.objectContaining({ status: "queued", last_error: "Transaction not accepted: persistence_backpressure" }));
+    expect((await worker.tick()).worked).toBe(false);   // waits out the retry pause
+    clock.advance(60_000);
+    expect((await worker.tick()).outcome).toBe("completed");
+    expect(submitter.txs[0].data).toMatchObject({ ctid: CTID, failed: false, classifier_providers_used: "skipped_locally" });
     expect(jobs.getByCtid(CTID)).toBeNull();
   });
 

@@ -131,11 +131,11 @@ function setup({ routes = {}, sources = [SOURCE], clock = null, keep = undefined
 
 let round = 10;
 // Commits a snapshot of `pack` (bytes + root + page_count) and waits for its ingest.
-async function commitSnapshot(fx, pack, { seq = 1, prev = null, ts = nowMs(), cert = ts, capturedAt = ts - MIN, root = pack.root, visibility = null, wait = true, signer = OWNER, profile = pack.profile } = {}) {
+async function commitSnapshot(fx, pack, { seq = 1, prev = null, ts = nowMs(), cert = ts, capturedAt = ts - MIN, root = pack.root, visibility = null, wait = true, signer = OWNER, profile = pack.profile, origin = null } = {}) {
   const p = snapshotSchema.buildSigningPayload({
     domain: SITE, seq, prev_snapshot_tx: prev, root, page_count: pack.page_count,
     template_hash: TEST1.template_hash, profile, wacz_hash: hex("c"),
-    pack_hash: shake256(pack.bytes), ai_signals_hash: hex("e"), captured_at: capturedAt, signer_tip_id: signer, visibility,
+    pack_hash: shake256(pack.bytes), ai_signals_hash: hex("e"), captured_at: capturedAt, signer_tip_id: signer, visibility, origin_code: origin,
   });
   const kp = signer === POSTER ? fx.keys.poster : fx.keys.owner;
   const tx = withTxId({ tx_type: TX_TYPES.SITE_SNAPSHOT, timestamp: ts, data: snapshotSchema.buildTxData(p, null), signature: snapshotSchema.sign(p, kp.privateKey) }, fx.dag);
@@ -924,5 +924,38 @@ describe("private snapshots", () => {
     expect(await fx.siteService.getPage(SITE, { url: firstUrl })).toEqual(expect.objectContaining({ seq: 2, changed: null, kept: null }));
     await expect(fx.siteService.getPage(SITE, { url: firstUrl, at: String(t0) }))
       .rejects.toEqual(expect.objectContaining({ code: "site_snapshot_private" }));
+  });
+});
+
+describe("URL lookups", () => {
+  const contentServiceFor = (fx) => createContentService({
+    dag: fx.dag, scoring: initScoring(fx.dag, {}), submitTx: () => {},
+    config: { nodeId: NODE_ID, nodeRegisteredId: NODE_ID, nodePrivateKey: fx.keys.node.privateKey, mediaLimits: { max_text_bytes: 1_000_000, max_image_bytes: 0, max_video_bytes: 0, max_audio_bytes: 0 } },
+  });
+  const line = () => LINES.find((l) => l.text && l.text.tier === "char");
+
+  test("?url= and by-urls carry the page as the site's newest indexed snapshot holds it, with the owner's origin", async () => {
+    const fx = setup({ routes: { [route(real)]: real.bytes } });
+    const tx = await commitSnapshot(fx, real, { origin: "OH" });
+    const svc = contentServiceFor(fx);
+    const l = line();
+    const out = await svc.listByUrls({ urls: [l.url, `https://${SITE}/not-in-the-snapshot`, "https://elsewhere.example/a"] });
+    expect(out.results[0].site_page).toEqual({
+      domain: SITE, url: l.url, seq: 1, snapshot_tx: tx.tx_id, captured_at: expect.any(Number), signer_tip_id: OWNER,
+      origin_code: "OH", origin_label: "Original Human", text_hash: l.text_hash, page_hash: l.page_hash,
+    });
+    expect(out.results.slice(1).map((r) => r.site_page)).toEqual([null, null]);
+    expect(out.results.map((r) => r.items)).toEqual([[], [], []]);
+    expect((await svc.listWithSitePage({ url: l.url })).site_page).toEqual(out.results[0].site_page);
+    expect(await svc.listWithSitePage({ author: OWNER })).not.toHaveProperty("site_page");
+  });
+
+  test("a newer private snapshot leaves the lookup on the newest public one this node indexed", async () => {
+    const fx = setup({ routes: { [route(real)]: real.bytes } });
+    const t0 = nowMs() - 30 * MIN;
+    const first = await commitSnapshot(fx, real, { ts: t0 });
+    await commitSnapshot(fx, real, { seq: 2, prev: first.tx_id, ts: t0 + 15 * MIN, visibility: "private" });
+    const page = (await contentServiceFor(fx).listByUrls({ urls: [line().url] })).results[0].site_page;
+    expect(page).toEqual(expect.objectContaining({ seq: 1, snapshot_tx: first.tx_id, origin_code: null }));
   });
 });

@@ -102,15 +102,24 @@ function createPrescanWorker({ dag, jobs, classifierClient, submitTx, config, lo
       await _processJob(job);
       return { worked: true, jobId: job.job_id, outcome: "completed" };
     } catch (err) {
-      // _processJob handles its own retry/fail-open accounting; anything
-      // that escapes here is a programmer bug. Emit a fail-open so the
-      // chain reflects a terminal state instead of leaving the content
-      // stuck in PENDING_PRESCAN until the cross-node trigger picks it
-      // up at FAIL_OPEN_AFTER_MS.
-      logger.error?.(`prescan-worker: unexpected error on ${job.job_id}: ${err?.message || err}`);
-      _safeEmitFailOpen(job, `worker_crash: ${err?.message || err}`, err);
-      return { worked: true, jobId: job.job_id, outcome: "crashed", error: err };
+      const outcome = _onJobError(job, err);
+      return { worked: true, jobId: job.job_id, outcome, error: err };
     }
+  }
+
+  // A 503 from submitting the verdict means the node is busy (persistence backpressure, a
+  // full mempool): the job runs again shortly. Anything else escaping _processJob is a bug,
+  // so the content gets a fail-open instead of sitting in PENDING_PRESCAN until the
+  // cross-node trigger picks it up at FAIL_OPEN_AFTER_MS.
+  function _onJobError(job, err) {
+    if (err && err.status === 503) {
+      logger.warn?.(`prescan-worker: ${job.job_id} verdict not accepted (${err.error || "node busy"}); retrying`);
+      jobs.releaseForRetry(job.job_id, err.error || "node_busy", now() + PRESCAN_RETRY_WAIT_MS);
+      return "deferred";
+    }
+    logger.error?.(`prescan-worker: unexpected error on ${job.job_id}: ${err?.message || err}`);
+    _safeEmitFailOpen(job, `worker_crash: ${err?.message || err}`, err);
+    return "crashed";
   }
 
   /**
@@ -171,10 +180,7 @@ function createPrescanWorker({ dag, jobs, classifierClient, submitTx, config, lo
   function _runOne() {
     const job = jobs.claim(workerId);
     if (!job) return null;
-    return _processJob(job).catch((err) => {
-      logger.error?.(`prescan-worker: unexpected error on ${job.job_id}: ${err?.message || err}`);
-      _safeEmitFailOpen(job, `worker_crash: ${err?.message || err}`, err);
-    });
+    return _processJob(job).catch((err) => { _onJobError(job, err); });
   }
 
   function stop() { _stopped = true; }

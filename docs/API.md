@@ -190,6 +190,7 @@ If pre-scan flags the content, `status` will be `pending` and `pre_scan.flagged`
 - `413` document_pages_exceed_plan, when a document fingerprint item covers more pages than the signer's plan fingerprints (see below)
 - `400` fingerprint_web_page_url_not_registered, fingerprint_web_page_invalid, fingerprint_web_page_profile_unsupported: a web-page item that names a URL the record does not sign, or is out of shape (see below)
 - `422`: Invalid author signature
+- `503` persistence_backpressure / mempool_full (node 2.10.0 adds the codes): the node is busy, the record was not kept, and nothing counts against a plan. The response carries `Retry-After` (seconds) and `details.retry_after`; resend after that pause (a resend of the same signed body is safe). Every 503 of this kind keeps the message `Transaction not accepted: <code>`.
 
 ##### Document page limits
 Plans limit how many pages of a document the node fingerprints. A `cf-doc-1` item counts its `unit_count` when `unit` is `page` or `slide`, and otherwise `ceil(chars_covered / 1800)` standard pages, at least 1. On a node with a billing service configured, a registration whose largest document item is over the signer's plan limit is refused before anything is written, with `413` `{ code: "document_pages_exceed_plan", details: { pages, max_pages } }`; `POST /v1/media/upload-init` gives the same refusal for its `doc_pages`. The same file can still be registered without its document item, by exact hash only. A billing service that cannot be reached never blocks a registration or an upload.
@@ -277,14 +278,14 @@ Node 2.9.6 adds, for a person's own list (My Content):
 
 All of them combine with each other, with the older filters and with `cursor`. A node older than 2.9.6 ignores them and returns an unfiltered page; a client can tell from `applied`.
 
-**Response 200:** `{ "items": [ ...slim rows... ], "next_cursor": "..." | null, "applied": { "kind", "from", "to", "q" }, "summary"?: {...} }`. `applied` (node 2.9.6) echoes the normalized values, `null` when unset. Each row carries `ctid`, `author_tip_id`, `origin_code`, `status`, `prescan_status`, `prescan_tier`, `media_count`, `registered_urls`, `registered_at`, and (node 2.9.3) `is_email`, true for an email registration, which has no link by design, and (node 2.9.4) `origin_basis`, as on the record, and (node 2.9.6) `title`, the public `extras.title` up to 300 characters or `null`.
+**Response 200:** `{ "items": [ ...slim rows... ], "next_cursor": "..." | null, "applied": { "kind", "from", "to", "q" }, "summary"?: {...} }`. `applied` (node 2.9.6) echoes the normalized values, `null` when unset. With `url`, the response also carries `site_page` (node 2.10.0) is the URL's page in the newest public snapshot of its site that this node has indexed: `{ domain, url, seq, snapshot_tx, captured_at, signer_tip_id, origin_code, origin_label, text_hash, page_hash }`, or `null` (no indexed public snapshot of the site, or that snapshot does not hold the URL). The URL is compared in `web.canonicalUrl` form; `GET /v1/site/:domain/page?url=` gives the page's proof. Each row carries `ctid`, `author_tip_id`, `origin_code`, `status`, `prescan_status`, `prescan_tier`, `media_count`, `registered_urls`, `registered_at`, and (node 2.9.3) `is_email`, true for an email registration, which has no link by design, and (node 2.9.4) `origin_basis`, as on the record, and (node 2.9.6) `title`, the public `extras.title` up to 300 characters or `null`.
 
 #### `POST /v1/content/by-urls`
 Node 2.10.0. The records of many URLs in one request, for a site batch ("which of these pages are already on TIP?"). Public and read-only: it stays open while consensus is halted, like a GET.
 
 **Request body:** `{ "urls": ["https://example.com/a", ...] }`, 1 to 100 http(s) URLs of at most 2,048 characters. A URL sent twice is answered once.
 
-**Response 200:** `{ "results": [ { "url", "items": [ ...slim rows... ] } ] }`, one entry per URL in request order. `items` are exactly what `GET /v1/content?url=` returns for that URL: rows whose `registered_urls` contain it byte for byte (no canonical form, no case folding), every status including `retracted`, newest first. A record registering several of the URLs appears under each. A URL with no record gets `items: []`.
+**Response 200:** `{ "results": [ { "url", "items": [ ...slim rows... ], "site_page" } ] }`, one entry per URL in request order, `site_page` as in `GET /v1/content?url=`. `items` are exactly what `GET /v1/content?url=` returns for that URL: rows whose `registered_urls` contain it byte for byte (no canonical form, no case folding), every status including `retracted`, newest first. A record registering several of the URLs appears under each. A URL with no record gets `items: []`.
 
 **Errors:** `400` urls_invalid (missing, not an array, empty or more than 100) / url_invalid (not a string, not http(s), too long); `422` too_many_records when the URLs match more than 1,000 records (send fewer URLs; the answer is never cut). An older node answers `404`.
 
@@ -487,7 +488,7 @@ A site snapshot is one record per version of a whole protected website: a Merkle
 
 #### `POST /v1/site/snapshot`
 
-The owner, or an active member of the organization that owns the site, signs the 12-field payload (canonical JSON, ML-DSA-65, the same helper as other body-signed records):
+The owner, or an active member of the organization that owns the site, signs the payload (canonical JSON, ML-DSA-65, the same helper as other body-signed records): 10 required fields, plus `wacz_hash`, `ai_signals_hash`, `origin_code` and `visibility`, each signed only when present:
 
 ```json
 {
@@ -501,6 +502,8 @@ The owner, or an active member of the organization that owns the site, signs the
 ```
 
 - `domain` is the site's name without `www.`; `witness` is optional.
+- **Without an archive (node 2.10.0):** leave out `wacz_hash` and `ai_signals_hash` (absent or null) for a snapshot built from page fingerprints alone, with no replay archive or AI-signals capture; the payload then signs 10 fields.
+- **Origin (node 2.10.0):** `origin_code` (`OH`, `AA`, `AG` or `MX`) is the owner's origin statement for every page of the snapshot, signed only when present; any other value is `400 origin_code_invalid`. URL lookups show it on the page (`site_page.origin_code`).
 - **Private snapshot:** add `"visibility": "private"` to the signed payload (a 13th signed field; absent or null is a public snapshot and signs the 12). Nodes keep the record and its root but never fetch or index its pack, so its pages cannot be read or matched on TIP; the owner proves a page from their own copy of the pack. Any other value is `400 visibility_invalid`.
 - **202** `{ domain, seq, tx_id, witness_vp_id, proposed_at, confirmation: "proposed" }`.
 - Errors:
@@ -516,7 +519,7 @@ Every node checks the same rules again at commit, judged at max(tx time, certifi
 
 Newest first. `limit` 1 to 100 (default 20); `before` is an exclusive `seq`.
 
-**Response 200:** `{ domain, snapshots: [{ seq, tx_id, root, page_count, captured_at, registered_at, wacz_hash, pack_hash, witness_vp_id, visibility }], next_before }`; `registered_at` is the later of the tx time and its certificate time, the time the 10-minute rule counts from; `visibility` is `"public"` or `"private"`.
+**Response 200:** `{ domain, snapshots: [{ seq, tx_id, root, page_count, captured_at, registered_at, wacz_hash, pack_hash, origin_code, witness_vp_id, visibility }], next_before }`; `wacz_hash` and `origin_code` are `null` when the snapshot has none; `registered_at` is the later of the tx time and its certificate time, the time the 10-minute rule counts from; `visibility` is `"public"` or `"private"`.
 
 #### `GET /v1/site/snapshot/:tx`
 

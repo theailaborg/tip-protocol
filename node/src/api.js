@@ -67,7 +67,7 @@ const mediaRoutes = require("./routes/media");
 const prescanCallbackRoutes = require("./routes/prescan-callback");
 
 function createApp({ dag, scoring, config, consensus: consensusRef = null, network: networkRef = null, prescanJobs = null }) {
-  const { submitTx, submitBatch } = createTxSubmitter(consensusRef);
+  const { submitTx, submitBatch, assertAdmission } = createTxSubmitter(consensusRef);
 
   // Media storage + service. Backend selected via TIP_MEDIA_BACKEND
   // (fs default for dev/test, s3 for prod). One instance per node —
@@ -122,7 +122,7 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
   const websitePages = createWebsitePagesClient({ ...(config.websitePages || {}), log: getLogger("tip.website.pages") });
 
   const ctx = {
-    dag, scoring, config, submitTx, submitBatch, seatAllowance, websitePages, mediaQuota,
+    dag, scoring, config, submitTx, submitBatch, assertAdmission, seatAllowance, websitePages, mediaQuota,
     consensus: consensusRef, network: networkRef, prescanJobs, mediaService,
   };
 

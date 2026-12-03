@@ -21,8 +21,9 @@ function _summary(row) {
     page_count: row.page_count,
     captured_at: row.captured_at,
     registered_at: row.registered_at,
-    wacz_hash: row.wacz_hash,
+    wacz_hash: row.wacz_hash || null,
     pack_hash: row.pack_hash,
+    origin_code: row.origin_code || null,
     witness_vp_id: row.witness_vp_id,
     visibility: row.visibility || "public",
   };

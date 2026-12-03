@@ -1426,6 +1426,14 @@ const PARENT_URL_LOOKUP = Object.freeze({
 // hold is left out of an image lookup: flat backgrounds and logos make a few buckets hold most rows.
 const IMAGE_MATCH = Object.freeze({ MAX_CHUNK_ROWS: 2000 });
 
+// A busy node's 503 (persistence backpressure, full mempool) tells clients to resend after this.
+const TX_BUSY_RETRY_AFTER_S = 5;
+
+// Register-time fingerprint rows (a signed page writes one per paragraph key) go through one lane
+// that waits while the node's write queue is busy; past MAX_WAIT_MS, or with MAX_PENDING
+// registrations waiting, they are written anyway, so none is dropped.
+const INDEX_LANE = Object.freeze({ MAX_WAIT_MS: 30_000, MAX_PENDING: 2000 });
+
 const CONTENT_BY_URLS = Object.freeze({
   MAX_URLS: 100,
   MAX_ROWS: 1000,
@@ -1494,6 +1502,8 @@ module.exports = {
   PARENT_URL_LOOKUP,
   CONTENT_BY_URLS,
   IMAGE_MATCH,
+  TX_BUSY_RETRY_AFTER_S,
+  INDEX_LANE,
   PRESCAN_FAIL_OPEN_REEMIT_COOLDOWN_MS,
   PRESCAN_PERMANENT_MEDIA_ERRORS,
   VIDEO_MATCH_PROBE_FRAMES,

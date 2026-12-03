@@ -120,12 +120,12 @@ const SCHEMA = {
   [TX_TYPES.SITE_SNAPSHOT]: {
     required: [
       "domain", "seq", "root", "page_count", "template_hash", "profile",
-      "wacz_hash", "pack_hash", "ai_signals_hash", "captured_at", "signer_tip_id",
+      "pack_hash", "captured_at", "signer_tip_id",
     ],
     types: {
       domain: "string", seq: "number", root: "string", page_count: "number", template_hash: "string",
       profile: "string", wacz_hash: "string", pack_hash: "string", ai_signals_hash: "string",
-      captured_at: "number", signer_tip_id: "string",
+      captured_at: "number", signer_tip_id: "string", origin_code: "string",
     },
   },
   [TX_TYPES.CONTENT_DISPUTED]: {

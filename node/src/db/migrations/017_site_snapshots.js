@@ -60,9 +60,9 @@ exports.up = async (knex) => {
       t.integer("page_count").notNullable();
       t.string("template_hash", 64).notNullable();
       t.string("profile", 32).notNullable();
-      t.string("wacz_hash", 64).notNullable();
+      t.string("wacz_hash", 64).nullable();
       t.string("pack_hash", 64).notNullable();
-      t.string("ai_signals_hash", 64).notNullable();
+      t.string("ai_signals_hash", 64).nullable();
       t.bigInteger("captured_at").notNullable();
       t.string("signer_tip_id", 512).notNullable();
       t.string("witness_vp_id", 512).nullable();

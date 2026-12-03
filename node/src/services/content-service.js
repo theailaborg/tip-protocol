@@ -21,6 +21,8 @@ const rules = require("../validators/business-rules");
 const { createUrlTakeovers } = require("./url-takeovers");
 const { subjectTipIds } = require("../tx-attribution");
 const { createRegisteredAgain, isNeverACopy } = require("./registered-again");
+const { createSitePageLookup } = require("./site-page-lookup");
+const { createIndexLane } = require("../perceptual/index-lane");
 const { withTxId, buildPrescanDescriptor } = require("./helpers");
 const contentType = require("./content-type");
 // Imported via the module reference (not destructured) so tests can
@@ -36,9 +38,11 @@ function _clip(s, n) {
   return s.length <= n ? s : Array.from(s).slice(0, n).join("");
 }
 
-function createContentService({ dag, scoring, config, submitTx, prescanJobs, mediaService, websitePages = null, mediaQuota = null }) {
+function createContentService({ dag, scoring, config, submitTx, assertAdmission = null, prescanJobs, mediaService, websitePages = null, mediaQuota = null }) {
   const urlTakeovers = createUrlTakeovers({ dag });
   const registeredAgain = createRegisteredAgain({ dag });
+  const sitePages = createSitePageLookup({ dag });
+  const indexLane = createIndexLane({ dag, log });
 
   // Pages of the signer's own protected website count against the site
   // owner's plan. One reservation per site; a refusal names the limit and
@@ -291,18 +295,16 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     // every derived store write is idempotent (perceptual_fingerprint/audio_clip
     // upsert, minhash_band/audio_landmark/phash_code ignore-on-conflict by their
     // natural key), so a re-ingest that slips past this check (e.g. an all-reject
-    // component 0) cannot duplicate rows. Runs in the background;
+    // component 0) cannot duplicate rows. Runs in the background, in the index lane;
     // getPerceptualFingerprint may be sync (SQLite/Memory) or async (Knex).
-    Promise.resolve(dag.getPerceptualFingerprint(ctid, 0))
-      .then(async (existing) => {
-        if (existing) return; // already indexed — keep older
-        for (let i = 0; i < items.length; i++) {
-          const fp = items[i] && items[i].perceptual;
-          if (!fp) continue;
-          await ingestFingerprint(dag, fp, { ctid, componentIdx: i, createdAt, owner });
-        }
-      })
-      .catch((err) => log.warn(`perceptual ingest failed for ${ctid}: ${err.message}`));
+    indexLane.enqueue(ctid, async () => {
+      if (await dag.getPerceptualFingerprint(ctid, 0)) return; // already indexed — keep older
+      for (let i = 0; i < items.length; i++) {
+        const fp = items[i] && items[i].perceptual;
+        if (!fp) continue;
+        await ingestFingerprint(dag, fp, { ctid, componentIdx: i, createdAt, owner });
+      }
+    });
   }
 
   // One warning card, same shape as _similarCard so the FE reuses one component;
@@ -592,6 +594,8 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
 
     // Last gate before the tx exists: every check that can refuse for free
     // has passed, so a counted page is one that is about to register.
+    // A page refused for a busy node must not stay counted against the owner's plan.
+    if (assertAdmission) assertAdmission();
     await _reserveWebsitePages(canonicalPayload.registered_urls, signer_tip_id, registeredAt, ctid);
 
     const assignedNodeId = config.nodeRegisteredId || config.nodeId || null;
@@ -1370,9 +1374,19 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     return out;
   }
 
+  // GET /v1/content: with ?url=, also the page as its site's newest indexed snapshot holds it.
+  async function listWithSitePage(query) {
+    const out = list(query);
+    if (query && query.url != null && query.url !== "") {
+      const url = String(query.url);
+      out.site_page = (await sitePages.pagesFor([url])).get(url);
+    }
+    return out;
+  }
+
   // POST /v1/content/by-urls: each URL's records, rows and order as GET /v1/content?url=
-  // gives them, from one store pass instead of one request per URL.
-  function listByUrls(body) {
+  // gives them, from one store pass instead of one request per URL, and its snapshot page.
+  async function listByUrls(body) {
     const { urls } = contentByUrlsSchema.validateRequest(body);
     const rows = dag.listContent({ urls, limit: CONTENT_BY_URLS.MAX_ROWS });
     if (rows.length > CONTENT_BY_URLS.MAX_ROWS) {
@@ -1383,7 +1397,8 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
       const row = _listRow(c);
       for (const u of new Set(c.registered_urls)) if (byUrl.has(u)) byUrl.get(u).push(row);
     }
-    return { results: urls.map((url) => ({ url, items: byUrl.get(url) })) };
+    const pages = await sitePages.pagesFor(urls);
+    return { results: urls.map((url) => ({ url, items: byUrl.get(url), site_page: pages.get(url) })) };
   }
 
   // Compact card for a perceptually-similar content item: just enough for the
@@ -1433,7 +1448,7 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     return rec ? (rec.signer_tip_id || rec.author_tip_id || null) : null;
   }
 
-  return { register, resolve, resolveForOg, list, listByUrls, verify, updateOrigin, updateRegisteredUrls, retract, getPrescanStatus, findSimilar, matchesByHash, ownerOf };
+  return { register, resolve, resolveForOg, list, listWithSitePage, listByUrls, verify, updateOrigin, updateRegisteredUrls, retract, getPrescanStatus, findSimilar, matchesByHash, ownerOf };
 }
 
 module.exports = { createContentService };

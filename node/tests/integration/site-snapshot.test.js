@@ -159,6 +159,12 @@ async function expectRefusedAsync(promise, status, code) {
 
 // ════════════════════════════════════════════════════════════════════════════
 
+const FIXED_PUBLIC = () => ({
+  domain: "theailab.org", seq: 2, prev_snapshot_tx: hex("1"), root: "15bb6f0d2d36256e0250b92e318c00f6098538002974be2ee62abafe68d01f8c",
+  page_count: 30, template_hash: "b833d6114baaedd115ae77ea80b81032a3d67e2d34ece8549a720aa174ade8d4", profile: "cf-web-2",
+  pack_hash: hex("d"), captured_at: 1794672650000, signer_tip_id: OWNER,
+});
+
 describe("signed payload", () => {
   const FIXED = {
     domain: "theailab.org", seq: 2, prev_snapshot_tx: hex("1"), root: "15bb6f0d2d36256e0250b92e318c00f6098538002974be2ee62abafe68d01f8c",
@@ -191,6 +197,8 @@ describe("signed payload", () => {
     ["captured_at in seconds", { captured_at: 1794672650 }, "captured_at_invalid"],
     ["signer not a TIP-ID", { signer_tip_id: "alice" }, "signer_tip_id_invalid"],
     ["visibility other than private", { visibility: "public" }, "visibility_invalid"],
+    ["short ai_signals_hash", { ai_signals_hash: "ab" }, "ai_signals_hash_invalid"],
+    ["an unknown origin", { origin_code: "XX" }, "origin_code_invalid"],
   ])("refuses %s", (_name, over, code) => {
     expectRefused(() => schema.buildSigningPayload({ ...FIXED, ...over }), 400, code);
   });
@@ -232,6 +240,50 @@ describe("signed payload", () => {
     for (const [f, v] of Object.entries(changed)) {
       expect(schema.verifySignature({ ...p, [f]: v }, sig, kp.publicKey)).toBe(false);
     }
+  });
+});
+
+describe("snapshot built from page fingerprints alone", () => {
+  const PAGES_ONLY = { ...FIXED_PUBLIC(), wacz_hash: null, ai_signals_hash: null };
+
+  test("without a replay archive or AI-signals file it signs 10 fields; origin_code is signed only when present", () => {
+    const p = schema.buildSigningPayload(PAGES_ONLY);
+    expect(Object.keys(p).sort()).toEqual([
+      "captured_at", "domain", "pack_hash", "page_count", "prev_snapshot_tx", "profile", "root", "seq", "signer_tip_id", "template_hash",
+    ]);
+    expect(schema.buildSigningPayload({ ...PAGES_ONLY, wacz_hash: undefined, ai_signals_hash: undefined })).toEqual(p);
+    expect(payloadHashHex(p)).toBe("af99ad9df68eca1d342940da9f6c461fc5e49140f699d1be42e00fbb3c1391b6");
+    const withOrigin = schema.buildSigningPayload({ ...PAGES_ONLY, origin_code: "OH" });
+    expect(withOrigin).toEqual({ ...p, origin_code: "OH" });
+    expect(payloadHashHex(withOrigin)).toBe("961982c3dc2101373d57ea2d36af7da209974c255cc805b8c505324acca36595");
+
+    const kp = generateMLDSAKeypair();
+    const sig = schema.sign(withOrigin, kp.privateKey);
+    expect(schema.verifySignature(withOrigin, sig, kp.publicKey)).toBe(true);
+    expect(schema.verifySignature(p, sig, kp.publicKey)).toBe(false);
+  });
+
+  test("it commits through the API; its row and summary carry the origin and no archive hashes", async () => {
+    const fx = setup();
+    const p = payload({ wacz_hash: null, ai_signals_hash: null, origin_code: "OH", profile: "cf-web-2" });
+    await fx.siteService.submitSnapshot(bodyFor(fx.keys.owner, p));
+    const tx = fx.submitted[0];
+    expect(tx.data).not.toHaveProperty("wacz_hash");
+    const cert = nowMs();
+    expect(commit(fx, [tx], cert).committed).toBe(1);
+    const row = fx.dag.getSiteSnapshot(tx.tx_id);
+    expect(row).toEqual({ ...p, tx_id: tx.tx_id, witness_vp_id: null, registered_at: Math.max(tx.timestamp, cert) });
+    expect(row).not.toHaveProperty("wacz_hash");
+    expect(fx.siteService.listSnapshots(SITE).snapshots[0]).toEqual(expect.objectContaining({ origin_code: "OH", wacz_hash: null }));
+    expect(verifyStateRootConsistency(fx.dag).consistent).toBe(true);
+  });
+
+  test("relayed without its origin_code, the owner's signature fails at commit", () => {
+    const fx = setup();
+    const p = payload({ wacz_hash: null, ai_signals_hash: null, origin_code: "OH" });
+    const { origin_code, ...stripped } = schema.buildTxData(p, null);   // eslint-disable-line no-unused-vars
+    const tx = snapshotTx(fx, p, fx.keys.owner, { data: stripped });
+    expect(commit(fx, [tx]).committed).toBe(0);
   });
 });
 
@@ -487,5 +539,22 @@ describe("determinism", () => {
     expect(tables[1]).toEqual(tables[0]);
     expect(fxs[1].dag.getSiteSnapshot(tx2.tx_id).visibility).toBe("private");
     expect(fxs[1].dag.getSiteSnapshot(tx1.tx_id)).not.toHaveProperty("visibility");
+  });
+
+  test("a snapshot without archive hashes and with an origin hashes to the same state on memory and SQLite", () => {
+    const keys = makeKeys();
+    const fxs = STORES.map(([, makeDag]) => setup(makeDag, keys));
+    const t0 = nowMs() - 60 * MIN;
+    const tx = snapshotTx(fxs[0], payload({ captured_at: t0 - MIN, wacz_hash: null, ai_signals_hash: null, origin_code: "OH" }), keys.owner, { ts: t0 });
+    const tables = fxs.map((fx) => {
+      expect(fx.handler.commitOrderedTxs([{ ...tx }], 910, { certTimestamp: t0 }).committed).toBe(1);
+      expect(verifyStateRootConsistency(fx.dag).consistent).toBe(true);
+      return computeStateMerkleRootPerTable(fx.dag).find(t => t.table === "site_snapshots");
+    });
+    expect(tables[1]).toEqual(tables[0]);
+    const row = fxs[1].dag.getSiteSnapshot(tx.tx_id);
+    expect(row.origin_code).toBe("OH");
+    expect(row).not.toHaveProperty("wacz_hash");
+    expect(row).not.toHaveProperty("ai_signals_hash");
   });
 });

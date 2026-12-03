@@ -16,6 +16,7 @@ const { SITE_INGEST, SITE_SNAPSHOT } = require("../../../shared/constants");
 const { siteKey, liveBindingFor } = require("../validators/business-rules");
 const { buildIngestRows } = require("./ingest");
 const { checkPack, packError: _fail } = require("./site-pack");
+const { writesBehind } = require("./index-lane");
 
 const { PENDING, INDEXING, DONE, FAILED, MISMATCH, PRIVATE, PRUNED } = SITE_INGEST.STATES;
 const WORKER_FILE = path.join(__dirname, "site-pack-worker.js");
@@ -291,11 +292,7 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
     return new Map();
   }
 
-  function _writesBehind() {
-    if (dag.isPersistenceOverloaded?.()) return true;
-    const st = dag.persistenceStats?.();
-    return !!st && (st.queue_depth > SITE_INGEST.MAX_QUEUED_WRITES || st.oldest_pending_ms > SITE_INGEST.MAX_OLDEST_WRITE_MS);
-  }
+  const _writesBehind = () => writesBehind(dag);
 
   // Pages arrive in batches from the pack worker. Index rows are written once per
   // slice (SLICE_MS of work or MAX_SLICE_ROWS rows), one call per table; the ingest

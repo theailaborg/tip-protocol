@@ -216,6 +216,19 @@ only, no consensus change: the skipped verdict is an ordinary `PRESCAN_COMPLETED
   hour, and pages over the classifier's 100,000-character limit retried forever.
 - Web-page items for other sites, and plain posts on the owner's site, are scanned as before.
 
+**Node 2.10.0: a snapshot can stand for the site's pages** (signed-field change to
+`SITE_SNAPSHOT`, inside the 2.10.0 activation; existing payloads sign the same bytes)
+- `wacz_hash` and `ai_signals_hash` are optional, signed only when present, so a snapshot
+  built from page fingerprints alone (no replay archive, no archiver) is valid; it signs 10
+  fields. `origin_code` (`OH`, `AA`, `AG`, `MX`) is a new optional signed field, the owner's
+  origin statement for every page. Absent fields are null in `site_snapshots` and left out
+  of the canonical row (migration 024), so state-root leaves of existing snapshots do not
+  change. Golden vectors `SITE_SNAPSHOT:pages_only` and `SITE_SNAPSHOT:origin`.
+- `GET /v1/content?url=` and `POST /v1/content/by-urls` add `site_page`: the URL's page in
+  the newest public snapshot of its site this node has indexed (domain, version, capture
+  time, signer, origin, page hashes), or `null`. Badges and the extension can read
+  protection from a snapshot. Pages registered one by one keep working as before.
+
 **Node 2.10.0: many URLs' records in one request** (API only, no consensus change)
 - `POST /v1/content/by-urls` with `{ "urls": [...] }` (1 to 100 http(s) URLs) answers
   `{ results: [{ url, items }] }` in request order, where `items` are exactly the rows
@@ -396,6 +409,20 @@ lookup speed only, no consensus change)
   them the owner's own pages came back. A web-page item now skips them either way.
 - Posts and documents still list the author's own records, and other signers still see the
   owner's pages.
+
+**Node 2.10.0: a burst of registrations is slowed, not refused** (no consensus change)
+- Registrations' fingerprint rows (a signed page writes one per paragraph key) go through
+  one index lane that writes a registration at a time while the node's write queue is short,
+  as snapshot indexing does. On the test network 67 big pages in 17 s wrote about 12,000 rows
+  into the queue shared with commits, the oldest write fell 22 s behind and the node refused
+  every registration for 20 s. Rows are never dropped: past 30 s, or with 2,000
+  registrations waiting, they are written anyway.
+- A verdict the busy node refuses (503) puts the prescan job back for a retry instead of
+  failing it, so the record is not left pending until the 2-hour fail-open.
+- A busy node's 503 carries `code` `persistence_backpressure` or `mempool_full`,
+  `details.retry_after` and a `Retry-After` header; the message is unchanged.
+- The node checks it can take the registration before reserving a website page, so a
+  refused page no longer counts against the owner's plan.
 
 **Node 2.10.0: picture lookups skip crowded hash chunks** (API and lookup speed only)
 - A picture-hash chunk value (with its 1-bit neighbours) that more than 2,000 stored pictures
