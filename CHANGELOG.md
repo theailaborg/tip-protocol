@@ -387,15 +387,23 @@ run 2.9.9 before it)
 
 **Node 2.10.0: a signed page's similar search leaves out the signer's own site** (API and
 lookup speed only, no consensus change)
-- For a web-page item, text match and the paragraph match skip the signer's own records and
-  the snapshot pages of sites the signer owned when each snapshot was taken, before any
-  fingerprint loads. A site's pages share most of their text: on the test network a signed
+- For a record with a web-page item, every match (text, paragraphs, pictures, video, audio)
+  skips the signer's own records and the snapshot pages of sites the signer owned when each
+  snapshot was taken, before any fingerprint loads. A site's pages share most of their text: on the test network a signed
   page drew about 1,000 own snapshot pages and 250 own signed pages as text candidates,
   against about 3 from anyone else, and each registration waits for that search.
 - The paragraph match left out only keys the owner alone holds, so once another site held
   them the owner's own pages came back. A web-page item now skips them either way.
 - Posts and documents still list the author's own records, and other signers still see the
   owner's pages.
+
+**Node 2.10.0: picture lookups skip crowded hash chunks** (API and lookup speed only)
+- A picture-hash chunk value (with its 1-bit neighbours) that more than 2,000 stored pictures
+  hold is left out of the lookup (`IMAGE_MATCH.MAX_CHUNK_ROWS`); one capped count query per
+  lookup finds them. Flat backgrounds and logos made a few chunks hold most of the index: on
+  the test network (1.43 M picture codes, almost all from site snapshots) one picture drew
+  52,555 candidates and 1.1 s of database time, now about 200. A near copy is still found
+  through its other chunks; a picture whose every chunk is crowded lists no matches.
 
 **Node 2.9.11: a snapshot install stays exact under load, and a diverged node that is
 not ready recovers** (no commit-rule change and no activation; serving nodes first)

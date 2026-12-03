@@ -19,7 +19,7 @@ const { hammingHex } = require("tip-content-fingerprint/src/image/hamming");
 const { performance } = require("perf_hooks");
 const textIndex = require("./text-index");
 const { log } = require("../logger");
-const { VIDEO_MATCH_PROBE_FRAMES, VIDEO_MATCH_MAX_CANDIDATES, VIDEO_MATCH_SCORE_FRAMES, VIDEO_MATCH_YIELD_ROWS, TEXT_LSH } = require("../../../shared/constants");
+const { VIDEO_MATCH_PROBE_FRAMES, VIDEO_MATCH_MAX_CANDIDATES, VIDEO_MATCH_SCORE_FRAMES, VIDEO_MATCH_YIELD_ROWS, TEXT_LSH, IMAGE_MATCH } = require("../../../shared/constants");
 
 const TEXT_FLAG_THRESHOLD = 0.30; // reviewer-panel "possible copy" cutoff
 const IMAGE_DISTANCE = 31;        // PDQ Hamming match floor (of 256)
@@ -97,6 +97,15 @@ async function _matchTextIn(dag, queryFp, scheme, threshold, { excludeCtid, with
   return { matches, candidates: ctids.length, ms: performance.now() - t0 };
 }
 
+// A crowded chunk finds thousands of unrelated pictures (one stored for a flat background
+// matches most others there) and is left out; null when every chunk is crowded.
+async function _uncrowdedKeys(dag, profile, keys) {
+  if (typeof dag.countPhashChunkRows !== "function") return keys;
+  const counts = await dag.countPhashChunkRows(profile, "image", keys, IMAGE_MATCH.MAX_CHUNK_ROWS);
+  const kept = keys.map((k, i) => (counts[i] > IMAGE_MATCH.MAX_CHUNK_ROWS ? [] : k));
+  return kept.some((k) => k.length) ? kept : null;
+}
+
 // Find indexed images that are near-duplicates of queryFp. MIH candidate-gen on
 // phash_code, then full-Hamming verify (<= distanceThreshold), quality-gated.
 // Returns [{ ctid, distance }] sorted closest-first.
@@ -107,11 +116,14 @@ async function matchImage(dag, queryFp, opts) {
   if (!queryFp || queryFp.kind !== "image" || typeof queryFp.pdq !== "string") return [];
   if (queryFp.quality != null && queryFp.quality < minQuality) return []; // unreliable query
 
-  const candidates = await dag.findPhashCandidates(queryFp.profile, "image", queryKeys(queryFp.pdq));
+  const keys = await _uncrowdedKeys(dag, queryFp.profile, queryKeys(queryFp.pdq));
+  if (!keys) return [];
+  const candidates = await dag.findPhashCandidates(queryFp.profile, "image", keys);
 
   const best = new Map(); // ctid -> smallest distance seen
   for (const c of candidates) {
     if (opts.excludeCtid && c.ctid === opts.excludeCtid) continue;
+    if (opts.skip && opts.skip(c.ctid)) continue;
     if (c.quality != null && c.quality < minQuality) continue;
     const distance = hammingHex(queryFp.pdq, c.pdq);
     if (distance <= maxDistance) {
@@ -209,6 +221,7 @@ async function matchVideo(dag, queryFp, opts) {
   let sinceYield = 0;
   for (const c of candidates) {
     if (opts.excludeCtid && c.ctid === opts.excludeCtid) continue;
+    if (opts.skip && opts.skip(c.ctid)) continue;
     if (c.quality != null && c.quality < F) continue;
     let hits = hitsByCtid.get(c.ctid);
     if (hits && hits.size === probeBytes.length) continue;
@@ -297,6 +310,7 @@ async function matchAudio(dag, queryFp, opts) {
     const clip = await dag.getAudioClip(clipId);
     if (!clip) continue;
     if (opts.excludeCtid && clip.ctid === opts.excludeCtid) continue;
+    if (opts.skip && opts.skip(clip.ctid)) continue;
     const denom = Math.max(1, Math.min(qCount, clip.landmark_count));
     const scoreRatio = agg.bestCount / denom;
     if (agg.bestCount < minScore || scoreRatio < minRatio) continue;

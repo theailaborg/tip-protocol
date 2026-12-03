@@ -1422,6 +1422,10 @@ const PARENT_URL_LOOKUP = Object.freeze({
 
 // POST /v1/content/by-urls: the records of up to MAX_URLS URLs in one store pass.
 // MAX_ROWS bounds the answer; past it the client is told to send fewer URLs.
+// A picture-hash chunk value (with its 1-bit neighbours) that more than MAX_CHUNK_ROWS stored codes
+// hold is left out of an image lookup: flat backgrounds and logos make a few buckets hold most rows.
+const IMAGE_MATCH = Object.freeze({ MAX_CHUNK_ROWS: 2000 });
+
 const CONTENT_BY_URLS = Object.freeze({
   MAX_URLS: 100,
   MAX_ROWS: 1000,
@@ -1489,6 +1493,7 @@ module.exports = {
   ORG_MEMBER_STATUS,
   PARENT_URL_LOOKUP,
   CONTENT_BY_URLS,
+  IMAGE_MATCH,
   PRESCAN_FAIL_OPEN_REEMIT_COOLDOWN_MS,
   PRESCAN_PERMANENT_MEDIA_ERRORS,
   VIDEO_MATCH_PROBE_FRAMES,

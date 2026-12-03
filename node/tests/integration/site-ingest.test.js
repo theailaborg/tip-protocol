@@ -578,18 +578,19 @@ describe("signed pages (web-page items)", () => {
     expect(out.near_duplicate_sites).toEqual(expect.arrayContaining([expect.objectContaining({ domain: SITE, url: line.url, snapshot_tx: tx.tx_id })]));
   });
 
-  test("a signed page's text search skips the signer's own records and own site's snapshots before loading them; posts and other signers still see them", async () => {
+  test("a signed page's search skips the signer's own records and own site's snapshots before loading them; posts and other signers still see them", async () => {
     const fx = setup({ routes: { [route(real)]: real.bytes } });
     const tx = await commitSnapshot(fx, real);
     const line = pick();
     const snapshotPage = pageKeyFor(tx.tx_id, line.url);
-    const first = await registerWith(fx, { items: [webPageItem(line)], urls: [line.url], content: "The signed page.", signer: OWNER });
+    const logo = { kind: "image", role: "primary", perceptual: { profile: "cf-image-1", kind: "image", pdq: "ab".repeat(32), quality: 95 } };
+    const first = await registerWith(fx, { items: [webPageItem(line), logo], urls: [line.url], content: "The signed page.", signer: OWNER });
     await indexed(fx, first.ctid);
     commitRegistration(fx, first);
 
     const loaded = jest.spyOn(fx.dag, "getTextFingerprintsByCtids");
     const url = `https://${SITE}/the-same-page-again`;
-    const again = await registerWith(fx, { items: [webPageItem(line, url)], urls: [url], content: "The same page at another address.", signer: OWNER });
+    const again = await registerWith(fx, { items: [webPageItem(line, url), logo], urls: [url], content: "The same page at another address.", signer: OWNER });
     expect(again.near_duplicates).toEqual([]);
     expect(again.near_duplicate_sites).toEqual([]);
     const asked = loaded.mock.calls.flatMap(([ctids]) => ctids);
@@ -600,7 +601,7 @@ describe("signed pages (web-page items)", () => {
     commitRegistration(fx, again);
 
     const copyUrl = "https://blog.example.net/copy";
-    const copy = await registerWith(fx, { items: [webPageItem(line, copyUrl)], urls: [copyUrl], content: "A copied page." });
+    const copy = await registerWith(fx, { items: [webPageItem(line, copyUrl), logo], urls: [copyUrl], content: "A copied page." });
     expect(copy.near_duplicates.map((d) => d.ctid)).toEqual(expect.arrayContaining([first.ctid, again.ctid]));
     expect(copy.near_duplicate_sites).toEqual(expect.arrayContaining([expect.objectContaining({ url: line.url, snapshot_tx: tx.tx_id })]));
     await indexed(fx, copy.ctid);
@@ -612,6 +613,8 @@ describe("signed pages (web-page items)", () => {
 
     const post = await registerWith(fx, { items: [{ kind: "text", role: "caption", perceptual: line.text }], urls: ["https://social.example.net/owner/1"], content: "The owner's post of the page.", signer: OWNER });
     expect(post.near_duplicates.map((d) => d.ctid)).toEqual(expect.arrayContaining([first.ctid, again.ctid]));
+    const picture = await registerWith(fx, { items: [logo], urls: ["https://social.example.net/owner/2"], content: "The owner's post of the logo.", signer: OWNER });
+    expect(picture.near_duplicates.map((d) => d.ctid)).toEqual(expect.arrayContaining([first.ctid, again.ctid]));
     expect(post.near_duplicate_sites).toEqual(expect.arrayContaining([expect.objectContaining({ url: line.url, snapshot_tx: tx.tx_id })]));
   });
 

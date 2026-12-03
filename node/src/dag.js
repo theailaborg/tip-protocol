@@ -2775,6 +2775,16 @@ class MemoryStore {
   }
   // MIH candidate-gen: codes sharing >= 1 chunk value with the query's per-chunk
   // Hamming-1 neighborhoods (queryKeys = [[17 keys] x 16]).
+  // Per chunk, the codes holding one of its query keys, counted up to cap + 1.
+  countPhashChunkRows(profile, modality, queryKeys, cap) {
+    const sets = queryKeys.map((keys) => new Set(keys));
+    const counts = new Array(queryKeys.length).fill(0);
+    for (const c of this._phashCodes) {
+      if (c.profile !== profile || c.modality !== modality) continue;
+      for (let i = 0; i < sets.length; i++) if (counts[i] <= cap && sets[i].has(c["c" + i])) counts[i]++;
+    }
+    return counts;
+  }
   findPhashCandidates(profile, modality, queryKeys) {
     const sets = queryKeys.map((keys) => new Set(keys));
     const out = [];
@@ -5499,14 +5509,29 @@ class SQLiteStore {
     return [...ctids];
   }
   // Dynamic SQL (variable IN-list size); one indexed seek per chunk OR'd together.
+  countPhashChunkRows(profile, modality, queryKeys, cap) {
+    const parts = [];
+    const params = [];
+    queryKeys.forEach((keys, i) => {
+      if (!keys.length) return;
+      parts.push(`SELECT ${i} AS i, count(*) AS n FROM (SELECT 1 FROM phash_code
+                   WHERE profile=? AND modality=? AND c${i} IN (${keys.map(() => "?").join(",")}) LIMIT ?)`);
+      params.push(profile, modality, ...keys, cap + 1);
+    });
+    const counts = new Array(queryKeys.length).fill(0);
+    if (parts.length) for (const r of this.db.prepare(parts.join(" UNION ALL ")).all(...params)) counts[r.i] = r.n;
+    return counts;
+  }
   findPhashCandidates(profile, modality, queryKeys) {
     const conds = [];
     const params = [profile, modality];
     for (let i = 0; i < 16; i++) {
       const keys = queryKeys[i];
+      if (!keys.length) continue;
       conds.push(`c${i} IN (${keys.map(() => "?").join(",")})`);
       for (const k of keys) params.push(k);
     }
+    if (!conds.length) return [];
     const sql =
       `SELECT DISTINCT tip_ctid AS ctid, component_idx, profile, modality, frame, ts, quality, pdq
          FROM phash_code
@@ -6033,6 +6058,7 @@ function _buildDagHandle(store, config) {
     findDocumentPassageCandidates: (profile, keys) => store.findDocumentPassageCandidates(profile, keys),
     getDocumentTextsByCtids: (ctids) => store.getDocumentTextsByCtids(ctids),
     findMinhashCandidates: (profile, bandHashes) => store.findMinhashCandidates(profile, bandHashes),
+    countPhashChunkRows: (profile, modality, queryKeys, cap) => store.countPhashChunkRows(profile, modality, queryKeys, cap),
     findPhashCandidates: (profile, modality, queryKeys) => store.findPhashCandidates(profile, modality, queryKeys),
     getPhashCodesByCtid: (ctid) => store.getPhashCodesByCtid(ctid),
     getOrCreateAudioClip: (ctid, idx, landmarkCount) => store.getOrCreateAudioClip(ctid, idx, landmarkCount),

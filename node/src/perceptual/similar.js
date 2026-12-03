@@ -104,6 +104,11 @@ function _ownedBy(dag, owner) {
   };
 }
 
+// A signed page (a record with a web-page item) skips its owner's own content in every match.
+function _sitePageSkip(dag, owner, modalities) {
+  return owner && modalities.includes("web-page") ? _ownedBy(dag, owner) : null;
+}
+
 // Map each modality's native metric onto a common 0-1 "more similar = higher"
 // scale so candidates from different modalities can be ranked together.
 function _normScore(modality, hit) {
@@ -146,8 +151,8 @@ function _rawMetric(modality, hit) {
 
 // A hit carries its own `modality` when it differs from the query's: a document
 // also finds posts by its text and images posted alone by its pictures.
-async function _matchFor(dag, modality, fp, ctid, owner) {
-  const opts = { excludeCtid: ctid };
+async function _matchFor(dag, modality, fp, ctid, owner, skip) {
+  const opts = { excludeCtid: ctid, skip };
   if (modality === "text") return matchText(dag, fp, opts);
   if (modality === "image") return matchImage(dag, fp, opts);
   if (modality === "video") return matchVideo(dag, fp, opts);
@@ -159,8 +164,7 @@ async function _matchFor(dag, modality, fp, ctid, owner) {
     return [...docs, ...texts.map((h) => ({ ...h, modality: "text" })), ...pages];
   }
   if (modality === "web-page") {
-    const skip = owner ? _ownedBy(dag, owner) : null;
-    const texts = fp.text ? await matchText(dag, fp.text, { ...opts, skip }) : [];
+    const texts = fp.text ? await matchText(dag, fp.text, opts) : [];
     const pages = Array.isArray(fp.paragraph_keys) ? await matchSitePassages(dag, [...new Set(fp.paragraph_keys)], owner, { excludeCtid: ctid, skip }) : [];
     return [...texts.map((h) => ({ ...h, modality: "text" })), ...pages];
   }
@@ -194,16 +198,21 @@ async function findSimilar(dag, ctid, opts = {}) {
   const owner = rec ? rec.author_tip_id : null;
 
   // Walk the source content's components (contiguous from 0) and query each.
+  const rows = [];
   for (let i = 0; ; i++) {
     const row = await dag.getPerceptualFingerprint(ctid, i);
     if (!row) break;
+    rows.push(row);
+  }
+  const skip = _sitePageSkip(dag, owner, rows.map((r) => r.modality));
+  for (const [i, row] of rows.entries()) {
     let fp;
     try {
       fp = JSON.parse(row.fingerprint);
     } catch {
       continue;
     }
-    const hits = await _matchFor(dag, row.modality, fp, ctid, owner);
+    const hits = await _matchFor(dag, row.modality, fp, ctid, owner, skip);
     for (const hit of hits) {
       const modality = hit.modality || row.modality;
       const score = _normScore(modality, hit);
@@ -231,11 +240,12 @@ async function matchFingerprintItemsWithSites(dag, items, opts = {}) {
   if (!Array.isArray(items) || items.length === 0) return { content: [], sites: [] };
   const limit = opts.limit != null ? opts.limit : 5;
   const best = new Map(); // candidate ctid -> { score, modality, component_idx, metric }
+  const skip = _sitePageSkip(dag, opts.owner, items.map((it) => it && it.perceptual && it.perceptual.kind));
 
   for (let i = 0; i < items.length; i++) {
     const fp = items[i] && items[i].perceptual;
     if (!fp || typeof fp.kind !== "string") continue;
-    const hits = await _matchFor(dag, fp.kind, fp, opts.excludeCtid || null, opts.owner || null);
+    const hits = await _matchFor(dag, fp.kind, fp, opts.excludeCtid || null, opts.owner || null, skip);
     for (const hit of hits) {
       const modality = hit.modality || fp.kind;
       const score = _normScore(modality, hit);

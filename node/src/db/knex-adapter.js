@@ -1244,11 +1244,28 @@ class KnexAdapter {
       .distinct("tip_ctid");
     return rows.map((r) => r.tip_ctid);
   }
+  // One round trip; each count stops at cap + 1, so a crowded chunk costs at most that many index entries.
+  async countPhashChunkRows(profile, modality, queryKeys, cap) {
+    const parts = [];
+    const params = [];
+    queryKeys.forEach((keys, i) => {
+      if (!keys.length) return;
+      parts.push(`SELECT ${i} AS i, count(*) AS n FROM (SELECT 1 FROM phash_code
+                   WHERE profile = ? AND modality = ? AND c${i} IN (${keys.map(() => "?").join(",")}) LIMIT ?) t${i}`);
+      params.push(profile, modality, ...keys, cap + 1);
+    });
+    const counts = new Array(queryKeys.length).fill(0);
+    if (!parts.length) return counts;
+    const res = await this.knex.raw(parts.join(" UNION ALL "), params);
+    for (const r of res.rows || res) counts[Number(r.i)] = Number(r.n);
+    return counts;
+  }
   async findPhashCandidates(profile, modality, queryKeys) {
+    if (!queryKeys.some((keys) => keys.length)) return [];
     const rows = await this.knex("phash_code")
       .where({ profile, modality })
       .andWhere(function () {
-        for (let i = 0; i < 16; i++) this.orWhereIn(`c${i}`, queryKeys[i]);
+        for (let i = 0; i < 16; i++) if (queryKeys[i].length) this.orWhereIn(`c${i}`, queryKeys[i]);
       })
       .distinct("tip_ctid", "component_idx", "profile", "modality", "frame", "ts", "quality", "pdq")
       .orderBy([{ column: "tip_ctid" }, { column: "frame" }, { column: "pdq" }]);
