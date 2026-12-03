@@ -36,7 +36,8 @@ let _shadowInFlight = 0;
 // Find indexed texts that are near-duplicates of queryFp (char-tier MinHash only;
 // micro-tier is exact-match, handled elsewhere). Returns [{ ctid, similarity }]
 // sorted high-to-low, above the threshold. `documents: false` leaves out
-// documents' own text (a document's text is matched to posts only).
+// documents' own text (a document's text is matched to posts only); `skip(ctid)`
+// drops a candidate before its fingerprints load.
 async function matchText(dag, queryFp, opts) {
   opts = opts || {};
   const threshold = opts.threshold != null ? opts.threshold : TEXT_FLAG_THRESHOLD;
@@ -49,8 +50,8 @@ async function matchText(dag, queryFp, opts) {
     textIndex.warnNotReady(dag, scheme);
     return [];
   }
-  const withDocuments = opts.documents !== false;
-  const answer = await _matchTextIn(dag, queryFp, scheme, threshold, opts.excludeCtid, withDocuments);
+  const filter = { excludeCtid: opts.excludeCtid, withDocuments: opts.documents !== false, skip: opts.skip || null };
+  const answer = await _matchTextIn(dag, queryFp, scheme, threshold, filter);
   textIndex.recordLookup(scheme, "answer", answer);
   const shadow = textIndex.shadowScheme();
   if (shadow && textIndex.isReady(dag, shadow) && _shadowInFlight < TEXT_LSH.SHADOW_MAX_IN_FLIGHT) {
@@ -58,7 +59,7 @@ async function matchText(dag, queryFp, opts) {
     // Under load only a sample is measured, so shadow work never queues up.
     _shadowInFlight++;
     setImmediate(() => {
-      _matchTextIn(dag, queryFp, shadow, threshold, opts.excludeCtid, withDocuments)
+      _matchTextIn(dag, queryFp, shadow, threshold, filter)
         .then((r) => {
           textIndex.recordLookup(shadow, "shadow", r);
           textIndex.logShadow(opts.excludeCtid, scheme, answer, shadow, r);
@@ -72,11 +73,11 @@ async function matchText(dag, queryFp, opts) {
 
 // Every text component of a candidate is verified (a caption can follow an image),
 // and a document's own text unless withDocuments is false; the best one counts.
-async function _matchTextIn(dag, queryFp, scheme, threshold, excludeCtid, withDocuments) {
+async function _matchTextIn(dag, queryFp, scheme, threshold, { excludeCtid, withDocuments, skip }) {
   const t0 = performance.now();
   const bandHashes = lshBands(queryFp.minhash, { scheme });
   const found = await dag.findMinhashCandidates(textIndex.bandProfile(queryFp.profile, scheme), bandHashes);
-  const ctids = excludeCtid ? found.filter((c) => c !== excludeCtid) : found;
+  const ctids = excludeCtid || skip ? found.filter((c) => c !== excludeCtid && !(skip && skip(c))) : found;
   const texts = ctids.length ? await dag.getTextFingerprintsByCtids(ctids) : [];
   const docs = withDocuments && ctids.length ? await dag.getDocumentTextsByCtids(ctids) : [];
   const best = new Map();

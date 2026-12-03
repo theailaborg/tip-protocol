@@ -385,6 +385,18 @@ run 2.9.9 before it)
   5 s per query and 21 s per similar search, and each registration waits for that search.
   500 keys stay on the index (about 100 ms cold).
 
+**Node 2.10.0: a signed page's similar search leaves out the signer's own site** (API and
+lookup speed only, no consensus change)
+- For a web-page item, text match and the paragraph match skip the signer's own records and
+  the snapshot pages of sites the signer owned when each snapshot was taken, before any
+  fingerprint loads. A site's pages share most of their text: on the test network a signed
+  page drew about 1,000 own snapshot pages and 250 own signed pages as text candidates,
+  against about 3 from anyone else, and each registration waits for that search.
+- The paragraph match left out only keys the owner alone holds, so once another site held
+  them the owner's own pages came back. A web-page item now skips them either way.
+- Posts and documents still list the author's own records, and other signers still see the
+  owner's pages.
+
 **Node 2.9.11: a snapshot install stays exact under load, and a diverged node that is
 not ready recovers** (no commit-rule change and no activation; serving nodes first)
 - A node that installed a snapshot while the network kept committing could end up

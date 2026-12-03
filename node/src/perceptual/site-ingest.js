@@ -29,6 +29,16 @@ function isSitePageKey(key) {
   return typeof key === "string" && key.startsWith(SITE_INGEST.PAGE_KEY_PREFIX);
 }
 
+function snapshotTxOf(pageKey) {
+  return pageKey.slice(SITE_INGEST.PAGE_KEY_PREFIX.length, pageKey.lastIndexOf(":"));
+}
+
+// The owner a snapshot's pages are indexed under: the site's owner when it was taken, else its signer.
+function snapshotOwner(dag, record) {
+  const binding = liveBindingFor(dag, record.domain, Number(record.registered_at));
+  return binding ? binding.tip_id : record.signer_tip_id;
+}
+
 // A page whose final URL left the site (login provider, shop platform) is kept
 // for the root and proofs but never indexed or served.
 function onSite(url, domain) {
@@ -293,8 +303,7 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
   // never queue behind more than one small slice and a pack never piles up rows.
   async function indexSnapshot(record, batches, onProgress = () => {}) {
     const createdAt = now();
-    const binding = liveBindingFor(dag, record.domain, Number(record.registered_at));
-    const owner = binding ? binding.tip_id : record.signer_tip_id;
+    const owner = snapshotOwner(dag, record);
     const prevByUrl = new Map();
     if (record.prev_snapshot_tx) {
       for (const r of await dag.listSitePages(record.prev_snapshot_tx)) prevByUrl.set(r.url, r);
@@ -493,4 +502,4 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
   return { enqueue, idle, processSnapshot, pruneDomain, reconcile, retryDue, start, stop };
 }
 
-module.exports = { createSiteIngest, checkPack, pageKeyFor, isSitePageKey, onSite, keysOf, pageChange };
+module.exports = { createSiteIngest, checkPack, pageKeyFor, isSitePageKey, snapshotTxOf, snapshotOwner, onSite, keysOf, pageChange };

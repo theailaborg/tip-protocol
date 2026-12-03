@@ -13,7 +13,7 @@
 const { sampleKeys } = require("tip-content-fingerprint/src/document/passages");
 const { matchText, matchImage, matchVideo, matchAudio, IMAGE_DISTANCE } = require("./matcher");
 const { matchDocument } = require("./document-index");
-const { isSitePageKey } = require("./site-ingest");
+const { isSitePageKey, snapshotTxOf, snapshotOwner } = require("./site-ingest");
 const { SITE_INGEST, DOCUMENT_MATCH } = require("../../../shared/constants");
 
 const SITE_RANK_FACTOR = 4;   // several versions of one page can match; the caller keeps one per page
@@ -27,7 +27,7 @@ function _ownerBucket(n) {
 // items. A key held by n owners (the query's own excluded) weighs 1/n, so text many sites
 // carry (an embedded player's help, ad copy) counts for little. Score: the weighted share
 // of the page's keys found in the query.
-async function matchSitePassages(dag, keys, owner, { excludeCtid = null } = {}) {
+async function matchSitePassages(dag, keys, owner, { excludeCtid = null, skip = null } = {}) {
   if (!keys.length || typeof dag.countDocumentPassageOwners !== "function") return [];
   const profile = SITE_INGEST.PASSAGE_PROFILE;
   const groups = new Map();
@@ -41,7 +41,7 @@ async function matchSitePassages(dag, keys, owner, { excludeCtid = null } = {}) 
   const cands = new Map();
   for (const [n, group] of groups) {
     for (const r of await dag.findDocumentPassageCandidates(profile, group)) {
-      if (r.ctid === excludeCtid) continue;
+      if (r.ctid === excludeCtid || (skip && skip(r.ctid))) continue;
       const id = `${r.ctid}|${r.component_idx}`;
       const c = cands.get(id) || { ctid: r.ctid, component_idx: r.component_idx, shared: 0, weighted: 0 };
       c.shared += r.shared;
@@ -84,6 +84,24 @@ async function _webPageKeyCount(dag, ctid, componentIdx) {
   } catch {
     return null;
   }
+}
+
+// A signed page shares most of its text with its own site, so the owner's records and
+// snapshot pages are skipped as candidates instead of filling its matches.
+function _ownedBy(dag, owner) {
+  const snapshotOwners = new Map();
+  return (ctid) => {
+    if (!isSitePageKey(ctid)) {
+      const rec = dag.getContent(ctid);
+      return !!rec && rec.author_tip_id === owner;
+    }
+    const tx = snapshotTxOf(ctid);
+    if (!snapshotOwners.has(tx)) {
+      const snap = dag.getSiteSnapshot(tx);
+      snapshotOwners.set(tx, snap ? snapshotOwner(dag, snap) : null);
+    }
+    return snapshotOwners.get(tx) === owner;
+  };
 }
 
 // Map each modality's native metric onto a common 0-1 "more similar = higher"
@@ -141,8 +159,9 @@ async function _matchFor(dag, modality, fp, ctid, owner) {
     return [...docs, ...texts.map((h) => ({ ...h, modality: "text" })), ...pages];
   }
   if (modality === "web-page") {
-    const texts = fp.text ? await matchText(dag, fp.text, opts) : [];
-    const pages = Array.isArray(fp.paragraph_keys) ? await matchSitePassages(dag, [...new Set(fp.paragraph_keys)], owner, { excludeCtid: ctid }) : [];
+    const skip = owner ? _ownedBy(dag, owner) : null;
+    const texts = fp.text ? await matchText(dag, fp.text, { ...opts, skip }) : [];
+    const pages = Array.isArray(fp.paragraph_keys) ? await matchSitePassages(dag, [...new Set(fp.paragraph_keys)], owner, { excludeCtid: ctid, skip }) : [];
     return [...texts.map((h) => ({ ...h, modality: "text" })), ...pages];
   }
   return [];

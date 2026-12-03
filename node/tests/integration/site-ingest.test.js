@@ -40,7 +40,7 @@ const { createContentService } = require(path.join(SRC, "services", "content-ser
 const { createPrescanJobs } = require(path.join(SRC, "services", "prescan-jobs"));
 const { createSiteIngest, pageKeyFor, checkPack } = require(path.join(SRC, "perceptual", "site-ingest"));
 const { pageProofs, decodeProof, pageContentHash } = require(path.join(SRC, "perceptual", "site-pack"));
-const { matchSitePassages } = require(path.join(SRC, "perceptual", "similar"));
+const { matchSitePassages, findSimilar } = require(path.join(SRC, "perceptual", "similar"));
 const { matchText } = require(path.join(SRC, "perceptual", "matcher"));
 const snapshotSchema = require(path.join(SRC, "schemas", "site-snapshot"));
 const contentSchema = require(path.join(SRC, "schemas", "content-register"));
@@ -576,6 +576,43 @@ describe("signed pages (web-page items)", () => {
     const url = "https://blog.example.net/copy";
     const out = await registerWith(fx, { items: [webPageItem(line, url)], urls: [url], content: "A copied page." });
     expect(out.near_duplicate_sites).toEqual(expect.arrayContaining([expect.objectContaining({ domain: SITE, url: line.url, snapshot_tx: tx.tx_id })]));
+  });
+
+  test("a signed page's text search skips the signer's own records and own site's snapshots before loading them; posts and other signers still see them", async () => {
+    const fx = setup({ routes: { [route(real)]: real.bytes } });
+    const tx = await commitSnapshot(fx, real);
+    const line = pick();
+    const snapshotPage = pageKeyFor(tx.tx_id, line.url);
+    const first = await registerWith(fx, { items: [webPageItem(line)], urls: [line.url], content: "The signed page.", signer: OWNER });
+    await indexed(fx, first.ctid);
+    commitRegistration(fx, first);
+
+    const loaded = jest.spyOn(fx.dag, "getTextFingerprintsByCtids");
+    const url = `https://${SITE}/the-same-page-again`;
+    const again = await registerWith(fx, { items: [webPageItem(line, url)], urls: [url], content: "The same page at another address.", signer: OWNER });
+    expect(again.near_duplicates).toEqual([]);
+    expect(again.near_duplicate_sites).toEqual([]);
+    const asked = loaded.mock.calls.flatMap(([ctids]) => ctids);
+    expect(asked).not.toContain(first.ctid);
+    expect(asked).not.toContain(snapshotPage);
+    loaded.mockRestore();
+    await indexed(fx, again.ctid);
+    commitRegistration(fx, again);
+
+    const copyUrl = "https://blog.example.net/copy";
+    const copy = await registerWith(fx, { items: [webPageItem(line, copyUrl)], urls: [copyUrl], content: "A copied page." });
+    expect(copy.near_duplicates.map((d) => d.ctid)).toEqual(expect.arrayContaining([first.ctid, again.ctid]));
+    expect(copy.near_duplicate_sites).toEqual(expect.arrayContaining([expect.objectContaining({ url: line.url, snapshot_tx: tx.tx_id })]));
+    await indexed(fx, copy.ctid);
+    commitRegistration(fx, copy);
+
+    const shown = await findSimilar(fx.dag, first.ctid, { limit: 10 });
+    expect(shown.content.map((h) => h.ctid)).toEqual([copy.ctid]);
+    expect(shown.sites).toEqual([]);
+
+    const post = await registerWith(fx, { items: [{ kind: "text", role: "caption", perceptual: line.text }], urls: ["https://social.example.net/owner/1"], content: "The owner's post of the page.", signer: OWNER });
+    expect(post.near_duplicates.map((d) => d.ctid)).toEqual(expect.arrayContaining([first.ctid, again.ctid]));
+    expect(post.near_duplicate_sites).toEqual(expect.arrayContaining([expect.objectContaining({ url: line.url, snapshot_tx: tx.tx_id })]));
   });
 
   test("pages at every text tier the library gives are accepted: char, micro (a short page) and reject (a page of numbers)", async () => {
