@@ -803,6 +803,41 @@ describe.each(STORES)("store contract: %s", (storeName, makeDag, caps) => {
     expect((await dag.findDocumentPassageCandidates("cf-web-1", ["aaaaaaaaaaaa"])).map((r) => r.ctid)).toEqual([b]);
   });
 
+  test("passage lookups: keys spanning several read chunks give the same owners and shared counts", async () => {
+    const dag = await makeDag();
+    const { DOCUMENT_MATCH } = require(path.join(SHARED, "constants"));
+    const n = DOCUMENT_MATCH.READ_CHUNK_ROWS * 2 + 7;
+    const tag = (nowMs() % 0xffffff).toString(16).padStart(6, "0");
+    const keys = Array.from({ length: n }, (_, i) => tag + i.toString(16).padStart(6, "0"));
+    const a = uniq("site:a"), b = uniq("site:b");
+    const ownerA = "tip://id/US-aaaaaaaaaaaaaaaa", ownerB = "tip://id/GB-bbbbbbbbbbbbbbbb";
+    const bKeys = keys.filter((_, i) => i % 3 === 0);
+    const row = (ctid, owner, k) => ({ profile: "cf-web-1", passage_key: k, owner, ctid, component_idx: 0, unit: null });
+    dag.saveDocumentPassages([...keys.map((k) => row(a, ownerA, k)), ...bKeys.map((k) => row(b, ownerB, k))]);
+    if (typeof dag.flush === "function") await dag.flush();
+
+    const owners = await dag.countDocumentPassageOwners("cf-web-1", keys, ownerA);
+    expect(owners).toHaveLength(n);
+    expect(owners.filter((r) => r.owners === 1)).toHaveLength(bKeys.length);
+    expect(owners.filter((r) => r.owners === 0)).toHaveLength(n - bKeys.length);
+    const shared = Object.fromEntries((await dag.findDocumentPassageCandidates("cf-web-1", keys)).map((r) => [r.ctid, r.shared]));
+    expect(shared).toEqual({ [a]: n, [b]: bKeys.length });
+  });
+
+  test("listContent urls: rows registering any of the URLs, each matched exactly as url is", async () => {
+    const dag = await makeDag();
+    const site = `https://${uniq("site")}.example`;
+    const a = uniq("ct-a"), b = uniq("ct-b"), c = uniq("ct-c");
+    dag.saveContent(contentRec(a, uniq("au"), { registered_at: T0 + 2, registered_urls: [`${site}/x`, `${site}/y`] }));
+    dag.saveContent(contentRec(b, uniq("au"), { registered_at: T0 + 1, registered_urls: [`${site}/z`] }));
+    dag.saveContent(contentRec(c, uniq("au"), { registered_at: T0, registered_urls: [`${site}/x-more`, `${site}/Z`] }));
+    const ids = (urls) => dag.listContent({ urls, limit: 10 }).map((r) => r.ctid);
+    expect(ids([`${site}/y`, `${site}/z`])).toEqual([a, b]);
+    expect(ids([`${site}/x`])).toEqual([a]);
+    expect(ids([`${site}/q`, `${site}/x-mor`])).toEqual([]);
+    expect(ids([])).toEqual([]);
+  });
+
   test("site pages: index_key and index_hash round-trip; the last seq per index entry", async () => {
     const dag = await makeDag();
     const hex = (c) => c.repeat(64);

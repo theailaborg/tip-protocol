@@ -205,8 +205,9 @@ function createPrescanWorker({ dag, jobs, classifierClient, submitTx, config, lo
     // classifier: content-service enqueues them with no text and
     // payload.email=true. They complete at once with the same verdict a
     // locally-skipped origin gets, so nothing retries, waits or is left
-    // pending for the failover trigger.
-    if (payload.email === true) {
+    // pending for the failover trigger. Pages signed on the signer's own
+    // protected site (payload.site_page) complete the same way.
+    if (payload.email === true || payload.site_page === true) {
       _submitSkipped(job, payload, {});
       return;
     }

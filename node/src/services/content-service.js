@@ -5,11 +5,12 @@ const {
   generateCTID, verifyBodySignature, verifyTxId,
 } = require("../../../shared/crypto");
 const { nowMs, toIso, utcMonth } = require("../../../shared/time");
-const { TX_TYPES, TIP_ID_TYPES, ORIGIN, ORIGIN_LABELS, ORIGIN_BASIS, HTTP_HEADERS, CONTENT_STATUS, PRESCAN_NOTES, REGISTER_CREDIT, PARENT_URL_LOOKUP } = require("../../../shared/constants");
+const { TX_TYPES, TIP_ID_TYPES, ORIGIN, ORIGIN_LABELS, ORIGIN_BASIS, HTTP_HEADERS, CONTENT_STATUS, PRESCAN_NOTES, REGISTER_CREDIT, PARENT_URL_LOOKUP, CONTENT_BY_URLS } = require("../../../shared/constants");
 const { VERIFY_CAPS, SCORE_EVENTS, PRESCAN_WORKER } = require("../../../shared/protocol-constants");
 const { regCreditSums, regCreditRemaining } = require("../reg-credit");
 const contentRegisterSchema = require("../schemas/content-register");
 const contentListSchema = require("../schemas/content-list");
+const contentByUrlsSchema = require("../schemas/content-by-urls");
 const roster = require("../schemas/_org-members");
 const { ingestFingerprint } = require("../perceptual/ingest");
 const { maxDocumentPages } = require("../perceptual/document-pages");
@@ -190,8 +191,9 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
   // Email registrations are private: the job carries no text and an
   // `email` flag, and the worker completes it with the skipped verdict
   // without calling the AI origin classifier. The queue row is the one
-  // place a registration's text would otherwise be kept.
-  function _enqueuePrescanJob({ ctid, content, origin_code, signer_tip_id, ctypeResolution, media, email = false }) {
+  // place a registration's text would otherwise be kept. A page signed on
+  // the signer's own protected site (`sitePage`) is skipped the same way.
+  function _enqueuePrescanJob({ ctid, content, origin_code, signer_tip_id, ctypeResolution, media, email = false, sitePage = false }) {
     if (!prescanJobs) return;
     try {
       const verifiedOhCount = dag.getContentByAuthor(signer_tip_id)
@@ -200,8 +202,9 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
       prescanJobs.enqueue({
         ctid,
         payload: {
-          text: email ? "" : (content || ""),
+          text: email || sitePage ? "" : (content || ""),
           ...(email ? { email: true } : {}),
+          ...(sitePage ? { site_page: true } : {}),
           origin_code,
           content_type: ctypeResolution.contentType,
           content_type_meta: {
@@ -219,6 +222,24 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     } catch (err) {
       log.warn(`prescan-jobs enqueue failed for ${ctid}: ${err.message || err}`);
     }
+  }
+
+  // A page the signer, or a member of the owning organization, signs on its own
+  // protected site: the origin is the owner's statement, and a site can have
+  // thousands of pages, so it is not sent to the AI classifier.
+  function _isOwnSitePage(fingerprints, signerTipId, atMs) {
+    if (fingerprints == null) return false;
+    let items;
+    try {
+      items = contentRegisterSchema.parseFingerprintItems(fingerprints);
+    } catch {
+      return false;
+    }
+    return items.some((it) => {
+      if (it?.perceptual?.kind !== "web-page") return false;
+      const owner = rules.siteOwnerOf(dag, it.perceptual.url, atMs);
+      return !!owner && rules.mayPublishOn(dag, owner, signerTipId);
+    });
   }
 
   // An email's text never enters the text indexes. Clients send no text
@@ -675,6 +696,7 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     _enqueuePrescanJob({
       ctid, content, origin_code, signer_tip_id, ctypeResolution,
       media: resolvedMedia, email,
+      sitePage: !email && _isOwnSitePage(body.fingerprints, signer_tip_id, registeredAt),
     });
 
     const status = CONTENT_STATUS.PENDING_PRESCAN;
@@ -1348,6 +1370,22 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     return out;
   }
 
+  // POST /v1/content/by-urls: each URL's records, rows and order as GET /v1/content?url=
+  // gives them, from one store pass instead of one request per URL.
+  function listByUrls(body) {
+    const { urls } = contentByUrlsSchema.validateRequest(body);
+    const rows = dag.listContent({ urls, limit: CONTENT_BY_URLS.MAX_ROWS });
+    if (rows.length > CONTENT_BY_URLS.MAX_ROWS) {
+      throw schemaError(422, `These URLs have more than ${CONTENT_BY_URLS.MAX_ROWS} records; send fewer URLs`, "too_many_records");
+    }
+    const byUrl = new Map(urls.map((u) => [u, []]));
+    for (const c of rows) {
+      const row = _listRow(c);
+      for (const u of new Set(c.registered_urls)) if (byUrl.has(u)) byUrl.get(u).push(row);
+    }
+    return { results: urls.map((url) => ({ url, items: byUrl.get(url) })) };
+  }
+
   // Compact card for a perceptually-similar content item: just enough for the
   // FE to render a small content card (origin badge, byline, title, one media
   // ref for a thumbnail, registered date) plus the match score/modality.
@@ -1395,7 +1433,7 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     return rec ? (rec.signer_tip_id || rec.author_tip_id || null) : null;
   }
 
-  return { register, resolve, resolveForOg, list, verify, updateOrigin, updateRegisteredUrls, retract, getPrescanStatus, findSimilar, matchesByHash, ownerOf };
+  return { register, resolve, resolveForOg, list, listByUrls, verify, updateOrigin, updateRegisteredUrls, retract, getPrescanStatus, findSimilar, matchesByHash, ownerOf };
 }
 
 module.exports = { createContentService };

@@ -1204,7 +1204,7 @@ class MemoryStore {
   // query. Cursor is an exclusive (registered_at, ctid) tuple; the
   // composite tiebreak makes pagination stable when several rows share
   // a timestamp.
-  listContent({ author = null, bylined = null, origin = null, status = null, hasMedia = null, url = null, parentUrl = null, kind = null, from = null, to = null, q = null, limit = 20, cursor = null } = {}) {
+  listContent({ author = null, bylined = null, origin = null, status = null, hasMedia = null, url = null, urls = null, parentUrl = null, kind = null, from = null, to = null, q = null, limit = 20, cursor = null } = {}) {
     let rows = [...this._content.values()];
     if (author) rows = rows.filter(c => c.author_tip_id === author);
     if (bylined) rows = rows.filter(c => _isBylined(c, bylined));
@@ -1212,6 +1212,10 @@ class MemoryStore {
     if (status) rows = rows.filter(c => c.status === status);
     if (hasMedia === true) rows = rows.filter(c => Array.isArray(c.media) && c.media.length > 0);
     if (url) rows = rows.filter(c => Array.isArray(c.registered_urls) && c.registered_urls.includes(url));
+    if (urls) {
+      const want = new Set(urls);
+      rows = rows.filter(c => Array.isArray(c.registered_urls) && c.registered_urls.some(u => want.has(u)));
+    }
     if (parentUrl) rows = rows.filter(c => c.parent_url === parentUrl);
     if (kind === "email") rows = rows.filter(c => _isEmailRec(c));
     if (kind === "post") rows = rows.filter(c => !_isEmailRec(c));
@@ -4237,7 +4241,7 @@ class SQLiteStore {
   // Explorer list — see MemoryStore.listContent for the contract.
   // Filters vary per call, so the statement is built dynamically; the
   // (status, author, origin) columns are indexed.
-  listContent({ author = null, bylined = null, origin = null, status = null, hasMedia = null, url = null, parentUrl = null, kind = null, from = null, to = null, q = null, limit = 20, cursor = null } = {}) {
+  listContent({ author = null, bylined = null, origin = null, status = null, hasMedia = null, url = null, urls = null, parentUrl = null, kind = null, from = null, to = null, q = null, limit = 20, cursor = null } = {}) {
     const where = [];
     const params = [];
     if (author) { where.push("author_tip_id = ?"); params.push(author); }
@@ -4266,6 +4270,12 @@ class SQLiteStore {
       const jsonInner = JSON.stringify(url).slice(1, -1);
       where.push("instr(registered_urls, ?) > 0");
       params.push('"' + jsonInner + '"');
+    }
+    // Any of several URLs, matched exactly as `url` above.
+    if (urls) {
+      if (!urls.length) return [];
+      where.push("(" + urls.map(() => "instr(registered_urls, ?) > 0").join(" OR ") + ")");
+      for (const u of urls) params.push('"' + JSON.stringify(u).slice(1, -1) + '"');
     }
     if (parentUrl) { where.push("parent_url = ?"); params.push(parentUrl); }
     if (kind === "email") where.push(`${SQL_IS_EMAIL} = 1`);

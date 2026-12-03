@@ -207,6 +207,23 @@ upgrades before it; `TIP_SITE_SNAPSHOT_ACTIVATION_MS` overrides it outside produ
   the leaf) is searched as that page's: its paragraph keys sit beside the page's own and
   its text joins text match. The page's key total, its score for a copy of the signed
   text and `kept` count only the signed text. A page without extras keeps its index rows.
+**Node 2.10.0: pages signed on the owner's own site skip the AI classifier** (API node
+only, no consensus change: the skipped verdict is an ordinary `PRESCAN_COMPLETED`)
+- A registration whose web-page item is on a live-protected site of the signer, or of an
+  organization the signer is an active member of, completes at once with the skipped
+  verdict, like an email. The origin is the owner's statement, and a site has thousands of
+  pages: on the test network one site's 1,197 pages made 1,185 classifier calls in an
+  hour, and pages over the classifier's 100,000-character limit retried forever.
+- Web-page items for other sites, and plain posts on the owner's site, are scanned as before.
+
+**Node 2.10.0: many URLs' records in one request** (API only, no consensus change)
+- `POST /v1/content/by-urls` with `{ "urls": [...] }` (1 to 100 http(s) URLs) answers
+  `{ results: [{ url, items }] }` in request order, where `items` are exactly the rows
+  `GET /v1/content?url=` returns for that URL (exact match, every status, newest first).
+  One store pass instead of a request per URL, for the VP's site batch. More than 1,000
+  matching records is `422 too_many_records` (send fewer URLs), never a cut list.
+- It is a read, so it stays open while consensus is halted, like a GET.
+
 **Node 2.9.12: several roles for one person on a post** (commit rule, gated on
 `AUTHOR_EXTRA_ROLES.ACTIVATION_MS` = 2026-11-29 04:15 UTC; every node, partners included,
 on 2.9.12 before it)
@@ -360,6 +377,13 @@ run 2.9.9 before it)
   `saveDocumentPassages` scanned every holder of each key, so indexing slowed as the store
   grew (a 1,000-page snapshot took two minutes in tests). Both keep a key set now, like
   `saveMinhashBands`. The Postgres (Knex) store was not affected.
+
+**Node 2.10.0: passage lookups stay on the index** (API and lookup speed only)
+- Paragraph and document key lookups read 500 keys per query instead of 8,000.
+  Postgres estimates a key far too common and turned a longer list into a full scan of
+  `document_passage`: on the test network (8 M rows) a page with 1,827 keys took about
+  5 s per query and 21 s per similar search, and each registration waits for that search.
+  500 keys stay on the index (about 100 ms cold).
 
 **Node 2.9.11: a snapshot install stays exact under load, and a diverged node that is
 not ready recovers** (no commit-rule change and no activation; serving nodes first)

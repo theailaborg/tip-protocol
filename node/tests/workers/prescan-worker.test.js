@@ -961,6 +961,24 @@ describe("tick: email registrations are not scanned", () => {
     expect(jobs.getByCtid(CTID)).toBeNull(); // done, nothing left for a retry or the failover trigger
   });
 
+  test("a page signed on the signer's own site → no classifier call, the same skipped verdict, job done", async () => {
+    const clock = makeClock();
+    const calls = [];
+    const { dag, jobs, submitter, worker } = await setup({
+      now: clock.now,
+      classifierHandler: (args) => { calls.push(args); return R({ modalities: [{ modality: "text", probability: 0.99 }] }); },
+    });
+    jobs.enqueue({ ctid: CTID, payload: { text: "", site_page: true, origin_code: "OH", content_type: "text" } });
+    expect((await worker.tick()).outcome).toBe("completed");
+    expect(calls).toHaveLength(0);
+    expect(submitter.txs[0].data).toMatchObject({
+      ctid: CTID, probability: 0.5, tier: "low", flagged: false, failed: false,
+      modality_results: [], classifier_providers_used: "skipped_locally",
+    });
+    expect(prescanCompletedSchema.verifyTx(submitter.txs[0], dag)).toEqual({ ok: true });
+    expect(jobs.getByCtid(CTID)).toBeNull();
+  });
+
   test("email verdict has exactly the shape of a locally-skipped non-OH verdict", async () => {
     const run = async (payload) => {
       const clock = makeClock();

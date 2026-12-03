@@ -429,13 +429,14 @@ const DOCUMENT_PAGES = Object.freeze({
 // owners are skipped when finding candidates (speed only: they weigh almost
 // nothing); at most MAX_CANDIDATES documents are compared per lookup, and the
 // IMAGE_HITS nearest picture or page matches are looked at.
-// READ_CHUNK_ROWS keys per query stays under SQLite's 32,766 and Postgres's 65,535 bind limits.
+// READ_CHUNK_ROWS keys per query: Postgres estimates a passage key far too common and
+// turns a longer list into a full scan of document_passage (5 s at 8 M rows, vs ms by index).
 const DOCUMENT_MATCH = Object.freeze({
   MAX_KEY_OWNERS: 500,
   MAX_CANDIDATES: 25,
   IMAGE_PROBES: 32,
   IMAGE_HITS: 64,
-  READ_CHUNK_ROWS: 8000,
+  READ_CHUNK_ROWS: 500,
 });
 
 // Locked .tip.json key file export: the VP app's "tip-key-export-v2" download.
@@ -1419,6 +1420,13 @@ const PARENT_URL_LOOKUP = Object.freeze({
   MIN_TIERS: Object.freeze(["VERIFIED", "TRUSTED", "HIGHLY_TRUSTED"]),
 });
 
+// POST /v1/content/by-urls: the records of up to MAX_URLS URLs in one store pass.
+// MAX_ROWS bounds the answer; past it the client is told to send fewer URLs.
+const CONTENT_BY_URLS = Object.freeze({
+  MAX_URLS: 100,
+  MAX_ROWS: 1000,
+});
+
 // Fail-open PRESCAN_COMPLETED re-emission cooldown per ctid: a dropped
 // fail-open leaves the content stuck, and re-emitting on every anchor turned
 // recovery into a cluster-wide signing self-flood (2026-07-10).
@@ -1480,6 +1488,7 @@ module.exports = {
   AUTHOR_EXTRA_ROLES,
   ORG_MEMBER_STATUS,
   PARENT_URL_LOOKUP,
+  CONTENT_BY_URLS,
   PRESCAN_FAIL_OPEN_REEMIT_COOLDOWN_MS,
   PRESCAN_PERMANENT_MEDIA_ERRORS,
   VIDEO_MATCH_PROBE_FRAMES,

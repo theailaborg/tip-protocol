@@ -37,6 +37,7 @@ const { createCommitHandler } = require(path.join(SRC, "consensus", "commit-hand
 const { withTxId } = require(path.join(SRC, "services", "helpers"));
 const { createSiteService } = require(path.join(SRC, "services", "site-service"));
 const { createContentService } = require(path.join(SRC, "services", "content-service"));
+const { createPrescanJobs } = require(path.join(SRC, "services", "prescan-jobs"));
 const { createSiteIngest, pageKeyFor, checkPack } = require(path.join(SRC, "perceptual", "site-ingest"));
 const { pageProofs, decodeProof, pageContentHash } = require(path.join(SRC, "perceptual", "site-pack"));
 const { matchSitePassages } = require(path.join(SRC, "perceptual", "similar"));
@@ -462,12 +463,13 @@ describe("similar", () => {
 });
 
 // A post by POSTER whose text fingerprint is `line`'s.
-async function registerWith(fx, { items, urls, content, signer = POSTER }) {
+async function registerWith(fx, { items, urls, content, signer = POSTER, prescanJobs }) {
   const scoring = initScoring(fx.dag, {});
   const contentService = createContentService({
     dag: fx.dag, scoring,
     config: { nodeId: NODE_ID, nodeRegisteredId: NODE_ID, nodePrivateKey: fx.keys.node.privateKey, mediaLimits: { max_text_bytes: 1_000_000, max_image_bytes: 0, max_video_bytes: 0, max_audio_bytes: 0 } },
     submitTx: (t) => { (fx.submitted = fx.submitted || []).push(t); fx.dag.saveMempoolTx(t); },
+    prescanJobs,
   });
   const fingerprints = { profile: "cf-fingerprints-1", count: items.length, encoding: "gzip+base64", data: zlib.gzipSync(Buffer.from(JSON.stringify(items))).toString("base64") };
   const fields = {
@@ -525,6 +527,24 @@ describe("signed pages (web-page items)", () => {
     expect(hits.find((h) => h.ctid === out.ctid)).toEqual(expect.objectContaining({ modality: "web_page", shared_keys: 5, page_keys: new Set(line.paragraph_keys).size }));
     expect((await matchSitePassages(fx.dag, line.paragraph_keys.slice(0, 1), THIRD)).find((h) => h.ctid === out.ctid)).toBeUndefined();
     expect((await matchText(fx.dag, line.text, {})).map((h) => h.ctid)).toContain(out.ctid);
+  });
+
+  test("a page signed on the signer's own protected site skips the AI classifier; other pages and plain posts do not", async () => {
+    const fx = setup();
+    const prescanJobs = createPrescanJobs({ dag: fx.dag });
+    const payloadOf = (out) => prescanJobs.getByCtid(out.ctid).payload;
+    const line = pick();
+    const own = await registerWith(fx, { items: [webPageItem(line)], urls: [line.url], content: "The signed page.", signer: OWNER, prescanJobs });
+    expect(payloadOf(own)).toMatchObject({ text: "", site_page: true });
+
+    const url = "https://blog.example.net/page";
+    const elsewhere = await registerWith(fx, { items: [webPageItem(line, url)], urls: [url], content: "A page elsewhere.", prescanJobs });
+    expect(payloadOf(elsewhere).text).toBe("A page elsewhere.");
+    expect(payloadOf(elsewhere).site_page).toBeUndefined();
+
+    const post = await registerWith(fx, { items: [{ kind: "text", role: "caption", perceptual: line.text }], urls: [`https://${SITE}/news/a-plain-post`], content: "The owner's own post.", signer: OWNER, prescanJobs });
+    expect(payloadOf(post).text).toBe("The owner's own post.");
+    expect(payloadOf(post).site_page).toBeUndefined();
   });
 
   test("a web-page item must name a URL the record signs", async () => {

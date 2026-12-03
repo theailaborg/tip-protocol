@@ -39,6 +39,11 @@ function createRouter({ contentService, lookupMeter = null }) {
     res.json(contentService.list(req.query));
   }));
 
+  // Many URLs' records at once (the VP's site batch); same rows as ?url= per URL.
+  router.post("/content/by-urls", asyncHandler((req, res) => {
+    res.json(contentService.listByUrls(req.body));
+  }));
+
   // Exact matches by normalized content hash, for the before-signing
   // "already registered" check. Separate path so /content/:ctid is untouched.
   router.get("/content-matches", asyncHandler((req, res) => {
