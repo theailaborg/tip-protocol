@@ -112,6 +112,142 @@ consensus change and no activation; mixed versions are safe)
 
 ### Added
 
+**Node 2.10.0: domain bindings by committee quorum** (consensus change behind `DOMAIN_QUORUM.ACTIVATION_MS`,
+provisional 2026-12-15 00:00 UTC, with site snapshots; `TIP_DOMAIN_QUORUM_ACTIVATION_MS`
+overrides it outside production)
+- A `BIND_DOMAIN` is one node's attestation that it saw the owner's DNS record or
+  well-known file. A binding or its renewal applies only once ceil(2n/3) of the committee
+  have attested the same claim within an hour of the certificate time (4 of 5 today); the
+  signed bytes are unchanged. Until now one node's check bound a site.
+- Every node checks claims other nodes attested and attests too when the proof holds
+  (`node/src/domain/co-attest.js`, retries within the hour, reconcile at start). A check
+  or submit that fails (a full mempool) retries too, and committee membership is read for
+  the latest round on every store.
+- Canonical table `domain_attestations` (migration `019_domain_attestations`, keyed by
+  domain and node, in the state root and snapshot install), on every store.
+- `verify` / `renew` answers and `GET /v1/domain/:domain` show the attestations so far.
+
+**Node 2.10.0: site snapshots, one owner-signed record per version of a whole website** (consensus
+change behind `SITE_SNAPSHOT.ACTIVATION_MS`, provisional 2026-12-15 00:00 UTC; every node
+upgrades before it; `TIP_SITE_SNAPSHOT_ACTIVATION_MS` overrides it outside production)
+- New tx type `SITE_SNAPSHOT`: the site's owner, or an active member of the owning
+  organization, signs 12 fields (domain, seq, prev_snapshot_tx, root, page_count,
+  template_hash, profile `cf-web-1` or `cf-web-2`, wacz_hash, pack_hash, ai_signals_hash, captured_at,
+  signer_tip_id). Every hash is SHAKE-256. An optional witness is the capturing VP's
+  ML-DSA-65 signature over the same payload, carried as a VP cosignature.
+- Commit rules, judged at max(tx time, certificate time): live binding and owner or
+  member, chain (`prev_snapshot_tx` is the domain's latest, `seq` + 1, first wins, the
+  loser is `site_snapshot_stale`), at least 10 minutes after the previous snapshot,
+  `captured_at` later than the previous and not ahead of the commit time, witness VP
+  registered and active (`site_snapshot_witness_invalid`). A snapshot's `registered_at`,
+  which the 10-minute rule counts from, is the later of the tx time and its certificate
+  time, so a backdated tx time cannot shorten the gap.
+- Canonical table `site_snapshots` (migration `017_site_snapshots`, in the state root
+  and snapshot install), on every store.
+- `POST /v1/site/snapshot`, `GET /v1/site/:domain/snapshots`, `GET /v1/site/snapshot/:tx`
+  (`docs/API.md`); the operator's plan is asked first (`POST /api/websites/snapshot`,
+  fails open, a refusal is kept until `next_allowed_at`). The request carries `kind`
+  (`pages` for a snapshot without an archive, `capture` with one), `pack_hash` and `seq`, so
+  the operator applies website-page rules to pages snapshots and archive rules to captures;
+  a refusal is kept per kind.
+- Off-DAG pack ingest (node-local, advisory, rebuildable): after commit each node fetches
+  the snapshot's fingerprint pack by `pack_hash` from `TIP_SITE_ARCHIVE_URLS`, and indexes
+  it only if its SHAKE-256, header (domain, seq), page count and Merkle root match the
+  record (`web.packRoot` over every page line, so a URL twice is refused too); off-site
+  pages stay in the root but are never indexed; an unreachable pack retries with backoff
+  (`failed`), a pack that does not match is refused for good (`mismatch`, shown as not
+  verified); downloads stop at 64 MiB and unpacking at 256 MiB; tables `site_page` and `site_ingest`
+  (migration `018_site_pages`, node-local).
+- `GET /v1/site/:domain/page?url=&at=`: one page of the snapshot covering `at`, with a
+  Merkle proof the node checks with `web.verifyPage`, and `changed` / `kept` against the
+  previous snapshot. Snapshots that arrive by state sync are indexed per site in seq order,
+  and a page indexed before its predecessor gets `changed` / `kept` worked out at read time
+  from the predecessor's row, so every node answers the same.
+- Private snapshots: an optional signed `visibility: "private"` (absent keeps the 12-field
+  bytes). Nodes keep the record and root but never fetch or index the pack; page reads
+  answer `404 site_snapshot_private`. Column `site_snapshots.visibility` (migration
+  `020_site_snapshot_visibility`), omitted from the canonical row when null, so public
+  rows hash as before.
+- Old snapshots are pruned from each node's index: a site keeps its newest 12 indexed
+  snapshots; an older one loses its page rows and the index rows no kept page uses (paced
+  deletes; `tip_ctid` indexes, migration `023_index_ctid_lookup`). Its record stays on TIP;
+  ingest state `pruned`, page reads `404 site_snapshot_pruned`.
+- Indexing progress: while a node indexes a pack, `GET /v1/site/snapshot/:tx` answers
+  `ingest: { state: "indexing", pages, total }` (pages indexed so far, refreshed about every
+  2 s); a node that stops part-way resumes at its next start.
+- Unchanged parts of a page are not indexed again. Each page has up to three kinds of
+  part, stored and reused on its own: its main text (by `text_hash`), each distinct
+  picture with a PDQ (by `media_id`), and its extras (by their content and the text they
+  extend). A part whose content, fingerprint profile and site owner equal the same URL's
+  part in the previous indexed snapshot points at that version's rows (`site_page_part`,
+  migration `025_site_page_parts`, which replaces 022's single per-page pointer), so a new
+  picture stores only the picture, new extras only the extras, and an unchanged page
+  nothing. The ids leave out the template-dependent fields (`page_hash`, `paragraph_keys`,
+  `text`): a pages snapshot and a capture of the same site have different page sets, so
+  different templates, and still store an unchanged page once. A picture's rows sit under
+  `<page key>#i<n>` and the extras' under `<page key>#x`; hits on extras keys still count
+  toward the page's score with its text keys. Pruning works per part. Site cards name the
+  snapshot that first archived the matching part and add `last_seen_seq`.
+- Pack ingest never blocks consensus: the pack is hashed while it downloads, then
+  unpacked, checked and given per-page Merkle proofs on a worker thread (capped heap,
+  timeout on the check); pages are indexed in short slices, written one batch per table
+  per slice (new store primitive `savePerceptualFingerprints`), and indexing waits while
+  the node's write queue is long, so memory stays bounded and commits never queue
+  behind a pack. A page read checks the proof stored at
+  ingest (`site_page.proof`, migration `021_site_page_proof`, which clears pages indexed
+  without one so they are rebuilt) instead of rebuilding the tree. A snapshot holds at
+  most 20,000 pages.
+- Similar search: archived pages are found by text and pictures, and by documents
+  through paragraph keys weighted by how many site owners hold them, needing at least 2
+  distinct shared keys so one common phrase alone does not match; returned apart from
+  content as `sites` (`GET /v1/content/:ctid/similar`) and `near_duplicate_sites`
+  (`POST /v1/content/register`).
+- Page signing: a registration may carry a `cf-web-2` web-page item (`web.pageFingerprint`,
+  the fields of that page's line in a snapshot pack) whose `url` is one of its
+  `registered_urls`. Its text joins text match and its paragraph keys sit beside the
+  snapshot pages' keys, so a partial copy finds the signed page (`web_page` cards, the same
+  2-key minimum). Checked and indexed on the node that takes the registration; no
+  consensus change.
+- Pack ingest refuses a pack whose `web_profile` is not the profile the record signs.
+- tip-content-fingerprint 2.11.1 (`cf-web-2`, the v2.11.1 release tarball, SHAKE-256
+  `466f00dc5a15ebf4ab7ad2054c1810f4d4f06d3b8ba5f47ff24b6ae1a8739611`). New packs are
+  `cf-web-2`; only the page-text source changed, so `cf-web-1` snapshots still verify and
+  both share one paragraph-key index. Adds parse5 7.3.0, loaded only by its HTML module,
+  which the node does not use. Page proofs come from its `web.merkleTree`.
+- A pack page's `extras` (text that loaded after the server HTML, library 2.11.0, outside
+  the leaf) is searched as that page's: its paragraph keys sit beside the page's own and
+  its text joins text match. The page's key total, its score for a copy of the signed
+  text and `kept` count only the signed text. A page without extras keeps its index rows.
+**Node 2.10.0: pages signed on the owner's own site skip the AI classifier** (API node
+only, no consensus change: the skipped verdict is an ordinary `PRESCAN_COMPLETED`)
+- A registration whose web-page item is on a live-protected site of the signer, or of an
+  organization the signer is an active member of, completes at once with the skipped
+  verdict, like an email. The origin is the owner's statement, and a site has thousands of
+  pages: on the test network one site's 1,197 pages made 1,185 classifier calls in an
+  hour, and pages over the classifier's 100,000-character limit retried forever.
+- Web-page items for other sites, and plain posts on the owner's site, are scanned as before.
+
+**Node 2.10.0: a snapshot can stand for the site's pages** (signed-field change to
+`SITE_SNAPSHOT`, inside the 2.10.0 activation; existing payloads sign the same bytes)
+- `wacz_hash` and `ai_signals_hash` are optional, signed only when present, so a snapshot
+  built from page fingerprints alone (no replay archive, no archiver) is valid; it signs 10
+  fields. `origin_code` (`OH`, `AA`, `AG`, `MX`) is a new optional signed field, the owner's
+  origin statement for every page. Absent fields are null in `site_snapshots` and left out
+  of the canonical row (migration 024), so state-root leaves of existing snapshots do not
+  change. Golden vectors `SITE_SNAPSHOT:pages_only` and `SITE_SNAPSHOT:origin`.
+- `GET /v1/content?url=` and `POST /v1/content/by-urls` add `site_page`: the URL's page in
+  the newest public snapshot of its site this node has indexed (domain, version, capture
+  time, signer, origin, page hashes), or `null`. Badges and the extension can read
+  protection from a snapshot. Pages registered one by one keep working as before.
+
+**Node 2.10.0: many URLs' records in one request** (API only, no consensus change)
+- `POST /v1/content/by-urls` with `{ "urls": [...] }` (1 to 100 http(s) URLs) answers
+  `{ results: [{ url, items }] }` in request order, where `items` are exactly the rows
+  `GET /v1/content?url=` returns for that URL (exact match, every status, newest first).
+  One store pass instead of a request per URL, for the VP's site batch. More than 1,000
+  matching records is `422 too_many_records` (send fewer URLs), never a cut list.
+- It is a read, so it stays open while consensus is halted, like a GET.
+
 **Node 2.9.12: several roles for one person on a post** (commit rule, gated on
 `AUTHOR_EXTRA_ROLES.ACTIVATION_MS` = 2026-11-29 04:15 UTC; every node, partners included,
 on 2.9.12 before it)
@@ -259,6 +395,53 @@ run 2.9.9 before it)
   by design) without fetching each record.
 
 ### Fixed
+
+**Node 2.10.0: in-memory store picture-hash and passage indexes no longer rescan on every insert**
+- `savePhashCodes` rebuilt a set of every stored code on each call, and
+  `saveDocumentPassages` scanned every holder of each key, so indexing slowed as the store
+  grew (a 1,000-page snapshot took two minutes in tests). Both keep a key set now, like
+  `saveMinhashBands`. The Postgres (Knex) store was not affected.
+
+**Node 2.10.0: passage lookups stay on the index** (API and lookup speed only)
+- Paragraph and document key lookups read 500 keys per query instead of 8,000.
+  Postgres estimates a key far too common and turned a longer list into a full scan of
+  `document_passage`: on the test network (8 M rows) a page with 1,827 keys took about
+  5 s per query and 21 s per similar search, and each registration waits for that search.
+  500 keys stay on the index (about 100 ms cold).
+
+**Node 2.10.0: a signed page's similar search leaves out the signer's own site** (API and
+lookup speed only, no consensus change)
+- For a record with a web-page item, every match (text, paragraphs, pictures, video, audio)
+  skips the signer's own records and the snapshot pages of sites the signer owned when each
+  snapshot was taken, before any fingerprint loads. A site's pages share most of their text: on the test network a signed
+  page drew about 1,000 own snapshot pages and 250 own signed pages as text candidates,
+  against about 3 from anyone else, and each registration waits for that search.
+- The paragraph match left out only keys the owner alone holds, so once another site held
+  them the owner's own pages came back. A web-page item now skips them either way.
+- Posts and documents still list the author's own records, and other signers still see the
+  owner's pages.
+
+**Node 2.10.0: a burst of registrations is slowed, not refused** (no consensus change)
+- Registrations' fingerprint rows (a signed page writes one per paragraph key) go through
+  one index lane that writes a registration at a time while the node's write queue is short,
+  as snapshot indexing does. On the test network 67 big pages in 17 s wrote about 12,000 rows
+  into the queue shared with commits, the oldest write fell 22 s behind and the node refused
+  every registration for 20 s. Rows are never dropped: past 30 s, or with 2,000
+  registrations waiting, they are written anyway.
+- A verdict the busy node refuses (503) puts the prescan job back for a retry instead of
+  failing it, so the record is not left pending until the 2-hour fail-open.
+- A busy node's 503 carries `code` `persistence_backpressure` or `mempool_full`,
+  `details.retry_after` and a `Retry-After` header; the message is unchanged.
+- The node checks it can take the registration before reserving a website page, so a
+  refused page no longer counts against the owner's plan.
+
+**Node 2.10.0: picture lookups skip crowded hash chunks** (API and lookup speed only)
+- A picture-hash chunk value (with its 1-bit neighbours) that more than 2,000 stored pictures
+  hold is left out of the lookup (`IMAGE_MATCH.MAX_CHUNK_ROWS`); one capped count query per
+  lookup finds them. Flat backgrounds and logos made a few chunks hold most of the index: on
+  the test network (1.43 M picture codes, almost all from site snapshots) one picture drew
+  52,555 candidates and 1.1 s of database time, now about 200. A near copy is still found
+  through its other chunks; a picture whose every chunk is crowded lists no matches.
 
 **Node 2.9.11: a snapshot install stays exact under load, and a diverged node that is
 not ready recovers** (no commit-rule change and no activation; serving nodes first)

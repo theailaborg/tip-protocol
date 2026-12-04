@@ -33,6 +33,33 @@ async function exerciseImage(dag) {
   expect(hits.find((h) => h.ctid === "OH-img").distance).toBeLessThanOrEqual(31);
   expect((await matchImage(dag, mkImg(PDQ_FAR, 90))).find((h) => h.ctid === "OH-img")).toBeUndefined();
   expect((await matchImage(dag, mkImg(PDQ), { excludeCtid: "OH-img" })).find((h) => h.ctid === "OH-img")).toBeUndefined();
+  expect((await matchImage(dag, mkImg(PDQ), { skip: (c) => c === "OH-img" })).find((h) => h.ctid === "OH-img")).toBeUndefined();
+}
+
+// More stored codes than MAX_CHUNK_ROWS share the query's chunk 1 and nothing else near it:
+// that chunk is left out of the lookup, and the real near-copy is still found by the others.
+async function exerciseImageCrowded(dag) {
+  const { IMAGE_MATCH } = require("../../../shared/constants");
+  const nodeCrypto = require("crypto");
+  await ingestFingerprint(dag, mkImg(PDQ), { ctid: "OH-img" });
+  for (let n = 0; n <= IMAGE_MATCH.MAX_CHUNK_ROWS; n++) {
+    const far = nodeCrypto.createHash("sha256").update(`crowd-${n}`).digest("hex");
+    await ingestFingerprint(dag, mkImg(far.slice(0, 4) + PDQ.slice(4, 8) + far.slice(8)), { ctid: `OH-crowd-${n}` });
+  }
+  const asked = [];
+  const spying = new Proxy(dag, {
+    get(t, k) {
+      if (k === "findPhashCandidates") return async (...a) => { const rows = await t.findPhashCandidates(...a); asked.push({ keys: a[2], rows: rows.length }); return rows; };
+      const v = t[k];
+      return typeof v === "function" ? v.bind(t) : v;
+    },
+  });
+  const hits = await matchImage(spying, mkImg(PDQ_NEAR, 90));
+  expect(hits.map((h) => h.ctid)).toEqual(["OH-img"]);
+  expect(asked).toHaveLength(1);
+  expect(asked[0].keys[1]).toEqual([]);
+  expect(asked[0].keys.filter((k) => k.length)).toHaveLength(15);
+  expect(asked[0].rows).toBeLessThan(100);
 }
 
 // ── video ──────────────────────────────────────────────────────────────────
@@ -167,6 +194,10 @@ describe("perceptual matcher", () => {
   describe("image near-duplicate (MIH candidate-gen + Hamming verify)", () => {
     test("MemoryStore", async () => { await exerciseImage(new MemoryStore()); });
     test("SQLiteStore", async () => { const s = new SQLiteStore(":memory:"); await exerciseImage(s); s.db.close(); });
+  });
+  describe("image lookup leaves out crowded chunks", () => {
+    test("MemoryStore", async () => { await exerciseImageCrowded(new MemoryStore()); });
+    test("SQLiteStore", async () => { const s = new SQLiteStore(":memory:"); await exerciseImageCrowded(s); s.db.close(); });
   });
   describe("video near-duplicate (per-frame MIH + bidirectional overlap)", () => {
     test("MemoryStore", async () => { await exerciseVideo(new MemoryStore()); });

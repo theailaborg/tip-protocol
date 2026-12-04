@@ -15,8 +15,10 @@ const {
 const {
   ORIGIN, PRESCAN_TIERS,
   CONFIDENCE_LABELS, PRESCAN_ACTIONS,
-  PRESCAN_CONSEQUENCES, PRESCAN_NEXT_STEPS,
+  PRESCAN_CONSEQUENCES, PRESCAN_NEXT_STEPS, TX_BUSY_RETRY_AFTER_S,
 } = require("../../../shared/constants");
+
+const BUSY_REASONS = new Set(["persistence_backpressure", "mempool_full"]);
 const { log } = require("../logger");
 
 // Owner-chain prev fallback. Injected by initDAG (_buildDagHandle). Callers
@@ -248,9 +250,28 @@ function preScanContent(content, originCode, creatorHistory, contentType = null)
  * Single code path — consensus runs even with 1 node (quorum=1, instant commit).
  *
  * @param {Object} consensusRef  { current: consensus }
- * @returns {{ submitTx: Function, submitBatch: Function }}
+ * @returns {{ submitTx: Function, submitBatch: Function, assertAdmission: Function }}
  */
 function createTxSubmitter(consensusRef) {
+  // A busy node, not a bad tx: the tx was never kept, so the client resends it after the pause.
+  function _refused(reason) {
+    const err = { status: 503, error: `Transaction not accepted: ${reason}` };
+    if (BUSY_REASONS.has(reason)) {
+      err.code = reason;
+      err.retryAfterS = TX_BUSY_RETRY_AFTER_S;
+      err.details = { retry_after: TX_BUSY_RETRY_AFTER_S };
+    }
+    return err;
+  }
+
+  // Throws the 503 submitTx would give a busy node, before a caller does work a refusal
+  // would have to undo (a website-page reservation).
+  function assertAdmission() {
+    if (!consensusRef?.current) throw { status: 503, error: "Consensus not available" };
+    const reason = consensusRef.current.mempool?.refusal?.();
+    if (reason) throw _refused(reason);
+  }
+
   /**
    * Submit a single tx to consensus mempool.
    * @param {Object} tx  Validated tx with tx_id
@@ -259,7 +280,7 @@ function createTxSubmitter(consensusRef) {
   function submitTx(tx) {
     if (!consensusRef?.current) throw { status: 503, error: "Consensus not available" };
     const result = consensusRef.current.addTx(tx);
-    if (!result.added) throw { status: 503, error: `Transaction not accepted: ${result.reason}` };
+    if (!result.added) throw _refused(result.reason);
     return { tx_id: tx.tx_id };
   }
 
@@ -288,7 +309,7 @@ function createTxSubmitter(consensusRef) {
     return { tx_ids: txIds, batch_id: txs[0].tx_id };
   }
 
-  return { submitTx, submitBatch };
+  return { submitTx, submitBatch, assertAdmission };
 }
 
 /**
