@@ -1215,6 +1215,8 @@ const SITE_SNAPSHOT = Object.freeze({
   // Optional signed field. A private snapshot's pack stays with the owner:
   // nodes keep the record but never fetch or index its pages.
   VISIBILITY: Object.freeze({ PRIVATE: "private" }),
+  // For the operator's plan check only: a snapshot with no wacz_hash is "pages", one with an archive "capture".
+  KIND: Object.freeze({ PAGES: "pages", CAPTURE: "capture" }),
   PROFILES: Object.freeze(["cf-web-1", "cf-web-2"]),
   HASH_PATTERN: /^[0-9a-f]{64}$/,        // SHAKE-256, 32 bytes, lowercase hex
   TX_ID_PATTERN: /^[0-9a-f]{64}$/,

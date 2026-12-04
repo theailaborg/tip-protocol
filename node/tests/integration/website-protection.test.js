@@ -559,6 +559,24 @@ describe("website-pages client", () => {
     expect(await c.reserve({ owner_tip_id: OTHER })).toBeNull();
   });
 
+  test("a snapshot check sends kind, pack_hash and seq; a refusal is remembered per kind", async () => {
+    let up = true;
+    const fetch = jest.fn(async (url, init) => {
+      if (!up) throw new Error("down");
+      return ok(JSON.parse(init.body).kind === "capture"
+        ? { allowed: false, reason: "snapshot_not_in_plan", next_allowed_at: Math.floor(nowMs() / 1000) + 3600 }
+        : { allowed: true });
+    });
+    const c = createWebsitePagesClient({ url: "https://vp.test", key: "k", fetch, log: { warn() {} } });
+    const q = { owner_tip_id: OWNER, signer_tip_id: OWNER, domain: "d.example", page_count: 30, pack_hash: "d".repeat(64), seq: 2 };
+    expect((await c.snapshotAllowed({ ...q, kind: "capture" })).allowed).toBe(false);
+    expect(fetch.mock.calls[0][0]).toBe("https://vp.test/api/websites/snapshot");
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ ...q, kind: "capture" });
+    up = false;
+    expect(await c.snapshotAllowed({ ...q, kind: "capture" })).toEqual(expect.objectContaining({ allowed: false, stale: true }));
+    expect(await c.snapshotAllowed({ ...q, kind: "pages" })).toBeNull();
+  });
+
   test("a malformed answer counts as unreachable", async () => {
     const c = createWebsitePagesClient({ url: "https://vp.test", key: "k", fetch: async () => ok({ nope: 1 }), log: { warn() {} } });
     expect(await c.reserve({ owner_tip_id: OWNER })).toBeNull();

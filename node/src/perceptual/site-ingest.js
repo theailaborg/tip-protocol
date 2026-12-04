@@ -349,9 +349,9 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
           ? [...new Set(extras.paragraph_keys.filter((k) => typeof k === "string" && k.length <= 16 && !own.has(k)))] : [];
         const away = !onSite(p.url, record.domain);
         const prev = prevByUrl.get(p.url);
-        // A page whose indexed content and owner match the previous snapshot reuses
+        // A page with the same exact text, pictures and owner as in the previous snapshot reuses
         // that version's index rows instead of writing them again.
-        const indexHash = !away && typeof p.content_hash === "string" ? shake256(`${p.content_hash}\n${owner}`) : null;
+        const indexHash = !away && typeof p.reuse_key === "string" ? shake256(`${p.reuse_key}\n${owner}`) : null;
         const earlier = reuseByUrl.get(p.url);
         const reuse = indexHash !== null && !!earlier && earlier.index_hash === indexHash;
         const indexKey = away ? null : (reuse ? (earlier.index_key || earlier.page_key) : key);

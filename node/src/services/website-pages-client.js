@@ -114,12 +114,14 @@ function createWebsitePagesClient(opts = {}) {
    * service's { allowed, reason, next_allowed_at (epoch s), upgrade_url }, or
    * null when disabled or unreachable (let it through). A refusal is kept until
    * next_allowed_at (at most LAST_KNOWN_TTL_MS), so an outage cannot skip it.
+   * `kind` is "pages" (page fingerprints only, website-page rules) or "capture"
+   * (with an archive, archive rules); a refusal is kept per kind.
    */
-  async function snapshotAllowed({ owner_tip_id, signer_tip_id, domain, page_count }) {
+  async function snapshotAllowed({ owner_tip_id, signer_tip_id, domain, page_count, kind, pack_hash, seq }) {
     if (!enabled) return null;
-    const k = `${owner_tip_id}|${domain}`;
+    const k = `${owner_tip_id}|${domain}|${kind}`;
     try {
-      const answer = await _post("/api/websites/snapshot", { owner_tip_id, signer_tip_id, domain, page_count });
+      const answer = await _post("/api/websites/snapshot", { owner_tip_id, signer_tip_id, domain, page_count, kind, pack_hash, seq });
       if (typeof answer.allowed !== "boolean") throw new Error("malformed answer");
       if (answer.allowed) {
         snapshotRefused.delete(k);

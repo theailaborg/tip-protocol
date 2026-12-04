@@ -57,6 +57,8 @@ function createSiteService({ dag, submitTx, websitePages }) {
       const answer = owner && await websitePages.snapshotAllowed({
         owner_tip_id: owner.tip_id, signer_tip_id: payload.signer_tip_id,
         domain: payload.domain, page_count: payload.page_count,
+        kind: payload.wacz_hash ? SITE_SNAPSHOT.KIND.CAPTURE : SITE_SNAPSHOT.KIND.PAGES,
+        pack_hash: payload.pack_hash, seq: payload.seq,
       });
       if (answer && answer.allowed === false) {
         throw schemaError(429, `${payload.domain} cannot take another snapshot on this plan yet`, "website_snapshot_limit", {

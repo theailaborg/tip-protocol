@@ -278,6 +278,19 @@ describe("snapshot built from page fingerprints alone", () => {
     expect(verifyStateRootConsistency(fx.dag).consistent).toBe(true);
   });
 
+  test("the operator's plan check is told the kind: pages without an archive, capture with one", async () => {
+    const fx = setup();
+    const websitePages = { enabled: true, snapshotAllowed: jest.fn(async () => ({ allowed: true })) };
+    const svc = createSiteService({ dag: fx.dag, submitTx: () => {}, websitePages });
+    const pages = payload({ wacz_hash: null, ai_signals_hash: null, origin_code: "OH" });
+    await svc.submitSnapshot(bodyFor(fx.keys.owner, pages));
+    expect(websitePages.snapshotAllowed).toHaveBeenLastCalledWith({
+      owner_tip_id: OWNER, signer_tip_id: OWNER, domain: SITE, page_count: 30, kind: "pages", pack_hash: hex("d"), seq: 1,
+    });
+    await svc.submitSnapshot(bodyFor(fx.keys.owner, payload()));
+    expect(websitePages.snapshotAllowed).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "capture" }));
+  });
+
   test("relayed without its origin_code, the owner's signature fails at commit", () => {
     const fx = setup();
     const p = payload({ wacz_hash: null, ai_signals_hash: null, origin_code: "OH" });

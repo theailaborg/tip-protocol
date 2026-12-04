@@ -5,7 +5,7 @@
 // one batch per request.
 
 const { parentPort, workerData } = require("worker_threads");
-const { checkPackBody, pageProofs, pageContentHash } = require("./site-pack");
+const { checkPackBody, pageProofs, pageReuseKey } = require("./site-pack");
 
 const { record, bytes, batchPages } = workerData;
 
@@ -13,7 +13,7 @@ let leaves = null;
 try {
   const checked = checkPackBody(record, bytes);
   const proofs = pageProofs(record, checked);
-  checked.forEach((p, i) => { p.proof = proofs[i]; p.content_hash = pageContentHash(p); });
+  checked.forEach((p, i) => { p.proof = proofs[i]; p.reuse_key = pageReuseKey(p); });
   leaves = checked;
 } catch (err) {
   parentPort.postMessage({ type: "error", message: err.message, code: err.code || "pack_unreadable", permanent: !!err.permanent });

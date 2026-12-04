@@ -146,7 +146,10 @@ upgrades before it; `TIP_SITE_SNAPSHOT_ACTIVATION_MS` overrides it outside produ
   and snapshot install), on every store.
 - `POST /v1/site/snapshot`, `GET /v1/site/:domain/snapshots`, `GET /v1/site/snapshot/:tx`
   (`docs/API.md`); the operator's plan is asked first (`POST /api/websites/snapshot`,
-  fails open, a refusal is kept until `next_allowed_at`).
+  fails open, a refusal is kept until `next_allowed_at`). The request carries `kind`
+  (`pages` for a snapshot without an archive, `capture` with one), `pack_hash` and `seq`, so
+  the operator applies website-page rules to pages snapshots and archive rules to captures;
+  a refusal is kept per kind.
 - Off-DAG pack ingest (node-local, advisory, rebuildable): after commit each node fetches
   the snapshot's fingerprint pack by `pack_hash` from `TIP_SITE_ARCHIVE_URLS`, and indexes
   it only if its SHAKE-256, header (domain, seq), page count and Merkle root match the
@@ -172,10 +175,13 @@ upgrades before it; `TIP_SITE_SNAPSHOT_ACTIVATION_MS` overrides it outside produ
 - Indexing progress: while a node indexes a pack, `GET /v1/site/snapshot/:tx` answers
   `ingest: { state: "indexing", pages, total }` (pages indexed so far, refreshed about every
   2 s); a node that stops part-way resumes at its next start.
-- Unchanged pages are not indexed again: a page whose indexed content and owner equal
-  the previous snapshot's points at that version's index rows (`site_page.index_key`,
-  `index_hash`, migration `022_site_page_index_reuse`), so only new and changed pages
-  cost index storage. Site cards name the snapshot that first archived the matching
+- Unchanged pages are not indexed again: a page whose exact text (`text_hash`), picture
+  `media_id`s and owner equal the previous snapshot's points at that version's index rows
+  (`site_page.index_key`, `index_hash`, migration `022_site_page_index_reuse`), so only
+  new and changed pages cost index storage. The key leaves out the template-dependent
+  fields (`page_hash`, `text`, `paragraph_keys`, `extras`): a pages snapshot and a capture
+  of the same site have different page sets, so different templates, and still store an
+  unchanged page once. Site cards name the snapshot that first archived the matching
   version and add `last_seen_seq`.
 - Pack ingest never blocks consensus: the pack is hashed while it downloads, then
   unpacked, checked and given per-page Merkle proofs on a worker thread (capped heap,

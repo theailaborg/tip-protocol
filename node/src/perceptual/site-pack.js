@@ -74,12 +74,12 @@ function pageProofs(record, leaves) {
   });
 }
 
-// Everything a page contributes to the similar index. Equal hashes on the same URL
-// in consecutive snapshots let the node reuse the earlier index rows.
-function pageContentHash(p) {
-  const images = (Array.isArray(p.images) ? p.images : []).map((i) => ({ media_id: i.media_id ?? null, pdq: i.pdq ?? null, quality: i.quality ?? null }));
-  // extras only when present, so a page without them keeps the hash it had before 2.11.0 packs.
-  return shake256(canonicalJson({ images, paragraph_keys: Array.isArray(p.paragraph_keys) ? p.paragraph_keys : [], text: p.text ?? null, ...(p.extras ? { extras: p.extras } : {}) }));
+// Whether a page is unchanged since the previous version: its exact text and its pictures. Both
+// are fixed before template removal, so a pages snapshot and a capture of the same page agree
+// even when their page sets give different templates; the earlier index rows are then reused.
+function pageReuseKey(p) {
+  const media = (Array.isArray(p.images) ? p.images : []).map((i) => i.media_id ?? i.pdq).filter((m) => typeof m === "string");
+  return shake256(canonicalJson({ media_ids: [...new Set(media)].sort(), text_hash: p.text_hash ?? null }));
 }
 
 function checkPack(record, bytes) {
@@ -87,4 +87,4 @@ function checkPack(record, bytes) {
   return checkPackBody(record, bytes);
 }
 
-module.exports = { checkPack, checkPackBody, pageProofs, pageContentHash, encodeProof, decodeProof, packError };
+module.exports = { checkPack, checkPackBody, pageProofs, pageReuseKey, encodeProof, decodeProof, packError };

@@ -39,7 +39,7 @@ const { createSiteService } = require(path.join(SRC, "services", "site-service")
 const { createContentService } = require(path.join(SRC, "services", "content-service"));
 const { createPrescanJobs } = require(path.join(SRC, "services", "prescan-jobs"));
 const { createSiteIngest, pageKeyFor, checkPack } = require(path.join(SRC, "perceptual", "site-ingest"));
-const { pageProofs, decodeProof, pageContentHash } = require(path.join(SRC, "perceptual", "site-pack"));
+const { pageProofs, decodeProof, pageReuseKey } = require(path.join(SRC, "perceptual", "site-pack"));
 const { matchSitePassages, findSimilar } = require(path.join(SRC, "perceptual", "similar"));
 const { matchText } = require(path.join(SRC, "perceptual", "matcher"));
 const snapshotSchema = require(path.join(SRC, "schemas", "site-snapshot"));
@@ -418,11 +418,15 @@ describe("similar", () => {
     expect((await matchText(fx.dag, other.text, {})).map((h) => h.ctid)).toContain(key);
   });
 
-  test("a page without extras keeps the content hash it had before extras, so an upgrade re-indexes nothing", () => {
-    const p = { paragraph_keys: ["0123456789ab"], text: { kind: "text", tier: "char" }, images: [] };
-    expect(pageContentHash(p)).toBe(shake256(canonicalJson({ images: [], paragraph_keys: p.paragraph_keys, text: p.text })));
-    expect(pageContentHash({ ...p, extras: null })).toBe(pageContentHash(p));
-    expect(pageContentHash({ ...p, extras: { paragraph_keys: ["abcdef012345"], text: null } })).not.toBe(pageContentHash(p));
+  test("the reuse key is the page's exact text and its pictures: template-dependent fields, extras and picture order leave it", () => {
+    const p = { text_hash: hex("a"), page_hash: hex("b"), paragraph_keys: ["0123456789ab"], text: { kind: "text", tier: "char" },
+      images: [{ media_id: hex("1"), pdq: "ab".repeat(32), quality: 90 }, { media_id: hex("2"), pdq: null, quality: null }] };
+    const key = pageReuseKey(p);
+    expect(key).toBe(shake256(canonicalJson({ media_ids: [hex("1"), hex("2")], text_hash: hex("a") })));
+    expect(pageReuseKey({ ...p, page_hash: hex("c"), paragraph_keys: [], text: null, extras: { paragraph_keys: ["abcdef012345"], text: null } })).toBe(key);
+    expect(pageReuseKey({ ...p, images: [...p.images].reverse() })).toBe(key);
+    expect(pageReuseKey({ ...p, text_hash: hex("d") })).not.toBe(key);
+    expect(pageReuseKey({ ...p, images: p.images.slice(1) })).not.toBe(key);
   });
 
   test("one shared paragraph key is not a match, two are", async () => {
@@ -676,6 +680,23 @@ describe("unchanged pages across snapshots", () => {
     const page = await fx.siteService.getPage(SITE, { url: firstUrl });
     expect(page.seq).toBe(2);
     expect(web.verifyPage(firstUrl, page.text_hash, page.proof, v2.root)).toBe(true);
+  });
+
+  test("the same exact text and pictures under another template reuse the rows: a pages snapshot and a capture store a page once", async () => {
+    const t0 = nowMs() - 40 * MIN;
+    const sameUrl = LINES[3].url;
+    // A different page set gives a different template, so the page's main-text fields differ while its exact text does not.
+    const v2 = repack({ seq: 2, mutate: (lines) => { lines[3].paragraph_keys = lines[3].paragraph_keys.slice(1); lines[3].page_hash = hex("7"); lines[3].text = null; return lines; } });
+    const fx = setup({ routes: { [route(real)]: real.bytes, [route(v2)]: v2.bytes } });
+    const tx1 = await commitSnapshot(fx, real, { ts: t0, capturedAt: t0 - MIN });
+    const pagesBefore = (await fx.dag.listSitePages(tx1.tx_id)).length;
+    const tx2 = await commitSnapshot(fx, v2, { seq: 2, prev: tx1.tx_id, ts: t0 + 20 * MIN, capturedAt: t0 + 15 * MIN });
+
+    const rows = await fx.dag.listSitePages(tx2.tx_id);
+    expect(rows.find((r) => r.url === sameUrl).index_key).toBe(pageKeyFor(tx1.tx_id, sameUrl));
+    expect(rows.filter((r) => r.index_key === r.page_key)).toEqual([]);
+    expect(await fx.dag.getPerceptualFingerprint(pageKeyFor(tx2.tx_id, sameUrl), 0)).toBeNull();
+    expect(rows.length).toBe(pagesBefore);
   });
 
   test("after a change of site owner every page is indexed again", async () => {
