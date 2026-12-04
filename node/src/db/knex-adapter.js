@@ -1692,16 +1692,19 @@ class KnexAdapter {
 
   // ── Domain attestations and site snapshots (canonical, in state_merkle_root) ──
   // Attestations: one row per (domain, node), replaced by that node's newer one.
+  // The row is read when the write is queued: a delete before the queue drains must not leave it empty.
   saveDomainAttestation(rec) {
     this.mirror.saveDomainAttestation(rec);
-    this._ff(() => this._dbInsert("domain_attestations", ["domain", "node_id"], this.mirror.getDomainAttestation(rec.domain, rec.node_id), "merge"));
+    const row = this.mirror.getDomainAttestation(rec.domain, rec.node_id);
+    this._ff(() => this._dbInsert("domain_attestations", ["domain", "node_id"], row, "merge"));
   }
   getDomainAttestation(domain, nodeId) { return this.mirror.getDomainAttestation(domain, nodeId); }
   listDomainAttestations(domain) { return this.mirror.listDomainAttestations(domain); }
   listDomainAttestationsSince(atMs) { return this.mirror.listDomainAttestationsSince(atMs); }
   saveSiteSnapshot(rec) {
     this.mirror.saveSiteSnapshot(rec);
-    this._ff(() => this._dbInsert("site_snapshots", "tx_id", this.mirror.getSiteSnapshot(rec.tx_id), "ignore"));
+    const row = this.mirror.getSiteSnapshot(rec.tx_id);
+    this._ff(() => this._dbInsert("site_snapshots", "tx_id", row, "ignore"));
   }
   getSiteSnapshot(txId) { return this.mirror.getSiteSnapshot(txId); }
   getLatestSiteSnapshot(domain) { return this.mirror.getLatestSiteSnapshot(domain); }

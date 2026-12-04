@@ -97,6 +97,8 @@ if (process.env.TIP_CONFORMANCE_PG === "1") {
 
 let seq = 0;
 const uniq = (prefix) => `${prefix}-${nowMs().toString(36)}-${seq++}`;
+// A unique 64-hex id: the Postgres store keeps rows across tests, so fixed ids collide there.
+const uniqHex = () => require("crypto").randomBytes(32).toString("hex");
 
 const T0 = 1773532800000; // fixed base timestamp (genesis epoch) for deterministic rows
 
@@ -741,28 +743,30 @@ describe.each(STORES)("store contract: %s", (storeName, makeDag, caps) => {
       ai_signals_hash: hex("e"), captured_at: T0 + seq, signer_tip_id: "tip://id/US-aaaaaaaaaaaaaaaa",
       witness_vp_id: seq === 2 ? "tip://vp/US-0e7db4040667073a" : null, registered_at: T0 + 10 * seq,
     });
-    const ids = ["1", "2", "3"].map(c => c.repeat(64));
-    const other = "9".repeat(64);
-    dag.saveSiteSnapshot(snap("a.example", 1, null, ids[0]));
-    dag.saveSiteSnapshot(snap("a.example", 2, ids[0], ids[1]));
-    dag.saveSiteSnapshot(snap("a.example", 3, ids[1], ids[2]));
-    dag.saveSiteSnapshot(snap("b.example", 1, null, other));
+    const ids = [uniqHex(), uniqHex(), uniqHex()];
+    const other = uniqHex();
+    const a = uniq("a"), b = uniq("b");
+    dag.saveSiteSnapshot(snap(a, 1, null, ids[0]));
+    dag.saveSiteSnapshot(snap(a, 2, ids[0], ids[1]));
+    dag.saveSiteSnapshot(snap(a, 3, ids[1], ids[2]));
+    dag.saveSiteSnapshot(snap(b, 1, null, other));
 
-    expect(dag.getSiteSnapshot(ids[1])).toEqual(snap("a.example", 2, ids[0], ids[1]));
+    expect(dag.getSiteSnapshot(ids[1])).toEqual(snap(a, 2, ids[0], ids[1]));
     expect(dag.getSiteSnapshot("0".repeat(64))).toBeNull();
-    expect(dag.getLatestSiteSnapshot("a.example").tx_id).toBe(ids[2]);
-    expect(dag.getLatestSiteSnapshot("b.example").tx_id).toBe(other);
-    expect(dag.getLatestSiteSnapshot("c.example")).toBeNull();
-    expect(dag.listSiteSnapshots("a.example", { limit: 2 }).map(r => r.seq)).toEqual([3, 2]);
-    expect(dag.listSiteSnapshots("a.example", { before: 2, limit: 5 }).map(r => r.seq)).toEqual([1]);
+    expect(dag.getLatestSiteSnapshot(a).tx_id).toBe(ids[2]);
+    expect(dag.getLatestSiteSnapshot(b).tx_id).toBe(other);
+    expect(dag.getLatestSiteSnapshot(uniq("c"))).toBeNull();
+    expect(dag.listSiteSnapshots(a, { limit: 2 }).map(r => r.seq)).toEqual([3, 2]);
+    expect(dag.listSiteSnapshots(a, { before: 2, limit: 5 }).map(r => r.seq)).toEqual([1]);
 
-    dag.saveSiteSnapshot({ ...snap("a.example", 2, ids[0], ids[1]), root: hex("f") });
+    dag.saveSiteSnapshot({ ...snap(a, 2, ids[0], ids[1]), root: hex("f") });
     expect(dag.getSiteSnapshot(ids[1]).root).toBe(hex("a"));
 
-    expect([...dag.iterateCanonicalState()].filter(r => r.table === "site_snapshots").map(r => r.row.tx_id))
-      .toEqual([ids[0], ids[1], ids[2], other]);
+    const mine = new Set([...ids, other]);
+    expect([...dag.iterateCanonicalState()].filter(r => r.table === "site_snapshots" && mine.has(r.row.tx_id)).map(r => r.row.tx_id))
+      .toEqual([...mine].sort());
     expect(dag.deleteCanonicalRow("site_snapshots", { tx_id: ids[2] })).toBe(true);
-    expect(dag.getLatestSiteSnapshot("a.example").tx_id).toBe(ids[1]);
+    expect(dag.getLatestSiteSnapshot(a).tx_id).toBe(ids[1]);
   });
 
   test("perceptual fingerprints: a batch save keeps rows already present and adds the rest", async () => {
@@ -799,8 +803,9 @@ describe.each(STORES)("store contract: %s", (storeName, makeDag, caps) => {
     expect(await dag.getPerceptualFingerprint(b, 1)).not.toBeNull();
     expect(await dag.getPhashCodesByCtid(a)).toEqual([]);
     expect((await dag.getPhashCodesByCtid(b)).length).toBe(1);
-    expect(await dag.findMinhashCandidates("cf-text-3", [111])).toEqual([b]);
-    expect((await dag.findDocumentPassageCandidates("cf-web-1", ["aaaaaaaaaaaa"])).map((r) => r.ctid)).toEqual([b]);
+    const ours = (ctids) => ctids.filter((c) => c === a || c === b);
+    expect(ours(await dag.findMinhashCandidates("cf-text-3", [111]))).toEqual([b]);
+    expect(ours((await dag.findDocumentPassageCandidates("cf-web-1", ["aaaaaaaaaaaa"])).map((r) => r.ctid))).toEqual([b]);
   });
 
   test("passage lookups: keys spanning several read chunks give the same owners and shared counts", async () => {
@@ -889,11 +894,12 @@ describe.each(STORES)("store contract: %s", (storeName, makeDag, caps) => {
       ai_signals_hash: hex("e"), captured_at: T0, signer_tip_id: "tip://id/US-aaaaaaaaaaaaaaaa",
       witness_vp_id: null, registered_at: T0 + 10, ...over,
     });
-    dag.saveSiteSnapshot(snap(hex("1"), { visibility: "private" }));
-    dag.saveSiteSnapshot(snap(hex("2"), { domain: "q.example", visibility: null }));
-    expect(dag.getSiteSnapshot(hex("1"))).toEqual(snap(hex("1"), { visibility: "private" }));
-    expect(dag.getSiteSnapshot(hex("2"))).not.toHaveProperty("visibility");
-    const rows = [...dag.iterateCanonicalState()].filter(r => r.table === "site_snapshots").map(r => r.row);
+    const [priv, pub] = [uniqHex(), uniqHex()].sort();
+    dag.saveSiteSnapshot(snap(priv, { visibility: "private" }));
+    dag.saveSiteSnapshot(snap(pub, { domain: "q.example", visibility: null }));
+    expect(dag.getSiteSnapshot(priv)).toEqual(snap(priv, { visibility: "private" }));
+    expect(dag.getSiteSnapshot(pub)).not.toHaveProperty("visibility");
+    const rows = [...dag.iterateCanonicalState()].filter(r => r.table === "site_snapshots" && (r.row.tx_id === priv || r.row.tx_id === pub)).map(r => r.row);
     expect(rows.map(r => r.visibility)).toEqual(["private", undefined]);
   });
 
@@ -926,26 +932,29 @@ describe.each(STORES)("store contract: %s", (storeName, makeDag, caps) => {
       page_key: key, snapshot_tx: tx, domain: "a.example", seq: 1, url, text_hash: "a".repeat(64), page_hash: "b".repeat(64),
       offsite: false, changed: null, kept: null, paragraph_keys: "k1 k2", created_at: T0, ...over,
     });
-    const tx = "1".repeat(64);
-    dag.saveSitePages([page("site:k2", tx, "https://a.example/b", { offsite: true }), page("site:k1", tx, "https://a.example/a", { changed: true, kept: 0.5 })]);
-    dag.saveSitePages([page("site:k1", tx, "https://a.example/a", { text_hash: "f".repeat(64) })]);
+    const tx = uniqHex();
+    const k1 = `site:${tx}:1`, k2 = `site:${tx}:2`;
+    const [s2, s3, s4] = [uniqHex(), uniqHex(), uniqHex()];
+    dag.saveSitePages([page(k2, tx, "https://a.example/b", { offsite: true }), page(k1, tx, "https://a.example/a", { changed: true, kept: 0.5 })]);
+    dag.saveSitePages([page(k1, tx, "https://a.example/a", { text_hash: "f".repeat(64) })]);
     await dag.flush();
-    const a = await dag.getSitePage("site:k1");
+    const a = await dag.getSitePage(k1);
     expect([a.url, a.text_hash, Number(a.changed), Number(a.kept), Number(a.offsite)]).toEqual(["https://a.example/a", "a".repeat(64), 1, 0.5, 0]);
-    expect(Number((await dag.getSitePage("site:k2")).offsite)).toBe(1);
-    expect(await dag.getSitePage("site:none")).toBeNull();
-    expect((await dag.listSitePages(tx)).map(r => r.page_key)).toEqual(["site:k1", "site:k2"]);
+    expect(Number((await dag.getSitePage(k2)).offsite)).toBe(1);
+    expect(await dag.getSitePage(`site:${tx}:none`)).toBeNull();
+    expect((await dag.listSitePages(tx)).map(r => r.page_key)).toEqual([k1, k2]);
 
     const ingest = (snap, seq, state, next) => ({ snapshot_tx: snap, domain: "a.example", seq, state, attempts: 1, next_attempt_at: next, last_error: null, pages: null, offsite: null, source: null, updated_at: T0 });
-    dag.saveSiteIngest(ingest("2".repeat(64), 2, "failed", T0 + 100));
-    dag.saveSiteIngest(ingest("3".repeat(64), 1, "pending", T0));
-    dag.saveSiteIngest(ingest("4".repeat(64), 3, "done", 0));
-    dag.saveSiteIngest({ ...ingest("3".repeat(64), 1, "done", 0), pages: 30, offsite: 1, source: "https://archive.test" });
+    dag.saveSiteIngest(ingest(s2, 2, "failed", T0 + 100));
+    dag.saveSiteIngest(ingest(s3, 1, "pending", T0));
+    dag.saveSiteIngest(ingest(s4, 3, "done", 0));
+    dag.saveSiteIngest({ ...ingest(s3, 1, "done", 0), pages: 30, offsite: 1, source: "https://archive.test" });
     await dag.flush();
-    expect(await dag.getSiteIngest("3".repeat(64))).toEqual(expect.objectContaining({ state: "done", source: "https://archive.test" }));
-    expect((await dag.listSiteIngestsDue(T0 + 100)).map(r => r.snapshot_tx)).toEqual(["2".repeat(64)]);
-    expect(await dag.listSiteIngestsDue(T0 + 99)).toEqual([]);
-    expect(dag.listSiteSnapshotsAfter("", 10)).toEqual([]);
+    expect(await dag.getSiteIngest(s3)).toEqual(expect.objectContaining({ state: "done", source: "https://archive.test" }));
+    const due = async (at) => (await dag.listSiteIngestsDue(at)).map(r => r.snapshot_tx).filter(t => [s2, s3, s4].includes(t));
+    expect(await due(T0 + 100)).toEqual([s2]);
+    expect(await due(T0 + 99)).toEqual([]);
+    expect(dag.getSiteSnapshot(tx)).toBeNull();
   });
 
   test("bylined content: credited in authors[] without being author_tip_id, in both the lookup and the list filter", async () => {
