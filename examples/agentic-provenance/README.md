@@ -193,6 +193,22 @@ cd examples/agentic-provenance
 python -m pytest -q test_tip_node.py
 ```
 
+## Specification and test vectors
+
+[`SPEC.md`](SPEC.md) writes down every record: the envelope, the exact
+signed bytes (canonical JSON, SHAKE-256 digest, ML-DSA-65), each record type's
+fields and the receipt log. [`vectors/agent-records-v1.json`](vectors/agent-records-v1.json)
+freezes the signed bytes of one record of each type, five canonical-form edge
+cases where JSON writers differ, receipt inclusion proofs and records that
+must fail. The Python code and TIP's own `shared/crypto.js` and
+`shared/merkle.js` both check the same file, so a JS node or SDK can produce
+byte-identical records:
+
+```bash
+python -m pytest -q test_vectors.py
+node examples/agentic-provenance/verify_vectors.js
+```
+
 ## Run it
 
 Python 3.11+ and a `cryptography` release with ML-DSA support (tested with 50.0.1).
