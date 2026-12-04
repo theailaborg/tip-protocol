@@ -209,6 +209,13 @@ python -m pytest -q test_vectors.py
 node examples/agentic-provenance/verify_vectors.js
 ```
 
+## Standards
+
+[`STANDARDS.md`](STANDARDS.md) maps the records to the OWASP Top 10 for
+Agentic Applications (2026), the IETF agent identity and audit drafts, the
+post-quantum algorithms in use, and what the records can support under the EU
+AI Act, India's DPDP Act 2023 and HIPAA, with the gaps stated.
+
 ## Run it
 
 Python 3.11+ and a `cryptography` release with ML-DSA support (tested with 50.0.1).
