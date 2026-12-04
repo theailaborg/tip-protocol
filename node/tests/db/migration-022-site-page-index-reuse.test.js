@@ -65,14 +65,15 @@ test("from 021: 022 keeps existing pages with null index columns; down and up ag
   }
 });
 
-test("a boot where schema.sql already made the columns runs the migration without error", async () => {
+test("a boot from schema.sql runs the migration without error; 025 then replaces the columns", async () => {
   const k = open("schema-first.db");
   try {
     const sql = fs.readFileSync(SCHEMA_SQL, "utf8");
     for (const stmt of sql.split(/;\s*\n/).map(s => s.trim()).filter(Boolean)) await k.raw(stmt);
     await k.migrate.latest();
-    expect(await k.schema.hasColumn("site_page", "index_key")).toBe(true);
-    expect(await hasIndex(k)).toBe(true);
+    expect(await k.schema.hasColumn("site_page", "index_key")).toBe(false);
+    expect(await hasIndex(k)).toBe(false);
+    expect(await k.schema.hasTable("site_page_part")).toBe(true);
   } finally {
     await k.destroy();
   }

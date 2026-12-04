@@ -363,10 +363,16 @@ function _sitePageRow(r) {
     page_key: r.page_key, snapshot_tx: r.snapshot_tx, domain: r.domain, seq: r.seq, url: r.url,
     text_hash: r.text_hash, page_hash: r.page_hash, offsite: r.offsite ? 1 : 0,
     changed: r.changed == null ? null : (r.changed ? 1 : 0), kept: r.kept ?? null,
-    paragraph_keys: r.paragraph_keys, proof: r.proof ?? null,
-    index_key: r.index_key ?? null, index_hash: r.index_hash ?? null, created_at: r.created_at,
+    paragraph_keys: r.paragraph_keys, proof: r.proof ?? null, created_at: r.created_at,
   };
 }
+function _sitePartRow(r) {
+  return {
+    page_key: r.page_key, store_key: r.store_key, part_hash: r.part_hash ?? null, kind: r.kind,
+    seq: r.seq, snapshot_tx: r.snapshot_tx,
+  };
+}
+const _sitePartKey = (r) => `${r.page_key}\x00${r.store_key}`;
 function _siteIngestRow(r) {
   return {
     snapshot_tx: r.snapshot_tx, domain: r.domain, seq: r.seq, state: r.state, attempts: r.attempts ?? 0,
@@ -1036,6 +1042,7 @@ class MemoryStore {
     this._siteSnapshots = new SiteSnapshotMap(this, "site_snapshots"); // tx_id -> snapshot row (canonical)
     this._domainAttestations = new DomainAttestationMap(this, "domain_attestations"); // domain\0node_id -> latest attestation (canonical)
     this._sitePages = new Map();      // page_key -> site_page row (node-local, off-DAG)
+    this._sitePageParts = new Map();  // page_key\0store_key -> site_page_part row (node-local)
     this._siteIngests = new Map();    // snapshot_tx -> site_ingest row (node-local)
   }
 
@@ -1541,11 +1548,34 @@ class MemoryStore {
       if (keep.length) this._documentPassages.set(k, keep); else this._documentPassages.delete(k);
     }
   }
-  // The newest snapshot seq whose page still points at this index entry.
-  getSitePageLastSeq(indexKey) {
-    let last = null;
-    for (const r of this._sitePages.values()) if (r.index_key === indexKey && (last === null || r.seq > last)) last = Number(r.seq);
-    return last;
+  saveSitePageParts(rows) {
+    for (const r of rows || []) {
+      const k = _sitePartKey(r);
+      if (!this._sitePageParts.has(k)) this._sitePageParts.set(k, _sitePartRow(r));
+    }
+  }
+  listSitePageParts(snapshotTx) {
+    return [...this._sitePageParts.values()].filter(r => r.snapshot_tx === snapshotTx)
+      .sort((a, b) => cmpBin(a.page_key, b.page_key) || cmpBin(a.store_key, b.store_key)).map(r => ({ ...r }));
+  }
+  getSitePageParts(pageKey) {
+    return [...this._sitePageParts.values()].filter(r => r.page_key === pageKey)
+      .sort((a, b) => cmpBin(a.store_key, b.store_key)).map(r => ({ ...r }));
+  }
+  // The newest page version using the index rows stored under this key.
+  getSitePartHolder(storeKey) {
+    let best = null;
+    for (const r of this._sitePageParts.values()) {
+      if (r.store_key === storeKey && (!best || Number(r.seq) > Number(best.seq))) best = r;
+    }
+    return best ? { ...best } : null;
+  }
+  getSitePartLastSeq(storeKey) {
+    const r = this.getSitePartHolder(storeKey);
+    return r ? Number(r.seq) : null;
+  }
+  deleteSitePageParts(rows) {
+    for (const r of rows || []) this._sitePageParts.delete(_sitePartKey(r));
   }
   saveSiteIngest(row) {
     this._siteIngests.set(row.snapshot_tx, { ...row });
@@ -3478,10 +3508,17 @@ class SQLiteStore {
 
       saveSitePage: this.db.prepare(
         `INSERT OR IGNORE INTO site_page
-         (page_key, snapshot_tx, domain, seq, url, text_hash, page_hash, offsite, changed, kept, paragraph_keys, proof, index_key, index_hash, created_at)
-         VALUES (@page_key, @snapshot_tx, @domain, @seq, @url, @text_hash, @page_hash, @offsite, @changed, @kept, @paragraph_keys, @proof, @index_key, @index_hash, @created_at)`
+         (page_key, snapshot_tx, domain, seq, url, text_hash, page_hash, offsite, changed, kept, paragraph_keys, proof, created_at)
+         VALUES (@page_key, @snapshot_tx, @domain, @seq, @url, @text_hash, @page_hash, @offsite, @changed, @kept, @paragraph_keys, @proof, @created_at)`
       ),
-      getSitePageLastSeq: this.db.prepare("SELECT MAX(seq) AS seq FROM site_page WHERE index_key=?"),
+      saveSitePagePart: this.db.prepare(
+        `INSERT OR IGNORE INTO site_page_part (page_key, store_key, part_hash, kind, seq, snapshot_tx)
+         VALUES (@page_key, @store_key, @part_hash, @kind, @seq, @snapshot_tx)`
+      ),
+      listSitePageParts: this.db.prepare("SELECT * FROM site_page_part WHERE snapshot_tx=? ORDER BY page_key, store_key"),
+      getSitePageParts: this.db.prepare("SELECT * FROM site_page_part WHERE page_key=? ORDER BY store_key"),
+      getSitePartHolder: this.db.prepare("SELECT * FROM site_page_part WHERE store_key=? ORDER BY seq DESC LIMIT 1"),
+      deleteSitePagePart: this.db.prepare("DELETE FROM site_page_part WHERE page_key=? AND store_key=?"),
       deleteSitePage: this.db.prepare("DELETE FROM site_page WHERE page_key=?"),
       deleteIndexFingerprints: this.db.prepare("DELETE FROM perceptual_fingerprint WHERE tip_ctid=?"),
       deleteIndexBands: this.db.prepare("DELETE FROM minhash_band WHERE tip_ctid=?"),
@@ -4520,9 +4557,20 @@ class SQLiteStore {
   }
   getSitePage(pageKey) { return this._stmts.getSitePage.get(pageKey) || null; }
   listSitePages(snapshotTx) { return this._stmts.listSitePages.all(snapshotTx); }
-  getSitePageLastSeq(indexKey) {
-    const r = this._stmts.getSitePageLastSeq.get(indexKey);
-    return r && r.seq != null ? Number(r.seq) : null;
+  saveSitePageParts(rows) {
+    if (!rows || !rows.length) return;
+    this.db.transaction((list) => { for (const r of list) this._stmts.saveSitePagePart.run(_sitePartRow(r)); })(rows);
+  }
+  listSitePageParts(snapshotTx) { return this._stmts.listSitePageParts.all(snapshotTx); }
+  getSitePageParts(pageKey) { return this._stmts.getSitePageParts.all(pageKey); }
+  getSitePartHolder(storeKey) { return this._stmts.getSitePartHolder.get(storeKey) || null; }
+  getSitePartLastSeq(storeKey) {
+    const r = this._stmts.getSitePartHolder.get(storeKey);
+    return r ? Number(r.seq) : null;
+  }
+  deleteSitePageParts(rows) {
+    if (!rows || !rows.length) return;
+    this.db.transaction((list) => { for (const r of list) this._stmts.deleteSitePagePart.run(r.page_key, r.store_key); })(rows);
   }
   deleteSitePages(pageKeys) {
     if (!pageKeys || !pageKeys.length) return;
@@ -5873,7 +5921,12 @@ function _buildDagHandle(store, config) {
     saveSitePages: (rows) => store.saveSitePages(rows),
     getSitePage: (pageKey) => store.getSitePage(pageKey),
     listSitePages: (snapshotTx) => store.listSitePages(snapshotTx),
-    getSitePageLastSeq: (indexKey) => store.getSitePageLastSeq(indexKey),
+    saveSitePageParts: (rows) => store.saveSitePageParts(rows),
+    listSitePageParts: (snapshotTx) => store.listSitePageParts(snapshotTx),
+    getSitePageParts: (pageKey) => store.getSitePageParts(pageKey),
+    getSitePartHolder: (storeKey) => store.getSitePartHolder(storeKey),
+    getSitePartLastSeq: (storeKey) => store.getSitePartLastSeq(storeKey),
+    deleteSitePageParts: (rows) => store.deleteSitePageParts(rows),
     deleteSitePages: (pageKeys) => store.deleteSitePages(pageKeys),
     deleteSiteIndexRows: (ctids) => store.deleteSiteIndexRows(ctids),
     saveSiteIngest: (row) => store.saveSiteIngest(row),
@@ -6412,4 +6465,4 @@ function _writeGenesisBlock(store, config) {
   if (ringKeys.length > 0) log.info(`Genesis ring: ${ringKeys.length} founding identities`);
 }
 
-module.exports = { initDAG, initDAGAsync, MemoryStore, SQLiteStore, canonicalPk, _computeExpectedOwnerHead, _computePrevFor, _noteSealedTx, _sitePageRow, _siteIngestRow, _lookupLists: { OwnerIndex, TxMap, ContentMap } };
+module.exports = { initDAG, initDAGAsync, MemoryStore, SQLiteStore, canonicalPk, _computeExpectedOwnerHead, _computePrevFor, _noteSealedTx, _sitePageRow, _sitePartRow, _siteIngestRow, _lookupLists: { OwnerIndex, TxMap, ContentMap } };

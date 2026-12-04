@@ -1263,6 +1263,12 @@ const SITE_INGEST = Object.freeze({
   // writes land the ingest rests as long as they took: at most half the disk.
   MAX_SLICE_ROWS: 1000,
   REUSE_LOOKBACK: 10,                    // earlier snapshots searched for one whose index rows can be reused
+  // A page's index rows are stored and reused per part. The main text keeps the page key;
+  // each picture and the extras get their own key, so one part can change or be pruned alone.
+  PARTS: Object.freeze({ TEXT: "text", IMAGE: "image", EXTRAS: "extras" }),
+  PART_SEPARATOR: "#",                   // <page key>#i<n> (n-th picture), <page key>#x (extras)
+  IMAGE_PART: "i",
+  EXTRAS_PART: "x",
   PROGRESS_MS: 2000,                     // an indexing snapshot's page count is saved at most this often
   // Per site, the newest snapshots kept in the index. An older one is pruned: its pages
   // and index rows go, except index rows a kept page still points at. Records stay.

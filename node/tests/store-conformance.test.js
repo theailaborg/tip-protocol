@@ -838,27 +838,46 @@ describe.each(STORES)("store contract: %s", (storeName, makeDag, caps) => {
     expect(ids([])).toEqual([]);
   });
 
-  test("site pages: index_key and index_hash round-trip; the last seq per index entry", async () => {
+  test("site page parts: saved once per page and store key, listed per snapshot and page, newest holder and last seq per store key", async () => {
     const dag = await makeDag();
     const hex = (c) => c.repeat(64);
-    const tx1 = hex("a"), tx2 = hex("b");
-    const page = (tx, seq, indexKey) => ({
-      page_key: `site:${tx}:0123456789abcdef`, snapshot_tx: tx, domain: "p.example", seq, url: "https://p.example/",
-      text_hash: hex("1"), page_hash: hex("2"), offsite: false, changed: null, kept: null, paragraph_keys: "",
-      proof: null, index_key: indexKey, index_hash: hex("3"), created_at: T0,
-    });
-    const first = `site:${tx1}:0123456789abcdef`;
-    dag.saveSitePages([page(tx1, 1, first)]);
-    dag.saveSitePages([page(tx2, 2, first)]);
+    const tx1 = uniq("tx1"), tx2 = uniq("tx2");
+    const k1 = `site:${tx1}:0123456789abcdef`, k2 = `site:${tx2}:0123456789abcdef`;
+    const part = (pageKey, storeKey, kind, seq, snapshotTx, hash = hex("3")) => ({ page_key: pageKey, store_key: storeKey, part_hash: hash, kind, seq, snapshot_tx: snapshotTx });
+    dag.saveSitePageParts([part(k1, k1, "text", 1, tx1), part(k1, `${k1}#i1`, "image", 1, tx1, hex("4"))]);
+    dag.saveSitePageParts([part(k2, k1, "text", 2, tx2), part(k2, `${k2}#i1`, "image", 2, tx2, hex("5")), part(k2, k1, "text", 2, tx2, hex("6"))]);
     if (typeof dag.flush === "function") await dag.flush();
-    const got = await dag.getSitePage(`site:${tx2}:0123456789abcdef`);
-    expect([got.index_key, got.index_hash]).toEqual([first, hex("3")]);
-    expect(await dag.getSitePageLastSeq(first)).toBe(2);
-    expect(await dag.getSitePageLastSeq(`site:${hex("c")}:0000000000000000`)).toBeNull();
-    dag.deleteSitePages([`site:${tx2}:0123456789abcdef`]);
+
+    const pick = (rows) => rows.map((r) => [r.page_key, r.store_key, r.part_hash, r.kind, Number(r.seq), r.snapshot_tx]);
+    expect(pick(await dag.listSitePageParts(tx2))).toEqual([[k2, k1, hex("3"), "text", 2, tx2], [k2, `${k2}#i1`, hex("5"), "image", 2, tx2]]);
+    expect(pick(await dag.getSitePageParts(k1))).toEqual([[k1, k1, hex("3"), "text", 1, tx1], [k1, `${k1}#i1`, hex("4"), "image", 1, tx1]]);
+    expect((await dag.getSitePartHolder(k1)).page_key).toBe(k2);
+    expect(await dag.getSitePartLastSeq(k1)).toBe(2);
+    expect(await dag.getSitePartLastSeq(`${k1}#i1`)).toBe(1);
+    expect(await dag.getSitePartHolder(`site:${hex("c")}:0000000000000000`)).toBeNull();
+    expect(await dag.getSitePartLastSeq(`site:${hex("c")}:0000000000000000`)).toBeNull();
+
+    dag.deleteSitePageParts([{ page_key: k2, store_key: k1 }]);
     if (typeof dag.flush === "function") await dag.flush();
-    expect(await dag.getSitePage(`site:${tx2}:0123456789abcdef`)).toBeNull();
-    expect(await dag.getSitePageLastSeq(first)).toBe(1);
+    expect(await dag.getSitePartLastSeq(k1)).toBe(1);
+    expect(pick(await dag.listSitePageParts(tx2))).toEqual([[k2, `${k2}#i1`, hex("5"), "image", 2, tx2]]);
+  });
+
+  test("site pages: saved once, read back and deleted", async () => {
+    const dag = await makeDag();
+    const hex = (c) => c.repeat(64);
+    const tx = uniq("tx");
+    const key = `site:${tx}:0123456789abcdef`;
+    const page = { page_key: key, snapshot_tx: tx, domain: "p.example", seq: 1, url: "https://p.example/",
+      text_hash: hex("1"), page_hash: hex("2"), offsite: false, changed: null, kept: null, paragraph_keys: "a b", proof: null, created_at: T0 };
+    dag.saveSitePages([page]);
+    dag.saveSitePages([{ ...page, paragraph_keys: "c" }]);
+    if (typeof dag.flush === "function") await dag.flush();
+    expect(await dag.getSitePage(key)).toEqual(expect.objectContaining({ url: "https://p.example/", paragraph_keys: "a b" }));
+    expect((await dag.listSitePages(tx)).map((r) => r.page_key)).toEqual([key]);
+    dag.deleteSitePages([key]);
+    if (typeof dag.flush === "function") await dag.flush();
+    expect(await dag.getSitePage(key)).toBeNull();
   });
 
   test("site snapshots: visibility is kept on a private row and absent from a public one", async () => {

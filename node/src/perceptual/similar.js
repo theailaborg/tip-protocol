@@ -13,7 +13,7 @@
 const { sampleKeys } = require("tip-content-fingerprint/src/document/passages");
 const { matchText, matchImage, matchVideo, matchAudio, IMAGE_DISTANCE } = require("./matcher");
 const { matchDocument } = require("./document-index");
-const { isSitePageKey, snapshotTxOf, snapshotOwner } = require("./site-ingest");
+const { isSitePageKey, isExtrasPart, pageKeyOfPart, snapshotTxOf, snapshotOwner } = require("./site-ingest");
 const { SITE_INGEST, DOCUMENT_MATCH } = require("../../../shared/constants");
 
 const SITE_RANK_FACTOR = 4;   // several versions of one page can match; the caller keeps one per page
@@ -49,6 +49,7 @@ async function matchSitePassages(dag, keys, owner, { excludeCtid = null, skip = 
       cands.set(id, c);
     }
   }
+  await _mergeExtras(dag, cands);
   // shared counts distinct keys: a page stores each paragraph key once and every query key sits in one group.
   const ranked = [...cands.values()].filter((c) => c.weighted >= 1 && c.shared >= SITE_INGEST.MIN_SHARED_KEYS)
     .sort((a, b) => (b.weighted - a.weighted) || (a.ctid < b.ctid ? -1 : 1))
@@ -67,9 +68,26 @@ async function matchSitePassages(dag, keys, owner, { excludeCtid = null, skip = 
   return hits;
 }
 
+// Extras keys are stored as a part of their own; their hits count toward the newest page
+// version holding them, under that version's text part, as if stored beside its keys.
+async function _mergeExtras(dag, cands) {
+  for (const [id, c] of [...cands]) {
+    if (!isSitePageKey(c.ctid) || !isExtrasPart(c.ctid)) continue;
+    cands.delete(id);
+    const holder = await dag.getSitePartHolder(c.ctid);
+    const text = holder && (await dag.getSitePageParts(holder.page_key)).find((x) => x.kind === SITE_INGEST.PARTS.TEXT);
+    if (!text) continue;
+    const into = `${text.store_key}|0`;
+    const t = cands.get(into) || { ctid: text.store_key, component_idx: 0, shared: 0, weighted: 0 };
+    t.shared += c.shared;
+    t.weighted += c.weighted;
+    cands.set(into, t);
+  }
+}
+
 // null: not a page this index may list (gone, off-site, not a web-page row).
 async function _sitePageKeyCount(dag, key) {
-  const page = await dag.getSitePage(key);
+  const page = await dag.getSitePage(pageKeyOfPart(key));
   if (!page || Number(page.offsite)) return null;
   return page.paragraph_keys ? page.paragraph_keys.split(" ").filter(Boolean).length : 0;
 }

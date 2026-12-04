@@ -74,12 +74,30 @@ function pageProofs(record, leaves) {
   });
 }
 
-// Whether a page is unchanged since the previous version: its exact text and its pictures. Both
-// are fixed before template removal, so a pages snapshot and a capture of the same page agree
-// even when their page sets give different templates; the earlier index rows are then reused.
-function pageReuseKey(p) {
-  const media = (Array.isArray(p.images) ? p.images : []).map((i) => i.media_id ?? i.pdq).filter((m) => typeof m === "string");
-  return shake256(canonicalJson({ media_ids: [...new Set(media)].sort(), text_hash: p.text_hash ?? null }));
+// Content ids of a page's parts, each reused on its own when unchanged: the exact text, each
+// distinct picture that has a PDQ, and the extras with the text they extend. Fixed before template
+// removal, so a pages snapshot and a capture of the same page agree whatever their page sets.
+function pagePartIds(p) {
+  const ex = p.extras && typeof p.extras === "object" ? p.extras : null;
+  const extrasContent = ex && (ex.text || (Array.isArray(ex.paragraph_keys) && ex.paragraph_keys.length ? [...new Set(ex.paragraph_keys)].sort() : null));
+  return {
+    text: typeof p.text_hash === "string" ? p.text_hash : null,
+    images: pagePictures(p).map((x) => x.id),
+    extras: extrasContent ? shake256(canonicalJson({ text_hash: p.text_hash ?? null, extras: extrasContent })) : null,
+  };
+}
+
+// The pictures a page indexes, in pack order: those with a PDQ, each distinct one once.
+function pagePictures(p) {
+  const out = [];
+  const seen = new Set();
+  for (const img of Array.isArray(p.images) ? p.images : []) {
+    const id = img.media_id ?? img.pdq;
+    if (typeof img.pdq !== "string" || typeof id !== "string" || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, img });
+  }
+  return out;
 }
 
 function checkPack(record, bytes) {
@@ -87,4 +105,4 @@ function checkPack(record, bytes) {
   return checkPackBody(record, bytes);
 }
 
-module.exports = { checkPack, checkPackBody, pageProofs, pageReuseKey, encodeProof, decodeProof, packError };
+module.exports = { checkPack, checkPackBody, pageProofs, pagePartIds, pagePictures, encodeProof, decodeProof, packError };

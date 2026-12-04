@@ -67,7 +67,9 @@ CREATE TABLE IF NOT EXISTS `scores` (`tip_id` varchar(512), `score` integer not 
 
 CREATE TABLE IF NOT EXISTS `site_ingest` (`snapshot_tx` varchar(64), `domain` varchar(253) not null, `seq` bigint not null, `state` varchar(16) not null, `attempts` integer not null default '0', `next_attempt_at` bigint not null default '0', `last_error` text null, `pages` integer null, `offsite` integer null, `source` text null, `updated_at` bigint not null, primary key (`snapshot_tx`));
 
-CREATE TABLE IF NOT EXISTS `site_page` (`page_key` varchar(96), `snapshot_tx` varchar(64) not null, `domain` varchar(253) not null, `seq` bigint not null, `url` text not null, `text_hash` varchar(64) not null, `page_hash` varchar(64) not null, `offsite` integer not null default '0', `changed` integer null, `kept` float null, `paragraph_keys` text not null, `created_at` bigint not null, `proof` text null, `index_key` varchar(96) null, `index_hash` varchar(64) null, primary key (`page_key`));
+CREATE TABLE IF NOT EXISTS "site_page" (`page_key` varchar(96), `snapshot_tx` varchar(64) NOT NULL, `domain` varchar(253) NOT NULL, `seq` bigint NOT NULL, `url` text NOT NULL, `text_hash` varchar(64) NOT NULL, `page_hash` varchar(64) NOT NULL, `offsite` integer NOT NULL DEFAULT '0', `changed` integer NULL, `kept` float NULL, `paragraph_keys` text NOT NULL, `created_at` bigint NOT NULL, `proof` text NULL, PRIMARY KEY (`page_key`));
+
+CREATE TABLE IF NOT EXISTS `site_page_part` (`page_key` varchar(96) not null, `store_key` varchar(128) not null, `part_hash` varchar(64) null, `kind` varchar(16) not null, `seq` bigint not null, `snapshot_tx` varchar(64) not null, primary key (`page_key`, `store_key`));
 
 CREATE TABLE IF NOT EXISTS `site_snapshots` (`tx_id` varchar(64), `domain` varchar(253) not null, `seq` bigint not null, `prev_snapshot_tx` varchar(64) null, `root` varchar(64) not null, `page_count` integer not null, `template_hash` varchar(64) not null, `profile` varchar(32) not null, `wacz_hash` varchar(64) null, `pack_hash` varchar(64) not null, `ai_signals_hash` varchar(64) null, `captured_at` bigint not null, `signer_tip_id` varchar(512) not null, `witness_vp_id` varchar(512) null, `registered_at` bigint not null, `visibility` varchar(16) null, `origin_code` varchar(2) null, primary key (`tx_id`));
 
@@ -191,7 +193,9 @@ CREATE INDEX IF NOT EXISTS `idx_rotation_participation_rotation` on `rotation_pa
 
 CREATE INDEX IF NOT EXISTS `idx_site_ingest_state` on `site_ingest` (`state`, `next_attempt_at`);
 
-CREATE INDEX IF NOT EXISTS `idx_site_page_index_key` on `site_page` (`index_key`);
+CREATE INDEX IF NOT EXISTS `idx_site_page_part_snapshot` on `site_page_part` (`snapshot_tx`);
+
+CREATE INDEX IF NOT EXISTS `idx_site_page_part_store` on `site_page_part` (`store_key`, `seq`);
 
 CREATE INDEX IF NOT EXISTS `idx_site_page_snapshot` on `site_page` (`snapshot_tx`);
 

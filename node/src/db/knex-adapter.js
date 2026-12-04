@@ -19,7 +19,7 @@
 // MemoryStore is exported from dag.js. dag.js does NOT require knex-adapter at
 // load time (only inside initDAGAsync), so by the time knex-adapter.js first
 // loads, dag.js is fully cached — no circular-dep hazard.
-const { MemoryStore, _computePrevFor, _computeExpectedOwnerHead, _noteSealedTx, _sitePageRow, _siteIngestRow } = require("../dag");
+const { MemoryStore, _computePrevFor, _computeExpectedOwnerHead, _noteSealedTx, _sitePageRow, _sitePartRow, _siteIngestRow } = require("../dag");
 const { subjectTipId } = require("../tx-attribution");
 const { nowMs } = require("../../../shared/time");
 const { canonicalJson } = require("../../../shared/crypto");
@@ -1739,9 +1739,34 @@ class KnexAdapter {
       }
     });
   }
-  async getSitePageLastSeq(indexKey) {
-    const r = await this.knex("site_page").where({ index_key: indexKey }).max({ seq: "seq" }).first();
-    return r && r.seq != null ? Number(r.seq) : null;
+  saveSitePageParts(rows) {
+    if (!rows || !rows.length) return;
+    this._ff(() => this._chunkedInsertIgnore("site_page_part", rows.map(_sitePartRow), ["page_key", "store_key"]));
+  }
+  async listSitePageParts(snapshotTx) {
+    return this.knex("site_page_part").where({ snapshot_tx: snapshotTx }).orderBy([{ column: "page_key" }, { column: "store_key" }]).select("*");
+  }
+  async getSitePageParts(pageKey) {
+    return this.knex("site_page_part").where({ page_key: pageKey }).orderBy("store_key").select("*");
+  }
+  async getSitePartHolder(storeKey) {
+    const r = await this.knex("site_page_part").where({ store_key: storeKey }).orderBy("seq", "desc").first();
+    return r || null;
+  }
+  async getSitePartLastSeq(storeKey) {
+    const r = await this.getSitePartHolder(storeKey);
+    return r ? Number(r.seq) : null;
+  }
+  deleteSitePageParts(rows) {
+    if (!rows || !rows.length) return;
+    this._ff(async () => {
+      for (let i = 0; i < rows.length; i += BULK_INSERT_CHUNK_ROWS) {
+        const chunk = rows.slice(i, i + BULK_INSERT_CHUNK_ROWS);
+        await this.knex("site_page_part").where((q) => {
+          for (const r of chunk) q.orWhere({ page_key: r.page_key, store_key: r.store_key });
+        }).del();
+      }
+    });
   }
   saveSiteIngest(row) {
     this._ff(() => this._dbInsert("site_ingest", "snapshot_tx", _siteIngestRow(row), "merge"));

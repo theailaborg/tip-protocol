@@ -175,14 +175,19 @@ upgrades before it; `TIP_SITE_SNAPSHOT_ACTIVATION_MS` overrides it outside produ
 - Indexing progress: while a node indexes a pack, `GET /v1/site/snapshot/:tx` answers
   `ingest: { state: "indexing", pages, total }` (pages indexed so far, refreshed about every
   2 s); a node that stops part-way resumes at its next start.
-- Unchanged pages are not indexed again: a page whose exact text (`text_hash`), picture
-  `media_id`s and owner equal the previous snapshot's points at that version's index rows
-  (`site_page.index_key`, `index_hash`, migration `022_site_page_index_reuse`), so only
-  new and changed pages cost index storage. The key leaves out the template-dependent
-  fields (`page_hash`, `text`, `paragraph_keys`, `extras`): a pages snapshot and a capture
-  of the same site have different page sets, so different templates, and still store an
-  unchanged page once. Site cards name the snapshot that first archived the matching
-  version and add `last_seen_seq`.
+- Unchanged parts of a page are not indexed again. Each page has up to three kinds of
+  part, stored and reused on its own: its main text (by `text_hash`), each distinct
+  picture with a PDQ (by `media_id`), and its extras (by their content and the text they
+  extend). A part whose content, fingerprint profile and site owner equal the same URL's
+  part in the previous indexed snapshot points at that version's rows (`site_page_part`,
+  migration `025_site_page_parts`, which replaces 022's single per-page pointer), so a new
+  picture stores only the picture, new extras only the extras, and an unchanged page
+  nothing. The ids leave out the template-dependent fields (`page_hash`, `paragraph_keys`,
+  `text`): a pages snapshot and a capture of the same site have different page sets, so
+  different templates, and still store an unchanged page once. A picture's rows sit under
+  `<page key>#i<n>` and the extras' under `<page key>#x`; hits on extras keys still count
+  toward the page's score with its text keys. Pruning works per part. Site cards name the
+  snapshot that first archived the matching part and add `last_seen_seq`.
 - Pack ingest never blocks consensus: the pack is hashed while it downloads, then
   unpacked, checked and given per-page Merkle proofs on a worker thread (capped heap,
   timeout on the check); pages are indexed in short slices, written one batch per table

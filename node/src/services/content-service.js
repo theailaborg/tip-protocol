@@ -23,6 +23,7 @@ const { subjectTipIds } = require("../tx-attribution");
 const { createRegisteredAgain, isNeverACopy } = require("./registered-again");
 const { createSitePageLookup } = require("./site-page-lookup");
 const { createIndexLane } = require("../perceptual/index-lane");
+const { pageKeyOfPart } = require("../perceptual/site-ingest");
 const { withTxId, buildPrescanDescriptor } = require("./helpers");
 const contentType = require("./content-type");
 // Imported via the module reference (not destructured) so tests can
@@ -342,14 +343,14 @@ function createContentService({ dag, scoring, config, submitTx, assertAdmission 
   async function _siteCards(hits, limit) {
     const byPage = new Map();
     for (const h of hits) {
-      const page = await dag.getSitePage(h.ctid);
+      const page = await dag.getSitePage(pageKeyOfPart(h.ctid));
       if (!page || Number(page.offsite)) continue;
       const snap = dag.getSiteSnapshot(page.snapshot_tx);
       if (!snap) continue;
       const k = `${page.domain} ${page.url}`;
       const prev = byPage.get(k);
       if (prev && prev.seq >= snap.seq) continue;
-      const last = typeof dag.getSitePageLastSeq === "function" ? await dag.getSitePageLastSeq(h.ctid) : null;
+      const last = await dag.getSitePartLastSeq(h.ctid);
       byPage.set(k, {
         domain: page.domain, url: page.url, seq: snap.seq, last_seen_seq: Math.max(snap.seq, Number(last) || 0),
         snapshot_tx: snap.tx_id, captured_at: snap.captured_at, signer_tip_id: snap.signer_tip_id,

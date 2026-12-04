@@ -15,10 +15,11 @@ const { nowMs } = require("../../../shared/time");
 const { SITE_INGEST, SITE_SNAPSHOT } = require("../../../shared/constants");
 const { siteKey, liveBindingFor } = require("../validators/business-rules");
 const { buildIngestRows } = require("./ingest");
-const { checkPack, packError: _fail } = require("./site-pack");
+const { checkPack, packError: _fail, pagePictures } = require("./site-pack");
 const { writesBehind } = require("./index-lane");
 
 const { PENDING, INDEXING, DONE, FAILED, MISMATCH, PRIVATE, PRUNED } = SITE_INGEST.STATES;
+const { PARTS, PART_SEPARATOR } = SITE_INGEST;
 const WORKER_FILE = path.join(__dirname, "site-pack-worker.js");
 const NO_SOURCE = "no archive source configured";
 
@@ -26,12 +27,33 @@ function pageKeyFor(snapshotTx, url) {
   return `${SITE_INGEST.PAGE_KEY_PREFIX}${snapshotTx}:${shake256(url).slice(0, 16)}`;
 }
 
+function partKeyFor(pageKey, kind, n = 0) {
+  if (kind === PARTS.TEXT) return pageKey;
+  return `${pageKey}${PART_SEPARATOR}${kind === PARTS.IMAGE ? `${SITE_INGEST.IMAGE_PART}${n}` : SITE_INGEST.EXTRAS_PART}`;
+}
+
+// The page version a part's index rows are stored under.
+function pageKeyOfPart(key) {
+  const at = key.indexOf(PART_SEPARATOR);
+  return at === -1 ? key : key.slice(0, at);
+}
+
+function isExtrasPart(key) {
+  return key.endsWith(`${PART_SEPARATOR}${SITE_INGEST.EXTRAS_PART}`);
+}
+
 function isSitePageKey(key) {
   return typeof key === "string" && key.startsWith(SITE_INGEST.PAGE_KEY_PREFIX);
 }
 
-function snapshotTxOf(pageKey) {
+function snapshotTxOf(key) {
+  const pageKey = pageKeyOfPart(key);
   return pageKey.slice(SITE_INGEST.PAGE_KEY_PREFIX.length, pageKey.lastIndexOf(":"));
+}
+
+// Owner and profile are in it, so a new site owner or fingerprint profile indexes the part again.
+function partHash(kind, profile, id, owner) {
+  return shake256(`${kind}\n${profile}\n${id}\n${owner}`);
 }
 
 // The owner a snapshot's pages are indexed under: the site's owner when it was taken, else its signer.
@@ -219,23 +241,35 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
     if (took >= 1) await new Promise((resolve) => setTimeout(resolve, took));
   }
 
-  // Drops what an earlier part-way run left for this snapshot (its page rows and the
-  // index rows they own), so a retry rebuilds every row with this run's reuse choices.
-  async function _clearPartial(snapshotTx) {
-    const rows = await dag.listSitePages(snapshotTx);
-    for (let i = 0; i < rows.length; i += SITE_INGEST.PRUNE_BATCH) {
-      const batch = rows.slice(i, i + SITE_INGEST.PRUNE_BATCH);
-      const owned = batch.filter((r) => (r.index_key || r.page_key) === r.page_key).map((r) => r.page_key);
-      await _paced(() => {
-        dag.deleteSiteIndexRows(owned);
-        dag.deleteSitePages(batch.map((r) => r.page_key));
-      });
+  async function _pacedChunks(list, write) {
+    for (let i = 0; i < list.length; i += SITE_INGEST.PRUNE_BATCH) {
+      const batch = list.slice(i, i + SITE_INGEST.PRUNE_BATCH);
+      await _paced(() => write(batch));
     }
   }
 
-  // Keeps the index of a site's newest keepSnapshots indexed snapshots. An older one
-  // loses its pages, and its index rows unless a kept page still points at them; a
-  // pruned snapshot still holding such rows is revisited on later passes.
+  // Index rows go first: an interrupted delete leaves part rows naming them, found again next time.
+  async function _drop({ stores, parts, pages }) {
+    await _pacedChunks(stores, (b) => dag.deleteSiteIndexRows(b));
+    await _pacedChunks(parts, (b) => dag.deleteSitePageParts(b));
+    await _pacedChunks(pages, (b) => dag.deleteSitePages(b));
+  }
+
+  // Drops what an earlier part-way run left for this snapshot (its pages, their parts and
+  // the index rows stored under them), so a retry rebuilds every row with this run's reuse choices.
+  async function _clearPartial(snapshotTx) {
+    const rows = await dag.listSitePages(snapshotTx);
+    const parts = await dag.listSitePageParts(snapshotTx);
+    const own = new Set(rows.map((r) => r.page_key));
+    const stores = new Set(parts.filter((x) => own.has(pageKeyOfPart(x.store_key))).map((x) => x.store_key));
+    for (const r of rows) stores.add(r.page_key);
+    await _drop({ stores: [...stores], parts, pages: [...own] });
+  }
+
+  // Keeps the index of a site's newest keepSnapshots indexed snapshots. An older one loses
+  // its pages, their parts and the index rows stored under them, except rows a kept page
+  // still uses: a page row stays while it stores such a part. A pruned snapshot still
+  // holding some is revisited on later passes.
   async function pruneDomain(domain) {
     const kept = [];
     const older = [];
@@ -254,19 +288,21 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
     }
     if (!older.length) return 0;
     const inUse = new Set();
-    for (const snap of kept) for (const r of await dag.listSitePages(snap.tx_id)) inUse.add(r.index_key || r.page_key);
+    for (const snap of kept) for (const x of await dag.listSitePageParts(snap.tx_id)) inUse.add(x.store_key);
     let dropped = 0;
     for (const { snap, st } of older) {
       const rows = await dag.listSitePages(snap.tx_id);
-      const drop = rows.filter((r) => !inUse.has(r.page_key));
-      for (let i = 0; i < drop.length; i += SITE_INGEST.PRUNE_BATCH) {
-        const batch = drop.slice(i, i + SITE_INGEST.PRUNE_BATCH);
-        const owned = batch.filter((r) => (r.index_key || r.page_key) === r.page_key).map((r) => r.page_key);
-        await _paced(() => {
-          dag.deleteSiteIndexRows(owned);
-          dag.deleteSitePages(batch.map((r) => r.page_key));
-        });
-      }
+      const parts = await dag.listSitePageParts(snap.tx_id);
+      const own = new Set(rows.map((r) => r.page_key));
+      const stored = parts.filter((x) => own.has(pageKeyOfPart(x.store_key)));
+      const keep = new Set(stored.filter((x) => inUse.has(x.store_key)).map((x) => x.store_key));
+      const keepPages = new Set([...keep].map(pageKeyOfPart));
+      const drop = rows.filter((r) => !keepPages.has(r.page_key));
+      await _drop({
+        stores: stored.filter((x) => !keep.has(x.store_key)).map((x) => x.store_key),
+        parts: parts.filter((x) => !keep.has(x.store_key)),
+        pages: drop.map((r) => r.page_key),
+      });
       dropped += drop.length;
       dag.saveSiteIngest({ ...st, state: PRUNED, pages: rows.length - drop.length, next_attempt_at: Number.MAX_SAFE_INTEGER, updated_at: now() });
     }
@@ -277,19 +313,32 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
 
   // Index rows are reused from the newest earlier snapshot this node fully indexed:
   // the previous one, unless it was private, failed or mismatched.
-  async function _reuseSource(record, prevByUrl) {
-    if (!record.prev_snapshot_tx) return prevByUrl;
+  async function _reuseSourceTx(record) {
+    if (!record.prev_snapshot_tx) return null;
     const prevState = await dag.getSiteIngest(record.prev_snapshot_tx);
-    if (prevState && prevState.state === DONE) return prevByUrl;
+    if (prevState && prevState.state === DONE) return record.prev_snapshot_tx;
     const earlier = dag.listSiteSnapshots(record.domain, { before: Number(record.seq), limit: SITE_INGEST.REUSE_LOOKBACK });
     for (const snap of earlier) {
       const st = await dag.getSiteIngest(snap.tx_id);
-      if (!st || st.state !== DONE) continue;
-      const out = new Map();
-      for (const r of await dag.listSitePages(snap.tx_id)) out.set(r.url, r);
-      return out;
+      if (st && st.state === DONE) return snap.tx_id;
     }
-    return new Map();
+    return null;
+  }
+
+  // url -> (part hash -> the key its index rows are stored under), from the reuse source.
+  async function _reusableParts(record) {
+    const out = new Map();
+    const sourceTx = await _reuseSourceTx(record);
+    if (!sourceTx) return out;
+    const urlOf = new Map();
+    for (const r of await dag.listSitePages(sourceTx)) urlOf.set(r.page_key, r.url);
+    for (const x of await dag.listSitePageParts(sourceTx)) {
+      const url = urlOf.get(x.page_key);
+      if (!x.part_hash || !url) continue;
+      if (!out.has(url)) out.set(url, new Map());
+      out.get(url).set(x.part_hash, x.store_key);
+    }
+    return out;
   }
 
   const _writesBehind = () => writesBehind(dag);
@@ -305,17 +354,19 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
     if (record.prev_snapshot_tx) {
       for (const r of await dag.listSitePages(record.prev_snapshot_tx)) prevByUrl.set(r.url, r);
     }
-    const reuseByUrl = await _reuseSource(record, prevByUrl);
-    const pending = { fingerprints: [], bands: [], codes: [], passages: [], pages: [] };
-    const pendingRows = () => pending.fingerprints.length + pending.bands.length + pending.codes.length + pending.passages.length + pending.pages.length;
+    const reuseByUrl = await _reusableParts(record);
+    const pending = { pages: [], parts: [], fingerprints: [], bands: [], codes: [], passages: [] };
+    const pendingRows = () => Object.values(pending).reduce((n, list) => n + list.length, 0);
+    // Pages and parts land before the index rows they name, so a part-way run is cleared from them.
     const writeSlice = async () => {
       if (!pendingRows()) return;
       const started = performance.now();
+      if (pending.pages.length) dag.saveSitePages(pending.pages);
+      if (pending.parts.length) dag.saveSitePageParts(pending.parts);
       if (pending.fingerprints.length) dag.savePerceptualFingerprints(pending.fingerprints);
       if (pending.bands.length) dag.saveMinhashBands(pending.bands);
       if (pending.codes.length) dag.savePhashCodes(pending.codes);
       if (pending.passages.length) dag.saveDocumentPassages(pending.passages);
-      if (pending.pages.length) dag.saveSitePages(pending.pages);
       for (const k of Object.keys(pending)) pending[k] = [];
       await dag.flush();
       onProgress(pages);
@@ -328,6 +379,17 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
       pending.fingerprints.push(r.fingerprint);
       for (const b of r.bands) pending.bands.push(b);
       for (const c of r.codes) pending.codes.push(c);
+    };
+    const addPassages = (keys, key) => {
+      for (const k of keys) pending.passages.push({ profile: SITE_INGEST.PASSAGE_PROFILE, passage_key: k, owner, ctid: key, component_idx: 0, unit: null });
+    };
+    // A part whose content and owner equal this URL's part in the reuse source points at those
+    // rows; any other is written under its own key in this snapshot.
+    const placePart = (pageKey, earlier, kind, profile, id, storeKey, write) => {
+      const hash = typeof id === "string" ? partHash(kind, profile, id, owner) : null;
+      const reused = hash && earlier ? earlier.get(hash) : undefined;
+      if (!reused) write(storeKey);
+      pending.parts.push({ page_key: pageKey, store_key: reused || storeKey, part_hash: hash, kind, seq: record.seq, snapshot_tx: record.tx_id });
     };
     let pages = 0;
     let offsite = 0;
@@ -349,32 +411,32 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
           ? [...new Set(extras.paragraph_keys.filter((k) => typeof k === "string" && k.length <= 16 && !own.has(k)))] : [];
         const away = !onSite(p.url, record.domain);
         const prev = prevByUrl.get(p.url);
-        // A page with the same exact text, pictures and owner as in the previous snapshot reuses
-        // that version's index rows instead of writing them again.
-        const indexHash = !away && typeof p.reuse_key === "string" ? shake256(`${p.reuse_key}\n${owner}`) : null;
-        const earlier = reuseByUrl.get(p.url);
-        const reuse = indexHash !== null && !!earlier && earlier.index_hash === indexHash;
-        const indexKey = away ? null : (reuse ? (earlier.index_key || earlier.page_key) : key);
         pending.pages.push({
           page_key: key, snapshot_tx: record.tx_id, domain: record.domain, seq: record.seq, url: p.url,
           text_hash: p.text_hash, page_hash: p.page_hash, offsite: away,
           ...pageChange(prev, p.page_hash, keys),
-          paragraph_keys: keys.join(" "), proof: typeof p.proof === "string" ? p.proof : null,
-          index_key: indexKey, index_hash: indexHash, created_at: createdAt,
+          paragraph_keys: keys.join(" "), proof: typeof p.proof === "string" ? p.proof : null, created_at: createdAt,
         });
         pages++;
         if (away) {
           offsite++;
-        } else if (!reuse) {
-          if (p.text && p.text.kind === "text") addFingerprint(p.text, key, 0);
-          let component = 1;
-          for (const img of Array.isArray(p.images) ? p.images : []) {
-            if (typeof img.pdq !== "string") continue;
-            addFingerprint({ kind: "image", profile: IMAGE_PROFILE, pdq: img.pdq, quality: img.quality ?? null, media_id: img.media_id ?? null }, key, component++);
-          }
-          if (extras && extras.text && extras.text.kind === "text" && extras.text.tier === "char") addFingerprint(extras.text, key, component++);
-          for (const k of [...keys, ...extraKeys]) {
-            pending.passages.push({ profile: SITE_INGEST.PASSAGE_PROFILE, passage_key: k, owner, ctid: key, component_idx: 0, unit: null });
+        } else {
+          const earlier = reuseByUrl.get(p.url);
+          const ids = p.part_ids;
+          placePart(key, earlier, PARTS.TEXT, record.profile, ids.text, key, (k) => {
+            if (p.text && p.text.kind === "text") addFingerprint(p.text, k, 0);
+            addPassages(keys, k);
+          });
+          pagePictures(p).forEach(({ id, img }, i) => {
+            placePart(key, earlier, PARTS.IMAGE, IMAGE_PROFILE, id, partKeyFor(key, PARTS.IMAGE, i + 1), (k) => {
+              addFingerprint({ kind: "image", profile: IMAGE_PROFILE, pdq: img.pdq, quality: img.quality ?? null, media_id: img.media_id ?? null }, k, 0);
+            });
+          });
+          if (ids.extras) {
+            placePart(key, earlier, PARTS.EXTRAS, record.profile, ids.extras, partKeyFor(key, PARTS.EXTRAS), (k) => {
+              if (extras.text && extras.text.kind === "text" && extras.text.tier === "char") addFingerprint(extras.text, k, 0);
+              addPassages(extraKeys, k);
+            });
           }
         }
         if (pendingRows() >= SITE_INGEST.MAX_SLICE_ROWS) {
@@ -499,4 +561,4 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
   return { enqueue, idle, processSnapshot, pruneDomain, reconcile, retryDue, start, stop };
 }
 
-module.exports = { createSiteIngest, checkPack, pageKeyFor, isSitePageKey, snapshotTxOf, snapshotOwner, onSite, keysOf, pageChange };
+module.exports = { createSiteIngest, checkPack, pageKeyFor, partKeyFor, pageKeyOfPart, isExtrasPart, isSitePageKey, snapshotTxOf, snapshotOwner, onSite, keysOf, pageChange };

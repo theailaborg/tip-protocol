@@ -38,8 +38,8 @@ const { withTxId } = require(path.join(SRC, "services", "helpers"));
 const { createSiteService } = require(path.join(SRC, "services", "site-service"));
 const { createContentService } = require(path.join(SRC, "services", "content-service"));
 const { createPrescanJobs } = require(path.join(SRC, "services", "prescan-jobs"));
-const { createSiteIngest, pageKeyFor, checkPack } = require(path.join(SRC, "perceptual", "site-ingest"));
-const { pageProofs, decodeProof, pageReuseKey } = require(path.join(SRC, "perceptual", "site-pack"));
+const { createSiteIngest, pageKeyFor, partKeyFor, pageKeyOfPart, checkPack } = require(path.join(SRC, "perceptual", "site-ingest"));
+const { pageProofs, decodeProof, pagePartIds } = require(path.join(SRC, "perceptual", "site-pack"));
 const { matchSitePassages, findSimilar } = require(path.join(SRC, "perceptual", "similar"));
 const { matchText } = require(path.join(SRC, "perceptual", "matcher"));
 const snapshotSchema = require(path.join(SRC, "schemas", "site-snapshot"));
@@ -150,6 +150,8 @@ const real = { bytes: base.bytes, root: base.root, page_count: base.page_count, 
 const LINES = base.lines;
 const firstUrl = LINES[0].url;
 const route = (pack) => `${SOURCE}/api/archive/pack/${shake256(pack.bytes)}`;
+// Where a page version's part of this kind has its index rows.
+const storeOf = async (dag, pageKey, kind = "text") => ((await dag.getSitePageParts(pageKey)).find((x) => x.kind === kind) || {}).store_key;
 
 // ════════════════════════════════════════════════════════════════════════════
 
@@ -358,7 +360,7 @@ describe("versions", () => {
     expect(Number(rows.get(LINES[2].url).changed)).toBe(1);
     expect(rows.get(firstUrl)).toEqual(expect.objectContaining({ kept: 1 }));
     expect(Number(rows.get(firstUrl).changed)).toBe(0);
-    expect(rows.get(firstUrl).index_key).toBe(pageKeyFor(tx1, firstUrl));
+    expect(await storeOf(fx.dag, pageKeyFor(tx2, firstUrl))).toBe(pageKeyFor(tx1, firstUrl));
   });
 
   test("a row indexed before its predecessor stored no change; the page read derives it the same way ingest does", async () => {
@@ -415,18 +417,25 @@ describe("similar", () => {
       .toEqual(expect.objectContaining({ modality: "site_text", shared_keys: 3, page_keys: own.length }));
     expect((await matchSitePassages(fx.dag, own.slice(0, 5), POSTER)).find((h) => h.ctid === key))
       .toEqual(expect.objectContaining({ shared_keys: 5, page_keys: own.length, score: 5 / own.length }));
-    expect((await matchText(fx.dag, other.text, {})).map((h) => h.ctid)).toContain(key);
+    expect((await matchText(fx.dag, other.text, {})).map((h) => h.ctid)).toContain(partKeyFor(key, "extras"));
   });
 
-  test("the reuse key is the page's exact text and its pictures: template-dependent fields, extras and picture order leave it", () => {
+  test("each part has its own content id: the exact text, each distinct picture with a PDQ, the extras with their text", () => {
+    const pic = (c) => ({ media_id: hex(c), pdq: c.repeat(64), quality: 90 });
     const p = { text_hash: hex("a"), page_hash: hex("b"), paragraph_keys: ["0123456789ab"], text: { kind: "text", tier: "char" },
-      images: [{ media_id: hex("1"), pdq: "ab".repeat(32), quality: 90 }, { media_id: hex("2"), pdq: null, quality: null }] };
-    const key = pageReuseKey(p);
-    expect(key).toBe(shake256(canonicalJson({ media_ids: [hex("1"), hex("2")], text_hash: hex("a") })));
-    expect(pageReuseKey({ ...p, page_hash: hex("c"), paragraph_keys: [], text: null, extras: { paragraph_keys: ["abcdef012345"], text: null } })).toBe(key);
-    expect(pageReuseKey({ ...p, images: [...p.images].reverse() })).toBe(key);
-    expect(pageReuseKey({ ...p, text_hash: hex("d") })).not.toBe(key);
-    expect(pageReuseKey({ ...p, images: p.images.slice(1) })).not.toBe(key);
+      images: [pic("1"), { media_id: hex("2"), pdq: null, quality: null }, pic("3"), pic("1")] };
+    const ids = pagePartIds(p);
+    expect(ids).toEqual({ text: hex("a"), images: [hex("1"), hex("3")], extras: null });
+    // Template-dependent fields leave every id.
+    expect(pagePartIds({ ...p, page_hash: hex("c"), paragraph_keys: [], text: null })).toEqual(ids);
+    expect(pagePartIds({ ...p, text_hash: hex("d") }).images).toEqual(ids.images);
+
+    const extras = { paragraph_keys: ["abcdef012345", "0123456789ab"], text: null };
+    const withExtras = pagePartIds({ ...p, extras });
+    expect(withExtras.extras).toBe(shake256(canonicalJson({ text_hash: hex("a"), extras: ["0123456789ab", "abcdef012345"] })));
+    expect(pagePartIds({ ...p, extras: { ...extras, paragraph_keys: [...extras.paragraph_keys].reverse() } }).extras).toBe(withExtras.extras);
+    expect(pagePartIds({ ...p, text_hash: hex("d"), extras }).extras).not.toBe(withExtras.extras);
+    expect(pagePartIds({ ...p, extras: { paragraph_keys: [], text: null } }).extras).toBeNull();
   });
 
   test("one shared paragraph key is not a match, two are", async () => {
@@ -667,15 +676,15 @@ describe("unchanged pages across snapshots", () => {
     const tx1 = await commitSnapshot(fx, real, { ts: t0, capturedAt: t0 - MIN });
     const tx2 = await commitSnapshot(fx, v2, { seq: 2, prev: tx1.tx_id, ts: t0 + 20 * MIN, capturedAt: t0 + 15 * MIN });
 
-    const rows = await fx.dag.listSitePages(tx2.tx_id);
-    const byUrl = new Map(rows.map((r) => [r.url, r]));
-    expect(byUrl.get(firstUrl).index_key).toBe(pageKeyFor(tx1.tx_id, firstUrl));
-    expect(byUrl.get(changedUrl).index_key).toBe(pageKeyFor(tx2.tx_id, changedUrl));
-    expect(rows.filter((r) => r.index_key === r.page_key).map((r) => r.url)).toEqual([changedUrl]);
+    const stored = (await fx.dag.listSitePageParts(tx2.tx_id)).filter((x) => x.store_key.startsWith(`site:${tx2.tx_id}:`));
+    expect(stored.map((x) => [x.kind, x.store_key])).toEqual([["text", pageKeyFor(tx2.tx_id, changedUrl)]]);
+    const first1 = pageKeyFor(tx1.tx_id, firstUrl);
+    expect(await storeOf(fx.dag, pageKeyFor(tx2.tx_id, firstUrl))).toBe(first1);
+    expect(await storeOf(fx.dag, pageKeyFor(tx2.tx_id, firstUrl), "image")).toBe(partKeyFor(first1, "image", 1));
     expect(await fx.dag.getPerceptualFingerprint(pageKeyFor(tx2.tx_id, firstUrl), 0)).toBeNull();
     expect(await fx.dag.getPerceptualFingerprint(pageKeyFor(tx2.tx_id, changedUrl), 0)).not.toBeNull();
-    expect(await fx.dag.getSitePageLastSeq(pageKeyFor(tx1.tx_id, firstUrl))).toBe(2);
-    expect(await fx.dag.getSitePageLastSeq(pageKeyFor(tx1.tx_id, changedUrl))).toBe(1);
+    expect(await fx.dag.getSitePartLastSeq(first1)).toBe(2);
+    expect(await fx.dag.getSitePartLastSeq(pageKeyFor(tx1.tx_id, changedUrl))).toBe(1);
 
     const page = await fx.siteService.getPage(SITE, { url: firstUrl });
     expect(page.seq).toBe(2);
@@ -692,11 +701,65 @@ describe("unchanged pages across snapshots", () => {
     const pagesBefore = (await fx.dag.listSitePages(tx1.tx_id)).length;
     const tx2 = await commitSnapshot(fx, v2, { seq: 2, prev: tx1.tx_id, ts: t0 + 20 * MIN, capturedAt: t0 + 15 * MIN });
 
-    const rows = await fx.dag.listSitePages(tx2.tx_id);
-    expect(rows.find((r) => r.url === sameUrl).index_key).toBe(pageKeyFor(tx1.tx_id, sameUrl));
-    expect(rows.filter((r) => r.index_key === r.page_key)).toEqual([]);
+    expect(await storeOf(fx.dag, pageKeyFor(tx2.tx_id, sameUrl))).toBe(pageKeyFor(tx1.tx_id, sameUrl));
+    expect((await fx.dag.listSitePageParts(tx2.tx_id)).filter((x) => x.store_key.startsWith(`site:${tx2.tx_id}:`))).toEqual([]);
     expect(await fx.dag.getPerceptualFingerprint(pageKeyFor(tx2.tx_id, sameUrl), 0)).toBeNull();
-    expect(rows.length).toBe(pagesBefore);
+    expect((await fx.dag.listSitePages(tx2.tx_id)).length).toBe(pagesBefore);
+  });
+
+  test("a changed picture is indexed alone: the page's text keeps the earlier version's rows", async () => {
+    const t0 = nowMs() - 40 * MIN;
+    const v2 = repack({ seq: 2, mutate: (lines) => { Object.assign(lines[0].images.find((i) => i.pdq), { media_id: hex("5"), pdq: "f0".repeat(32) }); return lines; } });
+    const fx = setup({ routes: { [route(real)]: real.bytes, [route(v2)]: v2.bytes } });
+    const tx1 = await commitSnapshot(fx, real, { ts: t0, capturedAt: t0 - MIN });
+    const tx2 = await commitSnapshot(fx, v2, { seq: 2, prev: tx1.tx_id, ts: t0 + 20 * MIN, capturedAt: t0 + 15 * MIN });
+
+    const key2 = pageKeyFor(tx2.tx_id, firstUrl);
+    const stored = (await fx.dag.listSitePageParts(tx2.tx_id)).filter((x) => x.store_key.startsWith(`site:${tx2.tx_id}:`));
+    expect(stored.map((x) => [x.kind, x.store_key])).toEqual([["image", partKeyFor(key2, "image", 1)]]);
+    expect(await storeOf(fx.dag, key2)).toBe(pageKeyFor(tx1.tx_id, firstUrl));
+    expect(await fx.dag.getPerceptualFingerprint(key2, 0)).toBeNull();
+    expect(await fx.dag.getPerceptualFingerprint(partKeyFor(key2, "image", 1), 0)).toEqual(expect.objectContaining({ modality: "image" }));
+  });
+
+  test("changed extras are indexed alone, and their keys still count toward the page's score with its text", async () => {
+    let target = null;
+    let other = null;
+    const withExtras = (seq, n, text) => repack({ seq, mutate: (lines) => {
+      target = lines.find((l) => l.paragraph_keys && l.paragraph_keys.length >= 20);
+      other = lines.find((l) => l !== target && l.paragraph_keys && l.paragraph_keys.length >= 12 && l.text && l.text.tier === "char");
+      target.extras = { paragraph_keys: other.paragraph_keys.slice(0, n), text: text ? other.text : null };
+      target.text_source = "raw-html";
+      return lines;
+    } });
+    const v1 = withExtras(1, 3, false);
+    const v2 = withExtras(2, 12, true);
+    const t0 = nowMs() - 40 * MIN;
+    const fx = setup({ routes: { [route(v1)]: v1.bytes, [route(v2)]: v2.bytes } });
+    const tx1 = await commitSnapshot(fx, v1, { ts: t0, capturedAt: t0 - MIN });
+    const tx2 = await commitSnapshot(fx, v2, { seq: 2, prev: tx1.tx_id, ts: t0 + 20 * MIN, capturedAt: t0 + 15 * MIN });
+
+    const key1 = pageKeyFor(tx1.tx_id, target.url);
+    const key2 = pageKeyFor(tx2.tx_id, target.url);
+    expect(await storeOf(fx.dag, key2)).toBe(key1);
+    expect(await storeOf(fx.dag, key2, "extras")).toBe(partKeyFor(key2, "extras"));
+    expect(await fx.dag.getPerceptualFingerprint(key2, 0)).toBeNull();
+    expect((await matchText(fx.dag, other.text, {})).map((h) => h.ctid)).toContain(partKeyFor(key2, "extras"));
+
+    const own = [...new Set(target.paragraph_keys)];
+    const added = other.paragraph_keys.slice(3, 12).filter((k) => !own.includes(k)).slice(0, 2);
+    expect(added).toHaveLength(2);
+    const hit = (await matchSitePassages(fx.dag, [...own.slice(0, 3), ...added], POSTER)).find((h) => h.ctid === key1);
+    expect(hit).toEqual(expect.objectContaining({ modality: "site_text", shared_keys: 5, page_keys: own.length }));
+  });
+
+  test("a picture a page lists twice is indexed once", async () => {
+    const twice = repack({ mutate: (lines) => { lines[0].images = [...lines[0].images, { ...lines[0].images.find((i) => i.pdq) }]; return lines; } });
+    const fx = setup({ routes: { [route(twice)]: twice.bytes } });
+    const tx = await commitSnapshot(fx, twice);
+    const pics = (await fx.dag.getSitePageParts(pageKeyFor(tx.tx_id, firstUrl))).filter((x) => x.kind === "image");
+    expect(pics).toHaveLength(new Set(LINES[0].images.filter((i) => i.pdq).map((i) => i.media_id)).size);
+    expect(new Set(pics.map((x) => x.part_hash)).size).toBe(pics.length);
   });
 
   test("after a change of site owner every page is indexed again", async () => {
@@ -706,9 +769,10 @@ describe("unchanged pages across snapshots", () => {
     const tx1 = await commitSnapshot(fx, real, { ts: t0, capturedAt: t0 - MIN });
     fx.dag.saveDomainBinding({ ...fx.dag.getDomainBinding(SITE), tip_id: POSTER, tx_id: `tx-${SITE}-2` });
     const tx2 = await commitSnapshot(fx, v2, { seq: 2, prev: tx1.tx_id, ts: t0 + 20 * MIN, capturedAt: t0 + 15 * MIN, signer: POSTER });
-    const rows = await fx.dag.listSitePages(tx2.tx_id);
-    expect(rows).toHaveLength(30);
-    expect(rows.every((r) => r.index_key === r.page_key)).toBe(true);
+    expect(await fx.dag.listSitePages(tx2.tx_id)).toHaveLength(30);
+    const parts = await fx.dag.listSitePageParts(tx2.tx_id);
+    expect(parts.filter((x) => x.kind === "text")).toHaveLength(30);
+    expect(parts.every((x) => pageKeyOfPart(x.store_key) === x.page_key)).toBe(true);
   });
 
   test("a private snapshot in between does not force a full re-index: rows come from the last indexed one", async () => {
@@ -720,7 +784,9 @@ describe("unchanged pages across snapshots", () => {
     const tx3 = await commitSnapshot(fx, v3, { seq: 3, prev: tx2.tx_id, ts: t0 + 40 * MIN, capturedAt: t0 + 35 * MIN });
     const rows = await fx.dag.listSitePages(tx3.tx_id);
     expect(rows).toHaveLength(30);
-    expect(rows.every((r) => r.index_key === pageKeyFor(tx1.tx_id, r.url))).toBe(true);
+    const parts = await fx.dag.listSitePageParts(tx3.tx_id);
+    expect(parts.length).toBeGreaterThan(30);
+    expect(parts.every((x) => x.store_key.startsWith(`site:${tx1.tx_id}:`))).toBe(true);
     expect(rows.every((r) => r.changed === null && r.kept === null)).toBe(true);
   });
 
@@ -860,6 +926,26 @@ describe("pruning old snapshots", () => {
   });
 });
 
+describe("pruning per part", () => {
+  test("an old picture no kept version uses goes; the text rows a kept version still uses stay", async () => {
+    const t0 = nowMs() - 40 * MIN;
+    const v2 = repack({ seq: 2, mutate: (lines) => { Object.assign(lines[0].images.find((i) => i.pdq), { media_id: hex("5"), pdq: "f0".repeat(32) }); return lines; } });
+    const fx = setup({ keep: 1, routes: { [route(real)]: real.bytes, [route(v2)]: v2.bytes } });
+    const tx1 = await commitSnapshot(fx, real, { ts: t0, capturedAt: t0 - MIN });
+    await commitSnapshot(fx, v2, { seq: 2, prev: tx1.tx_id, ts: t0 + 20 * MIN, capturedAt: t0 + 15 * MIN });
+
+    const key1 = pageKeyFor(tx1.tx_id, firstUrl);
+    expect((await fx.dag.getSiteIngest(tx1.tx_id)).state).toBe("pruned");
+    expect(await fx.dag.getSitePage(key1)).not.toBeNull();
+    expect(await fx.dag.getPerceptualFingerprint(key1, 0)).not.toBeNull();
+    expect(await fx.dag.getPerceptualFingerprint(partKeyFor(key1, "image", 1), 0)).toBeNull();
+    const left = (await fx.dag.getSitePageParts(key1)).map((x) => x.store_key);
+    expect(left).toContain(key1);
+    expect(left).not.toContain(partKeyFor(key1, "image", 1));
+    expect(left.every((k) => pageKeyOfPart(k) === key1)).toBe(true);
+  });
+});
+
 describe("pruning on a store whose writes land later", () => {
   test("the snapshot just indexed counts in the same pass, even when its state write is still queued", async () => {
     const t0 = nowMs() - 70 * MIN;
@@ -894,19 +980,19 @@ describe("a retry after a part-way run", () => {
     const tx1 = await commitSnapshot(fx, real, { ts: t0, capturedAt: t0 - MIN });
     const tx2 = await commitSnapshot(fx, v2, { seq: 2, prev: tx1.tx_id, ts: t0 + 20 * MIN, capturedAt: t0 + 15 * MIN });
     const key = pageKeyFor(tx2.tx_id, firstUrl);
-    const row = await fx.dag.getSitePage(key);
-    expect(row.index_key).toBe(pageKeyFor(tx1.tx_id, firstUrl));
+    expect(await storeOf(fx.dag, key)).toBe(pageKeyFor(tx1.tx_id, firstUrl));
 
-    // What a part-way run could leave: a page row pointing at index rows that are gone.
-    fx.dag.deleteSitePages([key]);
-    fx.dag.saveSitePages([{ ...row, index_key: `site:${hex("d")}:0000000000000000` }]);
+    // What a part-way run could leave: a part pointing at index rows that are gone.
+    const stale = (await fx.dag.getSitePageParts(key)).find((x) => x.kind === "text");
+    fx.dag.deleteSitePageParts([stale]);
+    fx.dag.saveSitePageParts([{ ...stale, store_key: `site:${hex("d")}:0000000000000000` }]);
     fx.dag.saveSiteIngest({ ...(await fx.dag.getSiteIngest(tx2.tx_id)), state: "indexing", pages: 1, next_attempt_at: 0 });
 
     const restarted = createSiteIngest({ dag: fx.dag, sources: [SOURCE], fetchImpl: fx.fetchImpl, log: fx.log });
     await restarted.reconcile();
     await restarted.idle();
     expect(await fx.dag.getSiteIngest(tx2.tx_id)).toEqual(expect.objectContaining({ state: "done", pages: 30 }));
-    expect((await fx.dag.getSitePage(key)).index_key).toBe(pageKeyFor(tx1.tx_id, firstUrl));
+    expect(await storeOf(fx.dag, key)).toBe(pageKeyFor(tx1.tx_id, firstUrl));
     expect(await fx.dag.listSitePages(tx2.tx_id)).toHaveLength(30);
   });
 });
