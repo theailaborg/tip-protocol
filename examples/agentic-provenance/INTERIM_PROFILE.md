@@ -20,7 +20,7 @@ of the example is unchanged.
 | 7 | Stop notices (`tip-stop/1`) to each site's `stop_uri`, repeated each minute until a signed `tip-stop-ack/1`; cannot be lifted | Not yet | Sites publish a `stop_uri`. This example's Stop All is the full-design kind (it can be resumed) |
 | 8 | Interim agent record (`tip-interim-agent/1`), registered as a content record, up to 30 days | Not yet | |
 | 9 | Interim key record (`tip-interim-key/1`); receipts name `receipt_key_id` | Not yet | Receipts name the site key in full |
-| 10 | Receipts site-signed; seals published; seal digests registered daily as content records | Partly | Signed receipts and signed checkpoints (seals) exist; registering seal digests on TIP is not yet done |
+| 10 | Receipts site-signed; seals published; seal digests registered daily as content records | Partly | Signed receipts; `tip-seal/1` seals over an RFC 9162 log with consistency proofs between seals, as Section 12.2 requires ([`rfc9162.py`](rfc9162.py)). Registering seal digests on TIP is not yet done |
 | 11 | The verifier never returns `valid`: `indeterminate` or `invalid`, with `site_signed`, `held` or `sealed`, qualifiers `approved`, `anchored_each` | Yes | `interim_profile.verify()`; a receipt outside the profile, or a commit the profile forbids, is `invalid` |
 | 12 | What waits for the full design (Stop All, roles, break-glass, multi-site `counter`, ...) | Noted | This example also implements some full-design parts (Stop All, limits across sites); they stay outside the interim profile |
 | 13 | A root Mandate granting a verb other than `read` or `inspect` carries `live` (`live_required`) | Partly | The presence of `live` is enforced. Fresh live statements are not yet checked |

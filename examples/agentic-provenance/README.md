@@ -204,6 +204,20 @@ under the root issuer's approval of that one request, requires `live` for
 writes, and its verifier never returns `valid` (`interim_profile.verify`).
 The table states what is not implemented yet.
 
+## Receipt log and TIP Seals (Section 12.2)
+
+Section 12.2 of TIP for AI Agents 1.11 asks for a receipt log with the tree
+shape and proofs of RFC 9162, hashed with SHAKE-256, and notes that TIP's
+`shared/merkle.js` builds a different tree without consistency proofs.
+[`rfc9162.py`](rfc9162.py) is that log: appends keep only the right edge of
+complete subtrees, it serves inclusion and consistency proofs for any size,
+and it signs `tip-seal/1` seals (`log_id`, `size`, `root`, `sealed_at`,
+`receipt_key_id`, `prev`). `test_rfc9162.py` matches the RFC 6962 reference
+roots and proofs with SHA-256, checks every proof for logs up to 70 leaves
+with SHAKE-256, refuses a forked log and a broken seal chain, and has
+[`rfc9162.js`](rfc9162.js), written separately on `@noble/hashes`, verify the
+same proofs. `shared/merkle.js` and the node's state tree are not touched.
+
 ## A shared limit that survives crashes
 
 `durable_ledger.py` keeps the shared limit's rules (reserved + consumed +
