@@ -87,7 +87,7 @@ class Launcher:
         """Decide on a run request. The admission is signed whether it admits or refuses."""
         now = self.clock()
         b = request["body"]
-        root, mandate = chain[0]["body"], chain[-1]["body"]
+        root = chain[0]["body"]
         reason = None
         signer_key = directory.key_for(b.get("signer", ""))
         if not ta._verify_record(request, "signer_key") or signer_key != b.get("signer_key"):

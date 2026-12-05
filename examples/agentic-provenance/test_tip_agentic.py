@@ -7,7 +7,6 @@ License: TIPCL-1.0 (see LICENSE.txt at the repository root).
 
 from __future__ import annotations
 
-import copy
 import json
 
 import pytest

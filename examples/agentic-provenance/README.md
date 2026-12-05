@@ -9,6 +9,20 @@ public keys. It reuses TIP's existing primitives and conventions. It does not
 change the DAG, the transaction format, trust scoring or consensus, so it sits
 outside the RFC process. A protocol-level version would go through an RFC.
 
+## Start here
+
+| If you want to... | Run or read |
+|---|---|
+| See how far this implements TIP for AI Agents 1.11, item by item | `python3 interim_conformance.py`, then [`INTERIM_PROFILE.md`](INTERIM_PROFILE.md) |
+| Run everything | `npm install` at the repository root, then `python -m pytest -q` here (518 tests; 35 start a TIP node from this repository) |
+| Check the records with TIP's own JavaScript | `node verify_vectors.js` and `node verify_interim_vectors.js` |
+| Read the record format | [`SPEC.md`](SPEC.md) |
+| See how it maps to OWASP, IETF and regulation | [`STANDARDS.md`](STANDARDS.md) |
+| See it in a browser | the replay at https://tip-research-explorer.vercel.app/proof |
+
+Nothing here changes the node, the DAG, the transaction format or consensus.
+Everything on TIP goes through endpoints a node already serves.
+
 ## In plain words
 
 1. A company with a TIP-ID gives its AI agent a signed permission slip: this
@@ -197,63 +211,47 @@ python -m pytest -q test_tip_node.py
 
 [`INTERIM_PROFILE.md`](INTERIM_PROFILE.md) goes through Section 23.2 of TIP
 for AI Agents 1.11 (the interim profile The AI Lab deploys now) item by item.
-With `SiteGateway(..., profile="interim")` a site declares the profile in its
-endpoint definitions and every receipt, refuses Mandates longer than 24 hours
-or deeper than `max_depth`, allows the six basic verbs, lets `delete` run only
-under the root issuer's approval of that one request, requires `live` for
-writes, and its verifier never returns `valid` (`interim_profile.verify`).
-The table states what is not implemented yet.
+All 17 items are implemented and tested; a site opts in with
+`SiteGateway(..., profile="interim")`, and the default behaviour of the
+example is unchanged. The sections below describe each part.
 
 ## The interim profile, checked in one command
 
     python3 interim_conformance.py
 
 runs the tests behind each item of Section 23.2 of TIP for AI Agents 1.11 and
-prints, item by item, what is declared (yes, partly) beside what just passed.
+prints each item beside what just passed.
 An item whose tests fail is reported FAIL and the command exits non-zero.
 [`INTERIM_PROFILE.md`](INTERIM_PROFILE.md) says, for each item, what is done
 and what is not.
 
-## Checked in Node with TIP's own crypto
+## Receipt log and TIP Seals (Section 12.2)
 
-`vectors/interim-v1.json` holds one signed example of every record the
-interim profile adds (`tip-stop/1`, `tip-stop-ack/1`, `tip-seal/1`,
-`tip-live/1`, `tip-interim-agent/1`, `tip-interim-key/1`,
-`tip-approval-challenge/1`, `tip-run-request/1`, `tip-run-admission/1`,
-`tip-run-event/1`, `tip-run-stop/1`, `tip-run-stop-ack/1`) and RFC 9162
-proofs. `node verify_interim_vectors.js` checks them all with
-`shared/crypto.js` and `@noble`, written separately from the Python code:
-signatures, the FIPS 204 context on live statements, both signatures on
-interim records, salted audiences, seal links and consistency, run
-admissions, and three records that must be refused (79 checks).
-`make_interim_vectors.py` writes the file.
+Section 12.2 of TIP for AI Agents 1.11 asks for a receipt log with the tree
+shape and proofs of RFC 9162, hashed with SHAKE-256, and notes that TIP's
+`shared/merkle.js` builds a different tree without consistency proofs.
+[`rfc9162.py`](rfc9162.py) is that log: appends keep only the right edge of
+complete subtrees, it serves inclusion and consistency proofs for any size,
+and it signs `tip-seal/1` seals (`log_id`, `size`, `root`, `sealed_at`,
+`receipt_key_id`, `prev`). `test_rfc9162.py` matches the RFC 6962 reference
+roots and proofs with SHA-256, checks every proof for logs up to 70 leaves
+with SHAKE-256, refuses a forked log and a broken seal chain, and has
+[`rfc9162.js`](rfc9162.js), written separately on `@noble/hashes`, verify the
+same proofs. `shared/merkle.js` and the node's state tree are not touched.
 
-## TIP at the MCP boundary
+## Stop notices and the emergency stop (Section 23.2, items 7 and 17)
 
-[`mcp_adapter.py`](mcp_adapter.py) makes an MCP server a TIP receiving
-site, as the standard's MCP mapping says. Every `tools/call` carries the
-agent's signed Action Request and mandates in `_meta` and gets a
-site-signed receipt back, refusals included; the server refuses a signed
-request that is not the tool call it arrived with; the `Mcp-Method` header
-must name the method; a delete answers `input_required` with the site's
-approval challenge and goes through on the second round trip with a TIP
-Approval. The agent's client pins the approved tool manifest's digest
-(Section 15.2) and refuses to call a tool whose description changed until
-the principal approves it again. The standard does not name the `_meta`
-keys; the ones used here are listed in the module.
-
-## Live status, TIP Approval and agent runs (items 13, 16, 14)
-
-[`live_status.py`](live_status.py) is the issuer's responder and the site's
-check of `tip-live/1` statements: any write needs a fresh active statement,
-and a stopped or forked one ends the mandate. [`tip_approval.py`](tip_approval.py)
-is TIP Approval: a challenge signed by the site, a user-verified WebAuthn
-assertion from a second device, the approval registered on TIP as its one
-signature before the site acts, used once. [`run_profile.py`](run_profile.py)
-is the run profile: launchers, admissions, `run_ref`, generations, run stops
-and a sealed run log. `test_emergency_stop.py` runs item 17 end to end on a
-node: a fresh biometric, the stop to a known site and to the responder (which
-stops a site the client never knew), registration on TIP, and a key change.
+[`stop_notice.py`](stop_notice.py) gives a site a `stop_uri` desk that takes
+`tip-stop/1` notices as `application/tip-stop+json`, checks the salted
+audience, the signer's key in effect, the time window and the nonce, keeps a
+stop list that the gateway reads inside check 12 (later requests are refused
+with `stopped`), and answers with a `tip-stop-ack/1` signed by its receipt key
+and appended to its RFC 9162 receipt log. The client side repeats each send
+once a minute until a valid acknowledgment arrives and shows which sites have
+acknowledged. `emergency_stop()` is one notice with target `all`; it is not
+TIP Stop All and is never called that. `test_stop_notice.py` covers refusals,
+the cutoff, who may stop what, a forged acknowledgment, a site that is down
+and comes back, and the agent signer's refusal.
 
 ## On a running TIP node, with no ledger change (items 8, 9, 10, 16, 17)
 
@@ -270,33 +268,46 @@ For item 16 the site also reads status from the nodes at the moment of action
 and writes `status_seen` into the receipt. The tests run against
 `local_tip_node.js`, the node's own API, DAG and commit handler in memory.
 
-## Stop notices and the emergency stop (Section 23.2, items 7 and 17)
+## Live status, TIP Approval and agent runs (items 13, 16, 14)
 
-[`stop_notice.py`](stop_notice.py) gives a site a `stop_uri` desk that takes
-`tip-stop/1` notices as `application/tip-stop+json`, checks the salted
-audience, the signer's key in effect, the time window and the nonce, keeps a
-stop list that the gateway reads inside check 12 (later requests are refused
-with `stopped`), and answers with a `tip-stop-ack/1` signed by its receipt key
-and appended to its RFC 9162 receipt log. The client side repeats each send
-once a minute until a valid acknowledgment arrives and shows which sites have
-acknowledged. `emergency_stop()` is one notice with target `all`; it is not
-TIP Stop All and is never called that. `test_stop_notice.py` covers refusals,
-the cutoff, who may stop what, a forged acknowledgment, a site that is down
-and comes back, and the agent signer's refusal.
+[`live_status.py`](live_status.py) is the issuer's responder and the site's
+check of `tip-live/1` statements: any write needs a fresh active statement,
+and a stopped or forked one ends the mandate. [`tip_approval.py`](tip_approval.py)
+is TIP Approval: a challenge signed by the site, a user-verified WebAuthn
+assertion from a second device, the approval registered on TIP as its one
+signature before the site acts, used once. [`run_profile.py`](run_profile.py)
+is the run profile: launchers, admissions, `run_ref`, generations, run stops
+and a sealed run log. `test_emergency_stop.py` runs item 17 end to end on a
+node: a fresh biometric, the stop to a known site and to the responder (which
+stops a site the client never knew), registration on TIP, and a key change.
 
-## Receipt log and TIP Seals (Section 12.2)
+## TIP at the MCP boundary
 
-Section 12.2 of TIP for AI Agents 1.11 asks for a receipt log with the tree
-shape and proofs of RFC 9162, hashed with SHAKE-256, and notes that TIP's
-`shared/merkle.js` builds a different tree without consistency proofs.
-[`rfc9162.py`](rfc9162.py) is that log: appends keep only the right edge of
-complete subtrees, it serves inclusion and consistency proofs for any size,
-and it signs `tip-seal/1` seals (`log_id`, `size`, `root`, `sealed_at`,
-`receipt_key_id`, `prev`). `test_rfc9162.py` matches the RFC 6962 reference
-roots and proofs with SHA-256, checks every proof for logs up to 70 leaves
-with SHAKE-256, refuses a forked log and a broken seal chain, and has
-[`rfc9162.js`](rfc9162.js), written separately on `@noble/hashes`, verify the
-same proofs. `shared/merkle.js` and the node's state tree are not touched.
+[`mcp_adapter.py`](mcp_adapter.py) makes an MCP server a TIP receiving
+site, as the standard's MCP mapping says. Every `tools/call` carries the
+agent's signed Action Request and mandates in `_meta` and gets a
+site-signed receipt back, refusals included; the server refuses a signed
+request that is not the tool call it arrived with; the `Mcp-Method` header
+must name the method; a delete answers `input_required` with the site's
+approval challenge and goes through on the second round trip with a TIP
+Approval. The agent's client pins the approved tool manifest's digest
+(Section 15.2) and refuses to call a tool whose description changed until
+the principal approves it again. The standard does not name the `_meta`
+keys; the ones used here are listed in the module.
+
+## Checked in Node with TIP's own crypto
+
+`vectors/interim-v1.json` holds one signed example of every record the
+interim profile adds (`tip-stop/1`, `tip-stop-ack/1`, `tip-seal/1`,
+`tip-live/1`, `tip-interim-agent/1`, `tip-interim-key/1`,
+`tip-approval-challenge/1`, `tip-run-request/1`, `tip-run-admission/1`,
+`tip-run-event/1`, `tip-run-stop/1`, `tip-run-stop-ack/1`) and RFC 9162
+proofs. `node verify_interim_vectors.js` checks them all with
+`shared/crypto.js` and `@noble`, written separately from the Python code:
+signatures, the FIPS 204 context on live statements, both signatures on
+interim records, salted audiences, seal links and consistency, run
+admissions, and three records that must be refused (79 checks).
+`make_interim_vectors.py` writes the file.
 
 ## A shared limit that survives crashes
 
@@ -340,7 +351,7 @@ Python 3.11+ and a `cryptography` release with ML-DSA support (tested with 50.0.
 ```bash
 cd examples/agentic-provenance
 python -m pip install "cryptography>=50" pytest
-python -m pytest -q                 # 267 tests (one needs Node and npm packages)
+python -m pytest -q                 # 518 tests; with Node and `npm install` at the root, 35 of them start a TIP node
 python demo.py --export out/        # narrated run, writes evidence bundles
 ```
 
@@ -363,6 +374,7 @@ node examples/agentic-provenance/verify_with_tip.js examples/agentic-provenance/
 | Post-quantum agility | every record names its signature and hash algorithm; an unlisted, missing or relabelled algorithm is refused even when the signature maths is valid |
 | Accountability checks | published site keys, roles and rotation; Stop All and resume, including back-dated records; human approval bound to one request; purpose on every Mandate; `unknown` for missing evidence; early warning before shared limits; personal record paths kept out of Receipts; concurrent edits from one base (see `test_conformance.py`) |
 | Further checks | reconciliation of agent claims with Receipts; refusal on the next request at every gateway; signed conformance report; input and output fingerprints with Origin Codes; a shared limit ledger with escrow leases; retention profiles; ML-KEM-768 sealing (`test_conformance.py`) |
+| TIP for AI Agents 1.11 | every Section 23.2 item (`interim_conformance.py`): mandate fields, live statements (stale, stopped, suspended, forked, narrowed), TIP Approval (wrong approver, no user verification, wrong device, not registered, reused, another request), stop notices and acknowledgments, the emergency stop on a node with a key change, agent and key records (two signatures, two controllers, replaced keys, unbound origins, withdrawal), seals and forks, runs (missing, unknown, stale, stopped, expired, over `max_runs`), MCP tool calls (changed manifest, mismatched request, wrong header, forged receipt) |
 | Education | scholarship over-reading, vendor support scope and window, grade changes after results day, back-dated certificates and re-issues, proctoring early warning and Stop All, a campus offline (`test_education.py`) |
 
 Each safety check was also removed one at a time to confirm that at least one test fails without it.
@@ -483,22 +495,22 @@ and can require an audience on every request (`require_audience=True`).
 
 ## Limits
 
-- The identity directory is in memory. In production it is the TIP identity record for each TIP-ID.
-- `decided_at` comes from the site's clock. Anchoring checkpoint roots in TIP would give the log an external timestamp. This demo does not write to a TIP node.
-- A site could withhold a receipt. Agents keeping their own receipts and anchored checkpoints narrow that gap; they do not close it.
-- There are no consistency proofs between checkpoints yet, so a site that rewrites or forks its log is not detected by per-receipt checks. Each receipt is tamper-evident; append-only history across checkpoints needs consistency proofs (RFC 9162 style) or checkpoints anchored on TIP.
-- The revocation registry is in memory. In production its ordering and timestamps would come from TIP's DAG.
+- One machine. The tests start TIP nodes from this repository with consensus replaced by a queue the test commits; test identities and domain bindings are added to the DAG directly, as the node's own tests do.
+- Without `TipNodeDirectory`, the identity directory and revocation registry are in memory; with it they come from TIP nodes.
+- `decided_at` comes from the site's clock. Seals registered on TIP fix when a log existed, not when each receipt was decided; seals are site-signed and not witnessed (witnessing waits for TIP's ledger changes).
+- A site could withhold a receipt. Agents keeping their own receipts, and seals registered on TIP with consistency proofs between them, narrow that gap; they do not close it.
 - Requests without a valid signature still receive a signed refusal and a log entry, so a flood of junk requests grows the log. A deployment should rate-limit before the gateway. Replay keys are pruned after twice the clock-skew window.
 - `audience` is optional unless the site sets `require_audience=True`; without it, a request could be replayed at another site within the skew window.
-- A stolen agent key works until it is revoked or the delegation expires. Short validity windows limit the damage.
-- `tip-agent:` identifiers are illustrative. An agent namespace in TIP URIs would be an RFC decision.
+- A stolen agent key works until it is revoked, stopped or the delegation expires. Short validity windows, stop notices and live status limit the damage.
+- Outside the interim profile, `tip-agent:` identifiers are illustrative; under it, agents are named by interim agent records registered on TIP. Ledger agent identifiers (`tip://agent/`) wait for TIP's agent transactions.
+- The money and messaging verbs have no endpoint here, and tests use a software WebAuthn authenticator and an in-process live responder.
 - Timing printed by `demo.py` is one machine, one thread, and re-signs the checkpoint on every receipt. It is indicative only.
 
 ## Possible next steps
 
-1. Anchor each site's checkpoint roots under its TIP-ID, so log history is publicly timestamped.
-2. Run the same evidence contract against one real workflow with a TIP sandbox.
-3. If useful to the maintainers, an RFC for delegation and revocation records as TIP transaction types, with Node and Python reference implementations.
+1. Run the interim profile against one real workflow with a TIP test environment and a real second-device authenticator.
+2. An A2A Agent Card signed by the controller, reusing the delegation chain.
+3. If useful to the maintainers, an RFC for agent records, receipt-key records and seal registration as ledger transactions, with this code and its vectors as the reference.
 
 License: TIPCL-1.0, see [LICENSE.txt](../../LICENSE.txt).
 
@@ -754,8 +766,9 @@ which case it falls back to its own local counter and the Receipt says
 and the mode (`ledger`, `lease` or `fail-open`). EMILIA leaves offline
 spending out of scope and has no lease implementation, so the leases are our
 extension, and EMILIA itself is an individual Experimental draft, not a
-standard. Limits: the ledger is in memory and single-process, not replicated
-or durable; a site that re-reads a person offline counts them again against
+standard. Limits: this ledger is in memory and single-process
+([`durable_ledger.py`](durable_ledger.py) keeps the same rules in SQLite,
+across processes and crashes, on one host; neither is replicated); a site that re-reads a person offline counts them again against
 its lease (over-counting, never under-counting); the verifier checks a
 Receipt's own counters but cannot check them against the ledger or a lease
 without those records.

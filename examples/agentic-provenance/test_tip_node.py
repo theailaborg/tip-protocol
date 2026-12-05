@@ -12,7 +12,6 @@ answer wins when they differ.
 """
 
 import json
-import os
 import shutil
 import socket
 import subprocess

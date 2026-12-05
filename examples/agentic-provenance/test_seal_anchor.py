@@ -99,7 +99,6 @@ def test_the_same_seal_is_registered_once_and_anchoring_is_daily(node):
 # -- Item 16 end to end on a node: agent record, live status, second device,
 #    approval registered on TIP before the site acts ---------------------------
 
-import interim_profile  # noqa: E402
 import interim_records as ir  # noqa: E402
 import live_status as ls  # noqa: E402
 import tip_approval as tap  # noqa: E402

@@ -1450,7 +1450,7 @@ def test_item25_which_action_made_finds_the_producing_receipt():
     first_req, first, _, content = write_output(w, 1, digital_source_type=AI)
     write_output(w, 2)
     edit = w.edit(content=b"balance=+7")
-    edited = w.submit(edit, content=b"balance=+7")
+    assert w.submit(edit, content=b"balance=+7")["receipt"]["body"]["decision"] == "committed"
     found = ta.which_action_made(ta.content_hash(content), w.gw)
     assert found == first["receipt"] and found["body"]["request"] == ta.record_id(first_req)
     assert ta.which_action_made(ta.content_hash(b"balance=+7"), w.gw)["body"]["request"] == ta.record_id(edit)

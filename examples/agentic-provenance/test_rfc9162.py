@@ -1,7 +1,6 @@
 """RFC 9162 receipt log and TIP Seals (TIP for AI Agents 1.11, Section 12.2)."""
 
 import hashlib
-import itertools
 import random
 import shutil
 import subprocess
@@ -116,7 +115,7 @@ def receipts_from_a_gateway(n):
 def test_seals_over_real_receipts_chain_and_extend():
     site, receipts, now = receipts_from_a_gateway(9)
     log = r.MerkleLog()
-    seals, proofs, sizes = [], [[]], []
+    seals, proofs = [], [[]]
     prev = None
     for i, rec in enumerate(receipts, 1):
         log.append(bytes.fromhex(ta.record_id(rec)))       # leaf = digest of the signed receipt
