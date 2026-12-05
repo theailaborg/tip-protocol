@@ -193,6 +193,18 @@ cd examples/agentic-provenance
 python -m pytest -q test_tip_node.py
 ```
 
+## A shared limit that survives crashes
+
+`durable_ledger.py` keeps the shared limit's rules (reserved + consumed +
+leased never above the total) in SQLite: every reserve, commit, release and
+lease is one transaction, the rule is also a CHECK constraint on the table,
+and the journal is written with full sync. `test_durable_ledger.py` kills a
+process inside each kind of transaction and finds the ledger exactly as it
+was, races 12 processes for 5 units and gets exactly 5, and runs two hospital
+sites against one ledger across a restart. A reservation left open by a crash
+stays held until an operator releases it. Across hosts, the same tables and
+transactions would live in Postgres.
+
 ## Specification and test vectors
 
 [`SPEC.md`](SPEC.md) writes down every record: the envelope, the exact
