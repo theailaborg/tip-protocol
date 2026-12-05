@@ -204,6 +204,31 @@ under the root issuer's approval of that one request, requires `live` for
 writes, and its verifier never returns `valid` (`interim_profile.verify`).
 The table states what is not implemented yet.
 
+## The interim profile, checked in one command
+
+    python3 interim_conformance.py
+
+runs the tests behind each item of Section 23.2 of TIP for AI Agents 1.11 and
+prints, item by item, what is declared (yes, partly) beside what just passed.
+An item whose tests fail is reported FAIL and the command exits non-zero.
+[`INTERIM_PROFILE.md`](INTERIM_PROFILE.md) says, for each item, what is done
+and what is not.
+
+## On a running TIP node, with no ledger change (items 8, 9, 10, 16, 17)
+
+[`seal_anchor.py`](seal_anchor.py) and
+[`interim_records.py`](interim_records.py) put the interim profile's records
+on TIP the way Section 23.2 says, as ordinary content records sent to the
+node's public `POST /v1/content/register` and read back from
+`GET /v1/content/:ctid`: seal digests (item 10, daily), the approval before
+an irreversible action is allowed to run (item 16 and Section 12.13, with
+`anchor_ctid` and `anchor_ledger_time` in the receipt), the emergency stop
+notice (item 17), interim agent records and site key records (items 8 and 9,
+each signed twice and withdrawn through the node's public retract endpoint).
+For item 16 the site also reads status from the nodes at the moment of action
+and writes `status_seen` into the receipt. The tests run against
+`local_tip_node.js`, the node's own API, DAG and commit handler in memory.
+
 ## Stop notices and the emergency stop (Section 23.2, items 7 and 17)
 
 [`stop_notice.py`](stop_notice.py) gives a site a `stop_uri` desk that takes
