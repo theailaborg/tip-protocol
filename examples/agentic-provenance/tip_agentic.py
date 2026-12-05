@@ -1437,6 +1437,8 @@ class SiteGateway:
         self.profile = profile
         self.stop_uri = stop_uri
         self._approvals_used: set[str] = set()
+        # A stop_notice.StopDesk, when the site accepts tip-stop/1 notices.
+        self.stop_desk = None
         # Declared safe-state actions, as (action, resource prefix). While the
         # revocation registry cannot be read, only these stay available, on
         # the last good copy of the registry, and their Receipts are marked
@@ -1841,6 +1843,12 @@ class SiteGateway:
                     return decide("rejected", f"approval_required: {why}")
                 self._approvals_used.add(record_id(approval))
                 extra["approval"] = record_id(approval)
+        # TIP for AI Agents 1.11, Section 23.2 item 7: the site's stop list
+        # (tip-stop/1 notices it accepted) is checked inside check 12.
+        if self.stop_desk is not None:
+            why = self.stop_desk.covers([by_id[c] for c in body["chain"] if c in by_id])
+            if why is not None:
+                return decide("rejected", f"stopped: {why}")
         stop = self.directory.stop_in_effect(auth.principal, now)
         if stop is not None:
             return decide("rejected", f"principal issued Stop All {stop[0][:12]}, in effect from {stop[1]}")

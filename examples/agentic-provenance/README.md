@@ -204,6 +204,20 @@ under the root issuer's approval of that one request, requires `live` for
 writes, and its verifier never returns `valid` (`interim_profile.verify`).
 The table states what is not implemented yet.
 
+## Stop notices and the emergency stop (Section 23.2, items 7 and 17)
+
+[`stop_notice.py`](stop_notice.py) gives a site a `stop_uri` desk that takes
+`tip-stop/1` notices as `application/tip-stop+json`, checks the salted
+audience, the signer's key in effect, the time window and the nonce, keeps a
+stop list that the gateway reads inside check 12 (later requests are refused
+with `stopped`), and answers with a `tip-stop-ack/1` signed by its receipt key
+and appended to its RFC 9162 receipt log. The client side repeats each send
+once a minute until a valid acknowledgment arrives and shows which sites have
+acknowledged. `emergency_stop()` is one notice with target `all`; it is not
+TIP Stop All and is never called that. `test_stop_notice.py` covers refusals,
+the cutoff, who may stop what, a forged acknowledgment, a site that is down
+and comes back, and the agent signer's refusal.
+
 ## Receipt log and TIP Seals (Section 12.2)
 
 Section 12.2 of TIP for AI Agents 1.11 asks for a receipt log with the tree
