@@ -664,6 +664,7 @@ def issue_delegation(
     exposure: dict | None = None,
     approval_required: list[str] | None = None,
     purpose: str | None = None,
+    profile_fields: dict | None = None,
 ) -> dict:
     """Sign a Mandate authorising an agent key (wire type remains delegation).
 
@@ -692,6 +693,10 @@ def issue_delegation(
         **({"exposure": copy.deepcopy(exposure)} if exposure is not None else {}),
         **({"approval_required": sorted(approval_required)} if approval_required is not None else {}),
         **({"purpose": purpose} if purpose is not None else {}),
+        # Fields of the TIP for AI Agents interim profile (Section 23.2), such
+        # as profile, issuer_epoch, max_depth, max_status_age and live; see
+        # interim_profile.py. They are signed with the rest of the Mandate.
+        **(copy.deepcopy(profile_fields) if profile_fields else {}),
     })
 
 
@@ -1420,8 +1425,18 @@ class SiteGateway:
         seal_for: bytes | None = None,
         max_backdate_ms: int | None = None,
         safe_state_actions: Iterable[tuple[str, str]] = (),
+        profile: str | None = None,
+        stop_uri: str | None = None,
     ) -> None:
         self.signer = signer
+        # TIP for AI Agents 1.11, Section 23.2: a site that declares the
+        # interim profile applies its rules (interim_profile.py) and states the
+        # profile in its endpoint definitions and in every receipt.
+        if profile not in (None, "interim"):
+            raise ValueError("this example implements only the interim profile")
+        self.profile = profile
+        self.stop_uri = stop_uri
+        self._approvals_used: set[str] = set()
         # Declared safe-state actions, as (action, resource prefix). While the
         # revocation registry cannot be read, only these stay available, on
         # the last good copy of the registry, and their Receipts are marked
@@ -1713,6 +1728,13 @@ class SiteGateway:
             return False
         return any(action == a and resource.startswith(prefix) for a, prefix in self.safe_state_actions)
 
+    def endpoint_definition(self) -> dict:
+        """What the site publishes about itself: its TIP-ID, receipt key, and
+        under the interim profile the profile and where stop notices go."""
+        return {"site": self.site_identity, "receipt_key": self.signer.public_key_hex,
+                **({"profile": self.profile} if self.profile else {}),
+                **({"stop_uri": self.stop_uri} if self.stop_uri else {})}
+
     def submit(self, request, delegations, revocations=(), content=None, upstream_evidence=None,
                approval=None):
         # All agents sharing this gateway check and consume budgets under one
@@ -1800,16 +1822,30 @@ class SiteGateway:
         # so they take effect now and are visible to every later check.
         for rv in revocations:
             self.directory.publish_revocation(rv, now)
-        auth = check_authority(
-            body, {record_id(d): d for d in delegations}, revocations, self.directory, now
-        )
+        by_id = {record_id(d): d for d in delegations}
+        auth = check_authority(body, by_id, revocations, self.directory, now)
+        if self.profile == "interim":
+            extra["profile"] = "interim"
         if auth.status != VALID:
             return decide("rejected", auth.reason)
+        if self.profile == "interim":
+            import interim_profile
+            problem = interim_profile.chain_problem([by_id[i] for i in body["chain"]], body["action"])
+            if problem is not None:
+                return decide("rejected", f"{problem[0]}: {problem[1]}")
+            if interim_profile.needs_approval(body["action"]):
+                why = interim_profile.approval_problem(approval, request, by_id[body["chain"][0]],
+                                                       auth.agent_keys, self.directory, now,
+                                                       self._approvals_used)
+                if why is not None:
+                    return decide("rejected", f"approval_required: {why}")
+                self._approvals_used.add(record_id(approval))
+                extra["approval"] = record_id(approval)
         stop = self.directory.stop_in_effect(auth.principal, now)
         if stop is not None:
             return decide("rejected", f"principal issued Stop All {stop[0][:12]}, in effect from {stop[1]}")
         deadline = self.directory.deadline_in_effect(self.site_identity, body["action"], body["resource"], now)
-        if body["action"] in auth.approval_required or deadline is not None:
+        if (body["action"] in auth.approval_required or deadline is not None) and "approval" not in extra:
             approved = check_approval(approval, request, auth.agent_keys, self.directory, now)
             if approved.status != VALID:
                 why = f" after deadline {deadline[0][:12]} (in effect from {deadline[1]})" if deadline else ""

@@ -193,6 +193,17 @@ cd examples/agentic-provenance
 python -m pytest -q test_tip_node.py
 ```
 
+## The interim profile of TIP for AI Agents 1.11
+
+[`INTERIM_PROFILE.md`](INTERIM_PROFILE.md) goes through Section 23.2 of TIP
+for AI Agents 1.11 (the interim profile The AI Lab deploys now) item by item.
+With `SiteGateway(..., profile="interim")` a site declares the profile in its
+endpoint definitions and every receipt, refuses Mandates longer than 24 hours
+or deeper than `max_depth`, allows the six basic verbs, lets `delete` run only
+under the root issuer's approval of that one request, requires `live` for
+writes, and its verifier never returns `valid` (`interim_profile.verify`).
+The table states what is not implemented yet.
+
 ## A shared limit that survives crashes
 
 `durable_ledger.py` keeps the shared limit's rules (reserved + consumed +
