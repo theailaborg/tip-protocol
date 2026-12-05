@@ -71,6 +71,17 @@ def emergency_stop(signer: ta.Signer, signer_identity: str, origins: Iterable[st
     return issue_stop(signer, signer_identity, origins, {"all": True}, at)
 
 
+def client_emergency_stop(signer: ta.Signer, signer_identity: str, origins: Iterable[str], at: int,
+                          authenticator, credential_pem: str) -> dict:
+    """Item 17 as the principal's client runs it: a fresh user-verified
+    assertion from the person's authenticator first, then one notice with
+    target all. Raises PermissionError without the fresh biometric."""
+    import tip_approval
+    if not tip_approval.fresh_biometric(authenticator, credential_pem, f"{signer_identity}|{at}".encode()):
+        raise PermissionError("the emergency stop needs a fresh biometric check")
+    return emergency_stop(signer, signer_identity, origins, at)
+
+
 def registration_digest(notice: dict) -> str:
     """The digest the client registers as a TIP content record (item 17)."""
     return ta.record_id(notice)

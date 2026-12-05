@@ -437,6 +437,19 @@ class IdentityDirectory:
             return latest[2], latest[3]
         return None
 
+    def any_stop_since(self, principal: str, at_ms: int) -> tuple[str, int] | None:
+        """Under the interim profile no stop can be lifted (Section 23.2 item
+        12): the earliest Stop All in effect, whatever resumes followed."""
+        found = None
+        for rid, (record, published_at) in self._stops.items():
+            body = record["body"]
+            if body["issuer"] != principal or body["type"] != "stop_all":
+                continue
+            effective = max(body["declared_at"], published_at)
+            if effective <= at_ms and (found is None or effective < found[1]):
+                found = (rid, effective)
+        return found
+
     def published_revocations(self) -> list[dict]:
         return [copy.deepcopy(record) for record, _ in self._revocations.values()]
 
@@ -789,6 +802,7 @@ def make_request(
     retention: dict | None = None,
     claimed_at: int | None = None,
     reissue_of: str | None = None,
+    run_ref: dict | None = None,
 ) -> dict:
     """Sign an Action Request committing to the exact intended action.
 
@@ -805,6 +819,7 @@ def make_request(
         "agent_key": agent.public_key_hex,
         **({"audience": audience} if audience is not None else {}),
         **({"purpose": purpose} if purpose is not None else {}),
+        **({"run_ref": copy.deepcopy(run_ref)} if run_ref is not None else {}),
         "chain": list(chain),
         "action": action,
         "resource": resource,
@@ -1439,12 +1454,19 @@ class SiteGateway:
         self._approvals_used: set[str] = set()
         # A stop_notice.StopDesk, when the site accepts tip-stop/1 notices.
         self.stop_desk = None
-        # Section 12.13 / item 16: approval_anchor(approval, ctid) ->
-        # (ok, reason, ledger time ms), e.g. seal_anchor.approval_anchor_check.
-        self.approval_anchor = None
         # Item 8: agent_record_check(subject_record, agent_key, now) -> refusal
         # or None, e.g. interim_records.subject_record_check.
         self.agent_record_check = None
+        # Item 8: agent keys whose interim agent record was withdrawn.
+        self.withdrawn_agent_keys: set[str] = set()
+        # Item 16: which resources the site holds for which TIP-ID, as
+        # {resource prefix: TIP-ID}. Approval verbs act only on these.
+        self.held_for: dict[str, str] = {}
+        # Item 13: a live_status.LiveCheck. Item 16: a tip_approval.ApprovalDesk.
+        self.live_check = None
+        self.approval_desk = None
+        # Item 14: a run_profile.RunDesk.
+        self.run_desk = None
         # Declared safe-state actions, as (action, resource prefix). While the
         # revocation registry cannot be read, only these stay available, on
         # the last good copy of the registry, and their Receipts are marked
@@ -1736,12 +1758,93 @@ class SiteGateway:
             return False
         return any(action == a and resource.startswith(prefix) for a, prefix in self.safe_state_actions)
 
+    def _interim_checks(self, request, body, by_id, approval, anchor_ctid, now, extra) -> str | None:
+        """Section 23.2 of TIP for AI Agents 1.11, for a site that declares the
+        interim profile. Returns a refusal, or None and fills `extra`."""
+        import interim_profile
+        chain = [by_id[i] for i in body["chain"]]
+        root = chain[0]
+        problem = interim_profile.chain_problem(chain, body["action"])
+        if problem is not None:
+            return f"{problem[0]}: {problem[1]}"
+        v = interim_profile.verb(body["action"])
+        # Item 9: receipts name the receipt key by its full thumbprint.
+        extra["receipt_key_id"] = shake256(bytes.fromhex(self.signer.public_key_hex))
+        # Item 8: subject_record names a registered, unwithdrawn interim agent
+        # record for exactly this key; a key whose record was withdrawn is
+        # never treated as ephemeral.
+        record = root["body"].get("subject_record")
+        if record is not None:
+            if self.agent_record_check is None:
+                return "cannot_evaluate: this site does not check interim agent records"
+            why = self.agent_record_check(record, body["agent_key"], now)
+            if why is not None:
+                if why.startswith("record_withdrawn"):
+                    self.withdrawn_agent_keys.add(body["agent_key"])
+                return why
+        elif body["agent_key"] in self.withdrawn_agent_keys:
+            return "record_withdrawn: this key's interim agent record was withdrawn"
+        # Item 16: delete, transfer, purchase, send_message and publish act
+        # only on what the site holds for the root issuer.
+        if v in interim_profile.APPROVAL_VERBS:
+            owner = next((tip for prefix, tip in self.held_for.items()
+                          if _resource_matches(body["resource"], prefix)), None)
+            if owner != root["body"]["issuer"]:
+                return "interim_not_allowed: the site does not hold this resource for the root issuer"
+        # Items 4 and 6: the site's view of TIP-ID status is no older than the
+        # chain's smallest max_status_age (30 seconds for item 16 actions,
+        # which always read afresh), from two operators where two exist.
+        if hasattr(self.directory, "sync"):
+            limit = min(d["body"]["max_status_age"] for d in chain) * 1000
+            if v in interim_profile.APPROVAL_VERBS:
+                limit = min(limit, 30_000)
+            if (v in interim_profile.APPROVAL_VERBS or self.directory.last_sync_at is None
+                    or now - self.directory.last_sync_at > limit):
+                if not self.directory.sync():
+                    return f"status_unavailable: {self.directory.last_sync_error}"
+            if now - self.directory.last_sync_at > limit:
+                return "status_unavailable: the status read is older than max_status_age"
+            extra["status_seen"] = {"read_at": self.directory.last_sync_at,
+                                    "ledger_tx": self.directory.last_ledger_tx,
+                                    "operators": list(self.directory.last_sync_operators)}
+        # Item 13: a fresh live statement for anything beyond read and inspect
+        # (30 seconds for item 16 actions).
+        if v not in interim_profile.NO_LIVE_NEEDED:
+            if self.live_check is None:
+                return "live_stale: this site has no live status check"
+            why = self.live_check.check(root, body["action"], body["resource"], now,
+                                        30 if v in interim_profile.APPROVAL_VERBS else None)
+            if why is not None:
+                return why
+        # Item 14: runs (Section 10.9). A chain with launchers, triggers or
+        # max_runs needs a run_ref this site can check.
+        if self.run_desk is not None or any(
+                f in d["body"] for d in chain for f in ("launchers", "triggers", "max_runs")) or "run_ref" in body:
+            if self.run_desk is None:
+                return "cannot_evaluate: this site does not implement the run profile"
+            why, fields = self.run_desk.check(chain, body, now)
+            if why is not None:
+                return why
+            extra.update(fields)
+        # Item 16: TIP Approval from a second device, registered on TIP before
+        # the action; the challenge is consumed in this atomic step.
+        if v in interim_profile.APPROVAL_VERBS:
+            if self.approval_desk is None:
+                return "approval_required: this site takes no TIP Approval"
+            why, fields = self.approval_desk.check(approval, request, root, anchor_ctid)
+            if why is not None:
+                return why
+            self.approval_desk.consume(approval)
+            extra.update(fields)
+        return None
+
     def endpoint_definition(self) -> dict:
         """What the site publishes about itself: its TIP-ID, receipt key, and
         under the interim profile the profile and where stop notices go."""
         return {"site": self.site_identity, "receipt_key": self.signer.public_key_hex,
                 **({"profile": self.profile} if self.profile else {}),
-                **({"stop_uri": self.stop_uri} if self.stop_uri else {})}
+                **({"stop_uri": self.stop_uri} if self.stop_uri else {}),
+                **({"run_profile": "interim"} if self.run_desk is not None else {})}
 
     def submit(self, request, delegations, revocations=(), content=None, upstream_evidence=None,
                approval=None, anchor_ctid=None):
@@ -1839,60 +1942,17 @@ class SiteGateway:
         if auth.status != VALID:
             return decide("rejected", auth.reason)
         if self.profile == "interim":
-            import interim_profile
-            problem = interim_profile.chain_problem([by_id[i] for i in body["chain"]], body["action"])
-            if problem is not None:
-                return decide("rejected", f"{problem[0]}: {problem[1]}")
-            # Item 9: receipts name the receipt key by its full thumbprint.
-            extra["receipt_key_id"] = shake256(bytes.fromhex(self.signer.public_key_hex))
-            # Item 8: the root mandate's subject_record must name a registered,
-            # unwithdrawn interim agent record for exactly this agent key.
-            if self.agent_record_check is not None:
-                why = self.agent_record_check(by_id[body["chain"][0]]["body"].get("subject_record"),
-                                              body["agent_key"], now)
-                if why is not None:
-                    return decide("rejected", why)
-            if interim_profile.needs_approval(body["action"]):
-                why = interim_profile.approval_problem(approval, request, by_id[body["chain"][0]],
-                                                       auth.agent_keys, self.directory, now,
-                                                       self._approvals_used)
-                if why is not None:
-                    return decide("rejected", f"approval_required: {why}")
-                # Check 12 at the moment of action: a fresh read of status
-                # and key history from the nodes, from two operators where two
-                # exist, no older than 30 seconds (and the chain's smallest
-                # max_status_age). Never degraded under this item.
-                if hasattr(self.directory, "sync"):
-                    ages = [d["body"]["max_status_age"] for d in (by_id[c] for c in body["chain"])
-                            if isinstance(d["body"].get("max_status_age"), int)]
-                    limit = min([30_000] + [a * 1000 for a in ages])
-                    if not self.directory.sync():
-                        return decide("rejected", f"status_unavailable: {self.directory.last_sync_error}")
-                    if now - self.directory.last_sync_at > limit:
-                        return decide("rejected", "status_unavailable: status read is too old")
-                    if record_id(approval) in self._approvals_used:   # sync may take time
-                        return decide("rejected", "approval_required: this approval was already used")
-                    extra["status_seen"] = {"read_at": self.directory.last_sync_at,
-                                            "operators": list(self.directory.last_sync_operators)}
-                # Registration before effect (Section 12.13): the approval's
-                # registration on TIP must be committed before the site acts.
-                if self.approval_anchor is not None:
-                    if not isinstance(anchor_ctid, str):
-                        return decide("rejected", "anchor_unavailable: no registration CTID was sent")
-                    ok, why, ledger_time = self.approval_anchor(approval, anchor_ctid)
-                    if not ok:
-                        return decide("rejected", f"anchor_unavailable: {why}")
-                    extra["anchor_ctid"] = anchor_ctid
-                    extra["anchor_ledger_time"] = ledger_time
-                self._approvals_used.add(record_id(approval))
-                extra["approval"] = record_id(approval)
+            why = self._interim_checks(request, body, by_id, approval, anchor_ctid, now, extra)
+            if why is not None:
+                return decide("rejected", why)
         # TIP for AI Agents 1.11, Section 23.2 item 7: the site's stop list
         # (tip-stop/1 notices it accepted) is checked inside check 12.
         if self.stop_desk is not None:
             why = self.stop_desk.covers([by_id[c] for c in body["chain"] if c in by_id])
             if why is not None:
                 return decide("rejected", f"stopped: {why}")
-        stop = self.directory.stop_in_effect(auth.principal, now)
+        stop = (self.directory.stop_in_effect(auth.principal, now) if self.profile != "interim"
+                else self.directory.any_stop_since(auth.principal, now))
         if stop is not None:
             return decide("rejected", f"principal issued Stop All {stop[0][:12]}, in effect from {stop[1]}")
         deadline = self.directory.deadline_in_effect(self.site_identity, body["action"], body["resource"], now)
@@ -2304,12 +2364,23 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
             approval = bundle.get("approval")
             if approval is None:
                 return Verdict(UNKNOWN, ["approval record not provided"], answers)
-            if not isinstance(approval, dict) or not isinstance(approval.get("body"), dict) \
-                    or record_id(approval) != rb["approval"]:
-                return Verdict(INVALID, ["approval differs from the one the Receipt names"], answers)
-            approved = check_approval(approval, request, auth.agent_keys, directory, rb["decided_at"])
-            if approved.status != VALID:
-                return Verdict(approved.status, [approved.reason], answers)
+            if isinstance(approval, dict) and approval.get("typ") == "tip-approval/1" \
+                    and rb.get("profile") == "interim":
+                # Section 23.2 item 16: a TIP Approval's one signature is its
+                # registration on TIP (anchor_ctid); the WebAuthn assertion is
+                # checked when the approver's credential key is known.
+                import tip_approval
+                problem = tip_approval.verify_recorded(approval, request, rb, auth.principal,
+                                                       bundle.get("approver_credential"))
+                if problem is not None:
+                    return Verdict(INVALID, [problem], answers)
+            else:
+                if not isinstance(approval, dict) or not isinstance(approval.get("body"), dict) \
+                        or record_id(approval) != rb["approval"]:
+                    return Verdict(INVALID, ["approval differs from the one the Receipt names"], answers)
+                approved = check_approval(approval, request, auth.agent_keys, directory, rb["decided_at"])
+                if approved.status != VALID:
+                    return Verdict(approved.status, [approved.reason], answers)
         registration = check_agent_record(qb, directory, auth.principal, rb["decided_at"])
         if registration.status != VALID:
             return Verdict(registration.status, [registration.reason], answers)

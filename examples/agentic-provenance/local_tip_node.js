@@ -155,6 +155,17 @@ async function main() {
     res.json({ ...fields, cna_version: contentRegisterSchema.CURRENT_CNA_VERSION, content, content_type: "text", signature });
   });
 
+  // A committed domain binding, as BIND_DOMAIN with its DNS or well-known
+  // proof would leave it (the node's own tests seed bindings the same way).
+  harness.post("/bind-domain", (req, res) => {
+    const { domain, tip_id } = req.body;
+    const at = nowMs();
+    dag.saveDomainBinding({ domain, tip_id, binding_state: "verified", method: "dns", claimed_at: at,
+      verified_at: at, expires_at: at + 30 * 24 * 3600 * 1000, consecutive_failures: 0, node_id: NODE_ID,
+      claim_signature: null, binding_signature: null, tx_id: null });
+    res.json({ domain, tip_id });
+  });
+
   harness.post("/commit", (req, res) => {
     round += 1;
     const txs = queued.splice(0);

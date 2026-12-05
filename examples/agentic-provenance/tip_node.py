@@ -139,6 +139,7 @@ class TipNodeDirectory(ta.IdentityDirectory):
         self.last_sync_failures: list[dict] = []
         self.last_sync_operators: list[str] = []
         self.last_sync_at: int | None = None   # when the last successful read was made
+        self.last_ledger_tx: int | None = None  # smallest dag_tx_count the nodes reported then
         self.registry_available = False  # nothing read yet
 
     @property
@@ -267,6 +268,14 @@ class TipNodeDirectory(ta.IdentityDirectory):
         self.last_sync_error = "; ".join(errors) or None
         self.last_sync_operators = read_operators
         self.last_sync_at = now
+        counts = []
+        for node in self.nodes:
+            try:
+                info = self._fetch(node["url"], "/v1/node/info")
+                counts.append(int((info.get("data") or info)["dag_tx_count"]))
+            except Exception:  # informational only: ledger_tx is left out
+                pass
+        self.last_ledger_tx = min(counts) if counts else None
         self.registry_available = True
         return True
 

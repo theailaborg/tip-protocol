@@ -121,22 +121,6 @@ def read_digest_anchor(node_url: str, digest: str, ctid: str, signer_tip_id: str
     return True, "", _ms(d["registered_at"])
 
 
-def approval_anchor_check(node_url: str, skew_ms: int = 300_000) -> Callable[[dict, str], tuple[bool, str, int | None]]:
-    """For SiteGateway.approval_anchor (Section 23.2 item 16, Section 12.13):
-    the approval's registration must be committed, made by the approver's
-    TIP-ID, carry the approval's digest, and fall inside the approval's
-    window (not before it was issued, less skew, and not after it expires)."""
-    def check(approval: dict, ctid: str) -> tuple[bool, str, int | None]:
-        b = approval.get("body", {})
-        ok, why, at = read_digest_anchor(node_url, ta.record_id(approval), ctid, b.get("approver", ""))
-        if not ok:
-            return ok, why, None
-        if not b["issued_at"] - skew_ms <= at <= b["expires_at"]:
-            return False, "the registration is outside the approval's window", None
-        return True, "", at
-    return check
-
-
 def anchor_due(last_anchored_at: int | None, now: int) -> bool:
     """Item 10 asks for registration daily: due when nothing was anchored in
     the last 24 hours."""

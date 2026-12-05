@@ -214,6 +214,19 @@ An item whose tests fail is reported FAIL and the command exits non-zero.
 [`INTERIM_PROFILE.md`](INTERIM_PROFILE.md) says, for each item, what is done
 and what is not.
 
+## Live status, TIP Approval and agent runs (items 13, 16, 14)
+
+[`live_status.py`](live_status.py) is the issuer's responder and the site's
+check of `tip-live/1` statements: any write needs a fresh active statement,
+and a stopped or forked one ends the mandate. [`tip_approval.py`](tip_approval.py)
+is TIP Approval: a challenge signed by the site, a user-verified WebAuthn
+assertion from a second device, the approval registered on TIP as its one
+signature before the site acts, used once. [`run_profile.py`](run_profile.py)
+is the run profile: launchers, admissions, `run_ref`, generations, run stops
+and a sealed run log. `test_emergency_stop.py` runs item 17 end to end on a
+node: a fresh biometric, the stop to a known site and to the responder (which
+stops a site the client never knew), registration on TIP, and a key change.
+
 ## On a running TIP node, with no ledger change (items 8, 9, 10, 16, 17)
 
 [`seal_anchor.py`](seal_anchor.py) and

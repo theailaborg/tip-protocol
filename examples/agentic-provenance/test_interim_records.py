@@ -82,8 +82,7 @@ def test_the_site_refuses_a_mandate_whose_agent_record_is_missing_wrong_or_withd
     gw.store[NOTES + "a"] = b"synthetic note"
     gw.agent_record_check = ir.subject_record_check(node, d, presented)
     fields = {"profile": "interim", "issuer_epoch": 0, "max_status_age": 60, "on_status_unavailable": "refuse",
-              "approval_policy": {"threshold": 1, "approvers": [controller.tip], "timeout": 300},
-              "step_up": [], "live": True, "max_depth": 0}
+              "max_depth": 0}
 
     def read(signer, subject_record):
         t = now()
@@ -111,6 +110,7 @@ def test_the_site_refuses_a_mandate_whose_agent_record_is_missing_wrong_or_withd
 def test_a_site_key_record_names_its_receipt_key_and_is_registered(node):
     owner = Site(node, 54)
     d = directory_for(node, owner)
+    post(f"{node}/_harness/bind-domain", {"domain": "clinic.example", "tip_id": owner.tip})
     receipt_key = ta.Signer.generate()
     t = now()
     rec = ir.key_record(owner.signer, owner.tip, receipt_key, use="receipt", origins=["https://clinic.example"],
@@ -124,3 +124,67 @@ def test_a_site_key_record_names_its_receipt_key_and_is_registered(node):
                       not_before=t, expires=t + DAY)
     swapped = {**rec, "key_signature": owner.signer.sign_body(rec["body"])["sig"]}
     assert ir.check_registered(swapped, ctid, node, d, now())[0] == "key_signature is not valid"
+
+
+def test_a_key_shown_under_two_controllers_is_refused(node):
+    a, b = Site(node, 6), Site(node, 7)
+    agent = ta.Signer.generate()
+    d = directory_for(node, a, b)
+    rec_a, ctid_a = registered_agent_record(node, a, agent)
+    rec_b, ctid_b = registered_agent_record(node, b, agent)
+    check = ir.subject_record_check(node, d, {ctid_a: rec_a, ctid_b: rec_b})
+    assert check({"ctid": ctid_a, "digest": ir.digest(rec_a)}, agent.public_key_hex, now()) == \
+        "interim_not_allowed: the key is shown under two controllers"
+    assert ir.subject_record_check(node, d, {ctid_a: rec_a})(
+        {"ctid": ctid_a, "digest": ir.digest(rec_a)}, agent.public_key_hex, now()) is None
+
+
+def test_a_record_signed_with_a_replaced_key_ends_at_the_key_change(node):
+    from test_tip_node import Hospital
+    h = Hospital(node)
+    agent = ta.Signer.generate()
+    t = now()
+    rec = ir.agent_record(h.signer, h.tip, agent, display_name="x", stop_uri="https://x/s",
+                          log_key_hex=agent.public_key_hex, not_before=t - 1000, expires=t + DAY)
+    owner = type("O", (), {"sign_register": lambda self, text: post(f"{node}/_harness/sign-content", {
+        "tip_id": h.tip, "seed_hex": h.seed.hex(), "content": text, "origin_code": "AG"})})()
+    ctid = sa.register_digest(node, ir.digest(rec), owner.sign_register)["ctid"]
+    commit(node)
+    assert h.directory.sync()
+    assert ir.check_registered(rec, ctid, node, h.directory, now())[0] is None
+    h.rotate(bytes([99]) * 32)
+    assert h.directory.sync()
+    assert ir.check_registered(rec, ctid, node, h.directory, now())[0] == \
+        "record_withdrawn: signed with a key that has since been replaced"
+
+
+def test_receipt_and_launcher_keys_count_only_for_origins_bound_to_the_owner(node):
+    owner, other = Site(node, 8), Site(node, 9)
+    d = directory_for(node, owner, other)
+    post(f"{node}/_harness/bind-domain", {"domain": "clinic-57.example", "tip_id": owner.tip})
+    post(f"{node}/_harness/bind-domain", {"domain": "other-58.example", "tip_id": other.tip})
+    post(f"{node}/_harness/bind-domain", {"domain": "clinic-8.example", "tip_id": other.tip})
+    t = now()
+
+    def registered(use, origins=(), sources=()):
+        key = ta.Signer.generate()
+        rec = ir.key_record(owner.signer, owner.tip, key, use=use, origins=list(origins), sources=list(sources),
+                            log_id="log-1", not_before=t - 1000, expires=t + DAY)
+        ctid = sa.register_digest(node, ir.digest(rec), owner.sign_register)["ctid"]
+        commit(node)
+        return rec, ctid
+
+    for use in ("receipt", "counter", "launcher"):
+        rec, ctid = registered(use, ["https://clinic-57.example"])
+        assert ir.check_registered(rec, ctid, node, d, now())[0] is None, use
+    rec, ctid = registered("receipt", ["https://other-58.example"])
+    assert ir.check_registered(rec, ctid, node, d, now())[0].startswith("origin_unbound")
+    rec, ctid = registered("launcher", ["https://unbound.example"])
+    assert ir.check_registered(rec, ctid, node, d, now())[0].startswith("origin_unbound")
+    rec, ctid = registered("event_source", sources=[owner.tip])
+    assert ir.check_registered(rec, ctid, node, d, now())[0] is None
+    rec, ctid = registered("event_source", sources=["https://clinic-8.example"])
+    assert ir.check_registered(rec, ctid, node, d, now())[0].startswith("origin_unbound")
+    with pytest.raises(ValueError):
+        ir.key_record(owner.signer, owner.tip, ta.Signer.generate(), use="launcher", log_id="l",
+                      not_before=t, expires=t + DAY)

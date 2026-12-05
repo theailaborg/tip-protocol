@@ -7,22 +7,10 @@ module applies its rules to this example's records. A site opts in with
 is unchanged. INTERIM_PROFILE.md lists every item of Section 23.2 and says
 what is covered here, what is partly covered, and what is not.
 
-Covered here:
-
-    item 1   the profile is declared in every Mandate, by the site and in
-             every receipt; a site refuses a Mandate with another profile
-    item 3   root Mandates start within 10 minutes of issue and end within
-             24 hours (mandate_too_long); max_depth defaults to 0
-    item 4   fields the interim profile leaves out are refused
-             (interim_not_allowed); issuer_epoch, when present, is 0
-    item 5   six basic verbs; five verbs only under a TIP Approval; the rest
-             refused (interim_not_allowed)
-    item 11  the verifier never returns valid: indeterminate or invalid, with
-             the evidence state site_signed, held or sealed
-    item 13  a root Mandate granting any verb but read and inspect must carry
-             live (live_required)
-    item 16  the five approval verbs only in a root Mandate, approved by the
-             root issuer alone, for that one request, used once
+Every item of Section 23.2 is implemented here or in the modules it names:
+live_status.py (item 13), tip_approval.py (item 16), stop_notice.py (items 7
+and 17), interim_records.py (items 8 and 9), rfc9162.py and seal_anchor.py
+(item 10), run_profile.py (item 14). INTERIM_PROFILE.md has the table.
 
 This example names its actions read, create, edit, delete, grade_change and
 issue_certificate. VERB_OF maps them to the TIP verbs of Section 23.2.
@@ -41,8 +29,20 @@ BASIC_VERBS = ("read", "create", "update", "execute", "infer", "inspect")
 APPROVAL_VERBS = ("delete", "transfer", "purchase", "send_message", "publish")
 EXCLUDED_VERBS = ("sign_contract", "change_credentials", "change_security_settings", "change_recovery",
                   "control_write", "order_clinical", "register_content", "break_glass")
-# Item 4: fields a Mandate under the interim profile must not carry.
-ABSENT_FIELDS = ("status_ref", "status_index", "epoch_scope", "signers", "sponsor", "delegation_approval")
+# Item 4: fields a Mandate under the interim profile must not carry. The
+# constraints attestation_max_age, inspection and counter are absent unless
+# the site says it checks them (this example checks none of them); formats
+# waits for the Format registry (item 12); break_glass waits too.
+ABSENT_FIELDS = ("status_ref", "status_index", "epoch_scope", "signers", "sponsor", "delegation_approval",
+                 "attestation_max_age", "inspection", "counter", "formats", "break_glass")
+STATUS_UNAVAILABLE = ("refuse",)
+# Item 16: the approval_policy form allowed under the interim profile.
+POLICY_KEYS = {"threshold", "approvers", "timeout"}
+# Item 8: fields a mandate to an ephemeral key (no subject_record) may not use.
+OPERATOR_ONLY = ("build_digest", "agent_log_head", "builds", "inspection", "inference", "onward", "formats",
+                 "reach", "restrict_after")
+# Item 12: pool fields that wait for the full design.
+POOL_ABSENT = ("signers", "approval_policy", "overrun")
 MAX_START_DELAY_MS = 10 * 60 * 1000
 MAX_LIFETIME_MS = 24 * 60 * 60 * 1000
 NO_LIVE_NEEDED = ("read", "inspect")
@@ -81,6 +81,46 @@ def chain_problem(chain: list[dict], action: str) -> tuple[str, str] | None:
                 return ("interim_not_allowed", f"verb '{a}' is not allowed under the interim profile")
             if v in APPROVAL_VERBS and link is not chain[0]:               # item 16
                 return ("interim_not_allowed", f"only a root Mandate may grant '{a}'")
+    for f in ("max_status_age", "on_status_unavailable"):                  # item 4: present
+        if f not in root:
+            return ("interim_not_allowed", f"a root Mandate under the interim profile carries {f}")
+    if not ta._amount(root["max_status_age"]) or root["max_status_age"] <= 0:
+        return ("interim_not_allowed", "max_status_age must be a positive number of seconds")
+    if root["on_status_unavailable"] not in STATUS_UNAVAILABLE:
+        return ("interim_not_allowed", "on_status_unavailable must be refuse under the interim profile")
+    for link in chain:
+        b = link["body"]
+        if b.get("max_status_age", root["max_status_age"]) > root["max_status_age"]:
+            return ("interim_not_allowed", "a sub-Mandate cannot allow older status than its root")
+        for pool in (b.get("budget"), b.get("exposure")):                  # item 12
+            if isinstance(pool, dict) and (any(k in pool for k in POOL_ABSENT)
+                                           or pool.get("on_exceeded") == "step_up"):
+                return ("interim_not_allowed", "pool fields that wait for the full design")
+        if ("triggers" in b or "max_runs" in b) and "launchers" not in b:     # item 14
+            return ("interim_not_allowed", "triggers and max_runs appear only beside launchers")
+        if "subject_record" not in root and any(k in b for k in OPERATOR_ONLY):   # item 8
+            return ("operator_required", "a Mandate to an ephemeral key cannot use operator fields")
+    granted_root = {verb(a) for a in (root.get("scope") or {}).get("actions", [])}
+    grants_approval = bool(granted_root & set(APPROVAL_VERBS))
+    if "approval_policy" in root or grants_approval:                       # item 16
+        pol = root.get("approval_policy")
+        if not grants_approval or not isinstance(pol, dict) or set(pol) != POLICY_KEYS or pol["threshold"] != 1 \
+                or pol["approvers"] != [root.get("issuer")] or not ta._amount(pol["timeout"]):
+            return ("interim_not_allowed", "approval_policy is threshold 1, the root issuer alone, and a timeout, "
+                    "only in a root Mandate that grants an approval verb")
+        if sorted(root.get("step_up") or []) != sorted(granted_root & set(APPROVAL_VERBS)):
+            return ("interim_not_allowed", "step_up must list every approval verb the root grants")
+        if "subject_record" not in root:
+            return ("interim_not_allowed", "approval verbs need the agent named by subject_record")
+    for link in chain[1:]:
+        if "approval_policy" in link["body"]:
+            return ("interim_not_allowed", "only a root Mandate may carry approval_policy")
+    anchor = root.get("anchor_each")
+    if anchor is not None and (not isinstance(anchor, list) or any(x not in APPROVAL_VERBS for x in anchor)):
+        return ("interim_not_allowed", "anchor_each names only approval verbs")
+    for link in chain[1:]:
+        if link["body"].get("anchor_each") != anchor:
+            return ("interim_not_allowed", "each sub-Mandate repeats the root's anchor_each")
     max_depth = root.get("max_depth", 0)                                   # item 3
     if not ta._amount(max_depth) or len(chain) - 1 > max_depth:
         return ("interim_not_allowed", f"chain is deeper than the root's max_depth ({max_depth})")
@@ -92,8 +132,11 @@ def chain_problem(chain: list[dict], action: str) -> tuple[str, str] | None:
     if root["expires_at"] > issued + MAX_LIFETIME_MS:
         return ("mandate_too_long", "a root Mandate must end within 24 hours of issue")
     granted = {verb(a) for a in (root.get("scope") or {}).get("actions", [])}
-    if granted - set(NO_LIVE_NEEDED) and not root.get("live"):             # item 13
-        return ("live_required", "a root Mandate granting more than read and inspect must carry live")
+    if granted - set(NO_LIVE_NEEDED):                                      # item 13
+        import live_status
+        why = live_status.live_problem(root.get("live"))
+        if why:
+            return ("live_required", f"a root Mandate granting more than read and inspect carries live: {why}")
     if verb(action) is None or verb(action) in EXCLUDED_VERBS:
         return ("interim_not_allowed", f"verb '{action}' is not allowed under the interim profile")
     return None
@@ -145,4 +188,10 @@ def verify(bundle: dict, directory: ta.IdentityDirectory) -> dict:
     held = bool(bundle.get("checkpoint") and bundle.get("proof") is not None)
     evidence = ("sealed" if held and bundle.get("seal_published") else "held" if held else "site_signed")
     qualifiers = ["approved"] if "approval" in receipt else []
+    if receipt.get("anchor_ctid"):
+        qualifiers.append("anchored_each")
+    if receipt.get("run_ref"):                                              # item 14
+        qualifiers.append("run_bound")
+        if receipt.get("trigger_seen") == "launcher_stated":
+            qualifiers.append("launcher_stated")
     return {"result": "indeterminate", "evidence": evidence, "qualifiers": qualifiers, "reasons": []}
