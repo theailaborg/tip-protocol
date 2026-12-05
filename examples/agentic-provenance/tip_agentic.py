@@ -1944,6 +1944,10 @@ class SiteGateway:
         if self.profile == "interim":
             why = self._interim_checks(request, body, by_id, approval, anchor_ctid, now, extra)
             if why is not None:
+                if why.startswith("approval_required: no tip-approval/1"):
+                    # Nothing was done: the same signed request may come back
+                    # with its TIP Approval (MCP input_required, second round).
+                    self._seen.pop(reserved_replay_key, None)
                 return decide("rejected", why)
         # TIP for AI Agents 1.11, Section 23.2 item 7: the site's stop list
         # (tip-stop/1 notices it accepted) is checked inside check 12.

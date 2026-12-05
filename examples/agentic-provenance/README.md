@@ -214,6 +214,34 @@ An item whose tests fail is reported FAIL and the command exits non-zero.
 [`INTERIM_PROFILE.md`](INTERIM_PROFILE.md) says, for each item, what is done
 and what is not.
 
+## Checked in Node with TIP's own crypto
+
+`vectors/interim-v1.json` holds one signed example of every record the
+interim profile adds (`tip-stop/1`, `tip-stop-ack/1`, `tip-seal/1`,
+`tip-live/1`, `tip-interim-agent/1`, `tip-interim-key/1`,
+`tip-approval-challenge/1`, `tip-run-request/1`, `tip-run-admission/1`,
+`tip-run-event/1`, `tip-run-stop/1`, `tip-run-stop-ack/1`) and RFC 9162
+proofs. `node verify_interim_vectors.js` checks them all with
+`shared/crypto.js` and `@noble`, written separately from the Python code:
+signatures, the FIPS 204 context on live statements, both signatures on
+interim records, salted audiences, seal links and consistency, run
+admissions, and three records that must be refused (79 checks).
+`make_interim_vectors.py` writes the file.
+
+## TIP at the MCP boundary
+
+[`mcp_adapter.py`](mcp_adapter.py) makes an MCP server a TIP receiving
+site, as the standard's MCP mapping says. Every `tools/call` carries the
+agent's signed Action Request and mandates in `_meta` and gets a
+site-signed receipt back, refusals included; the server refuses a signed
+request that is not the tool call it arrived with; the `Mcp-Method` header
+must name the method; a delete answers `input_required` with the site's
+approval challenge and goes through on the second round trip with a TIP
+Approval. The agent's client pins the approved tool manifest's digest
+(Section 15.2) and refuses to call a tool whose description changed until
+the principal approves it again. The standard does not name the `_meta`
+keys; the ones used here are listed in the module.
+
 ## Live status, TIP Approval and agent runs (items 13, 16, 14)
 
 [`live_status.py`](live_status.py) is the issuer's responder and the site's

@@ -7,7 +7,9 @@ opts in with `SiteGateway(..., profile="interim")`; the default behaviour of
 the example is unchanged.
 
 Every item below has tests, and each check was switched off once on purpose
-to see its tests fail (29 control runs). Run
+to see its tests fail (29 control runs). Every record the profile adds is
+also checked in Node with TIP's own `shared/crypto.js`
+(`verify_interim_vectors.js`). Run
 
     python3 interim_conformance.py
 
