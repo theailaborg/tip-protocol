@@ -1439,6 +1439,12 @@ class SiteGateway:
         self._approvals_used: set[str] = set()
         # A stop_notice.StopDesk, when the site accepts tip-stop/1 notices.
         self.stop_desk = None
+        # Section 12.13 / item 16: approval_anchor(approval, ctid) ->
+        # (ok, reason, ledger time ms), e.g. seal_anchor.approval_anchor_check.
+        self.approval_anchor = None
+        # Item 8: agent_record_check(subject_record, agent_key, now) -> refusal
+        # or None, e.g. interim_records.subject_record_check.
+        self.agent_record_check = None
         # Declared safe-state actions, as (action, resource prefix). While the
         # revocation registry cannot be read, only these stay available, on
         # the last good copy of the registry, and their Receipts are marked
@@ -1738,7 +1744,7 @@ class SiteGateway:
                 **({"stop_uri": self.stop_uri} if self.stop_uri else {})}
 
     def submit(self, request, delegations, revocations=(), content=None, upstream_evidence=None,
-               approval=None):
+               approval=None, anchor_ctid=None):
         # All agents sharing this gateway check and consume budgets under one
         # lock. A trusted evidence callback must not reenter the gateway.
         with self._lock:
@@ -1746,7 +1752,8 @@ class SiteGateway:
                 raise RuntimeError("evidence callback must not reenter the gateway")
             self._submitting = True
             try:
-                return self._submit(request, delegations, revocations, content, upstream_evidence, approval)
+                return self._submit(request, delegations, revocations, content, upstream_evidence, approval,
+                                    anchor_ctid)
             finally:
                 self._submitting = False
 
@@ -1758,6 +1765,7 @@ class SiteGateway:
         content: bytes | None = None,
         upstream_evidence: dict | None = None,
         approval: dict | None = None,
+        anchor_ctid: str | None = None,
     ) -> dict:
         now = self.clock()
         body = request.get("body") if isinstance(request, dict) else None
@@ -1835,12 +1843,47 @@ class SiteGateway:
             problem = interim_profile.chain_problem([by_id[i] for i in body["chain"]], body["action"])
             if problem is not None:
                 return decide("rejected", f"{problem[0]}: {problem[1]}")
+            # Item 9: receipts name the receipt key by its full thumbprint.
+            extra["receipt_key_id"] = shake256(bytes.fromhex(self.signer.public_key_hex))
+            # Item 8: the root mandate's subject_record must name a registered,
+            # unwithdrawn interim agent record for exactly this agent key.
+            if self.agent_record_check is not None:
+                why = self.agent_record_check(by_id[body["chain"][0]]["body"].get("subject_record"),
+                                              body["agent_key"], now)
+                if why is not None:
+                    return decide("rejected", why)
             if interim_profile.needs_approval(body["action"]):
                 why = interim_profile.approval_problem(approval, request, by_id[body["chain"][0]],
                                                        auth.agent_keys, self.directory, now,
                                                        self._approvals_used)
                 if why is not None:
                     return decide("rejected", f"approval_required: {why}")
+                # Check 12 at the moment of action: a fresh read of status
+                # and key history from the nodes, from two operators where two
+                # exist, no older than 30 seconds (and the chain's smallest
+                # max_status_age). Never degraded under this item.
+                if hasattr(self.directory, "sync"):
+                    ages = [d["body"]["max_status_age"] for d in (by_id[c] for c in body["chain"])
+                            if isinstance(d["body"].get("max_status_age"), int)]
+                    limit = min([30_000] + [a * 1000 for a in ages])
+                    if not self.directory.sync():
+                        return decide("rejected", f"status_unavailable: {self.directory.last_sync_error}")
+                    if now - self.directory.last_sync_at > limit:
+                        return decide("rejected", "status_unavailable: status read is too old")
+                    if record_id(approval) in self._approvals_used:   # sync may take time
+                        return decide("rejected", "approval_required: this approval was already used")
+                    extra["status_seen"] = {"read_at": self.directory.last_sync_at,
+                                            "operators": list(self.directory.last_sync_operators)}
+                # Registration before effect (Section 12.13): the approval's
+                # registration on TIP must be committed before the site acts.
+                if self.approval_anchor is not None:
+                    if not isinstance(anchor_ctid, str):
+                        return decide("rejected", "anchor_unavailable: no registration CTID was sent")
+                    ok, why, ledger_time = self.approval_anchor(approval, anchor_ctid)
+                    if not ok:
+                        return decide("rejected", f"anchor_unavailable: {why}")
+                    extra["anchor_ctid"] = anchor_ctid
+                    extra["anchor_ledger_time"] = ledger_time
                 self._approvals_used.add(record_id(approval))
                 extra["approval"] = record_id(approval)
         # TIP for AI Agents 1.11, Section 23.2 item 7: the site's stop list

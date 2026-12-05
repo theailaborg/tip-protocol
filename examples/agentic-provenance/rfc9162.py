@@ -248,3 +248,22 @@ def verify_seal_chain(seals: list[dict], proofs: list[list[str]], hash_name: str
         if b["size"] == a["size"] and b["root"] != a["root"]:
             return False, f"seal {i}: same size, different root (a split view)"
     return True, ""
+
+
+def fork_proven(a: dict, b: dict, proof: list[str] | None = None, hash_name: str = "shake256") -> bool:
+    """Item 9 of Section 23.2: two validly signed seals of one log by the
+    same receipt key prove a fork when they have the same size and different
+    roots, or when the offered consistency proof does not join them. (A
+    missing proof is not by itself a proof of a fork; this is not witnessing.)"""
+    if not (ta._verify_record(a, "receipt_key") and ta._verify_record(b, "receipt_key")):
+        return False
+    x, y = sorted((a["body"], b["body"]), key=lambda s: s["size"])
+    if x["typ"] != "tip-seal/1" or y["typ"] != "tip-seal/1" or x["log_id"] != y["log_id"] \
+            or x["receipt_key"] != y["receipt_key"]:
+        return False
+    if x["size"] == y["size"]:
+        return x["root"] != y["root"]
+    if proof is None:
+        return False
+    return not verify_consistency(hash_name, x["size"], y["size"], bytes.fromhex(x["root"]),
+                                  bytes.fromhex(y["root"]), [bytes.fromhex(p) for p in proof])

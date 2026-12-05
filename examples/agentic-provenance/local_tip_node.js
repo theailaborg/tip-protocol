@@ -47,6 +47,8 @@ const { createApp } = require(path.join(SRC, "api"));
 const keyRotatedSchema = require(path.join(SRC, "schemas", "key-rotated"));
 const { REVOKE_CONTRACT } = require(path.join(SRC, "schemas", "_registry"));
 const { signPayload } = require(path.join(SRC, "schemas", "_common"));
+const contentRegisterSchema = require(path.join(SRC, "schemas", "content-register"));
+const { tipNormalize } = require(path.join(SHARED, "crypto"));
 
 const NODE_ID = "tip://node/n_local_adoption";
 const VP_ID = "tip://vp/v_local_adoption";
@@ -136,6 +138,21 @@ async function main() {
   harness.post("/sign-revocation", (req, res) => {
     const data = { tx_type: "REVOKE_VOLUNTARY", tip_id: req.body.tip_id, issuing_vp_id: VP_ID, reason_code: "user_request" };
     res.json({ ...data, signature: signPayload(REVOKE_CONTRACT.buildSigningPayload(data), vpKp.privateKey) });
+  });
+
+  // The signer's TIP client: sign a REGISTER_CONTENT body with the node's
+  // own CNA-2.2 schema (as the node's tests do). The body is then sent to
+  // the public POST /v1/content/register, the path a real client uses.
+  harness.post("/sign-content", (req, res) => {
+    const { tip_id, seed_hex, content, origin_code } = req.body;
+    const fields = {
+      origin_code, registered_urls: [], extras: {},
+      authors: [{ key_mode: "attribution", role: "byline", signed: false, tip_id, tip_id_type: "personal" }],
+      signer_tip_id: tip_id, attribution_mode: "self",
+    };
+    const payload = contentRegisterSchema.buildSigningPayload(fields, shake256(tipNormalize(content)));
+    const signature = contentRegisterSchema.sign(payload, fromSeed(seed_hex).privateKey);
+    res.json({ ...fields, cna_version: contentRegisterSchema.CURRENT_CNA_VERSION, content, content_type: "text", signature });
   });
 
   harness.post("/commit", (req, res) => {

@@ -165,3 +165,21 @@ def test_node_verifies_the_same_proofs():
                          text=True, timeout=60)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.strip() == "26 of 26 proofs verify"
+
+
+def test_two_seals_of_one_size_with_different_roots_prove_a_fork():
+    site = ta.Signer.generate()
+    honest, forked = r.MerkleLog(), r.MerkleLog()
+    for i in range(6):
+        honest.append(bytes([i]) * 32)
+        forked.append(bytes([i if i != 2 else 99]) * 32)
+    a = r.seal(site, "log-1", honest, 1, None)
+    b = r.seal(site, "log-1", forked, 2, None)
+    assert r.fork_proven(a, b)
+    assert not r.fork_proven(a, r.seal(site, "log-1", honest, 3, None))           # same view
+    honest.append(b"\x07" * 32)
+    later = r.seal(site, "log-1", honest, 4, a)
+    good = [p.hex() for p in honest.consistency_proof(6, 7)]
+    assert not r.fork_proven(a, later, good)                                        # an honest extension
+    assert r.fork_proven(b, later, good)                                            # the forked view cannot be joined
+    assert not r.fork_proven(a, r.seal(ta.Signer.generate(), "log-1", forked, 5, None))  # another key

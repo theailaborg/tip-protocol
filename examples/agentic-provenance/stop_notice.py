@@ -152,7 +152,8 @@ class StopDesk:
             "typ": "tip-stop-ack/1", "v": 1, "site": self.gateway.site_identity, "origin": self.origin,
             "notice": ta.record_id(notice), "received_at": now, "cutoff": cutoff,
             "log_size": len(self.log), "log_root": self.log.head().hex(),
-            "receipt_key": self.gateway.signer.public_key_hex})
+            "receipt_key": self.gateway.signer.public_key_hex,
+            "receipt_key_id": rfc9162.receipt_key_id(self.gateway.signer.public_key_hex)})
         self.log.append(bytes.fromhex(ta.record_id(ack)))   # the ack joins the receipt log
         return ack
 

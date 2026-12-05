@@ -1,0 +1,126 @@
+"""Interim agent records and interim key records on a running TIP node
+(TIP for AI Agents 1.11, Section 23.2 items 8 and 9)."""
+
+import time
+
+import pytest
+
+import interim_records as ir
+import rfc9162
+import seal_anchor as sa
+import tip_agentic as ta
+from test_seal_anchor import HOUR, Site, commit, node  # noqa: F401  (module fixture)
+from test_tip_node import post, pytestmark  # noqa: F401
+from tip_node import TipNodeDirectory
+
+DAY = 24 * HOUR
+NOTES = "https://clinic.example/notes/"
+
+
+def now():
+    return int(time.time() * 1000)
+
+
+def directory_for(node, *sites):
+    d = TipNodeDirectory([{"url": node, "operator": "operator-1"}])
+    for s in sites:
+        d.follow(s.tip)
+    assert d.sync()
+    return d
+
+
+def registered_agent_record(node, controller, agent, **kw):
+    t = now()
+    rec = ir.agent_record(controller.signer, controller.tip, agent, display_name="claims helper",
+                          stop_uri="https://ops.example/stop", log_key_hex=ta.Signer.generate().public_key_hex,
+                          not_before=kw.get("not_before", t - 60_000), expires=kw.get("expires", t + DAY))
+    ctid = sa.register_digest(node, ir.digest(rec), controller.sign_register)["ctid"]
+    commit(node)
+    return rec, ctid
+
+
+def test_an_agent_record_is_signed_twice_registered_and_checked(node):
+    controller = Site(node, 50)
+    agent = ta.Signer.generate()
+    d = directory_for(node, controller)
+    rec, ctid = registered_agent_record(node, controller, agent)
+    why, effective = ir.check_registered(rec, ctid, node, d, now())
+    assert why is None and effective <= now()
+    # Each signature and the thumbprint are checked.
+    bad = {**rec, "agent_key_signature": rec["controller_signature"]}
+    assert ir.check_registered(bad, ctid, node, d, now())[0] == "agent_key_signature is not valid"
+    bad = {**rec, "body": {**rec["body"], "display_name": "something else"}}
+    assert "controller_signature" in ir.check_registered(bad, ctid, node, d, now())[0]
+    with pytest.raises(ValueError):
+        ir.agent_record(controller.signer, controller.tip, agent, display_name="x", stop_uri="https://x/s",
+                        log_key_hex=agent.public_key_hex, not_before=0, expires=31 * DAY)
+
+
+def test_only_the_controllers_registration_counts(node):
+    controller, stranger = Site(node, 51), Site(node, 52)
+    agent = ta.Signer.generate()
+    d = directory_for(node, controller, stranger)
+    t = now()
+    rec = ir.agent_record(controller.signer, controller.tip, agent, display_name="x", stop_uri="https://x/s",
+                          log_key_hex=agent.public_key_hex, not_before=t - 1000, expires=t + DAY)
+    ctid = sa.register_digest(node, ir.digest(rec), stranger.sign_register)["ctid"]
+    commit(node)
+    assert "not signed by the expected TIP-ID" in ir.check_registered(rec, ctid, node, d, now())[0]
+    # A record whose not_before is later than now is not yet in effect.
+    later, lctid = registered_agent_record(node, controller, agent, not_before=now() + HOUR, expires=now() + DAY)
+    assert ir.check_registered(later, lctid, node, d, now())[0] == "record not yet in effect"
+
+
+def test_the_site_refuses_a_mandate_whose_agent_record_is_missing_wrong_or_withdrawn(node):
+    controller = Site(node, 53)
+    agent, other_agent = ta.Signer.generate(), ta.Signer.generate()
+    d = directory_for(node, controller)
+    rec, ctid = registered_agent_record(node, controller, agent)
+    presented = {ctid: rec}
+    site = ta.Signer.generate()
+    gw = ta.SiteGateway(site, "tip://id/US-site", d, now, profile="interim")
+    gw.store[NOTES + "a"] = b"synthetic note"
+    gw.agent_record_check = ir.subject_record_check(node, d, presented)
+    fields = {"profile": "interim", "issuer_epoch": 0, "max_status_age": 60, "on_status_unavailable": "refuse",
+              "approval_policy": {"threshold": 1, "approvers": [controller.tip], "timeout": 300},
+              "step_up": [], "live": True, "max_depth": 0}
+
+    def read(signer, subject_record):
+        t = now()
+        m = ta.issue_delegation(controller.signer, controller.tip, signer.public_key_hex,
+                                ta.make_scope(["read"], [NOTES]), t - 1000, t + HOUR, issued_at=t,
+                                profile_fields={**fields, "subject_record": subject_record})
+        req = ta.make_request(signer, [ta.record_id(m)], "read", NOTES + "a", now())
+        return gw.submit(req, [m])["receipt"]["body"]
+
+    good = {"ctid": ctid, "digest": ir.digest(rec)}
+    r = read(agent, good)
+    assert r["decision"] == "committed", r["reason"]
+    assert r["receipt_key_id"] == ir.thumbprint(site.public_key_hex) == rfc9162.receipt_key_id(site.public_key_hex)
+    assert read(other_agent, good)["reason"] == "interim_not_allowed: the record is for a different key"
+    assert read(agent, {"ctid": ctid, "digest": "00" * 32})["reason"].startswith("interim_not_allowed: the record's digest")
+    assert read(agent, "rec-1")["reason"].startswith("interim_not_allowed: subject_record must carry")
+    # The controller withdraws the record through the node's public retract endpoint.
+    out = post(f"{node}/v1/content/{ctid.replace('/', '%2F').replace(':', '%3A')}/retract",
+               ir.retract_body(controller.signer, controller.tip, ctid))
+    assert "data" in out or out.get("ok"), out
+    commit(node)
+    assert read(agent, good)["reason"] == "record_withdrawn: the content record was retracted"
+
+
+def test_a_site_key_record_names_its_receipt_key_and_is_registered(node):
+    owner = Site(node, 54)
+    d = directory_for(node, owner)
+    receipt_key = ta.Signer.generate()
+    t = now()
+    rec = ir.key_record(owner.signer, owner.tip, receipt_key, use="receipt", origins=["https://clinic.example"],
+                        log_id="log-1", not_before=t - 1000, expires=t + 7 * DAY)
+    ctid = sa.register_digest(node, ir.digest(rec), owner.sign_register)["ctid"]
+    commit(node)
+    assert ir.check_registered(rec, ctid, node, d, now()) [0] is None
+    assert rec["body"]["key_thumbprint"] == rfc9162.receipt_key_id(receipt_key.public_key_hex)
+    with pytest.raises(ValueError):
+        ir.key_record(owner.signer, owner.tip, receipt_key, use="anything", origins=[], log_id="l",
+                      not_before=t, expires=t + DAY)
+    swapped = {**rec, "key_signature": owner.signer.sign_body(rec["body"])["sig"]}
+    assert ir.check_registered(swapped, ctid, node, d, now())[0] == "key_signature is not valid"

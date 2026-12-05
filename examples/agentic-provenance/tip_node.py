@@ -138,6 +138,7 @@ class TipNodeDirectory(ta.IdentityDirectory):
         # fail closed the same way; the kind tells the operator what to fix.
         self.last_sync_failures: list[dict] = []
         self.last_sync_operators: list[str] = []
+        self.last_sync_at: int | None = None   # when the last successful read was made
         self.registry_available = False  # nothing read yet
 
     @property
@@ -265,6 +266,7 @@ class TipNodeDirectory(ta.IdentityDirectory):
                 self._keys.pop(tip, None)
         self.last_sync_error = "; ".join(errors) or None
         self.last_sync_operators = read_operators
+        self.last_sync_at = now
         self.registry_available = True
         return True
 
