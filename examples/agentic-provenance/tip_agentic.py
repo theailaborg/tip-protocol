@@ -367,8 +367,8 @@ class IdentityDirectory:
         can fill the registry. A TIP-ID issuer must sign with the key
         registered for it at `at_ms`, as publish_stop requires. An agent
         issuer must be named by its own key and either hold a registered
-        Agent Record or have issued one of the signed `mandates` presented
-        with the revocation. Records over MAX_REVOCATION_BYTES and issuers
+        Agent Record or be a delegate, down the signed `mandates` presented
+        with the revocation, of a registered TIP-ID. Records over MAX_REVOCATION_BYTES and issuers
         past MAX_REVOCATIONS_PER_ISSUER are refused.
         """
         if not _verify_record(record, "issuer_key"):
@@ -390,11 +390,7 @@ class IdentityDirectory:
             if self.key_valid_at(issuer, key, at_ms) is not True:
                 return None
         elif issuer == agent_id(key):
-            issued_one = any(
-                isinstance(m, dict) and isinstance(m.get("body"), dict)
-                and m["body"].get("issuer_key") == key and _verify_record(m, "issuer_key")
-                for m in mandates)
-            if self.agent_record_at(key, at_ms) is None and not issued_one:
+            if self.agent_record_at(key, at_ms) is None and key not in self._delegated_keys(mandates, at_ms):
                 return None
         else:
             return None
@@ -403,6 +399,26 @@ class IdentityDirectory:
         self._revocation_counts[issuer] = self._revocation_counts.get(issuer, 0) + 1
         self._revocations[rid] = (copy.deepcopy(record), at_ms)
         return rid
+
+    def _delegated_keys(self, mandates: Iterable[dict], at_ms: int) -> set[str]:
+        """Agent keys that a registered TIP-ID delegated to, directly or down a
+        chain of signed Mandates. Self-made keys with self-signed Mandates are
+        not included, so a fresh key cannot vouch for itself."""
+        signed = [m for m in mandates if isinstance(m, dict) and isinstance(m.get("body"), dict)
+                  and isinstance(m["body"].get("issuer_key"), str)
+                  and isinstance(m["body"].get("subject_key"), str) and _verify_record(m, "issuer_key")]
+        keys = {m["body"]["subject_key"] for m in signed
+                if str(m["body"].get("issuer", "")).startswith("tip://id/")
+                and self.key_valid_at(m["body"]["issuer"], m["body"]["issuer_key"], at_ms) is True}
+        grew = True
+        while grew:
+            grew = False
+            for m in signed:
+                b = m["body"]
+                if b["issuer_key"] in keys and b["subject_key"] not in keys:
+                    keys.add(b["subject_key"])
+                    grew = True
+        return keys
 
     def publish_stop(self, record: dict, at_ms: int) -> str | None:
         """Accept a principal's signed Stop All record.
@@ -815,11 +831,15 @@ def check_approval(approval: Any, request: dict, agent_keys: Iterable[str],
     if (a.get("schema") != SCHEMA or a.get("type") != "approval" or not isinstance(approver, str)
             or not _amount(a.get("issued_at")) or not _amount(a.get("expires_at"))):
         return Authority(INVALID, "malformed approval")
-    in_effect = directory.key_valid_at(approver, a["approver_key"], a["issued_at"])
-    if in_effect is None:
+    # Like a root Mandate, the approver's key must be in effect both when the
+    # approval was made and when it is used, so a retired key cannot back-date
+    # a new approval into its old period.
+    made = directory.key_valid_at(approver, a["approver_key"], a["issued_at"])
+    used = directory.key_valid_at(approver, a["approver_key"], at_ms)
+    if made is None or used is None:
         return Authority(UNKNOWN, f"no TIP identity record for approver {approver}")
-    if not in_effect:
-        return Authority(INVALID, "approval not signed by the approver's key in effect when it was made")
+    if not made or not used:
+        return Authority(INVALID, "approval not signed by the approver's key in effect when it was made and used")
     role = directory.role_of(approver)
     if role not in (None, "person"):
         return Authority(INVALID, f"approver is registered as a {role}, not a person")

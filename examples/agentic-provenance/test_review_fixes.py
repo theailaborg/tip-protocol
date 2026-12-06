@@ -46,7 +46,7 @@ def test_back_dated_revocation_cannot_rewrite_history(w):
     # Later, the intermediate agent signs a revocation dated ten hours earlier.
     w.now = T0 + 1000
     back_dated = ta.issue_revocation(w.agent, w.agent_id, w.child_id, T0 - 10 * HOUR)
-    assert w.directory.publish_revocation(back_dated, w.now, [w.child]) is not None
+    assert w.directory.publish_revocation(back_dated, w.now, [w.root, w.child]) is not None
     v = ta.verify_evidence(w.bundle(req, out, revocations=[back_dated]), w.directory)
     assert v.status == ta.VALID, v.reasons
     # It still stops new actions from the moment it was published.
@@ -186,19 +186,24 @@ def test_revocation_signed_with_a_key_other_than_the_registered_one_is_refused(w
     assert w.directory.publish_revocation(rv, T0) is None
 
 
-def test_agent_revocation_needs_a_mandate_it_issued_or_an_agent_record(w):
+def test_agent_revocation_needs_a_delegation_from_a_registered_tip_id(w):
     loose = ta.Signer.generate()
     rv = ta.issue_revocation(loose, ta.agent_id(loose.public_key_hex), w.child_id, T0)
     assert w.directory.publish_revocation(rv, T0) is None
-    assert w.directory.publish_revocation(rv, T0, [w.root]) is None  # a mandate someone else issued
+    assert w.directory.publish_revocation(rv, T0, [w.root, w.child]) is None  # not its delegation
+    # A fresh key cannot vouch for itself with a Mandate it signed itself.
+    self_made = ta.issue_delegation(loose, ta.agent_id(loose.public_key_hex), loose.public_key_hex,
+        ta.make_scope(["edit"], [DOCS]), T0, T0 + 1000)
+    assert w.directory.publish_revocation(rv, T0, [self_made]) is None
     own = ta.issue_revocation(w.agent, w.agent_id, w.child_id, T0)
     assert w.directory.publish_revocation(own, T0) is None
-    assert w.directory.publish_revocation(own, T0, [w.child]) is not None
+    assert w.directory.publish_revocation(own, T0, [w.child]) is None  # no link to a TIP-ID
+    assert w.directory.publish_revocation(own, T0, [w.root, w.child]) is not None
 
 
 def test_agent_name_must_match_its_key(w):
     rv = ta.issue_revocation(w.agent, "tip-agent:0000000000000000", w.child_id, T0)
-    assert w.directory.publish_revocation(rv, T0, [w.child]) is None
+    assert w.directory.publish_revocation(rv, T0, [w.root, w.child]) is None
 
 
 def test_one_issuer_cannot_fill_the_registry(w, monkeypatch):
@@ -261,6 +266,15 @@ def test_an_approval_signed_with_the_old_key_after_the_change_is_refused(w):
     w.directory.register(pid, ta.Signer.generate().public_key_hex, valid_from=T0 - 100)
     req = w.edit()
     approval = ta.issue_approval(person, pid, req, T0, T0 + 5000)
+    verdict = ta.check_approval(approval, req, [], w.directory, T0 + 50)
+    assert verdict.status == ta.INVALID and "in effect" in verdict.reason
+
+
+def test_a_retired_key_cannot_back_date_an_approval_into_its_old_period(w):
+    person, pid = _person(w)
+    w.directory.register(pid, ta.Signer.generate().public_key_hex, valid_from=T0)
+    req = w.edit()
+    approval = ta.issue_approval(person, pid, req, T0 - 50, T0 + 5000)  # claims the old key's time
     verdict = ta.check_approval(approval, req, [], w.directory, T0 + 50)
     assert verdict.status == ta.INVALID and "in effect" in verdict.reason
 
