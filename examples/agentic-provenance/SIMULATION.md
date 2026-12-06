@@ -112,8 +112,11 @@ wrong purposes, exhausted allowances and unavailable counters cause refusals.
 Purpose is an exact declared string: there is no interpretation of a prompt,
 assessment of medical necessity, or detection of inferred sensitive information.
 
-Events are authoritative in their saved order. `revoke`, `stop_all`, `resume`
-and `counter` are controls signed by the simulation principal. An exact retry
+Events are authoritative in their saved order. `revoke`, `stop_all`, `reissue`
+and `counter` are controls signed by the simulation principal. There is no
+resume: `reissue` stands for the principal signing new Mandates after a stop,
+so requests after it run under fresh authority (TIP for AI Agents 1.11,
+Section 23.2, item 17). An exact retry
 of an earlier `(agent, request ID)` is a duplicate with no new effect, including
 after revocation. A different payload under that pair conflicts. Refused IDs
 also remain used; a corrected request needs a new ID.

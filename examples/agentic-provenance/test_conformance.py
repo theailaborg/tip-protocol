@@ -735,20 +735,61 @@ def test_item13_other_principals_are_unaffected():
     assert ta.verify_evidence(ta.evidence_bundle(req, out, [grant]), w.directory).status == ta.VALID
 
 
-def test_item13_resume_restores_service_from_its_effective_time():
+def _fresh_mandate(w, issued_at):
+    """A Mandate the principal signs straight to w.agent at `issued_at`."""
+    return ta.issue_delegation(w.principal, w.principal_id, w.agent.public_key_hex,
+        ta.make_scope(["edit"], [DOCS]), issued_at, issued_at + 100_000, issued_at=issued_at)
+
+
+def _submit_with(w, mandate):
+    req = ta.make_request(w.agent, [ta.record_id(mandate)], "edit", PLAN, w.now,
+                          content=b"balance=+100", base=w.gw.store[PLAN])
+    return req, w.gw.submit(req, [mandate], (), b"balance=+100")
+
+
+def test_item13_stop_ends_every_earlier_mandate_for_good():
+    w, _ = two_site_world()
+    T = w.now
+    old = _fresh_mandate(w, T - 10)
+    w.directory.publish_stop(ta.issue_stop_all(w.principal, w.principal_id, T), T)
+    for later in (T + 1, T + 50_000):
+        w.now = later
+        _, out = _submit_with(w, old)
+        assert out["receipt"]["body"]["decision"] == "rejected"
+        assert "Stop All" in out["receipt"]["body"]["reason"]
+
+
+def test_item13_a_resume_record_is_not_accepted():
+    w, _ = two_site_world()
+    T = w.now
+    w.directory.publish_stop(ta.issue_stop_all(w.principal, w.principal_id, T), T)
+    resume = w.principal.sign_body({"schema": ta.SCHEMA, "type": "resume", "issuer": w.principal_id,
+        "issuer_key": w.principal.public_key_hex, "declared_at": T + 10, "nonce": "00" * 16})
+    assert w.directory.publish_stop(resume, T + 10) is None
+    w.now = T + 20
+    _, out = _submit_with(w, _fresh_mandate(w, T - 10))
+    assert out["receipt"]["body"]["decision"] == "rejected"
+
+
+def test_item13_new_mandates_signed_after_the_stop_work():
     w, _ = two_site_world()
     T = w.now
     w.directory.publish_stop(ta.issue_stop_all(w.principal, w.principal_id, T), T)
     w.now = T + 1000
-    assert w.submit(w.edit())["receipt"]["body"]["decision"] == "rejected"
-    w.directory.publish_stop(ta.issue_resume(w.principal, w.principal_id, T + 2000), T + 2000)
-    w.now = T + 1999
-    assert w.submit(w.edit())["receipt"]["body"]["decision"] == "rejected"
-    w.now = T + 2000
-    req = w.edit()
-    out = w.submit(req)
+    fresh = _fresh_mandate(w, T + 500)
+    req, out = _submit_with(w, fresh)
     assert out["receipt"]["body"]["decision"] == "committed"
-    assert ta.verify_evidence(w.bundle(req, out), w.directory).status == ta.VALID
+    assert ta.verify_evidence(ta.evidence_bundle(req, out, [fresh]), w.directory).status == ta.VALID
+
+
+def test_item13_a_mandate_issued_at_the_stop_or_back_dated_before_it_stays_ended():
+    w, _ = two_site_world()
+    T = w.now
+    w.directory.publish_stop(ta.issue_stop_all(w.principal, w.principal_id, T), T)
+    w.now = T + 1000
+    for issued in (T, T - 5000):
+        _, out = _submit_with(w, _fresh_mandate(w, issued))
+        assert out["receipt"]["body"]["decision"] == "rejected"
 
 
 def blind_site(w):
@@ -760,7 +801,7 @@ def blind_site(w):
     return site
 
 
-def test_item13_back_dated_resume_cannot_validate_an_action_inside_the_stop():
+def test_item13_verifier_still_catches_an_ignored_stop_later():
     w, _ = two_site_world()
     T = w.now
     w.directory.publish_stop(ta.issue_stop_all(w.principal, w.principal_id, T + 1000), T + 1000)
@@ -769,9 +810,7 @@ def test_item13_back_dated_resume_cannot_validate_an_action_inside_the_stop():
     assert w.submit(req)["receipt"]["body"]["decision"] == "rejected"
     ignored = blind_site(w).submit(req, [w.root, w.child], (), b"balance=+100")
     assert ignored["receipt"]["body"]["decision"] == "committed"
-    # Later the principal publishes a resume dated before that action.
     w.now = T + 5000
-    w.directory.publish_stop(ta.issue_resume(w.principal, w.principal_id, T + 1500), w.now)
     verdict = ta.verify_evidence(w.bundle(req, ignored), w.directory)
     assert verdict.status == ta.INVALID and "Stop All" in verdict.reasons[0]
 

@@ -366,18 +366,22 @@ class IdentityDirectory:
         return rid
 
     def publish_stop(self, record: dict, at_ms: int) -> str | None:
-        """Accept a principal's signed Stop All or resume record.
+        """Accept a principal's signed Stop All record.
 
         The record must be signed by the key registered for the principal's
         TIP-ID. As with revocations, the first publication time is kept and
         the record takes effect at max(declared time, publication time), so a
-        back-dated stop or resume cannot rewrite what was decided earlier.
+        back-dated stop cannot rewrite what was decided earlier. There is no
+        resume record: a stop ends every Mandate issued before it for good,
+        and the principal signs new Mandates afterward (TIP for AI Agents
+        1.11, Section 23.2, item 17). A stop is often pressed because a key or
+        device may be stolen, and that same key could sign a resume.
         """
         if not _verify_record(record, "issuer_key"):
             return None
         body = record["body"]
         issuer = body.get("issuer")
-        if (body.get("schema") != SCHEMA or body.get("type") not in ("stop_all", "resume")
+        if (body.get("schema") != SCHEMA or body.get("type") != "stop_all"
                 or not isinstance(issuer, str) or not issuer.startswith("tip://id/")
                 or self.key_for(issuer) != body.get("issuer_key")
                 or not _amount(body.get("declared_at")) or not _amount(at_ms)):
@@ -418,24 +422,29 @@ class IdentityDirectory:
                     found = (rid, effective)
         return found
 
-    def stop_in_effect(self, principal: str, at_ms: int) -> tuple[str, int] | None:
-        """The principal's Stop All in force at `at_ms`, as (record id,
-        effective time), or None. The latest record by effective time wins;
-        a stop and a resume at the same moment count as stopped."""
-        latest = None
+    def stop_in_effect(self, principal: str, at_ms: int,
+                       issued_at: int | None = None) -> tuple[str, int] | None:
+        """The principal's Stop All that ends a Mandate chain at `at_ms`, as
+        (record id, effective time), or None.
+
+        A stop in effect at `at_ms` ends every Mandate issued at or before its
+        effective time, for good. `issued_at` is the earliest issue time in
+        the chain; a chain issued entirely after the stop is new authority
+        and is not affected. Without `issued_at` every stop in effect counts.
+        """
+        found = None
         for rid, (record, published_at) in self._stops.items():
             body = record["body"]
-            if body["issuer"] != principal:
+            if body["issuer"] != principal or body["type"] != "stop_all":
                 continue
             effective = max(body["declared_at"], published_at)
             if effective > at_ms:
                 continue
-            rank = (effective, body["type"] == "stop_all")
-            if latest is None or rank > latest[0]:
-                latest = (rank, body["type"], rid, effective)
-        if latest is not None and latest[1] == "stop_all":
-            return latest[2], latest[3]
-        return None
+            if issued_at is not None and issued_at > effective:
+                continue
+            if found is None or effective > found[1]:
+                found = (rid, effective)
+        return found
 
     def published_revocations(self) -> list[dict]:
         return [copy.deepcopy(record) for record, _ in self._revocations.values()]
@@ -757,12 +766,6 @@ def issue_stop_all(principal: Signer, principal_identity: str, declared_at: int)
         "issuer_key": principal.public_key_hex, "declared_at": declared_at, "nonce": secrets.token_hex(16)})
 
 
-def issue_resume(principal: Signer, principal_identity: str, declared_at: int) -> dict:
-    """A principal's signed instruction lifting its earlier Stop All."""
-    return principal.sign_body({"schema": SCHEMA, "type": "resume", "issuer": principal_identity,
-        "issuer_key": principal.public_key_hex, "declared_at": declared_at, "nonce": secrets.token_hex(16)})
-
-
 def make_request(
     agent: Signer,
     chain: list[str],
@@ -894,6 +897,7 @@ class Authority:
     agent_keys: list[str] = field(default_factory=list)
     purpose: str | None = None           # the root Mandate's stated purpose
     mandate_purpose: str | None = None   # set only when stated as `purpose`
+    earliest_issued_at: int | None = None  # earliest issue time in the chain
 
 
 def _amount(value) -> bool:
@@ -1099,6 +1103,8 @@ def check_authority(
         agent_keys=[b["subject_key"] for b in bodies],
         purpose=purpose,
         mandate_purpose=mandate_purpose,
+        earliest_issued_at=min(
+            (b.get("issued_at", b["not_before"]) for b in bodies), default=None),
     )
 
 
@@ -1805,7 +1811,7 @@ class SiteGateway:
         )
         if auth.status != VALID:
             return decide("rejected", auth.reason)
-        stop = self.directory.stop_in_effect(auth.principal, now)
+        stop = self.directory.stop_in_effect(auth.principal, now, auth.earliest_issued_at)
         if stop is not None:
             return decide("rejected", f"principal issued Stop All {stop[0][:12]}, in effect from {stop[1]}")
         deadline = self.directory.deadline_in_effect(self.site_identity, body["action"], body["resource"], now)
@@ -2207,7 +2213,7 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
             return Verdict(INDETERMINATE, [auth.reason], answers)
         if auth.status != VALID:
             return Verdict(INVALID, [f"site committed an action the evidence does not authorize: {auth.reason}"], answers)
-        stop = directory.stop_in_effect(auth.principal, rb["decided_at"])
+        stop = directory.stop_in_effect(auth.principal, rb["decided_at"], auth.earliest_issued_at)
         if stop is not None:
             return Verdict(INVALID, [f"site committed an action during the principal's Stop All {stop[0][:12]}"], answers)
         deadline = directory.deadline_in_effect(rb["site"], qb["action"], qb["resource"], rb["decided_at"])

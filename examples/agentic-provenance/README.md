@@ -221,7 +221,7 @@ node examples/agentic-provenance/verify_with_tip.js examples/agentic-provenance/
 | Record | edited receipt; receipt paired with another request; receipt missing from the log; receipt claiming a different log position; unknown decision label; malformed request bodies (signed refusal, no crash); request addressed to another site; checkpoint signed by another key; a site committing an action the chain does not authorize; missing delegation (indeterminate, not valid); content that differs from the commit; inclusion proofs across a longer log |
 | Conformance | canonical JSON rules including UTF-16 key order; Merkle construction and the duplicated-leaf case; key and signature sizes; TIP-ID format |
 | Post-quantum agility | every record names its signature and hash algorithm; an unlisted, missing or relabeled algorithm is refused even when the signature maths is valid |
-| Accountability checks | published site keys, roles and rotation; Stop All and resume, including back-dated records; human approval bound to one request; purpose on every Mandate; `unknown` for missing evidence; early warning before shared limits; personal record paths kept out of Receipts; concurrent edits from one base (see `test_conformance.py`) |
+| Accountability checks | published site keys, roles and rotation; Stop All that ends earlier Mandates for good, including back-dated records; human approval bound to one request; purpose on every Mandate; `unknown` for missing evidence; early warning before shared limits; personal record paths kept out of Receipts; concurrent edits from one base (see `test_conformance.py`) |
 | Further checks | reconciliation of agent claims with Receipts; refusal on the next request at every gateway; signed conformance report; input and output fingerprints with Origin Codes; a shared limit ledger with escrow leases; retention profiles; ML-KEM-768 sealing (`test_conformance.py`) |
 | Education | scholarship over-reading, vendor support scope and window, grade changes after results day, back-dated certificates and re-issues, proctoring early warning and Stop All, a campus offline (`test_education.py`) |
 
@@ -276,21 +276,24 @@ time. Revoking stops new actions from that moment; a back-dated revocation
 cannot turn an honest site's earlier receipt invalid. A revocation that was
 never published cannot be dated, so verifiers ignore it.
 
-**Stop All, and resume.** A principal can stop every agent acting for it with
-one signed record: `issue_stop_all(principal, principal_id, declared_at)`,
-published with `directory.publish_stop(record, at_ms)`. From its effective
-time, every gateway reading that registry refuses any request whose Mandate
-chain starts at that principal, with a signed refusal Receipt; other
-principals are unaffected. `issue_resume(...)`, published the same way, lifts
-the stop from its own effective time. Both use the revocation rule: effective
-time is the later of the declared time and first publication, so a back-dated
-stop cannot turn earlier Receipts invalid and a back-dated resume cannot make
-an action inside the stop window valid. The latest record by effective time
-decides; a stop and a resume at the same moment count as stopped. Only the
-key registered for the principal's TIP-ID can publish either record. The
-verifier checks the registry at each Receipt's time, so a site that ignored a
-published stop is caught. Limits: the registry is in memory here (a TIP
-transaction in production), a stop does not cancel work an agent does outside
+**Stop All (simulated in this example, not live on TIP).** A principal can
+stop every agent acting for it with one signed record:
+`issue_stop_all(principal, principal_id, declared_at)`, published with
+`directory.publish_stop(record, at_ms)`. From its effective time, every
+gateway reading that registry refuses any request whose Mandate chain starts at
+that principal and was issued at or before the stop, with a signed refusal
+Receipt; other principals are unaffected. There is no resume record. People
+press a stop when a key or device may be stolen, and the same key could sign a
+resume, so a stop ends every earlier Mandate for good and the principal signs
+new ones afterward (TIP for AI Agents 1.11, Section 23.2, item 17). The stop
+uses the revocation rule: effective time is the later of the declared time and
+first publication, so a back-dated stop cannot turn earlier Receipts invalid.
+A Mandate that claims an issue time at or before the stop stays ended, so it
+cannot be back-dated around it. Only the key registered for the principal's
+TIP-ID can publish a stop. The verifier checks the registry at each Receipt's
+time, so a site that ignored a published stop is caught. Limits: the registry
+is in memory here (a TIP transaction in production), a Mandate's issue time is
+the issuer's own claim, a stop does not cancel work an agent does outside
 a gateway, and a gateway acts on a stop only once it can read the registry.
 
 **Every permission can say what it is for.** Any Mandate can carry

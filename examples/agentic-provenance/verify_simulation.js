@@ -106,7 +106,7 @@ function verifyBundle(bundle) {
     check("manifest key catalog present", isObject(mb.agent_keys) && hex(mb.site_key, 1952) && Array.isArray(scenario.policy?.agents));
     const names = new Set(scenario.policy.agents.map(agent => agent.id));
     for (const event of scenario.events) {
-      if (!isObject(event) || !["request", "revoke", "stop_all", "resume", "counter"].includes(event.kind)) throw Error("unsupported event structure");
+      if (!isObject(event) || !["request", "revoke", "stop_all", "reissue", "counter"].includes(event.kind)) throw Error("unsupported event structure");
       if (event.kind === "request") names.add(event.agent);
     }
     check("agent key catalog matches scenario", same(Object.keys(mb.agent_keys).sort(), [...names].sort()) && Object.values(mb.agent_keys).every(key => hex(key, 1952)));
