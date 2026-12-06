@@ -616,6 +616,11 @@ class IdentityDirectory:
         return any(r["key"] == key and r["from"] <= at_ms and (r["until"] is None or at_ms < r["until"])
                    for r in history)
 
+    def registry_check(self) -> dict | None:
+        """What a node-backed copy can say about how it was read (see
+        TipNodeDirectory). The in-memory copy reads no nodes: None."""
+        return None
+
     def identity_revoked_at(self, tip_identity: str) -> int | None:
         """When the TIP-ID itself was revoked on TIP, or None. The in-memory
         copy has no TIP-ID revocations; a node-backed directory does."""
@@ -1877,6 +1882,9 @@ class SiteGateway:
             if not self._safe_state(body):
                 return decide("rejected", "revocation registry unavailable")
             extra["degraded"] = "revocation registry unavailable; declared safe-state action"
+        registry_check = self.directory.registry_check()
+        if registry_check is not None:
+            extra["registry_check"] = copy.deepcopy(registry_check)
         # Presented revocations are published to the trusted registry first,
         # so they take effect now and are visible to every later check.
         for rv in revocations:

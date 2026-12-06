@@ -157,6 +157,11 @@ reads endpoints the nodes already serve, and writes nothing to them:
   answers from at least two of them. Where they differ, the stricter answer
   wins: a key counts only while every node holds it in effect, and a TIP-ID is
   revoked from the earliest time any node lists.
+- **One operator says so.** With one operator configured, every read trusts
+  that operator's nodes alone. `last_sync_result` then has `single_operator:
+  true` and a warning, and every Receipt carries `registry_check` with the
+  number of operators read, `single_operator` and the same warning, so nobody
+  mistakes a one-node check for a two-operator check.
 - **Start time.** A key counts only from its start time. A rotation can be
   recorded up to a day before it starts, and the node lists the new key as
   active from the moment it is recorded; until the start time the old key is

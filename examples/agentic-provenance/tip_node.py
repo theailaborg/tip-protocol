@@ -94,6 +94,10 @@ def _iso_ms(value) -> int:
     return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
 
 
+SINGLE_OPERATOR_WARNING = ("one operator configured: every read trusts a single operator's "
+                           "nodes; this is not a two-operator check")
+
+
 class TipNodeDirectory(ta.IdentityDirectory):
     """An IdentityDirectory backed by TIP nodes for TIP-ID keys and revocations.
 
@@ -138,6 +142,9 @@ class TipNodeDirectory(ta.IdentityDirectory):
         # fail closed the same way; the kind tells the operator what to fix.
         self.last_sync_failures: list[dict] = []
         self.last_sync_operators: list[str] = []
+        # What the last sync could check: operators read, and whether this
+        # directory is configured with one operator only (see registry_check).
+        self.last_sync_result: dict = {}
         self.registry_available = False  # nothing read yet
 
     @property
@@ -243,6 +250,10 @@ class TipNodeDirectory(ta.IdentityDirectory):
         if len(read_operators) < needed:
             self.last_sync_error = ("; ".join(errors) or "no node answered") + (
                 f" (read {len(read_operators)} of the {needed} operators required)")
+            self.last_sync_result = {"ok": False, "operators_read": read_operators,
+                                     "operators_configured": len(operators),
+                                     "single_operator": len(operators) == 1,
+                                     "warning": SINGLE_OPERATOR_WARNING if len(operators) == 1 else None}
             self.registry_available = False
             return False
         merged_hist: dict[str, list[list[dict]]] = {tip: [] for tip in self._followed}
@@ -265,8 +276,25 @@ class TipNodeDirectory(ta.IdentityDirectory):
                 self._keys.pop(tip, None)
         self.last_sync_error = "; ".join(errors) or None
         self.last_sync_operators = read_operators
+        self.last_sync_result = {"ok": True, "operators_read": read_operators,
+                                 "operators_configured": len(operators),
+                                 "single_operator": len(operators) == 1,
+                                 "warning": SINGLE_OPERATOR_WARNING if len(operators) == 1 else None}
         self.registry_available = True
         return True
+
+    def registry_check(self) -> dict | None:
+        """What the copy behind a decision rests on, for the receipt evidence:
+        how many operators the last good sync read, and whether only one
+        operator is configured, so a one-node check is never mistaken for a
+        two-operator check."""
+        if not self.last_sync_operators:
+            return None
+        single = len({n["operator"] for n in self.nodes}) == 1
+        check = {"operators_read": len(self.last_sync_operators), "single_operator": single}
+        if single:
+            check["warning"] = SINGLE_OPERATOR_WARNING
+        return check
 
     # -- the IdentityDirectory answers --------------------------------------
 
