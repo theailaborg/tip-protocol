@@ -31,7 +31,7 @@ HERE = Path(__file__).resolve().parent
 ITEMS = {
     1: ("Profile declared in mandate, site and receipt", "yes",
         ["test_interim_profile.py::test_item_1_"]),
-    2: ("A personal or an organisation's TIP-ID signs the root", "yes",
+    2: ("A personal or an organization's TIP-ID signs the root", "yes",
         ["test_interim_profile.py::test_item_2_"]),
     3: ("Root mandates are short; max_depth defaults to 0", "yes",
         ["test_interim_profile.py::test_item_3_"]),

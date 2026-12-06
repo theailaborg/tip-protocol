@@ -55,7 +55,7 @@ class EncryptedRecordStore(MutableMapping):
     """AES-256-GCM per-record keys, with resource name authenticated as AAD.
 
 Deleting a mapping entry removes its only key from this store and retains its
-ciphertext for the demonstration. Python cannot guarantee zeroisation of old
+ciphertext for the demonstration. Python cannot guarantee zeroization of old
 key/plaintext objects. Callers, backups or a compromised process may hold copies.
 Only the mapping API models deletion; a production design needs a separate KMS.
 """

@@ -308,7 +308,7 @@ def test_verifier_does_not_take_the_sites_word_for_authority(w):
     before = ta.content_hash(w.gw.store.pop(PLAN))
     out = w.gw._record(req, body, "committed", "", before, None, w.now)
     v = ta.verify_evidence(w.bundle(req, out), w.directory)
-    assert v.status == ta.INVALID and "does not authorise" in v.reasons[0]
+    assert v.status == ta.INVALID and "does not authorize" in v.reasons[0]
 
 
 def test_missing_delegation_makes_the_record_indeterminate_not_valid(w):
@@ -380,7 +380,7 @@ def test_unlisted_or_missing_algorithm_label_is_refused():
         assert not ta.verify_body(body, sig, s.public_key_hex)
 
 
-def test_relabelled_request_is_rejected_by_the_site(w):
+def test_relabeled_request_is_rejected_by_the_site(w):
     req = w.edit()
     req["body"]["sig_alg"] = "Ed25519"
     assert decision(w.submit(req)) == ("rejected", "request signature invalid")

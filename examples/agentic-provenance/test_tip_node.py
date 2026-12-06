@@ -252,7 +252,7 @@ def test_key_rotation_on_the_node_retires_old_mandates_but_keeps_old_evidence(no
     assert [r["until"] for r in history] == [rotated_at, None]
     new_signer = ta.Signer.from_seed(new_seed)
     assert h.directory.key_for(h.tip) == new_signer.public_key_hex
-    # The Mandate signed with the retired key no longer authorises new reads.
+    # The Mandate signed with the retired key no longer authorizes new reads.
     assert decision(h.read(0, 2)[1]) == ("rejected", f"root delegation not signed by the key registered for {h.tip}")
     # A Mandate from the new key does.
     fresh = h.mandate(h.agents[0], signer=new_signer, issued_at=h.now)
@@ -390,6 +390,28 @@ def test_two_operators_are_both_read(node, node_b):
     assert h.directory.sync() is False
     assert "2 operators required" in h.directory.last_sync_error
     assert decision(h.read(0, 2)[1]) == ("rejected", "revocation registry unavailable")
+
+
+def test_one_operator_says_so_in_the_sync_result_and_the_receipt(node):
+    h = Hospital(node)
+    result = h.directory.last_sync_result
+    assert result["ok"] and result["single_operator"] and result["operators_read"] == ["operator-1"]
+    assert "not a two-operator check" in result["warning"]
+    req, out = h.read(0, 1)
+    body = out["receipt"]["body"]
+    assert body["decision"] == "committed"
+    assert body["registry_check"] == {"operators_read": 1, "single_operator": True,
+                                      "warning": result["warning"]}
+    bundle = ta.evidence_bundle(req, out, [h.mandates[0]])
+    assert ta.verify_evidence(bundle, h.directory).status == ta.VALID
+
+
+def test_two_operators_carry_no_single_operator_warning(node, node_b):
+    h = Hospital(node, node_b)
+    result = h.directory.last_sync_result
+    assert result["single_operator"] is False and result["warning"] is None
+    _, out = h.read(0, 1)
+    assert out["receipt"]["body"]["registry_check"] == {"operators_read": 2, "single_operator": False}
 
 
 def test_when_nodes_differ_on_a_key_change_the_refusing_answer_wins(node, node_b):

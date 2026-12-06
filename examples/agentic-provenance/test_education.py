@@ -313,7 +313,7 @@ def test_e5_early_warning_then_stop_all_stops_every_proctoring_agent():
     for gw in (c.gw, second):
         for n in range(1, 21):
             gw.subject_of[f"{CANDIDATES}c{n:02d}/flag"] = ta.shake256(f"exam-salt|candidate-{n}")
-    flags = {"id": "session-1-auto-flags", "purpose": "detect prohibited behaviour during tests",
+    flags = {"id": "session-1-auto-flags", "purpose": "detect prohibited behavior during tests",
              "max_subjects": 6}  # 60 auto-flags scaled down
     agents = [ta.Signer.generate() for _ in range(2)]
     mandates = [c.mandate(a, ["create"], [CANDIDATES], exposure=dict(flags)) for a in agents]

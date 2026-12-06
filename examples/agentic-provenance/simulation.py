@@ -97,7 +97,7 @@ def validate_scenario(value):
             _text(event["agent"], "revoked agent")
             if event["agent"] not in ids:
                 raise ValueError("revocation must name a registered simulation agent")
-        elif kind in ("stop_all", "resume"):
+        elif kind in ("stop_all", "reissue"):
             _fields(event, "kind", f"event {i}")
         elif kind == "counter":
             _fields(event, "kind available", f"event {i}")
@@ -134,7 +134,7 @@ def generate_scenario(domain, seed, count=25):
         elif choice == 2:
             event = {"kind": "stop_all"}
         elif choice == 3:
-            event = {"kind": "resume"}
+            event = {"kind": "reissue"}
         elif choice == 4:
             event = {"kind": "revoke", "agent": rng.choice(policy["agents"])["id"]}
         else:
@@ -167,7 +167,7 @@ def evaluate(scenario):
                "total_before": total, "total_after": total, "agent_total": totals.get(agent, 0)}
         if kind == "stop_all":
             stopped = True
-        elif kind == "resume":
+        elif kind == "reissue":
             stopped = False
         elif kind == "counter":
             counter = event["available"]
@@ -319,7 +319,7 @@ def verify_run(bundle, expected_digest=None):
         expected_names = {a["id"] for a in scenario["policy"]["agents"]} | {
             e["agent"] for e in scenario["events"] if e["kind"] == "request"}
         if set(mb["agent_keys"]) != expected_names:
-            raise ValueError("agent key catalogue differs from scenario")
+            raise ValueError("agent key catalog differs from scenario")
         ids = []
         for i, event in enumerate(scenario["events"]):
             signed, receipt = bundle["signed_events"][i], bundle["receipts"][i]

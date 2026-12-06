@@ -58,7 +58,7 @@ Generated controls are interpreted in authoritative event order. The oracle
                 revoked.add(e["agent"])
             elif e["kind"] == "stop_all":
                 stopped = True
-            elif e["kind"] == "resume":
+            elif e["kind"] == "reissue":
                 stopped = False
             elif e["kind"] == "counter":
                 counter = e["available"]
@@ -207,7 +207,7 @@ def test_controls_and_retry_order_do_not_create_new_effects():
     first = request("one", amount=2)
     doc = scenario(events=[first, {"kind": "revoke", "agent": "a"}, copy.deepcopy(first),
         request("two"), {"kind": "stop_all"}, request("three", "b"),
-        {"kind": "resume"}, request("four", "b"),
+        {"kind": "reissue"}, request("four", "b"),
         {"kind": "counter", "available": False}, request("five", "b"),
         {"kind": "counter", "available": True}, request("six", "b")])
     result = sim.evaluate(doc)
@@ -230,10 +230,10 @@ def test_request_ids_are_scoped_to_each_agent():
     assert projection(result) == [("allowed", 0, 1), ("allowed", 1, 2)]
 
 
-def test_refused_request_id_is_not_reinterpreted_after_resume():
+def test_refused_request_id_is_not_reinterpreted_after_reissue():
     req = request("blocked")
     result = sim.evaluate(scenario(events=[{"kind": "stop_all"}, req,
-        {"kind": "resume"}, copy.deepcopy(req), request("fresh")]))
+        {"kind": "reissue"}, copy.deepcopy(req), request("fresh")]))
     assert [r["reason"] for r in result["trace"] if r["kind"] == "request"] == [
         "stop_all", "idempotent_retry", "accepted"]
     assert result["summary"]["total"] == 1
@@ -325,7 +325,7 @@ def test_each_evidence_surface_is_bound_to_the_run(saved_run, field):
 
 def test_concurrent_database_writes_preserve_independent_complete_runs(tmp_path):
     path = tmp_path / "concurrent.sqlite3"
-    # Initialise schema before worker races: this test isolates write atomicity.
+    # Initialize schema before worker races: this test isolates write atomicity.
     sim.list_runs(path)
     def run(i):
         doc = scenario(events=[request("one", amount=i + 1)])

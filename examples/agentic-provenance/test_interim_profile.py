@@ -113,11 +113,11 @@ def test_item_1_profile_is_declared_by_mandate_site_and_receipt():
         assert decided(out)[1].startswith("profile_mismatch")
 
 
-def test_item_2_a_personal_or_an_organisations_tip_id_signs_the_root():
+def test_item_2_a_personal_or_an_organizations_tip_id_signs_the_root():
     c = Clinic()
     org = ta.Signer.generate()
     org_id = ta.tip_id("IN", org.public_key_hex)
-    c.directory.register(org_id, org.public_key_hex, role="principal")   # an organisation's TIP-ID
+    c.directory.register(org_id, org.public_key_hex, role="principal")   # an organization's TIP-ID
     for issuer in ((c.owner, c.owner_id), (org, org_id)):
         _, out = c.act([c.mandate(["read"], fields=INTERIM, issuer=issuer)], "read")
         assert decided(out)[0] == "committed", issuer[1]
@@ -192,19 +192,18 @@ def test_item_12_full_design_parts_stay_off():
     for pool in ({"budget": {"id": "b", "unit": "calls", "total": 5, "overrun": 1}},
                  {"exposure": {"id": "e", "purpose": "p", "max_subjects": 3, "on_exceeded": "step_up"}}):
         assert ip.chain_problem([c.mandate(["read"], fields={**INTERIM, **pool})], "read")[0] == "interim_not_allowed"
-    # TIP Stop All cannot be lifted under the interim profile: a resume is ignored.
-    m = c.mandate(["read"], fields=INTERIM)
-    stop = ta.issue_stop_all(c.owner, c.owner_id, c.now)
-    c.directory.publish_stop(stop, c.now)
-    c.now += 1000
-    c.directory.publish_stop(ta.issue_resume(c.owner, c.owner_id, c.now), c.now)
-    assert decided(c.act([m], "read")[1])[0] == "rejected"
-    d = Clinic(profile=None)
-    m = d.mandate(["read"], fields={})
-    d.directory.publish_stop(ta.issue_stop_all(d.owner, d.owner_id, d.now), d.now)
-    d.now += 1000
-    d.directory.publish_stop(ta.issue_resume(d.owner, d.owner_id, d.now), d.now)
-    assert decided(d.act([m], "read")[1])[0] == "committed"      # outside the profile, a resume lifts it
+    # TIP Stop All cannot be lifted: there is no resume record under any
+    # profile. Mandates the owner signs after the stop are new authority.
+    for profile in ("interim", None):
+        c = Clinic(profile=profile)
+        fields = INTERIM if profile else {}
+        m = c.mandate(["read"], fields=fields)
+        c.directory.publish_stop(ta.issue_stop_all(c.owner, c.owner_id, c.now), c.now)
+        c.now += 1000
+        resume = c.owner.sign_body({"schema": ta.SCHEMA, "type": "resume", "issuer": c.owner_id,
+            "issuer_key": c.owner.public_key_hex, "declared_at": c.now, "nonce": "00" * 16})
+        assert c.directory.publish_stop(resume, c.now) is None
+        assert decided(c.act([m], "read")[1])[0] == "rejected"
 
 
 def test_item_13_writes_need_a_fresh_live_statement():
@@ -379,7 +378,7 @@ def test_item_11_a_site_outside_the_profile_or_breaking_it_is_invalid():
     assert ip.verify(bad, c.directory)["result"] == "invalid"
 
 
-def test_the_default_site_behaviour_is_unchanged():
+def test_the_default_site_behavior_is_unchanged():
     c = Clinic(profile=None)
     m = ta.issue_delegation(c.owner, c.owner_id, c.agent.public_key_hex, ta.make_scope(["read"], [DOCS]),
                             c.now - HOUR, c.now + 48 * HOUR)

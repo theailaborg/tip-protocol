@@ -17,7 +17,7 @@ VECTORS = json.loads((HERE / "vectors" / "agent-records-v1.json").read_text(enco
 
 def test_the_file_covers_every_record_type():
     types = {r["type"] for r in VECTORS["records"]}
-    assert types == {"delegation", "action", "receipt", "checkpoint", "stop_all", "resume", "revocation"}
+    assert types == {"delegation", "action", "receipt", "checkpoint", "stop_all", "revocation"}
     assert VECTORS["sig_alg"] == "ML-DSA-65" and VECTORS["hash_alg"] == "SHAKE-256"
 
 

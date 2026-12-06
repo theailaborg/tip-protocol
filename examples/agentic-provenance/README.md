@@ -64,7 +64,7 @@ Same record with the receipt edited afterwards: INVALID
 `shared/crypto.js` and `shared/merkle.js` (Node 24, @noble/post-quantum 0.5.4):
 
 ```
-PASS  every record labelled ML-DSA-65 + SHAKE-256 (inside the signed body)
+PASS  every record labeled ML-DSA-65 + SHAKE-256 (inside the signed body)
 PASS  agent request signed by the agent key
 PASS  delegation 1f9a31a1e6bc signed by its issuer
 PASS  delegation e0a148bf3b5a signed by its issuer
@@ -145,7 +145,7 @@ underlying reference gateway to runnable checks and records its limits.
 
 The gateway work below and the policy simulator are complementary layers.
 The simulator reuses TIP signing and Merkle primitives; it does not turn its
-scenario labels into registered organisations or execute real-world effects.
+scenario labels into registered organizations or execute real-world effects.
 
 A small, runnable reference for one question TIP's content provenance does not
 answer on its own: when an AI agent acts on someone else's system, **which agent
@@ -171,13 +171,18 @@ reads endpoints the nodes already serve, and writes nothing to them:
   answers from at least two of them. Where they differ, the stricter answer
   wins: a key counts only while every node holds it in effect, and a TIP-ID is
   revoked from the earliest time any node lists.
+- **One operator says so.** With one operator configured, every read trusts
+  that operator's nodes alone. `last_sync_result` then has `single_operator:
+  true` and a warning, and every Receipt carries `registry_check` with the
+  number of operators read, `single_operator` and the same warning, so nobody
+  mistakes a one-node check for a two-operator check.
 - **Start time.** A key counts only from its start time. A rotation can be
   recorded up to a day before it starts, and the node lists the new key as
   active from the moment it is recorded; until the start time the old key is
   still the key.
 - **Key change.** A root Mandate must be signed by a key in effect both when it
   was issued and when the agent acts. After a key change, Mandates signed with
-  the old key stop authorising new actions and cannot be back-dated past the
+  the old key stop authorizing new actions and cannot be back-dated past the
   change; actions taken before it still verify at their own time.
 - **Revocation.** A revoked principal TIP-ID stops its agents from the
   revocation time.
@@ -188,7 +193,7 @@ reads endpoints the nodes already serve, and writes nothing to them:
   never touch a person's record or spend a shared limit.
 - **What the agent is told.** `agent_reply` gives the agent only the decision
   and a receipt id. A full shared limit answers 429 in the envelope of the
-  node's organisation email pool answer (`email_sign_pool_limit`, node
+  node's organization email pool answer (`email_sign_pool_limit`, node
   2.9.10), but with no `used`, no `limit` and no pool id, and the same answer
   whichever limit refused, because any of those can show whether a patient was
   already counted. An unreachable limit service answers 503. The signed
@@ -212,7 +217,7 @@ python -m pytest -q test_tip_node.py
 [`INTERIM_PROFILE.md`](INTERIM_PROFILE.md) goes through Section 23.2 of TIP
 for AI Agents 1.11 (the interim profile The AI Lab deploys now) item by item.
 All 17 items are implemented and tested; a site opts in with
-`SiteGateway(..., profile="interim")`, and the default behaviour of the
+`SiteGateway(..., profile="interim")`, and the default behavior of the
 example is unchanged. The sections below describe each part.
 
 ## The interim profile, checked in one command
@@ -366,13 +371,13 @@ node examples/agentic-provenance/verify_with_tip.js examples/agentic-provenance/
 
 | Area | Cases |
 |---|---|
-| Identity | another organisation signing authority in a principal's name; a stolen chain used with a different key; a forged request signature; a principal with no TIP identity record |
+| Identity | another organization signing authority in a principal's name; a stolen chain used with a different key; a forged request signature; a principal with no TIP identity record |
 | Authority | action outside scope; resource stretched by string prefix, dot segments or percent-encoding; sub-agent widening its own scope; sub-delegation from a key never delegated to; sub-delegation outliving its parent; repeated link (cycle); expiry; revocation by the principal; revocation by an unrelated party (ignored); revocation after the action (history stands); a published revocation the agent leaves out; a back-dated revocation; a site that ignores the registry |
 | Activity | one-character content substitution; replay; stale or future-dated request; edit based on an outdated read |
-| Record | edited receipt; receipt paired with another request; receipt missing from the log; receipt claiming a different log position; unknown decision label; malformed request bodies (signed refusal, no crash); request addressed to another site; checkpoint signed by another key; a site committing an action the chain does not authorise; missing delegation (indeterminate, not valid); content that differs from the commit; inclusion proofs across a longer log |
+| Record | edited receipt; receipt paired with another request; receipt missing from the log; receipt claiming a different log position; unknown decision label; malformed request bodies (signed refusal, no crash); request addressed to another site; checkpoint signed by another key; a site committing an action the chain does not authorize; missing delegation (indeterminate, not valid); content that differs from the commit; inclusion proofs across a longer log |
 | Conformance | canonical JSON rules including UTF-16 key order; Merkle construction and the duplicated-leaf case; key and signature sizes; TIP-ID format |
-| Post-quantum agility | every record names its signature and hash algorithm; an unlisted, missing or relabelled algorithm is refused even when the signature maths is valid |
-| Accountability checks | published site keys, roles and rotation; Stop All and resume, including back-dated records; human approval bound to one request; purpose on every Mandate; `unknown` for missing evidence; early warning before shared limits; personal record paths kept out of Receipts; concurrent edits from one base (see `test_conformance.py`) |
+| Post-quantum agility | every record names its signature and hash algorithm; an unlisted, missing or relabeled algorithm is refused even when the signature maths is valid |
+| Accountability checks | published site keys, roles and rotation; Stop All that ends earlier Mandates for good, including back-dated records; human approval bound to one request; purpose on every Mandate; `unknown` for missing evidence; early warning before shared limits; personal record paths kept out of Receipts; concurrent edits from one base (see `test_conformance.py`) |
 | Further checks | reconciliation of agent claims with Receipts; refusal on the next request at every gateway; signed conformance report; input and output fingerprints with Origin Codes; a shared limit ledger with escrow leases; retention profiles; ML-KEM-768 sealing (`test_conformance.py`) |
 | TIP for AI Agents 1.11 | every Section 23.2 item (`interim_conformance.py`): mandate fields, live statements (stale, stopped, suspended, forked, narrowed), TIP Approval (wrong approver, no user verification, wrong device, not registered, reused, another request), stop notices and acknowledgments, the emergency stop on a node with a key change, agent and key records (two signatures, two controllers, replaced keys, unbound origins, withdrawal), seals and forks, runs (missing, unknown, stale, stopped, expired, over `max_runs`), MCP tool calls (changed manifest, mismatched request, wrong header, forged receipt) |
 | Education | scholarship over-reading, vendor support scope and window, grade changes after results day, back-dated certificates and re-issues, proctoring early warning and Stop All, a campus offline (`test_education.py`) |
@@ -381,10 +386,10 @@ Each safety check was also removed one at a time to confirm that at least one te
 
 ## Design notes
 
-**Exact bytes, not the CNA-2 fingerprint.** CNA-2 normalises text so a published
+**Exact bytes, not the CNA-2 fingerprint.** CNA-2 normalizes text so a published
 post still matches its registered draft. It lower-cases and keeps only letters,
 numbers and marks, so `balance=+100` and `balance=-100` share a CNA-2 hash.
-That is correct for content matching and wrong for authorising an action, so
+That is correct for content matching and wrong for authorizing an action, so
 requests commit to the SHAKE-256 of the exact bytes. The CNA-2 hash can still
 link the result to a TIP content record. See also #327 (CNA-3).
 
@@ -428,21 +433,24 @@ time. Revoking stops new actions from that moment; a back-dated revocation
 cannot turn an honest site's earlier receipt invalid. A revocation that was
 never published cannot be dated, so verifiers ignore it.
 
-**Stop All, and resume.** A principal can stop every agent acting for it with
-one signed record: `issue_stop_all(principal, principal_id, declared_at)`,
-published with `directory.publish_stop(record, at_ms)`. From its effective
-time, every gateway reading that registry refuses any request whose Mandate
-chain starts at that principal, with a signed refusal Receipt; other
-principals are unaffected. `issue_resume(...)`, published the same way, lifts
-the stop from its own effective time. Both use the revocation rule: effective
-time is the later of the declared time and first publication, so a back-dated
-stop cannot turn earlier Receipts invalid and a back-dated resume cannot make
-an action inside the stop window valid. The latest record by effective time
-decides; a stop and a resume at the same moment count as stopped. Only the
-key registered for the principal's TIP-ID can publish either record. The
-verifier checks the registry at each Receipt's time, so a site that ignored a
-published stop is caught. Limits: the registry is in memory here (a TIP
-transaction in production), a stop does not cancel work an agent does outside
+**Stop All (simulated in this example, not live on TIP).** A principal can
+stop every agent acting for it with one signed record:
+`issue_stop_all(principal, principal_id, declared_at)`, published with
+`directory.publish_stop(record, at_ms)`. From its effective time, every
+gateway reading that registry refuses any request whose Mandate chain starts at
+that principal and was issued at or before the stop, with a signed refusal
+Receipt; other principals are unaffected. There is no resume record. People
+press a stop when a key or device may be stolen, and the same key could sign a
+resume, so a stop ends every earlier Mandate for good and the principal signs
+new ones afterward (TIP for AI Agents 1.11, Section 23.2, item 17). The stop
+uses the revocation rule: effective time is the later of the declared time and
+first publication, so a back-dated stop cannot turn earlier Receipts invalid.
+A Mandate that claims an issue time at or before the stop stays ended, so it
+cannot be back-dated around it. Only the key registered for the principal's
+TIP-ID can publish a stop. The verifier checks the registry at each Receipt's
+time, so a site that ignored a published stop is caught. Limits: the registry
+is in memory here (a TIP transaction in production), a Mandate's issue time is
+the issuer's own claim, a stop does not cancel work an agent does outside
 a gateway, and a gateway acts on a stop only once it can read the registry.
 
 **Every permission can say what it is for.** Any Mandate can carry
@@ -457,7 +465,8 @@ is refused. The default stays `False` so existing Mandates keep working. The
 verifier checks committed requests against the root Mandate's purpose; it
 cannot know whether a site required purposes, since that is site policy.
 
-**Human approval is a separate signature.** A Mandate can list actions that
+**Human approval is a separate signature (simulated in this example, not live
+on TIP).** A Mandate can list actions that
 also need a person's sign-off: `issue_delegation(..., approval_required=["delete"])`.
 Sub-Mandates inherit the list when they omit it and may add actions, but a
 sub-Mandate that leaves one out is refused. The person signs an `approval`
@@ -510,7 +519,6 @@ and can require an audience on every request (`require_audience=True`).
 
 1. Run the interim profile against one real workflow with a TIP test environment and a real second-device authenticator.
 2. An A2A Agent Card signed by the controller, reusing the delegation chain.
-3. If useful to the maintainers, an RFC for agent records, receipt-key records and seal registration as ledger transactions, with this code and its vectors as the reference.
 
 License: TIPCL-1.0, see [LICENSE.txt](../../LICENSE.txt).
 
@@ -862,7 +870,7 @@ the signed base it changes) and `issue_certificate` like `create`.
   about 62 million people by the court figure
   ([TechTarget](https://www.techtarget.com/news/PowerSchool-data-breach-Explaining-how-it-happened/872445/)),
   and Illuminate Education, where a former employee's credentials still
-  worked; the FTC finalised its order on 5 June 2026
+  worked; the FTC finalized its order on 5 June 2026
   ([Hunton](https://www.hunton.com/privacy-and-cybersecurity-law-blog/ftc-reaches-settlement-with-ed-tech-provider-over-breach-of-student-data)).
 - **E3, grade change after results day.** The results system publishes a
   signed `deadline` (`issue_deadline`, `directory.publish_deadline`); like a
@@ -915,7 +923,9 @@ synthetic tests, records the status of items 3, 6, 11, 13, 17, 18, 20, 21, 22,
 post-quantum encryption, education scenarios), each with its tests and
 limits, and explains the local Agent Record, Mandate, Action Request,
 Receipt and Seal terminology. Existing wire names and APIs remain compatible.
-Stop All and human approval records are built; see the design notes above.
+Stop All and human approval are simulated in this example only and are not
+live on the TIP network; see TIP® for AI Agents Version 1.11, Section 23.2,
+items 16 and 17, and the design notes above.
 
 The gateway now uses an incremental Merkle log, a shared principal budget for
 synthetic payments, cycle checks, Receipt-based output lineage and optional

@@ -3,7 +3,7 @@ TIP for AI Agents 1.11, Section 23.2: the interim profile, as running code.
 
 Section 23.2 is what The AI Lab deploys now, before any ledger change. This
 module applies its rules to this example's records. A site opts in with
-`SiteGateway(..., profile="interim")`; the default behaviour of the example
+`SiteGateway(..., profile="interim")`; the default behavior of the example
 is unchanged. INTERIM_PROFILE.md lists every item of Section 23.2 and says
 what is covered here, what is partly covered, and what is not.
 

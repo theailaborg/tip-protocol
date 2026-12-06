@@ -64,7 +64,7 @@ async function main() {
     return { publicKey: Buffer.from(publicKey).toString("hex"), privateKey: Buffer.from(secretKey).toString("hex") };
   };
 
-  try { PC._resetForTesting(); } catch { /* not initialised yet */ }
+  try { PC._resetForTesting(); } catch { /* not initialized yet */ }
   PC.init(getGenesisPayload().protocol_constants);
 
   const dag = initDAG({ dbPath: ":memory:" });

@@ -182,7 +182,7 @@ def make_server(db_path: str | Path, port: int = 8766, *, backend=None) -> Threa
                         if domain not in DOMAINS or type(seed) is not int or type(count) is not int:
                             raise ValueError("Choose a supported domain, integer seed and request count.")
                         if not 0 <= seed <= 2**32 - 1 or not 1 <= count <= 200:
-                            raise ValueError("Seed must be 0–4294967295 and event count 1–200.")
+                            raise ValueError("Seed must be 0 to 4294967295, and event count 1 to 200.")
                         self.respond(200, {"scenario": backend.generate_scenario(domain, seed, count)})
                     elif path == "/api/runs":
                         if "scenario_json" in doc:

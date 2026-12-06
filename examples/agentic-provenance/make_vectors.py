@@ -7,7 +7,7 @@ its record id. Two independent implementations then check the same file:
     python -m pytest -q test_vectors.py           # this Python code
     node examples/agentic-provenance/verify_vectors.js   # TIP's shared/crypto.js
 
-ML-DSA-65 signing is hedged (randomised), so a new run gives new signatures
+ML-DSA-65 signing is hedged (randomized), so a new run gives new signatures
 and new nonces. The committed file is the reference; regenerate it only when
 a record format changes on purpose, and say so in the commit.
 
@@ -83,7 +83,6 @@ def build() -> dict:
 
     now[0] += 1000
     stop = ta.issue_stop_all(principal, principal_id, now[0])
-    resume = ta.issue_resume(principal, principal_id, now[0] + 1000)
     revocation = ta.issue_revocation(principal, principal_id, ta.record_id(mandate), now[0] + 2000)
 
     def entry(name: str, record: dict, key_field: str) -> dict:
@@ -100,7 +99,6 @@ def build() -> dict:
         entry("Checkpoint after the committed receipt", allowed["checkpoint"], "site_key"),
         entry("Checkpoint after the refused receipt", refused["checkpoint"], "site_key"),
         entry("Stop All", stop, "issuer_key"),
-        entry("Resume", resume, "issuer_key"),
         entry("Mandate revocation", revocation, "issuer_key"),
     ]
 

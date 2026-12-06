@@ -136,10 +136,10 @@ def canonical_json(obj: Any) -> str:
 def content_hash(content: bytes) -> str:
     """Exact-bytes commitment (full 256-bit SHAKE-256).
 
-    Deliberately NOT TIP's CNA-2 hashContent(): CNA-2 normalises text so a
+    Deliberately NOT TIP's CNA-2 hashContent(): CNA-2 normalizes text so a
     published post still matches its registered draft (it lower-cases and
     drops punctuation, so 'balance=+100' and 'balance=-100' share a CNA-2
-    hash). That is right for content matching and wrong for authorising an
+    hash). That is right for content matching and wrong for authorizing an
     action, where one changed character must change the commitment.
     """
     return shake256(content)
@@ -313,6 +313,11 @@ def check_sealed(receipt: dict, envelope: dict, recipient_private_key: MLKEM768P
 
 # --- Identity directory (stand-in for TIP identity records) ----------------
 
+# Caps on what one issuer can put in the revocation registry.
+MAX_REVOCATION_BYTES = 16384  # an ML-DSA-65 revocation is about 11 KB of JSON
+MAX_REVOCATIONS_PER_ISSUER = 1000
+
+
 class IdentityDirectory:
     """Maps TIP-IDs to their registered public keys.
 
@@ -322,8 +327,12 @@ class IdentityDirectory:
 
     def __init__(self) -> None:
         self._keys: dict[str, str] = {}
+        # Every TIP-ID's keys, oldest first, each with the period it was in
+        # effect: {"key", "from", "until"} (until None while current).
+        self._key_history: dict[str, list[dict]] = {}
         self._agent_records: dict[str, list[dict]] = {}
         self._revocations: dict[str, tuple[dict, int]] = {}
+        self._revocation_counts: dict[str, int] = {}
         self._roles: dict[str, str] = {}
         self._stops: dict[str, tuple[dict, int]] = {}
         self._deadlines: dict[str, tuple[dict, int]] = {}
@@ -344,7 +353,7 @@ class IdentityDirectory:
         snapshot.registry_available = False
         return snapshot
 
-    def publish_revocation(self, record: dict, at_ms: int) -> str | None:
+    def publish_revocation(self, record: dict, at_ms: int, mandates: Iterable[dict] = ()) -> str | None:
         """Accept a signed revocation into the trusted registry.
 
         The registry, not the submitter, decides which revocations exist, so
@@ -353,6 +362,14 @@ class IdentityDirectory:
         its declared time and that publication time, so a back-dated
         revocation cannot rewrite earlier history. In production this is a
         TIP transaction ordered by the DAG; here it is an in-memory stand-in.
+
+        Only a known issuer can publish, and each issuer is capped, so nobody
+        can fill the registry. A TIP-ID issuer must sign with the key
+        registered for it at `at_ms`, as publish_stop requires. An agent
+        issuer must be named by its own key and either hold a registered
+        Agent Record or be a delegate, down the signed `mandates` presented
+        with the revocation, of a registered TIP-ID. Records over MAX_REVOCATION_BYTES and issuers
+        past MAX_REVOCATIONS_PER_ISSUER are refused.
         """
         if not _verify_record(record, "issuer_key"):
             return None
@@ -362,25 +379,67 @@ class IdentityDirectory:
                 or not _amount(at_ms)):
             return None
         rid = record_id(record)
-        self._revocations.setdefault(rid, (copy.deepcopy(record), at_ms))
+        if rid in self._revocations:
+            return rid
+        if len(canonical_json(record).encode()) > MAX_REVOCATION_BYTES:
+            return None
+        issuer, key = body.get("issuer"), body.get("issuer_key")
+        if not isinstance(issuer, str) or not isinstance(key, str):
+            return None
+        if issuer.startswith("tip://id/"):
+            if self.key_valid_at(issuer, key, at_ms) is not True:
+                return None
+        elif issuer == agent_id(key):
+            if self.agent_record_at(key, at_ms) is None and key not in self._delegated_keys(mandates, at_ms):
+                return None
+        else:
+            return None
+        if self._revocation_counts.get(issuer, 0) >= MAX_REVOCATIONS_PER_ISSUER:
+            return None
+        self._revocation_counts[issuer] = self._revocation_counts.get(issuer, 0) + 1
+        self._revocations[rid] = (copy.deepcopy(record), at_ms)
         return rid
 
+    def _delegated_keys(self, mandates: Iterable[dict], at_ms: int) -> set[str]:
+        """Agent keys that a registered TIP-ID delegated to, directly or down a
+        chain of signed Mandates. Self-made keys with self-signed Mandates are
+        not included, so a fresh key cannot vouch for itself."""
+        signed = [m for m in mandates if isinstance(m, dict) and isinstance(m.get("body"), dict)
+                  and isinstance(m["body"].get("issuer_key"), str)
+                  and isinstance(m["body"].get("subject_key"), str) and _verify_record(m, "issuer_key")]
+        keys = {m["body"]["subject_key"] for m in signed
+                if str(m["body"].get("issuer", "")).startswith("tip://id/")
+                and self.key_valid_at(m["body"]["issuer"], m["body"]["issuer_key"], at_ms) is True}
+        grew = True
+        while grew:
+            grew = False
+            for m in signed:
+                b = m["body"]
+                if b["issuer_key"] in keys and b["subject_key"] not in keys:
+                    keys.add(b["subject_key"])
+                    grew = True
+        return keys
+
     def publish_stop(self, record: dict, at_ms: int) -> str | None:
-        """Accept a principal's signed Stop All or resume record.
+        """Accept a principal's signed Stop All record.
 
         The record must be signed by the key registered for the principal's
         TIP-ID. As with revocations, the first publication time is kept and
         the record takes effect at max(declared time, publication time), so a
-        back-dated stop or resume cannot rewrite what was decided earlier.
+        back-dated stop cannot rewrite what was decided earlier. There is no
+        resume record: a stop ends every Mandate issued before it for good,
+        and the principal signs new Mandates afterward (TIP for AI Agents
+        1.11, Section 23.2, item 17). A stop is often pressed because a key or
+        device may be stolen, and that same key could sign a resume.
         """
         if not _verify_record(record, "issuer_key"):
             return None
         body = record["body"]
         issuer = body.get("issuer")
-        if (body.get("schema") != SCHEMA or body.get("type") not in ("stop_all", "resume")
+        if (body.get("schema") != SCHEMA or body.get("type") != "stop_all"
                 or not isinstance(issuer, str) or not issuer.startswith("tip://id/")
-                or self.key_for(issuer) != body.get("issuer_key")
-                or not _amount(body.get("declared_at")) or not _amount(at_ms)):
+                or not _amount(body.get("declared_at")) or not _amount(at_ms)
+                or self.key_valid_at(issuer, body.get("issuer_key"), at_ms) is not True):
             return None
         rid = record_id(record)
         self._stops.setdefault(rid, (copy.deepcopy(record), at_ms))
@@ -396,7 +455,8 @@ class IdentityDirectory:
         body = record["body"]
         scope = body.get("scope")
         if (body.get("schema") != SCHEMA or body.get("type") != "deadline"
-                or not isinstance(body.get("issuer"), str) or self.key_for(body["issuer"]) != body.get("issuer_key")
+                or not isinstance(body.get("issuer"), str) or not _amount(at_ms)
+                or self.key_valid_at(body["issuer"], body.get("issuer_key"), at_ms) is not True
                 or self.role_of(body["issuer"]) not in (None, "site")
                 or not isinstance(scope, dict) or not isinstance(scope.get("actions"), list)
                 or not isinstance(scope.get("resources"), list)
@@ -418,35 +478,27 @@ class IdentityDirectory:
                     found = (rid, effective)
         return found
 
-    def stop_in_effect(self, principal: str, at_ms: int) -> tuple[str, int] | None:
-        """The principal's Stop All in force at `at_ms`, as (record id,
-        effective time), or None. The latest record by effective time wins;
-        a stop and a resume at the same moment count as stopped."""
-        latest = None
-        for rid, (record, published_at) in self._stops.items():
-            body = record["body"]
-            if body["issuer"] != principal:
-                continue
-            effective = max(body["declared_at"], published_at)
-            if effective > at_ms:
-                continue
-            rank = (effective, body["type"] == "stop_all")
-            if latest is None or rank > latest[0]:
-                latest = (rank, body["type"], rid, effective)
-        if latest is not None and latest[1] == "stop_all":
-            return latest[2], latest[3]
-        return None
+    def stop_in_effect(self, principal: str, at_ms: int,
+                       issued_at: int | None = None) -> tuple[str, int] | None:
+        """The principal's Stop All that ends a Mandate chain at `at_ms`, as
+        (record id, effective time), or None.
 
-    def any_stop_since(self, principal: str, at_ms: int) -> tuple[str, int] | None:
-        """Under the interim profile no stop can be lifted (Section 23.2 item
-        12): the earliest Stop All in effect, whatever resumes followed."""
+        A stop in effect at `at_ms` ends every Mandate issued at or before its
+        effective time, for good. `issued_at` is the earliest issue time in
+        the chain; a chain issued entirely after the stop is new authority
+        and is not affected. Without `issued_at` every stop in effect counts.
+        """
         found = None
         for rid, (record, published_at) in self._stops.items():
             body = record["body"]
             if body["issuer"] != principal or body["type"] != "stop_all":
                 continue
             effective = max(body["declared_at"], published_at)
-            if effective <= at_ms and (found is None or effective < found[1]):
+            if effective > at_ms:
+                continue
+            if issued_at is not None and issued_at > effective:
+                continue
+            if found is None or effective > found[1]:
                 found = (rid, effective)
         return found
 
@@ -457,23 +509,49 @@ class IdentityDirectory:
         entry = self._revocations.get(rid)
         return None if entry is None else entry[1]
 
-    def register(self, tip_identity: str, public_key_hex: str, role: str | None = None) -> None:
+    def register(self, tip_identity: str, public_key_hex: str, role: str | None = None,
+                 valid_from: int | None = None) -> None:
         """Register a TIP-ID's key. `role` ("principal", "site" or "person")
         is optional for compatibility; once given it cannot change. A site
-        registered with role "site" publishes this key as its receipt key."""
+        registered with role "site" publishes this key as its receipt key.
+
+        Keys are never replaced in place. The first key is in effect from
+        `valid_from` (0 when omitted). A different key later is a key change:
+        it needs `valid_from`, later than the current key's start, and ends
+        the current key at that time. Each signature is then judged by the key
+        in effect when it was made (TIP for AI Agents 1.11, Section 23.2,
+        item 15), so records signed before a key change keep verifying."""
+        history = self._key_history.get(tip_identity)
+        if history and history[-1]["key"] != public_key_hex and role != "site":
+            if valid_from is None or not _amount(valid_from):
+                raise ValueError("a key change needs the time it takes effect (valid_from)")
+            if valid_from <= history[-1]["from"]:
+                raise ValueError("a key change must move forward in time")
         if role is not None:
             if role not in IDENTITY_ROLES:
                 raise ValueError(f"unknown identity role {role!r}")
             if self._roles.get(tip_identity, role) != role:
                 raise ValueError("identity is already registered with a different role")
             self._roles[tip_identity] = role
-        self._keys[tip_identity] = public_key_hex
         if role == "site":
-            history = self._site_keys.get(tip_identity)
-            if not history:
+            site_history = self._site_keys.get(tip_identity)
+            if not site_history:
                 self.publish_site_key(tip_identity, public_key_hex, 0)
-            elif history[-1]["key"] != public_key_hex:
+            elif site_history[-1]["key"] != public_key_hex:
                 raise ValueError("rotate a site key with publish_site_key, which records when")
+        if not history:
+            start = 0 if valid_from is None else valid_from
+            if not _amount(start):
+                raise ValueError("valid_from must be a time in ms")
+            self._key_history[tip_identity] = [{"key": public_key_hex, "from": start, "until": None}]
+        elif history[-1]["key"] != public_key_hex:
+            history[-1]["until"] = valid_from
+            history.append({"key": public_key_hex, "from": valid_from, "until": None})
+        self._keys[tip_identity] = public_key_hex
+
+    def key_history(self, tip_identity: str) -> list[dict]:
+        """A TIP-ID's keys, oldest first, with the period each was in effect."""
+        return copy.deepcopy(self._key_history.get(tip_identity, []))
 
     def role_of(self, tip_identity: str) -> str | None:
         return self._roles.get(tip_identity)
@@ -494,6 +572,11 @@ class IdentityDirectory:
         history.append({"key": public_key_hex, "published_from": published_from, "published_until": None})
         self._roles[site] = "site"
         self._keys[site] = public_key_hex
+        keys = self._key_history.setdefault(site, [])
+        if keys and keys[-1]["key"] != public_key_hex:
+            keys[-1]["until"] = published_from
+        if not keys or keys[-1]["key"] != public_key_hex:
+            keys.append({"key": public_key_hex, "from": published_from, "until": None})
 
     def site_key_history(self, site: str) -> list[dict]:
         return copy.deepcopy(self._site_keys.get(site, []))
@@ -507,13 +590,15 @@ class IdentityDirectory:
         """
         body = record.get("body", {})
         if (body.get("schema") != SCHEMA or body.get("type") != "agent_record"
-                or self.key_for(body.get("principal")) != body.get("principal_key")
+                or not _amount(body.get("registered_at"))
+                or self.key_valid_at(body.get("principal"), body.get("principal_key"),
+                                     body["registered_at"]) is not True
                 or not _verify_record(record, "principal_key")
                 or not isinstance(body.get("agent_key"), str)
                 or body.get("agent") != agent_id(body["agent_key"])
                 or not _valid_runtime_hashes({k: body.get(k) for k in RUNTIME_HASH_FIELDS})
                 or not _amount(body.get("registered_at"))):
-            raise ValueError("invalid or unauthorised Agent Record")
+            raise ValueError("invalid or unauthorized Agent Record")
         history = self._agent_records.get(body["agent_key"], [])
         rid = record_id(record)
         if history:
@@ -538,12 +623,19 @@ class IdentityDirectory:
 
     def key_valid_at(self, tip_identity: str, key: str, at_ms: int) -> bool | None:
         """Was `key` this TIP-ID's key at `at_ms`? None when the identity is
-        unknown. This in-memory copy holds one key per identity; a directory
-        that reads the node's key history answers for any time."""
-        current = self.key_for(tip_identity)
-        if current is None:
-            return None
-        return current == key
+        unknown. Answered from the dated key history, so a key counts only
+        inside its own period."""
+        history = self._key_history.get(tip_identity)
+        if not history:
+            current = self.key_for(tip_identity)
+            return None if current is None else current == key
+        return any(r["key"] == key and r["from"] <= at_ms and (r["until"] is None or at_ms < r["until"])
+                   for r in history)
+
+    def registry_check(self) -> dict | None:
+        """What a node-backed copy can say about how it was read (see
+        TipNodeDirectory). The in-memory copy reads no nodes: None."""
+        return None
 
     def identity_revoked_at(self, tip_identity: str) -> int | None:
         """When the TIP-ID itself was revoked on TIP, or None. The in-memory
@@ -679,7 +771,7 @@ def issue_delegation(
     purpose: str | None = None,
     profile_fields: dict | None = None,
 ) -> dict:
-    """Sign a Mandate authorising an agent key (wire type remains delegation).
+    """Sign a Mandate authorizing an agent key (wire type remains delegation).
 
     `exposure` = {id, purpose, max_subjects} caps how many distinct data
     subjects (for example patients) all agents acting for the principal may
@@ -744,11 +836,15 @@ def check_approval(approval: Any, request: dict, agent_keys: Iterable[str],
     if (a.get("schema") != SCHEMA or a.get("type") != "approval" or not isinstance(approver, str)
             or not _amount(a.get("issued_at")) or not _amount(a.get("expires_at"))):
         return Authority(INVALID, "malformed approval")
-    registered = directory.key_for(approver)
-    if registered is None:
+    # Like a root Mandate, the approver's key must be in effect both when the
+    # approval was made and when it is used, so a retired key cannot back-date
+    # a new approval into its old period.
+    made = directory.key_valid_at(approver, a["approver_key"], a["issued_at"])
+    used = directory.key_valid_at(approver, a["approver_key"], at_ms)
+    if made is None or used is None:
         return Authority(UNKNOWN, f"no TIP identity record for approver {approver}")
-    if registered != a["approver_key"]:
-        return Authority(INVALID, "approval not signed by the approver's registered key")
+    if not made or not used:
+        return Authority(INVALID, "approval not signed by the approver's key in effect when it was made and used")
     role = directory.role_of(approver)
     if role not in (None, "person"):
         return Authority(INVALID, f"approver is registered as a {role}, not a person")
@@ -772,12 +868,6 @@ def issue_deadline(site: Signer, site_identity: str, scope: dict, declared_at: i
 def issue_stop_all(principal: Signer, principal_identity: str, declared_at: int) -> dict:
     """A principal's signed instruction that every agent acting for it stops."""
     return principal.sign_body({"schema": SCHEMA, "type": "stop_all", "issuer": principal_identity,
-        "issuer_key": principal.public_key_hex, "declared_at": declared_at, "nonce": secrets.token_hex(16)})
-
-
-def issue_resume(principal: Signer, principal_identity: str, declared_at: int) -> dict:
-    """A principal's signed instruction lifting its earlier Stop All."""
-    return principal.sign_body({"schema": SCHEMA, "type": "resume", "issuer": principal_identity,
         "issuer_key": principal.public_key_hex, "declared_at": declared_at, "nonce": secrets.token_hex(16)})
 
 
@@ -914,6 +1004,7 @@ class Authority:
     agent_keys: list[str] = field(default_factory=list)
     purpose: str | None = None           # the root Mandate's stated purpose
     mandate_purpose: str | None = None   # set only when stated as `purpose`
+    earliest_issued_at: int | None = None  # earliest issue time in the chain
 
 
 def _amount(value) -> bool:
@@ -977,7 +1068,7 @@ def check_authority(
                 return Authority(INVALID, "root issuer is not a TIP identity")
             # The root key must be the issuer's TIP key both when the Mandate
             # was issued and when the agent acts. After a key rotation, a
-            # Mandate signed with the retired key stops authorising new
+            # Mandate signed with the retired key stops authorizing new
             # actions (it cannot be back-dated past the rotation either), while
             # actions taken before the rotation still verify at their own time.
             issued = d.get("issued_at", d["not_before"])
@@ -1119,6 +1210,8 @@ def check_authority(
         agent_keys=[b["subject_key"] for b in bodies],
         purpose=purpose,
         mandate_purpose=mandate_purpose,
+        earliest_issued_at=min(
+            (b.get("issued_at", b["not_before"]) for b in bodies), default=None),
     )
 
 
@@ -1174,7 +1267,7 @@ class IncrementalMerkleLog(Sequence):
     Immutable nodes share unchanged subtrees, so preparing a Receipt/Seal can
     fail without publishing a partial log. Odd subtrees promote unchanged,
     exactly as in shared/merkle.js. The live tree occupies O(n) memory.
-    Bulk restoration is O(n); iteration/serialisation is deliberately O(n).
+    Bulk restoration is O(n); iteration/serialization is deliberately O(n).
     """
 
     def __init__(self, items=()):
@@ -1931,10 +2024,13 @@ class SiteGateway:
             if not self._safe_state(body):
                 return decide("rejected", "revocation registry unavailable")
             extra["degraded"] = "revocation registry unavailable; declared safe-state action"
+        registry_check = self.directory.registry_check()
+        if registry_check is not None:
+            extra["registry_check"] = copy.deepcopy(registry_check)
         # Presented revocations are published to the trusted registry first,
         # so they take effect now and are visible to every later check.
         for rv in revocations:
-            self.directory.publish_revocation(rv, now)
+            self.directory.publish_revocation(rv, now, delegations)
         by_id = {record_id(d): d for d in delegations}
         auth = check_authority(body, by_id, revocations, self.directory, now)
         if self.profile == "interim":
@@ -1955,8 +2051,9 @@ class SiteGateway:
             why = self.stop_desk.covers([by_id[c] for c in body["chain"] if c in by_id])
             if why is not None:
                 return decide("rejected", f"stopped: {why}")
-        stop = (self.directory.stop_in_effect(auth.principal, now) if self.profile != "interim"
-                else self.directory.any_stop_since(auth.principal, now))
+        # Under every profile a Stop All ends earlier Mandates for good (no
+        # resume); Mandates the principal signs afterward are new authority.
+        stop = self.directory.stop_in_effect(auth.principal, now, auth.earliest_issued_at)
         if stop is not None:
             return decide("rejected", f"principal issued Stop All {stop[0][:12]}, in effect from {stop[1]}")
         deadline = self.directory.deadline_in_effect(self.site_identity, body["action"], body["resource"], now)
@@ -2187,7 +2284,7 @@ class SiteGateway:
             try:
                 request_ref = record_id(request)
             except (TypeError, ValueError):
-                request_ref = None  # not canonicalisable; refused below, still receipted
+                request_ref = None  # not canonicalizable; refused below, still receipted
         receipt = self.signer.sign_body({
             "schema": SCHEMA,
             "type": "receipt",
@@ -2357,8 +2454,8 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
         if auth.status == INDETERMINATE:
             return Verdict(INDETERMINATE, [auth.reason], answers)
         if auth.status != VALID:
-            return Verdict(INVALID, [f"site committed an action the evidence does not authorise: {auth.reason}"], answers)
-        stop = directory.stop_in_effect(auth.principal, rb["decided_at"])
+            return Verdict(INVALID, [f"site committed an action the evidence does not authorize: {auth.reason}"], answers)
+        stop = directory.stop_in_effect(auth.principal, rb["decided_at"], auth.earliest_issued_at)
         if stop is not None:
             return Verdict(INVALID, [f"site committed an action during the principal's Stop All {stop[0][:12]}"], answers)
         deadline = directory.deadline_in_effect(rb["site"], qb["action"], qb["resource"], rb["decided_at"])

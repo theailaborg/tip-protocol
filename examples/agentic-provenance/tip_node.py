@@ -24,7 +24,7 @@ against the key's own rate limit. A sync that fails says why, per node, in
 it refused the API key. All three fail closed in the same way.
 
 `agent_reply` is what the agent is told for each request. A full shared
-limit answers 429 in the envelope of the node's organisation email pool
+limit answers 429 in the envelope of the node's organization email pool
 answer (node 2.9.10, `email_sign_pool_limit`), but without `used`, `limit` or
 which limit refused. The signed Receipt itself stays with the site.
 
@@ -94,6 +94,10 @@ def _iso_ms(value) -> int:
     return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
 
 
+SINGLE_OPERATOR_WARNING = ("one operator configured: every read trusts a single operator's "
+                           "nodes; this is not a two-operator check")
+
+
 class TipNodeDirectory(ta.IdentityDirectory):
     """An IdentityDirectory backed by TIP nodes for TIP-ID keys and revocations.
 
@@ -140,6 +144,9 @@ class TipNodeDirectory(ta.IdentityDirectory):
         self.last_sync_operators: list[str] = []
         self.last_sync_at: int | None = None   # when the last successful read was made
         self.last_ledger_tx: int | None = None  # smallest dag_tx_count the nodes reported then
+        # What the last sync could check: operators read, and whether this
+        # directory is configured with one operator only (see registry_check).
+        self.last_sync_result: dict = {}
         self.registry_available = False  # nothing read yet
 
     @property
@@ -245,6 +252,10 @@ class TipNodeDirectory(ta.IdentityDirectory):
         if len(read_operators) < needed:
             self.last_sync_error = ("; ".join(errors) or "no node answered") + (
                 f" (read {len(read_operators)} of the {needed} operators required)")
+            self.last_sync_result = {"ok": False, "operators_read": read_operators,
+                                     "operators_configured": len(operators),
+                                     "single_operator": len(operators) == 1,
+                                     "warning": SINGLE_OPERATOR_WARNING if len(operators) == 1 else None}
             self.registry_available = False
             return False
         merged_hist: dict[str, list[list[dict]]] = {tip: [] for tip in self._followed}
@@ -276,8 +287,25 @@ class TipNodeDirectory(ta.IdentityDirectory):
             except Exception:  # informational only: ledger_tx is left out
                 pass
         self.last_ledger_tx = min(counts) if counts else None
+        self.last_sync_result = {"ok": True, "operators_read": read_operators,
+                                 "operators_configured": len(operators),
+                                 "single_operator": len(operators) == 1,
+                                 "warning": SINGLE_OPERATOR_WARNING if len(operators) == 1 else None}
         self.registry_available = True
         return True
+
+    def registry_check(self) -> dict | None:
+        """What the copy behind a decision rests on, for the receipt evidence:
+        how many operators the last good sync read, and whether only one
+        operator is configured, so a one-node check is never mistaken for a
+        two-operator check."""
+        if not self.last_sync_operators:
+            return None
+        single = len({n["operator"] for n in self.nodes}) == 1
+        check = {"operators_read": len(self.last_sync_operators), "single_operator": single}
+        if single:
+            check["warning"] = SINGLE_OPERATOR_WARNING
+        return check
 
     # -- the IdentityDirectory answers --------------------------------------
 
@@ -346,7 +374,7 @@ def limit_refusal(receipt: dict) -> dict | None:
     """The answer an agent gets for a receipt refused by a shared limit, or
     None when the receipt was refused for another reason (or allowed).
 
-    The envelope matches the node's organisation email pool answer
+    The envelope matches the node's organization email pool answer
     (`email_sign_pool_limit`, node 2.9.10): status 429 with an error, a code
     and details. Unlike that answer it carries no `used`, no `limit` and no
     pool id, and it is the same whichever limit refused. `resets_at` is null:
