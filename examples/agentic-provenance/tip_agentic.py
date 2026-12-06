@@ -136,10 +136,10 @@ def canonical_json(obj: Any) -> str:
 def content_hash(content: bytes) -> str:
     """Exact-bytes commitment (full 256-bit SHAKE-256).
 
-    Deliberately NOT TIP's CNA-2 hashContent(): CNA-2 normalises text so a
+    Deliberately NOT TIP's CNA-2 hashContent(): CNA-2 normalizes text so a
     published post still matches its registered draft (it lower-cases and
     drops punctuation, so 'balance=+100' and 'balance=-100' share a CNA-2
-    hash). That is right for content matching and wrong for authorising an
+    hash). That is right for content matching and wrong for authorizing an
     action, where one changed character must change the commitment.
     """
     return shake256(content)
@@ -500,7 +500,7 @@ class IdentityDirectory:
                 or body.get("agent") != agent_id(body["agent_key"])
                 or not _valid_runtime_hashes({k: body.get(k) for k in RUNTIME_HASH_FIELDS})
                 or not _amount(body.get("registered_at"))):
-            raise ValueError("invalid or unauthorised Agent Record")
+            raise ValueError("invalid or unauthorized Agent Record")
         history = self._agent_records.get(body["agent_key"], [])
         rid = record_id(record)
         if history:
@@ -665,7 +665,7 @@ def issue_delegation(
     approval_required: list[str] | None = None,
     purpose: str | None = None,
 ) -> dict:
-    """Sign a Mandate authorising an agent key (wire type remains delegation).
+    """Sign a Mandate authorizing an agent key (wire type remains delegation).
 
     `exposure` = {id, purpose, max_subjects} caps how many distinct data
     subjects (for example patients) all agents acting for the principal may
@@ -957,7 +957,7 @@ def check_authority(
                 return Authority(INVALID, "root issuer is not a TIP identity")
             # The root key must be the issuer's TIP key both when the Mandate
             # was issued and when the agent acts. After a key rotation, a
-            # Mandate signed with the retired key stops authorising new
+            # Mandate signed with the retired key stops authorizing new
             # actions (it cannot be back-dated past the rotation either), while
             # actions taken before the rotation still verify at their own time.
             issued = d.get("issued_at", d["not_before"])
@@ -1154,7 +1154,7 @@ class IncrementalMerkleLog(Sequence):
     Immutable nodes share unchanged subtrees, so preparing a Receipt/Seal can
     fail without publishing a partial log. Odd subtrees promote unchanged,
     exactly as in shared/merkle.js. The live tree occupies O(n) memory.
-    Bulk restoration is O(n); iteration/serialisation is deliberately O(n).
+    Bulk restoration is O(n); iteration/serialization is deliberately O(n).
     """
 
     def __init__(self, items=()):
@@ -2206,7 +2206,7 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
         if auth.status == INDETERMINATE:
             return Verdict(INDETERMINATE, [auth.reason], answers)
         if auth.status != VALID:
-            return Verdict(INVALID, [f"site committed an action the evidence does not authorise: {auth.reason}"], answers)
+            return Verdict(INVALID, [f"site committed an action the evidence does not authorize: {auth.reason}"], answers)
         stop = directory.stop_in_effect(auth.principal, rb["decided_at"])
         if stop is not None:
             return Verdict(INVALID, [f"site committed an action during the principal's Stop All {stop[0][:12]}"], answers)

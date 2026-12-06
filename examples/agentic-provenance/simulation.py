@@ -319,7 +319,7 @@ def verify_run(bundle, expected_digest=None):
         expected_names = {a["id"] for a in scenario["policy"]["agents"]} | {
             e["agent"] for e in scenario["events"] if e["kind"] == "request"}
         if set(mb["agent_keys"]) != expected_names:
-            raise ValueError("agent key catalogue differs from scenario")
+            raise ValueError("agent key catalog differs from scenario")
         ids = []
         for i, event in enumerate(scenario["events"]):
             signed, receipt = bundle["signed_events"][i], bundle["receipts"][i]

@@ -114,7 +114,7 @@ def test_malformed_request_gets_a_signed_refusal(w, body):
 
 
 def test_verifier_rejects_unknown_decision_labels(w):
-    req = w.edit(signer=w.rogue)  # not authorised
+    req = w.edit(signer=w.rogue)  # not authorized
     out = w.submit(req)
     assert decision(out)[0] == "rejected"
     fake = _resign_receipt(w, out, decision="COMMITTED")

@@ -89,7 +89,7 @@ python simulation.py --db review-runs.sqlite3 verify RUN_ID --expected-digest RE
 ```
 
 Without that independent digest, verification establishes internal consistency
-under the bundle's simulation keys. It does not identify a real organisation or
+under the bundle's simulation keys. It does not identify a real organization or
 prove an external timestamp. Import verifies evidence and refuses an existing
 run ID; it does not silently overwrite that run.
 
@@ -148,12 +148,12 @@ automatic legal prohibition. Allowed/refused counts exclude control events.
 | `baltimore` | Grade-entry scope | 4 students | 4 students | 4 / 2 |
 | `scholarship` | Scholarship checks | 5 students | 5 students | 6 / 1 |
 | `fakedegree` | Degree issuer scope | 3 graduates | 3 graduates | 3 / 2 |
-| `sumleaks` | Combining labelled pieces | 2 pieces | 2 pieces | 2 / 1 |
+| `sumleaks` | Combining labeled pieces | 2 pieces | 2 pieces | 2 / 1 |
 
 Repeated subjects explain why allowed requests can exceed the distinct total.
 Education cases use purpose and registration checks; this harness does not
 validate real grading deadlines, backdated certificates, second-person approvals,
-or ABC/NAD records. The privacy case counts labelled pieces rather than detecting
+or ABC/NAD records. The privacy case counts labeled pieces rather than detecting
 whether their combination reveals a health condition.
 
 ## Requirements and remaining work
@@ -163,12 +163,12 @@ evidence for review, not an endorsement or complete conformance assessment.
 
 | Area | Evidence available here | Remaining work or boundary |
 |---|---|---|
-| Identity | Core signed registration/delegation; harness keys bound to named scenario agents | Real organisational enrolment, deployed TIP identities and independent code attestation |
+| Identity | Core signed registration/delegation; harness keys bound to named scenario agents | Real organizational enrolment, deployed TIP identities and independent code attestation |
 | Observability | Saved requests, controls, reasons, totals, receipts and full-run verification | Independent observation of external effects; operational monitoring and external anchoring |
-| Security and guardrails | Authority and exact-content checks in the core; bounded policy checks and tamper controls in the harness | General prompt-injection defence, semantic data-security guarantees and production threat assessment |
+| Security and guardrails | Authority and exact-content checks in the core; bounded policy checks and tamper controls in the harness | General prompt-injection defense, semantic data-security guarantees and production threat assessment |
 | Convergence | Shared sum/distinct accounting and reproducible variations | Distributed counters, partition-safe allowances and durable live budgets |
 | Governance | Core delegation/revocation examples; ordered principal controls in the harness | Production Stop All protocol, independent human approval and network propagation measurement |
-| Policies | Explicit purpose, individual/shared scope, counting rules and fail-closed counter simulation | Agreement on fail-open/fail-closed behaviour for each real receiver; policy lifecycle and legal interpretation |
+| Policies | Explicit purpose, individual/shared scope, counting rules and fail-closed counter simulation | Agreement on fail-open/fail-closed behavior for each real receiver; policy lifecycle and legal interpretation |
 | Provenance | Core declared input/output lineage and runtime commitments; harness source and scenario hashes | Proof of undeclared inputs or actual model execution; full prompt/script retention service |
 | Scalability | Incremental Merkle work and benchmark entry points in the core; bounded repeatable harness workloads | Representative production load and distributed performance evidence |
 | Post-quantum protection | ML-DSA-65 signatures and SHAKE-256 conventions on signed records | End-to-end deployed transactions, key management, hybrid encryption and recovery |

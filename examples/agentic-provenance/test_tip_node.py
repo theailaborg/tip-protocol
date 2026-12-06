@@ -253,7 +253,7 @@ def test_key_rotation_on_the_node_retires_old_mandates_but_keeps_old_evidence(no
     assert [r["until"] for r in history] == [rotated_at, None]
     new_signer = ta.Signer.from_seed(new_seed)
     assert h.directory.key_for(h.tip) == new_signer.public_key_hex
-    # The Mandate signed with the retired key no longer authorises new reads.
+    # The Mandate signed with the retired key no longer authorizes new reads.
     assert decision(h.read(0, 2)[1]) == ("rejected", f"root delegation not signed by the key registered for {h.tip}")
     # A Mandate from the new key does.
     fresh = h.mandate(h.agents[0], signer=new_signer, issued_at=h.now)

@@ -24,7 +24,7 @@ against the key's own rate limit. A sync that fails says why, per node, in
 it refused the API key. All three fail closed in the same way.
 
 `agent_reply` is what the agent is told for each request. A full shared
-limit answers 429 in the envelope of the node's organisation email pool
+limit answers 429 in the envelope of the node's organization email pool
 answer (node 2.9.10, `email_sign_pool_limit`), but without `used`, `limit` or
 which limit refused. The signed Receipt itself stays with the site.
 
@@ -335,7 +335,7 @@ def limit_refusal(receipt: dict) -> dict | None:
     """The answer an agent gets for a receipt refused by a shared limit, or
     None when the receipt was refused for another reason (or allowed).
 
-    The envelope matches the node's organisation email pool answer
+    The envelope matches the node's organization email pool answer
     (`email_sign_pool_limit`, node 2.9.10): status 429 with an error, a code
     and details. Unlike that answer it carries no `used`, no `limit` and no
     pool id, and it is the same whichever limit refused. `resets_at` is null:

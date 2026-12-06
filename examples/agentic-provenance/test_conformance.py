@@ -420,7 +420,7 @@ def test_item27_verification_depth_limit_fails_closed(monkeypatch):
     assert "limit" in verdict.reasons[0]
 
 
-def test_item2_another_principals_record_cannot_authorise_action():
+def test_item2_another_principals_record_cannot_authorize_action():
     w = World()
     record = ta.issue_agent_record(w.impostor, w.impostor_id, w.sub.public_key_hex,
         ta.shake256("code"), ta.shake256("model"), ta.shake256("prompt"), w.now - 1)
@@ -1761,7 +1761,7 @@ def erase(w, grant, name, base):
     return req, w.gw.submit(req, [grant])
 
 
-def test_retention_profiles_are_labelled_examples_with_their_basis():
+def test_retention_profiles_are_labeled_examples_with_their_basis():
     for profile in ta.RETENTION_PROFILES.values():
         assert profile.example and profile.basis
     p = ta.RETENTION_PROFILES
@@ -1905,9 +1905,9 @@ def test_pq_wrong_recipient_key_fails():
     env = ta.pq_seal(recipient.public_key().public_bytes_raw(), b"synthetic", "ctx")
     with pytest.raises(ValueError, match="different recipient"):
         ta.pq_open(other, env, "ctx")
-    relabelled = dict(env, key_id=ta.kem_key_id(other.public_key().public_bytes_raw()))
+    relabeled = dict(env, key_id=ta.kem_key_id(other.public_key().public_bytes_raw()))
     with pytest.raises(InvalidTag):  # ML-KEM implicit rejection: wrong secret, tag fails
-        ta.pq_open(other, relabelled, "ctx")
+        ta.pq_open(other, relabeled, "ctx")
 
 
 @pytest.mark.parametrize("part", ["ciphertext", "kem_ciphertext", "nonce", "context"])

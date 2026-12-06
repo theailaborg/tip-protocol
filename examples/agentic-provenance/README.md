@@ -50,7 +50,7 @@ Same record with the receipt edited afterwards: INVALID
 `shared/crypto.js` and `shared/merkle.js` (Node 24, @noble/post-quantum 0.5.4):
 
 ```
-PASS  every record labelled ML-DSA-65 + SHAKE-256 (inside the signed body)
+PASS  every record labeled ML-DSA-65 + SHAKE-256 (inside the signed body)
 PASS  agent request signed by the agent key
 PASS  delegation 1f9a31a1e6bc signed by its issuer
 PASS  delegation e0a148bf3b5a signed by its issuer
@@ -131,7 +131,7 @@ underlying reference gateway to runnable checks and records its limits.
 
 The gateway work below and the policy simulator are complementary layers.
 The simulator reuses TIP signing and Merkle primitives; it does not turn its
-scenario labels into registered organisations or execute real-world effects.
+scenario labels into registered organizations or execute real-world effects.
 
 A small, runnable reference for one question TIP's content provenance does not
 answer on its own: when an AI agent acts on someone else's system, **which agent
@@ -163,7 +163,7 @@ reads endpoints the nodes already serve, and writes nothing to them:
   still the key.
 - **Key change.** A root Mandate must be signed by a key in effect both when it
   was issued and when the agent acts. After a key change, Mandates signed with
-  the old key stop authorising new actions and cannot be back-dated past the
+  the old key stop authorizing new actions and cannot be back-dated past the
   change; actions taken before it still verify at their own time.
 - **Revocation.** A revoked principal TIP-ID stops its agents from the
   revocation time.
@@ -174,7 +174,7 @@ reads endpoints the nodes already serve, and writes nothing to them:
   never touch a person's record or spend a shared limit.
 - **What the agent is told.** `agent_reply` gives the agent only the decision
   and a receipt id. A full shared limit answers 429 in the envelope of the
-  node's organisation email pool answer (`email_sign_pool_limit`, node
+  node's organization email pool answer (`email_sign_pool_limit`, node
   2.9.10), but with no `used`, no `limit` and no pool id, and the same answer
   whichever limit refused, because any of those can show whether a patient was
   already counted. An unreachable limit service answers 503. The signed
@@ -215,12 +215,12 @@ node examples/agentic-provenance/verify_with_tip.js examples/agentic-provenance/
 
 | Area | Cases |
 |---|---|
-| Identity | another organisation signing authority in a principal's name; a stolen chain used with a different key; a forged request signature; a principal with no TIP identity record |
+| Identity | another organization signing authority in a principal's name; a stolen chain used with a different key; a forged request signature; a principal with no TIP identity record |
 | Authority | action outside scope; resource stretched by string prefix, dot segments or percent-encoding; sub-agent widening its own scope; sub-delegation from a key never delegated to; sub-delegation outliving its parent; repeated link (cycle); expiry; revocation by the principal; revocation by an unrelated party (ignored); revocation after the action (history stands); a published revocation the agent leaves out; a back-dated revocation; a site that ignores the registry |
 | Activity | one-character content substitution; replay; stale or future-dated request; edit based on an outdated read |
-| Record | edited receipt; receipt paired with another request; receipt missing from the log; receipt claiming a different log position; unknown decision label; malformed request bodies (signed refusal, no crash); request addressed to another site; checkpoint signed by another key; a site committing an action the chain does not authorise; missing delegation (indeterminate, not valid); content that differs from the commit; inclusion proofs across a longer log |
+| Record | edited receipt; receipt paired with another request; receipt missing from the log; receipt claiming a different log position; unknown decision label; malformed request bodies (signed refusal, no crash); request addressed to another site; checkpoint signed by another key; a site committing an action the chain does not authorize; missing delegation (indeterminate, not valid); content that differs from the commit; inclusion proofs across a longer log |
 | Conformance | canonical JSON rules including UTF-16 key order; Merkle construction and the duplicated-leaf case; key and signature sizes; TIP-ID format |
-| Post-quantum agility | every record names its signature and hash algorithm; an unlisted, missing or relabelled algorithm is refused even when the signature maths is valid |
+| Post-quantum agility | every record names its signature and hash algorithm; an unlisted, missing or relabeled algorithm is refused even when the signature maths is valid |
 | Accountability checks | published site keys, roles and rotation; Stop All and resume, including back-dated records; human approval bound to one request; purpose on every Mandate; `unknown` for missing evidence; early warning before shared limits; personal record paths kept out of Receipts; concurrent edits from one base (see `test_conformance.py`) |
 | Further checks | reconciliation of agent claims with Receipts; refusal on the next request at every gateway; signed conformance report; input and output fingerprints with Origin Codes; a shared limit ledger with escrow leases; retention profiles; ML-KEM-768 sealing (`test_conformance.py`) |
 | Education | scholarship over-reading, vendor support scope and window, grade changes after results day, back-dated certificates and re-issues, proctoring early warning and Stop All, a campus offline (`test_education.py`) |
@@ -229,10 +229,10 @@ Each safety check was also removed one at a time to confirm that at least one te
 
 ## Design notes
 
-**Exact bytes, not the CNA-2 fingerprint.** CNA-2 normalises text so a published
+**Exact bytes, not the CNA-2 fingerprint.** CNA-2 normalizes text so a published
 post still matches its registered draft. It lower-cases and keeps only letters,
 numbers and marks, so `balance=+100` and `balance=-100` share a CNA-2 hash.
-That is correct for content matching and wrong for authorising an action, so
+That is correct for content matching and wrong for authorizing an action, so
 requests commit to the SHAKE-256 of the exact bytes. The CNA-2 hash can still
 link the result to a TIP content record. See also #327 (CNA-3).
 
@@ -305,7 +305,8 @@ is refused. The default stays `False` so existing Mandates keep working. The
 verifier checks committed requests against the root Mandate's purpose; it
 cannot know whether a site required purposes, since that is site policy.
 
-**Human approval is a separate signature.** A Mandate can list actions that
+**Human approval is a separate signature (simulated in this example, not live
+on TIP).** A Mandate can list actions that
 also need a person's sign-off: `issue_delegation(..., approval_required=["delete"])`.
 Sub-Mandates inherit the list when they omit it and may add actions, but a
 sub-Mandate that leaves one out is refused. The person signs an `approval`
@@ -358,7 +359,6 @@ and can require an audience on every request (`require_audience=True`).
 
 1. Anchor each site's checkpoint roots under its TIP-ID, so log history is publicly timestamped.
 2. Run the same evidence contract against one real workflow with a TIP sandbox.
-3. If useful to the maintainers, an RFC for delegation and revocation records as TIP transaction types, with Node and Python reference implementations.
 
 License: TIPCL-1.0, see [LICENSE.txt](../../LICENSE.txt).
 
@@ -709,7 +709,7 @@ the signed base it changes) and `issue_certificate` like `create`.
   about 62 million people by the court figure
   ([TechTarget](https://www.techtarget.com/news/PowerSchool-data-breach-Explaining-how-it-happened/872445/)),
   and Illuminate Education, where a former employee's credentials still
-  worked; the FTC finalised its order on 5 June 2026
+  worked; the FTC finalized its order on 5 June 2026
   ([Hunton](https://www.hunton.com/privacy-and-cybersecurity-law-blog/ftc-reaches-settlement-with-ed-tech-provider-over-breach-of-student-data)).
 - **E3, grade change after results day.** The results system publishes a
   signed `deadline` (`issue_deadline`, `directory.publish_deadline`); like a
@@ -762,7 +762,9 @@ synthetic tests, records the status of items 3, 6, 11, 13, 17, 18, 20, 21, 22,
 post-quantum encryption, education scenarios), each with its tests and
 limits, and explains the local Agent Record, Mandate, Action Request,
 Receipt and Seal terminology. Existing wire names and APIs remain compatible.
-Stop All and human approval records are built; see the design notes above.
+Stop All and human approval are simulated in this example only and are not
+live on the TIP network; see TIP® for AI Agents Version 1.11, Section 23.2,
+items 16 and 17, and the design notes above.
 
 The gateway now uses an incremental Merkle log, a shared principal budget for
 synthetic payments, cycle checks, Receipt-based output lineage and optional

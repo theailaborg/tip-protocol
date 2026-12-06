@@ -103,13 +103,13 @@ function verifyBundle(bundle) {
     check("manifest body present", isObject(mb));
     signed(bundle.manifest, mb.principal_key, "manifest");
     check("manifest signature and scenario binding", mb.schema === SCHEMA && mb.type === "simulation_manifest" && mb.run_id === bundle.run_id && mb.created_at === bundle.created_at && mb.scenario_hash === tip.shake256(canonical(scenario)) && mb.generator === "python-random-v1");
-    check("manifest key catalogue present", isObject(mb.agent_keys) && hex(mb.site_key, 1952) && Array.isArray(scenario.policy?.agents));
+    check("manifest key catalog present", isObject(mb.agent_keys) && hex(mb.site_key, 1952) && Array.isArray(scenario.policy?.agents));
     const names = new Set(scenario.policy.agents.map(agent => agent.id));
     for (const event of scenario.events) {
       if (!isObject(event) || !["request", "revoke", "stop_all", "resume", "counter"].includes(event.kind)) throw Error("unsupported event structure");
       if (event.kind === "request") names.add(event.agent);
     }
-    check("agent key catalogue matches scenario", same(Object.keys(mb.agent_keys).sort(), [...names].sort()) && Object.values(mb.agent_keys).every(key => hex(key, 1952)));
+    check("agent key catalog matches scenario", same(Object.keys(mb.agent_keys).sort(), [...names].sort()) && Object.values(mb.agent_keys).every(key => hex(key, 1952)));
     const ids = [];
     for (let i = 0; i < n; i++) {
       const event = scenario.events[i], signedEvent = bundle.signed_events[i], receipt = bundle.receipts[i];
