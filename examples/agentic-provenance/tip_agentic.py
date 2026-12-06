@@ -327,6 +327,9 @@ class IdentityDirectory:
 
     def __init__(self) -> None:
         self._keys: dict[str, str] = {}
+        # Every TIP-ID's keys, oldest first, each with the period it was in
+        # effect: {"key", "from", "until"} (until None while current).
+        self._key_history: dict[str, list[dict]] = {}
         self._agent_records: dict[str, list[dict]] = {}
         self._revocations: dict[str, tuple[dict, int]] = {}
         self._revocation_counts: dict[str, int] = {}
@@ -419,8 +422,8 @@ class IdentityDirectory:
         issuer = body.get("issuer")
         if (body.get("schema") != SCHEMA or body.get("type") != "stop_all"
                 or not isinstance(issuer, str) or not issuer.startswith("tip://id/")
-                or self.key_for(issuer) != body.get("issuer_key")
-                or not _amount(body.get("declared_at")) or not _amount(at_ms)):
+                or not _amount(body.get("declared_at")) or not _amount(at_ms)
+                or self.key_valid_at(issuer, body.get("issuer_key"), at_ms) is not True):
             return None
         rid = record_id(record)
         self._stops.setdefault(rid, (copy.deepcopy(record), at_ms))
@@ -436,7 +439,8 @@ class IdentityDirectory:
         body = record["body"]
         scope = body.get("scope")
         if (body.get("schema") != SCHEMA or body.get("type") != "deadline"
-                or not isinstance(body.get("issuer"), str) or self.key_for(body["issuer"]) != body.get("issuer_key")
+                or not isinstance(body.get("issuer"), str) or not _amount(at_ms)
+                or self.key_valid_at(body["issuer"], body.get("issuer_key"), at_ms) is not True
                 or self.role_of(body["issuer"]) not in (None, "site")
                 or not isinstance(scope, dict) or not isinstance(scope.get("actions"), list)
                 or not isinstance(scope.get("resources"), list)
@@ -489,23 +493,49 @@ class IdentityDirectory:
         entry = self._revocations.get(rid)
         return None if entry is None else entry[1]
 
-    def register(self, tip_identity: str, public_key_hex: str, role: str | None = None) -> None:
+    def register(self, tip_identity: str, public_key_hex: str, role: str | None = None,
+                 valid_from: int | None = None) -> None:
         """Register a TIP-ID's key. `role` ("principal", "site" or "person")
         is optional for compatibility; once given it cannot change. A site
-        registered with role "site" publishes this key as its receipt key."""
+        registered with role "site" publishes this key as its receipt key.
+
+        Keys are never replaced in place. The first key is in effect from
+        `valid_from` (0 when omitted). A different key later is a key change:
+        it needs `valid_from`, later than the current key's start, and ends
+        the current key at that time. Each signature is then judged by the key
+        in effect when it was made (TIP for AI Agents 1.11, Section 23.2,
+        item 15), so records signed before a key change keep verifying."""
+        history = self._key_history.get(tip_identity)
+        if history and history[-1]["key"] != public_key_hex and role != "site":
+            if valid_from is None or not _amount(valid_from):
+                raise ValueError("a key change needs the time it takes effect (valid_from)")
+            if valid_from <= history[-1]["from"]:
+                raise ValueError("a key change must move forward in time")
         if role is not None:
             if role not in IDENTITY_ROLES:
                 raise ValueError(f"unknown identity role {role!r}")
             if self._roles.get(tip_identity, role) != role:
                 raise ValueError("identity is already registered with a different role")
             self._roles[tip_identity] = role
-        self._keys[tip_identity] = public_key_hex
         if role == "site":
-            history = self._site_keys.get(tip_identity)
-            if not history:
+            site_history = self._site_keys.get(tip_identity)
+            if not site_history:
                 self.publish_site_key(tip_identity, public_key_hex, 0)
-            elif history[-1]["key"] != public_key_hex:
+            elif site_history[-1]["key"] != public_key_hex:
                 raise ValueError("rotate a site key with publish_site_key, which records when")
+        if not history:
+            start = 0 if valid_from is None else valid_from
+            if not _amount(start):
+                raise ValueError("valid_from must be a time in ms")
+            self._key_history[tip_identity] = [{"key": public_key_hex, "from": start, "until": None}]
+        elif history[-1]["key"] != public_key_hex:
+            history[-1]["until"] = valid_from
+            history.append({"key": public_key_hex, "from": valid_from, "until": None})
+        self._keys[tip_identity] = public_key_hex
+
+    def key_history(self, tip_identity: str) -> list[dict]:
+        """A TIP-ID's keys, oldest first, with the period each was in effect."""
+        return copy.deepcopy(self._key_history.get(tip_identity, []))
 
     def role_of(self, tip_identity: str) -> str | None:
         return self._roles.get(tip_identity)
@@ -526,6 +556,11 @@ class IdentityDirectory:
         history.append({"key": public_key_hex, "published_from": published_from, "published_until": None})
         self._roles[site] = "site"
         self._keys[site] = public_key_hex
+        keys = self._key_history.setdefault(site, [])
+        if keys and keys[-1]["key"] != public_key_hex:
+            keys[-1]["until"] = published_from
+        if not keys or keys[-1]["key"] != public_key_hex:
+            keys.append({"key": public_key_hex, "from": published_from, "until": None})
 
     def site_key_history(self, site: str) -> list[dict]:
         return copy.deepcopy(self._site_keys.get(site, []))
@@ -539,7 +574,9 @@ class IdentityDirectory:
         """
         body = record.get("body", {})
         if (body.get("schema") != SCHEMA or body.get("type") != "agent_record"
-                or self.key_for(body.get("principal")) != body.get("principal_key")
+                or not _amount(body.get("registered_at"))
+                or self.key_valid_at(body.get("principal"), body.get("principal_key"),
+                                     body["registered_at"]) is not True
                 or not _verify_record(record, "principal_key")
                 or not isinstance(body.get("agent_key"), str)
                 or body.get("agent") != agent_id(body["agent_key"])
@@ -570,12 +607,14 @@ class IdentityDirectory:
 
     def key_valid_at(self, tip_identity: str, key: str, at_ms: int) -> bool | None:
         """Was `key` this TIP-ID's key at `at_ms`? None when the identity is
-        unknown. This in-memory copy holds one key per identity; a directory
-        that reads the node's key history answers for any time."""
-        current = self.key_for(tip_identity)
-        if current is None:
-            return None
-        return current == key
+        unknown. Answered from the dated key history, so a key counts only
+        inside its own period."""
+        history = self._key_history.get(tip_identity)
+        if not history:
+            current = self.key_for(tip_identity)
+            return None if current is None else current == key
+        return any(r["key"] == key and r["from"] <= at_ms and (r["until"] is None or at_ms < r["until"])
+                   for r in history)
 
     def identity_revoked_at(self, tip_identity: str) -> int | None:
         """When the TIP-ID itself was revoked on TIP, or None. The in-memory
@@ -771,11 +810,11 @@ def check_approval(approval: Any, request: dict, agent_keys: Iterable[str],
     if (a.get("schema") != SCHEMA or a.get("type") != "approval" or not isinstance(approver, str)
             or not _amount(a.get("issued_at")) or not _amount(a.get("expires_at"))):
         return Authority(INVALID, "malformed approval")
-    registered = directory.key_for(approver)
-    if registered is None:
+    in_effect = directory.key_valid_at(approver, a["approver_key"], a["issued_at"])
+    if in_effect is None:
         return Authority(UNKNOWN, f"no TIP identity record for approver {approver}")
-    if registered != a["approver_key"]:
-        return Authority(INVALID, "approval not signed by the approver's registered key")
+    if not in_effect:
+        return Authority(INVALID, "approval not signed by the approver's key in effect when it was made")
     role = directory.role_of(approver)
     if role not in (None, "person"):
         return Authority(INVALID, f"approver is registered as a {role}, not a person")

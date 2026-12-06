@@ -221,3 +221,68 @@ def test_republishing_an_accepted_revocation_does_not_count_again(w, monkeypatch
     rv = ta.issue_revocation(w.principal, w.principal_id, w.root_id, T0)
     assert w.directory.publish_revocation(rv, T0) is not None
     assert w.directory.publish_revocation(rv, T0 + 1) == ta.record_id(rv)
+
+
+# --- Dated key history for every TIP-ID (review of #407, fix 4) --------------
+
+def test_a_key_change_is_dated_and_never_replaces_in_place(w):
+    first = w.principal.public_key_hex
+    new = ta.Signer.generate()
+    with pytest.raises(ValueError):
+        w.directory.register(w.principal_id, new.public_key_hex)  # no time given
+    w.directory.register(w.principal_id, new.public_key_hex, valid_from=T0 + 1000)
+    history = w.directory.key_history(w.principal_id)
+    assert [(r["key"], r["from"], r["until"]) for r in history] == [
+        (first, 0, T0 + 1000), (new.public_key_hex, T0 + 1000, None)]
+    assert w.directory.key_valid_at(w.principal_id, first, T0 + 999) is True
+    assert w.directory.key_valid_at(w.principal_id, first, T0 + 1000) is False
+    assert w.directory.key_valid_at(w.principal_id, new.public_key_hex, T0 + 999) is False
+    with pytest.raises(ValueError):
+        w.directory.register(w.principal_id, ta.Signer.generate().public_key_hex, valid_from=T0 + 1000)
+
+
+def _person(w):
+    person = ta.Signer.generate()
+    pid = ta.tip_id("IN", person.public_key_hex)
+    w.directory.register(pid, person.public_key_hex, role="person")
+    return person, pid
+
+
+def test_an_approval_signed_before_a_key_change_still_verifies(w):
+    person, pid = _person(w)
+    req = w.edit()
+    approval = ta.issue_approval(person, pid, req, T0, T0 + 5000)
+    w.directory.register(pid, ta.Signer.generate().public_key_hex, valid_from=T0 + 100)
+    assert ta.check_approval(approval, req, [], w.directory, T0 + 50).status == ta.VALID
+
+
+def test_an_approval_signed_with_the_old_key_after_the_change_is_refused(w):
+    person, pid = _person(w)
+    w.directory.register(pid, ta.Signer.generate().public_key_hex, valid_from=T0 - 100)
+    req = w.edit()
+    approval = ta.issue_approval(person, pid, req, T0, T0 + 5000)
+    verdict = ta.check_approval(approval, req, [], w.directory, T0 + 50)
+    assert verdict.status == ta.INVALID and "in effect" in verdict.reason
+
+
+def test_a_retired_key_cannot_publish_a_stop(w):
+    w.directory.register(w.principal_id, ta.Signer.generate().public_key_hex, valid_from=T0)
+    stop = ta.issue_stop_all(w.principal, w.principal_id, T0 + 10)
+    assert w.directory.publish_stop(stop, T0 + 10) is None
+
+
+def test_a_retired_key_cannot_publish_a_revocation(w):
+    w.directory.register(w.principal_id, ta.Signer.generate().public_key_hex, valid_from=T0)
+    rv = ta.issue_revocation(w.principal, w.principal_id, w.root_id, T0 + 10)
+    assert w.directory.publish_revocation(rv, T0 + 10) is None
+
+
+def test_actions_taken_before_a_key_change_still_verify_after_it(w):
+    req = w.edit()
+    out = w.submit(req)
+    assert out["receipt"]["body"]["decision"] == "committed"
+    w.directory.register(w.principal_id, ta.Signer.generate().public_key_hex, valid_from=T0 + 100)
+    w.now = T0 + 200
+    assert ta.verify_evidence(w.bundle(req, out), w.directory).status == ta.VALID
+    # New actions under the Mandate signed with the retired key stop.
+    assert w.submit(w.edit())["receipt"]["body"]["decision"] == "rejected"
