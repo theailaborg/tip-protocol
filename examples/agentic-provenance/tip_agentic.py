@@ -313,6 +313,11 @@ def check_sealed(receipt: dict, envelope: dict, recipient_private_key: MLKEM768P
 
 # --- Identity directory (stand-in for TIP identity records) ----------------
 
+# Caps on what one issuer can put in the revocation registry.
+MAX_REVOCATION_BYTES = 16384  # an ML-DSA-65 revocation is about 11 KB of JSON
+MAX_REVOCATIONS_PER_ISSUER = 1000
+
+
 class IdentityDirectory:
     """Maps TIP-IDs to their registered public keys.
 
@@ -324,6 +329,7 @@ class IdentityDirectory:
         self._keys: dict[str, str] = {}
         self._agent_records: dict[str, list[dict]] = {}
         self._revocations: dict[str, tuple[dict, int]] = {}
+        self._revocation_counts: dict[str, int] = {}
         self._roles: dict[str, str] = {}
         self._stops: dict[str, tuple[dict, int]] = {}
         self._deadlines: dict[str, tuple[dict, int]] = {}
@@ -344,7 +350,7 @@ class IdentityDirectory:
         snapshot.registry_available = False
         return snapshot
 
-    def publish_revocation(self, record: dict, at_ms: int) -> str | None:
+    def publish_revocation(self, record: dict, at_ms: int, mandates: Iterable[dict] = ()) -> str | None:
         """Accept a signed revocation into the trusted registry.
 
         The registry, not the submitter, decides which revocations exist, so
@@ -353,6 +359,14 @@ class IdentityDirectory:
         its declared time and that publication time, so a back-dated
         revocation cannot rewrite earlier history. In production this is a
         TIP transaction ordered by the DAG; here it is an in-memory stand-in.
+
+        Only a known issuer can publish, and each issuer is capped, so nobody
+        can fill the registry. A TIP-ID issuer must sign with the key
+        registered for it at `at_ms`, as publish_stop requires. An agent
+        issuer must be named by its own key and either hold a registered
+        Agent Record or have issued one of the signed `mandates` presented
+        with the revocation. Records over MAX_REVOCATION_BYTES and issuers
+        past MAX_REVOCATIONS_PER_ISSUER are refused.
         """
         if not _verify_record(record, "issuer_key"):
             return None
@@ -362,7 +376,29 @@ class IdentityDirectory:
                 or not _amount(at_ms)):
             return None
         rid = record_id(record)
-        self._revocations.setdefault(rid, (copy.deepcopy(record), at_ms))
+        if rid in self._revocations:
+            return rid
+        if len(canonical_json(record).encode()) > MAX_REVOCATION_BYTES:
+            return None
+        issuer, key = body.get("issuer"), body.get("issuer_key")
+        if not isinstance(issuer, str) or not isinstance(key, str):
+            return None
+        if issuer.startswith("tip://id/"):
+            if self.key_valid_at(issuer, key, at_ms) is not True:
+                return None
+        elif issuer == agent_id(key):
+            issued_one = any(
+                isinstance(m, dict) and isinstance(m.get("body"), dict)
+                and m["body"].get("issuer_key") == key and _verify_record(m, "issuer_key")
+                for m in mandates)
+            if self.agent_record_at(key, at_ms) is None and not issued_one:
+                return None
+        else:
+            return None
+        if self._revocation_counts.get(issuer, 0) >= MAX_REVOCATIONS_PER_ISSUER:
+            return None
+        self._revocation_counts[issuer] = self._revocation_counts.get(issuer, 0) + 1
+        self._revocations[rid] = (copy.deepcopy(record), at_ms)
         return rid
 
     def publish_stop(self, record: dict, at_ms: int) -> str | None:
@@ -1805,7 +1841,7 @@ class SiteGateway:
         # Presented revocations are published to the trusted registry first,
         # so they take effect now and are visible to every later check.
         for rv in revocations:
-            self.directory.publish_revocation(rv, now)
+            self.directory.publish_revocation(rv, now, delegations)
         auth = check_authority(
             body, {record_id(d): d for d in delegations}, revocations, self.directory, now
         )

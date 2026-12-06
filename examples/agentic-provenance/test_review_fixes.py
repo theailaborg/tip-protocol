@@ -46,7 +46,7 @@ def test_back_dated_revocation_cannot_rewrite_history(w):
     # Later, the intermediate agent signs a revocation dated ten hours earlier.
     w.now = T0 + 1000
     back_dated = ta.issue_revocation(w.agent, w.agent_id, w.child_id, T0 - 10 * HOUR)
-    w.directory.publish_revocation(back_dated, w.now)
+    assert w.directory.publish_revocation(back_dated, w.now, [w.child]) is not None
     v = ta.verify_evidence(w.bundle(req, out, revocations=[back_dated]), w.directory)
     assert v.status == ta.VALID, v.reasons
     # It still stops new actions from the moment it was published.
@@ -170,3 +170,54 @@ def test_replay_keys_are_pruned_after_the_skew_window(w):
     w.now = T0 + 3 * w.gw.max_skew_ms
     w.submit(w.edit())
     assert len(w.gw._seen) == 1
+
+
+# --- Revocation registry: known issuers only, capped (review of #407, fix 3) --
+
+def test_revocation_from_an_unregistered_tip_id_is_refused(w):
+    stranger = ta.Signer.generate()
+    rv = ta.issue_revocation(stranger, ta.tip_id("IN", stranger.public_key_hex), w.root_id, T0)
+    assert w.directory.publish_revocation(rv, T0) is None
+
+
+def test_revocation_signed_with_a_key_other_than_the_registered_one_is_refused(w):
+    other = ta.Signer.generate()
+    rv = ta.issue_revocation(other, w.principal_id, w.root_id, T0)
+    assert w.directory.publish_revocation(rv, T0) is None
+
+
+def test_agent_revocation_needs_a_mandate_it_issued_or_an_agent_record(w):
+    loose = ta.Signer.generate()
+    rv = ta.issue_revocation(loose, ta.agent_id(loose.public_key_hex), w.child_id, T0)
+    assert w.directory.publish_revocation(rv, T0) is None
+    assert w.directory.publish_revocation(rv, T0, [w.root]) is None  # a mandate someone else issued
+    own = ta.issue_revocation(w.agent, w.agent_id, w.child_id, T0)
+    assert w.directory.publish_revocation(own, T0) is None
+    assert w.directory.publish_revocation(own, T0, [w.child]) is not None
+
+
+def test_agent_name_must_match_its_key(w):
+    rv = ta.issue_revocation(w.agent, "tip-agent:0000000000000000", w.child_id, T0)
+    assert w.directory.publish_revocation(rv, T0, [w.child]) is None
+
+
+def test_one_issuer_cannot_fill_the_registry(w, monkeypatch):
+    monkeypatch.setattr(ta, "MAX_REVOCATIONS_PER_ISSUER", 3)
+    accepted = [w.directory.publish_revocation(
+        ta.issue_revocation(w.principal, w.principal_id, f"{i:064x}", T0), T0) for i in range(5)]
+    assert sum(r is not None for r in accepted) == 3
+    other = ta.issue_revocation(w.impostor, w.impostor_id, "f" * 64, T0)
+    assert w.directory.publish_revocation(other, T0) is not None  # the cap is per issuer
+
+
+def test_oversized_revocation_is_refused(w, monkeypatch):
+    rv = ta.issue_revocation(w.principal, w.principal_id, w.root_id, T0)
+    monkeypatch.setattr(ta, "MAX_REVOCATION_BYTES", len(ta.canonical_json(rv).encode()) - 1)
+    assert w.directory.publish_revocation(rv, T0) is None
+
+
+def test_republishing_an_accepted_revocation_does_not_count_again(w, monkeypatch):
+    monkeypatch.setattr(ta, "MAX_REVOCATIONS_PER_ISSUER", 1)
+    rv = ta.issue_revocation(w.principal, w.principal_id, w.root_id, T0)
+    assert w.directory.publish_revocation(rv, T0) is not None
+    assert w.directory.publish_revocation(rv, T0 + 1) == ta.record_id(rv)
