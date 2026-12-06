@@ -325,7 +325,7 @@ def test_each_evidence_surface_is_bound_to_the_run(saved_run, field):
 
 def test_concurrent_database_writes_preserve_independent_complete_runs(tmp_path):
     path = tmp_path / "concurrent.sqlite3"
-    # Initialise schema before worker races: this test isolates write atomicity.
+    # Initialize schema before worker races: this test isolates write atomicity.
     sim.list_runs(path)
     def run(i):
         doc = scenario(events=[request("one", amount=i + 1)])

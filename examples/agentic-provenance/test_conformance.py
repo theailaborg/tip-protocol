@@ -307,7 +307,7 @@ def test_item27_gateway_refuses_unverifiable_handoff(fault):
         ref["content_hash"] = ta.shake256("wrong")
     pool = {} if fault == "missing" else {ta.record_id(first["receipt"]): first}
     if fault == "malformed":
-        first["receipt"]["body"]["log_index"] = 2**60  # cannot be canonicalised safely
+        first["receipt"]["body"]["log_index"] = 2**60  # cannot be canonicalized safely
     refs = [ref, ref] if fault == "duplicate" else [ref]
     second = produce(w, b, output_mandate(w, b), "b", refs, pool)
     assert second["receipt"]["body"]["decision"] == "rejected"
