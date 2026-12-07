@@ -36,6 +36,7 @@ import copy
 from typing import Callable
 
 import tip_agentic as ta
+import tip_approval
 
 ALLOWED_METHODS = ("initialize", "tools/list", "tools/call")
 
@@ -110,7 +111,12 @@ class TipMcpServer:
         if rb["reason"].startswith("approval_required: no tip-approval/1") and desk is not None:
             # Step-up: the multi-round-trip input_required response carries the
             # site's challenge for the person's second device.
-            meta_out["tip/challenge"] = desk.challenge(request)
+            root_issuer = (chain[0].get("body") or {}).get("issuer") if chain and isinstance(chain[0], dict) else None
+            try:
+                meta_out["tip/challenge"] = desk.challenge(request, root_issuer)
+            except tip_approval.ChallengeRefused as refused:
+                return {"jsonrpc": "2.0", "id": mid, "result": {
+                    "isError": True, "content": [{"type": "text", "text": str(refused)}], "_meta": meta_out}}
             return {"jsonrpc": "2.0", "id": mid, "result": {"status": "input_required", "_meta": meta_out}}
         return {"jsonrpc": "2.0", "id": mid, "result": {
             "isError": True, "content": [{"type": "text", "text": rb["reason"]}], "_meta": meta_out}}

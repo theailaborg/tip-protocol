@@ -48,6 +48,15 @@ import tip_agentic as ta
 
 CLASSES = ("separate_device", "roaming")
 CHALLENGE_TTL_MS = 5 * 60_000
+# Section 9.1: challenges count against a rate limit, and open challenges are
+# capped per root issuer, so an agent cannot flood a person with prompts.
+MAX_CHALLENGES_PER_WINDOW = 5
+CHALLENGE_WINDOW_MS = 10 * 60_000
+MAX_OPEN_CHALLENGES = 5
+
+
+class ChallengeRefused(ValueError):
+    """The site will not issue another approval challenge right now."""
 UP, UV = 0x01, 0x04
 # The relying party and origin this example's approval client runs on. A
 # deployment sets its own; an assertion made for any other is refused.
@@ -144,10 +153,30 @@ class ApprovalDesk:
         self.anchor = anchor                     # (approval, ctid) -> (ok, reason, ledger time)
         self._open: dict[str, dict] = {}         # challenge_id -> challenge
         self._used: set[str] = set()
+        self._issuer_of: dict[str, str] = {}     # challenge_id -> root issuer
+        self._issued: dict[str, list[int]] = {}  # root issuer -> times challenges were issued
+        self.max_per_window, self.window_ms = MAX_CHALLENGES_PER_WINDOW, CHALLENGE_WINDOW_MS
+        self.max_open = MAX_OPEN_CHALLENGES
 
-    def challenge(self, request: dict) -> dict:
+    def challenge(self, request: dict, issuer: str | None = None) -> dict:
+        """Issue a challenge for `request`, counted against `issuer` (the root
+        mandate's issuer; the agent key when not given). Raises
+        ChallengeRefused past MAX_CHALLENGES_PER_WINDOW in CHALLENGE_WINDOW_MS
+        or past MAX_OPEN_CHALLENGES open at once."""
         b = request["body"]
         now = self.clock()
+        who = issuer or b.get("agent_key", "")
+        for cid_, ch_ in list(self._open.items()):           # expired challenges close
+            if now > ch_["body"]["expires_at"]:
+                self._open.pop(cid_, None)
+                self._issuer_of.pop(cid_, None)
+        recent = [t for t in self._issued.get(who, []) if now - t < self.window_ms]
+        self._issued[who] = recent
+        if len(recent) >= self.max_per_window:
+            raise ChallengeRefused("rate_limited: too many approval challenges for this issuer; try later")
+        if sum(1 for c in self._issuer_of.values() if c == who) >= self.max_open:
+            raise ChallengeRefused("rate_limited: too many open approval challenges for this issuer")
+        recent.append(now)
         cid = secrets.token_hex(16)
         ch = self.site_signer.sign_body({
             "typ": "tip-approval-challenge/1", "v": 1, "challenge_id": cid, "request": ta.record_id(request),
@@ -155,6 +184,7 @@ class ApprovalDesk:
             "receipt_key_id": ta.shake256(bytes.fromhex(self.site_signer.public_key_hex)),
             "receipt_key": self.site_signer.public_key_hex, "issued_at": now, "expires_at": now + CHALLENGE_TTL_MS})
         self._open[cid] = ch
+        self._issuer_of[cid] = who
         return ch
 
     def check(self, approval: dict | None, request: dict, root: dict, ctid: str | None) -> tuple[str | None, dict]:
@@ -201,6 +231,7 @@ class ApprovalDesk:
         cid = approval["challenge"]["body"]["challenge_id"]
         self._used.add(cid)
         self._open.pop(cid, None)
+        self._issuer_of.pop(cid, None)
         pem = self.credentials.get(approval["approver"])
         if pem is not None:
             self._sign_counts[pem] = sign_count(approval["webauthn"])

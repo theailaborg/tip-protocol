@@ -44,6 +44,9 @@ class Clinic:
         self.ledger = {}
         self.gw.approval_desk = tap.ApprovalDesk(site, lambda: self.now, {self.owner_id: self.device.public_key_pem},
                                                  self.anchor)
+        # These tests step through many approvals at one instant; the
+        # challenge rate limit has its own tests (test_approval_limits.py).
+        self.gw.approval_desk.max_per_window = self.gw.approval_desk.max_open = 100
         self.gw.held_for = {DOCS: self.owner_id}
         # Item 8: the agent's interim agent record (checked on a node in test_interim_records.py).
         self.record = {"ctid": "tip://c/AG-record", "digest": "ab" * 32}
