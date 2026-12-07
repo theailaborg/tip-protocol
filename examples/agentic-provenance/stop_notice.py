@@ -38,6 +38,7 @@ License: TIPCL-1.0 (see ../../LICENSE.txt).
 from __future__ import annotations
 
 import secrets
+import time
 from typing import Callable, Iterable
 
 import rfc9162
@@ -54,9 +55,22 @@ def audience_entry(origin: str, salt: str | None = None) -> dict:
     return {"salt": salt, "digest": ta.shake256(salt + origin)}
 
 
+# Item 17: a client never signs a time more than this far ahead of its own
+# clock (the same allowance sites give for skew).
+CLIENT_MAX_SKEW_MS = 300_000
+
+
+def _check_not_ahead(at: int, now_ms: int | None, skew_ms: int) -> None:
+    if now_ms is not None and at > now_ms + skew_ms:
+        raise ValueError(f"the client will not sign a time more than {skew_ms} ms ahead of its clock")
+
+
 def issue_stop(signer: ta.Signer, signer_identity: str, origins: Iterable[str], target: dict,
-               at: int, compensation: str = "in_flight", nonce: str | None = None) -> dict:
-    """Sign a tip-stop/1 notice addressed to `origins`."""
+               at: int, compensation: str = "in_flight", nonce: str | None = None,
+               now_ms: int | None = None, skew_ms: int = CLIENT_MAX_SKEW_MS) -> dict:
+    """Sign a tip-stop/1 notice addressed to `origins`. With `now_ms` (the
+    signer's clock), a time more than `skew_ms` ahead of it is refused."""
+    _check_not_ahead(at, now_ms, skew_ms)
     if compensation not in ("none", "in_flight"):
         raise ValueError("compensation is none or in_flight")
     _check_target(target)
@@ -66,20 +80,27 @@ def issue_stop(signer: ta.Signer, signer_identity: str, origins: Iterable[str], 
                              "compensation": compensation})
 
 
-def emergency_stop(signer: ta.Signer, signer_identity: str, origins: Iterable[str], at: int) -> dict:
+def emergency_stop(signer: ta.Signer, signer_identity: str, origins: Iterable[str], at: int,
+                   now_ms: int | None = None, skew_ms: int = CLIENT_MAX_SKEW_MS) -> dict:
     """Item 17: one notice with target all, for every origin the client knows."""
-    return issue_stop(signer, signer_identity, origins, {"all": True}, at)
+    return issue_stop(signer, signer_identity, origins, {"all": True}, at, now_ms=now_ms, skew_ms=skew_ms)
 
 
 def client_emergency_stop(signer: ta.Signer, signer_identity: str, origins: Iterable[str], at: int,
-                          authenticator, credential_pem: str) -> dict:
+                          authenticator, credential_pem: str,
+                          clock: Callable[[], int] | None = None,
+                          skew_ms: int = CLIENT_MAX_SKEW_MS) -> dict:
     """Item 17 as the principal's client runs it: a fresh user-verified
     assertion from the person's authenticator first, then one notice with
-    target all. Raises PermissionError without the fresh biometric."""
+    target all. Raises PermissionError without the fresh biometric, and
+    ValueError for a time more than `skew_ms` ahead of the client's clock
+    (`clock` returns ms; the system clock by default)."""
+    now_ms = (clock or (lambda: int(time.time() * 1000)))()
+    _check_not_ahead(at, now_ms, skew_ms)
     import tip_approval
     if not tip_approval.fresh_biometric(authenticator, credential_pem, f"{signer_identity}|{at}".encode()):
         raise PermissionError("the emergency stop needs a fresh biometric check")
-    return emergency_stop(signer, signer_identity, origins, at)
+    return emergency_stop(signer, signer_identity, origins, at, now_ms=now_ms, skew_ms=skew_ms)
 
 
 def registration_digest(notice: dict) -> str:

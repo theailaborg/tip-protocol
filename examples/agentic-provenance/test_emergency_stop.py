@@ -85,3 +85,22 @@ def test_emergency_stop_reaches_known_sites_unknown_sites_and_ends_with_a_key_ch
     assert h.directory.sync()
     r = edit(third)
     assert r["decision"] == "rejected"
+
+
+def test_item_17_a_client_never_signs_a_time_ahead_of_its_clock():
+    owner = ta.Signer.generate()
+    owner_id = ta.tip_id("IN", owner.public_key_hex)
+    t = 1_800_000_000_000
+    clock = lambda: t
+    import tip_approval
+    device = tip_approval.Authenticator()
+    with pytest.raises(ValueError):
+        sn.client_emergency_stop(owner, owner_id, ["https://a.example"], t + sn.CLIENT_MAX_SKEW_MS + 1,
+                                 device, device.public_key_pem, clock=clock)
+    ok = sn.client_emergency_stop(owner, owner_id, ["https://a.example"], t + sn.CLIENT_MAX_SKEW_MS,
+                                  device, device.public_key_pem, clock=clock)
+    assert ok["body"]["at"] == t + sn.CLIENT_MAX_SKEW_MS
+    with pytest.raises(ValueError):
+        sn.issue_stop(owner, owner_id, ["https://a.example"], {"all": True}, t + 400_000, now_ms=t)
+    with pytest.raises(ValueError):
+        sn.emergency_stop(owner, owner_id, ["https://a.example"], t + 400_000, now_ms=t)
