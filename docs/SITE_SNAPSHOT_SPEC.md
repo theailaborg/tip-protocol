@@ -94,7 +94,7 @@ All timestamps are integer epoch ms. Every hash is SHAKE-256, 64 lowercase hex c
 | `seq` | int ≥ 1 | yes | previous + 1 |
 | `prev_snapshot_tx` | tx_id or null | yes | null only for seq 1 (signed as null) |
 | `root` | 64 hex | yes | Merkle root |
-| `page_count` | int | yes | 1 to `SITE_SNAPSHOT.MAX_PAGES` (20,000, so a pack stays under the 64 MiB download cap at about 3 KB a page) |
+| `page_count` | int | yes | 1 to `SITE_SNAPSHOT.MAX_PAGES` (1,000,000, a sanity ceiling; how many pages a node indexes is bounded by the 64 MiB pack download cap) |
 | `template_hash` | 64 hex | yes | |
 | `profile` | string | yes | in `SITE_SNAPSHOT.PROFILES` (`cf-web-1`, `cf-web-2`) |
 | `wacz_hash` | 64 hex or absent | yes, when present | SHAKE-256 of the WACZ `datapackage.json` bytes; absent for a snapshot built from page fingerprints alone (no replay archive) |

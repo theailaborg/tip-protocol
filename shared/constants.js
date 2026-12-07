@@ -1211,7 +1211,7 @@ const SITE_SNAPSHOT = Object.freeze({
   ACTIVATION_MS: 1797292800000,          // 2026-12-15 00:00:00 UTC, provisional mainnet activation
   MIN_INTERVAL_MS: 10 * 60 * 1000,       // per domain, after the previous snapshot's tx time
   CAPTURE_SKEW_MS: 60 * 1000,            // captured_at may be this far ahead of the commit time
-  MAX_PAGES: 20000,                      // keeps a pack under SITE_INGEST.MAX_PACK_BYTES (about 3 KB a page)
+  MAX_PAGES: 1_000_000,                  // sanity ceiling only; what a node indexes is bounded by SITE_INGEST.MAX_PACK_BYTES
   // Optional signed field. A private snapshot's pack stays with the owner:
   // nodes keep the record but never fetch or index its pages.
   VISIBILITY: Object.freeze({ PRIVATE: "private" }),

@@ -196,7 +196,7 @@ upgrades before it; `TIP_SITE_SNAPSHOT_ACTIVATION_MS` overrides it outside produ
   behind a pack. A page read checks the proof stored at
   ingest (`site_page.proof`, migration `021_site_page_proof`, which clears pages indexed
   without one so they are rebuilt) instead of rebuilding the tree. A snapshot holds at
-  most 20,000 pages.
+  most 1,000,000 pages; how many a node indexes is bounded by the pack caps.
 - Similar search: archived pages are found by text and pictures, and by documents
   through paragraph keys weighted by how many site owners hold them, needing at least 2
   distinct shared keys so one common phrase alone does not match; returned apart from
