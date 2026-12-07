@@ -315,6 +315,13 @@ def test_item_16_delete_needs_a_tip_approval_from_a_second_device_registered_fir
     assert v["result"] == "indeterminate" and v["qualifiers"] == ["approved", "anchored_each"], v
     forged = {**bundle, "approval": {**ap, "request": "00" * 32}}
     assert ip.verify(forged, c.directory)["result"] == "invalid"
+    # Without the approver's credential the assertion cannot be checked: the
+    # verdict names that check and is indeterminate, with no "approved".
+    no_cred = ta.evidence_bundle(req, out, [m], approval=ap)
+    base = ta.verify_evidence(no_cred, c.directory)
+    assert base.status == ta.INDETERMINATE and base.answers["not_checked"] == ["approval_assertion"]
+    v = ip.verify(no_cred, c.directory)
+    assert v["result"] == "indeterminate" and v["qualifiers"] == [] and v["not_checked"] == ["approval_assertion"]
     c.gw.store[DOCS + "note-1"] = b"synthetic note 1 again"
     assert "already used" in c.gw.approval_desk.check(ap, req, m, ctid)[0]
 

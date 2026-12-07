@@ -191,25 +191,31 @@ def make_approval(approver_id: str, request: dict, challenge: dict, authenticato
 
 
 def verify_recorded(approval: dict, request: dict, receipt: dict, principal: str,
-                    credential_pem: str | None) -> str | None:
+                    credential_pem: str | None) -> tuple[str | None, list[str]]:
     """For a verifier reading a receipt later: the TIP Approval the receipt
     names, for this request, by the root issuer, on a challenge the site
-    signed with the key that signed the receipt, anchored."""
+    signed with the key that signed the receipt, anchored.
+
+    Returns (problem, not_checked). A problem means the approval is invalid.
+    Without the approver's credential the WebAuthn assertion cannot be
+    checked, so it is listed in not_checked and the verdict can be no better
+    than indeterminate (Appendix B); it never passes unchecked."""
     if approval_digest(approval) != receipt.get("approval"):
-        return "approval differs from the one the Receipt names"
+        return "approval differs from the one the Receipt names", []
     if approval.get("approver") != principal or approval.get("request") != ta.record_id(request):
-        return "the approval is not the root issuer's approval of this request"
+        return "the approval is not the root issuer's approval of this request", []
     ch = approval.get("challenge") or {}
     if not ta._verify_record(ch, "receipt_key") or ch["body"].get("receipt_key") != receipt.get("site_key") \
             or ch["body"].get("request") != ta.record_id(request):
-        return "the approval's challenge was not signed by this site for this request"
+        return "the approval's challenge was not signed by this site for this request", []
     if not receipt.get("anchor_ctid") or receipt.get("anchor_ledger_time") is None:
-        return "the approval was not anchored before the action"
-    if credential_pem is not None:
-        why = verify_assertion(approval.get("webauthn") or {}, challenge_digest(ch), credential_pem)
-        if why:
-            return why
-    return None
+        return "the approval was not anchored before the action", []
+    if credential_pem is None:
+        return None, ["approval_assertion"]
+    why = verify_assertion(approval.get("webauthn") or {}, challenge_digest(ch), credential_pem)
+    if why:
+        return why, []
+    return None, []
 
 
 def anchor_check(node_url: str, skew_ms: int = 300_000) -> Callable[[dict, str], tuple[bool, str, int | None]]:

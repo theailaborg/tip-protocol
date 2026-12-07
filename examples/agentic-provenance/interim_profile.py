@@ -183,8 +183,11 @@ def verify(bundle: dict, directory: ta.IdentityDirectory) -> dict:
             return {"result": "invalid", "evidence": None, "qualifiers": [],
                     "reasons": ["site committed an approval verb without a TIP Approval"]}
     if base.status != ta.VALID:
-        return {"result": "indeterminate", "evidence": "site_signed", "qualifiers": [],
-                "reasons": list(base.reasons)}
+        out = {"result": "indeterminate", "evidence": "site_signed", "qualifiers": [],
+               "reasons": list(base.reasons)}
+        if base.answers.get("not_checked"):
+            out["not_checked"] = list(base.answers["not_checked"])   # Appendix B
+        return out
     held = bool(bundle.get("checkpoint") and bundle.get("proof") is not None)
     evidence = ("sealed" if held and bundle.get("seal_published") else "held" if held else "site_signed")
     qualifiers = ["approved"] if "approval" in receipt else []

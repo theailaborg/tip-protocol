@@ -2450,6 +2450,7 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
         },
     }
 
+    not_checked: list[str] = []
     if rb["decision"] == "committed":
         if auth.status == INDETERMINATE:
             return Verdict(INDETERMINATE, [auth.reason], answers)
@@ -2471,10 +2472,11 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
                 # registration on TIP (anchor_ctid); the WebAuthn assertion is
                 # checked when the approver's credential key is known.
                 import tip_approval
-                problem = tip_approval.verify_recorded(approval, request, rb, auth.principal,
-                                                       bundle.get("approver_credential"))
+                problem, unchecked = tip_approval.verify_recorded(
+                    approval, request, rb, auth.principal, bundle.get("approver_credential"))
                 if problem is not None:
                     return Verdict(INVALID, [problem], answers)
+                not_checked.extend(unchecked)
             else:
                 if not isinstance(approval, dict) or not isinstance(approval.get("body"), dict) \
                         or record_id(approval) != rb["approval"]:
@@ -2554,6 +2556,11 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
         # unseen revocation could still apply: unknown, never valid.
         if not directory.registry_available:
             return Verdict(UNKNOWN, ["revocation registry snapshot unavailable"], answers)
+        if not_checked:
+            # Appendix B: a check that could not run is named, and the verdict
+            # is indeterminate, never valid.
+            answers["not_checked"] = list(not_checked)
+            return Verdict(INDETERMINATE, [f"not checked: {', '.join(not_checked)}"], answers)
     return Verdict(VALID, [], answers)
 
 
