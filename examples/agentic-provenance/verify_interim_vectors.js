@@ -115,7 +115,7 @@ async function main() {
     }
   }
   for (const typ of ["tip-stop/1", "tip-stop-ack/1", "tip-seal/1", "tip-live/1", "tip-interim-agent/1",
-    "tip-interim-key/1", "tip-approval-challenge/1", "tip-run-request/1", "tip-run-admission/1",
+    "tip-interim-key/1", "tip-challenge/1", "tip-run-request/1", "tip-run-admission/1",
     "tip-run-event/1", "tip-run-stop/1", "tip-run-stop-ack/1"]) {
     checks.push([`covered: ${typ}`, seen.has(typ)]);
   }

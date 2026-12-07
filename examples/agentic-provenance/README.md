@@ -311,7 +311,7 @@ keys; the ones used here are listed in the module.
 `vectors/interim-v1.json` holds one signed example of every record the
 interim profile adds (`tip-stop/1`, `tip-stop-ack/1`, `tip-seal/1`,
 `tip-live/1`, `tip-interim-agent/1`, `tip-interim-key/1`,
-`tip-approval-challenge/1`, `tip-run-request/1`, `tip-run-admission/1`,
+`tip-challenge/1`, `tip-run-request/1`, `tip-run-admission/1`,
 `tip-run-event/1`, `tip-run-stop/1`, `tip-run-stop-ack/1`) and RFC 9162
 proofs. `node verify_interim_vectors.js` checks them all with
 `shared/crypto.js` and `@noble`, written separately from the Python code:

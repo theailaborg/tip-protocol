@@ -1,6 +1,6 @@
 """Write golden vectors for the TIP for AI Agents 1.11 interim-profile records
 (vectors/interim-v1.json): tip-stop/1, tip-stop-ack/1, tip-seal/1,
-tip-live/1, tip-interim-agent/1, tip-interim-key/1, tip-approval-challenge/1,
+tip-live/1, tip-interim-agent/1, tip-interim-key/1, tip-challenge/1,
 tip-run-request/1, tip-run-admission/1, tip-run-event/1, tip-run-stop/1,
 tip-run-stop-ack/1, plus RFC 9162 inclusion and consistency proofs.
 
@@ -94,7 +94,7 @@ def build() -> dict:
     req = ta.make_request(s["agent"], [ta.record_id(m)], "edit", "https://site.example/doc", T0,
                           content=b"x", base=b"synthetic")
     desk_a = tap.ApprovalDesk(s["site"], lambda: now[0], {}, lambda a, c: (False, "", None))
-    add("tip-approval-challenge/1", desk_a.challenge(req), "signed_by_field", key_field="receipt_key")
+    add("tip-challenge/1", desk_a.challenge(req), "signed_by_field", key_field="receipt_key")
     launcher = rp.Launcher(s["launcher"], ta.tip_id("IN", s["launcher"].public_key_hex), "https://runs.example",
                            lambda: now[0])
     rreq = rp.run_request(s["principal"], pid, trigger={"kind": "manual", "source": pid}, launcher=launcher.owner,

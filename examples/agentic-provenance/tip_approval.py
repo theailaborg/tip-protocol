@@ -7,7 +7,7 @@ Flow, for the five approval verbs (this example's endpoints grant only
 delete; transfer, purchase, send_message and publish have no endpoint here,
 so make_scope refuses them):
 
-1. The site signs a challenge (tip-approval-challenge/1) with its receipt
+1. The site signs a challenge (tip-challenge/1) with its receipt
    key: the exact request digest, what the person must see (action and
    resource), a single-use challenge_id, receipt_key_id, expiry.
 2. The approver's second device or roaming authenticator signs a WebAuthn
@@ -179,7 +179,7 @@ class ApprovalDesk:
         recent.append(now)
         cid = secrets.token_hex(16)
         ch = self.site_signer.sign_body({
-            "typ": "tip-approval-challenge/1", "v": 1, "challenge_id": cid, "request": ta.record_id(request),
+            "typ": "tip-challenge/1", "v": 1, "challenge_id": cid, "request": ta.record_id(request),
             "display": {"action": b["action"], "resource": b["resource"]},
             "receipt_key_id": ta.shake256(bytes.fromhex(self.site_signer.public_key_hex)),
             "receipt_key": self.site_signer.public_key_hex, "issued_at": now, "expires_at": now + CHALLENGE_TTL_MS})
