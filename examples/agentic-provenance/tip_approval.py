@@ -49,6 +49,10 @@ import tip_agentic as ta
 CLASSES = ("separate_device", "roaming")
 CHALLENGE_TTL_MS = 5 * 60_000
 UP, UV = 0x01, 0x04
+# The relying party and origin this example's approval client runs on. A
+# deployment sets its own; an assertion made for any other is refused.
+RP_ID = "approve.example"
+ORIGINS = ("https://approve.example",)
 
 
 def b64u(b: bytes) -> str:
@@ -85,9 +89,15 @@ class Authenticator:
                 "client_data_json": b64u(client), "signature": b64u(sig)}
 
 
-def verify_assertion(assertion: dict, challenge: bytes, public_key_pem: str) -> str | None:
+def verify_assertion(assertion: dict, challenge: bytes, public_key_pem: str,
+                     rp_id: str = RP_ID, origins: tuple[str, ...] = ORIGINS,
+                     prior_sign_count: int | None = None) -> str | None:
     """None when the assertion is a valid, user-verified ES256 WebAuthn
-    assertion over `challenge`, else the reason."""
+    assertion over `challenge`, made for this relying party (rpIdHash) at one
+    of `origins`, with a sign count that moved forward; else the reason.
+
+    The sign count follows WebAuthn: when the stored count or the new one is
+    non-zero, the new one must be greater, or the credential may be cloned."""
     try:
         auth = unb64u(assertion["authenticator_data"])
         client_raw = unb64u(assertion["client_data_json"])
@@ -99,9 +109,22 @@ def verify_assertion(assertion: dict, challenge: bytes, public_key_pem: str) -> 
         return "the WebAuthn assertion does not verify"
     if client.get("type") != "webauthn.get" or client.get("challenge") != b64u(challenge):
         return "the WebAuthn assertion is for another challenge"
-    if len(auth) < 37 or not auth[32] & UP or not auth[32] & UV:
+    if len(auth) < 37:
+        return "the WebAuthn assertion does not verify"
+    if auth[:32] != hashlib.sha256(rp_id.encode()).digest():
+        return "the WebAuthn assertion was made for another relying party"
+    if client.get("origin") not in origins:
+        return "the WebAuthn assertion was made at another origin"
+    if not auth[32] & UP or not auth[32] & UV:
         return "the authenticator did not verify the user (UP and UV flags)"
+    count = int.from_bytes(auth[33:37], "big")
+    if prior_sign_count is not None and (count or prior_sign_count) and count <= prior_sign_count:
+        return "the authenticator's sign count did not move forward (possible cloned credential)"
     return None
+
+
+def sign_count(assertion: dict) -> int:
+    return int.from_bytes(unb64u(assertion["authenticator_data"])[33:37], "big")
 
 
 def challenge_digest(challenge: dict) -> bytes:
@@ -112,8 +135,11 @@ class ApprovalDesk:
     """The site's side of TIP Approval: issues challenges, checks approvals."""
 
     def __init__(self, site_signer: ta.Signer, clock: Callable[[], int],
-                 credentials: dict[str, str], anchor: Callable[[dict, str], tuple[bool, str, int | None]]) -> None:
+                 credentials: dict[str, str], anchor: Callable[[dict, str], tuple[bool, str, int | None]],
+                 rp_id: str = RP_ID, origins: tuple[str, ...] = ORIGINS) -> None:
         self.site_signer, self.clock = site_signer, clock
+        self.rp_id, self.origins = rp_id, tuple(origins)
+        self._sign_counts: dict[str, int] = {}   # credential public key -> last sign count seen
         self.credentials = credentials           # approver TIP-ID -> credential public key (PEM)
         self.anchor = anchor                     # (approval, ctid) -> (ok, reason, ledger time)
         self._open: dict[str, dict] = {}         # challenge_id -> challenge
@@ -159,7 +185,8 @@ class ApprovalDesk:
         pem = self.credentials.get(approval["approver"])
         if pem is None:
             return "approval_required: no credential is recorded for the approver", {}
-        why = verify_assertion(approval.get("webauthn") or {}, challenge_digest(ch), pem)
+        why = verify_assertion(approval.get("webauthn") or {}, challenge_digest(ch), pem,
+                               self.rp_id, self.origins, self._sign_counts.get(pem))
         if why:
             return f"approval_required: {why}", {}
         if not isinstance(ctid, str):
@@ -174,6 +201,9 @@ class ApprovalDesk:
         cid = approval["challenge"]["body"]["challenge_id"]
         self._used.add(cid)
         self._open.pop(cid, None)
+        pem = self.credentials.get(approval["approver"])
+        if pem is not None:
+            self._sign_counts[pem] = sign_count(approval["webauthn"])
 
 
 def approval_digest(approval: dict) -> str:
