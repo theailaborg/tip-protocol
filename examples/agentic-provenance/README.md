@@ -1,5 +1,11 @@
 # Agentic provenance on TIP primitives
 
+> **Nothing here is live on the TIP network.** This is an example that runs on
+> one machine with synthetic data and in-memory TIP nodes started by its own
+> tests. Stop notices, approvals, live status, agent records and seals are
+> simulated here to show how Section 23.2 could work; none of it describes
+> what TIP runs today.
+
 A small, runnable reference for one question TIP's content provenance does not
 answer on its own: when an AI agent acts on someone else's system, **which agent
 acted, on whose authority, and what exactly did it do?**

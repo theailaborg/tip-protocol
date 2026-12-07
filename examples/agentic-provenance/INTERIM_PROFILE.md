@@ -1,5 +1,11 @@
 # TIP for AI Agents 1.11, Section 23.2: what this example implements
 
+> **Nothing here is live on the TIP network.** This is an example that runs on
+> one machine with synthetic data and in-memory TIP nodes started by its own
+> tests. Stop notices, approvals, live status, agent records and seals are
+> simulated here to show how Section 23.2 could work; none of it describes
+> what TIP runs today.
+
 Section 23.2 of *TIP for AI Agents* (Version 1.11, 4 December 2026,
 DOI 10.5281/zenodo.24812199) is the interim profile: what The AI Lab deploys
 now, before any ledger change. This page goes through it item by item. A site
