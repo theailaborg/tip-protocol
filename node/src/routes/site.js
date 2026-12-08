@@ -15,12 +15,16 @@ function createRouter({ siteService }) {
   }));
 
   // Domains contain dots, which the default param pattern would split on.
-  router.get("/site/:domain([^/]+)/snapshots", asyncHandler((req, res) => {
-    res.json(siteService.listSnapshots(req.params.domain, req.query));
+  router.get("/site/:domain([^/]+)/snapshots", asyncHandler(async (req, res) => {
+    res.json(await siteService.listSnapshots(req.params.domain, req.query));
   }));
 
   router.get("/site/:domain([^/]+)/page", asyncHandler(async (req, res) => {
     res.json(await siteService.getPage(req.params.domain, req.query));
+  }));
+
+  router.get("/site/:domain([^/]+)/pages", asyncHandler(async (req, res) => {
+    res.json(await siteService.listPages(req.params.domain, req.query));
   }));
 
   return router;

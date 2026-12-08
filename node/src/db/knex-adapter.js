@@ -1723,6 +1723,17 @@ class KnexAdapter {
   async listSitePages(snapshotTx) {
     return this.knex("site_page").where({ snapshot_tx: snapshotTx }).orderBy("page_key").select("*");
   }
+  // Paged in the database's own string order: the cursor compares with the same collation as
+  // the sort, so paging holds on every client.
+  async listSitePagesPaged(snapshotTx, { label = null, q = null, cursor = null, limit }) {
+    const query = this.knex("site_page").where({ snapshot_tx: snapshotTx });
+    if (label === "none") query.whereNull("origin_code");
+    else if (label !== null) query.where({ origin_code: label });
+    // "!" escapes LIKE wildcards: a backslash literal means different things on MySQL and Postgres.
+    if (q) query.whereRaw("LOWER(url) LIKE ? ESCAPE '!'", [`%${q.toLowerCase().replace(/[!%_]/g, (c) => `!${c}`)}%`]);
+    if (cursor !== null) query.where("url", ">", cursor);
+    return query.orderBy("url").limit(limit).select("*");
+  }
   deleteSitePages(pageKeys) {
     if (!pageKeys || !pageKeys.length) return;
     this._ff(async () => {

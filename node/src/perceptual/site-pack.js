@@ -5,6 +5,10 @@
 
 const web = require("tip-content-fingerprint/src/web");
 const { shake256, canonicalJson } = require("../../../shared/crypto");
+const { ORIGIN_LABELS } = require("../../../shared/constants");
+
+const LABEL_CODES = Object.keys(ORIGIN_LABELS);
+const MIXED = "MX";
 
 function packError(message, code, permanent = false) {
   const e = new Error(message);
@@ -45,7 +49,35 @@ function checkPackBody(record, bytes) {
     throw packError(`pack pages do not form a tree: ${err.message}`, "pack_root_mismatch", true);
   }
   if (root !== record.root) throw packError("pack pages do not give the record's root", "pack_root_mismatch", true);
+  if (isLabeledPack(leaves)) {
+    for (const p of leaves) {
+      if (p.origin_code != null && !LABEL_CODES.includes(p.origin_code)) {
+        throw packError(`page ${p.url} has origin_code ${JSON.stringify(p.origin_code)}`, "pack_label_invalid", true);
+      }
+    }
+    const signed = record.origin_code ?? null;
+    const derived = siteLabelOf(leaves.map((p) => p.origin_code ?? null)).record;
+    if (signed !== derived) {
+      throw packError(`the record signs origin_code ${signed}, its pages give ${derived}`, "site_label_mismatch", true);
+    }
+  }
   return leaves;
+}
+
+// A labeled pack states each page's own label; a legacy one (no line has origin_code)
+// leaves every page to the record's origin_code.
+function isLabeledPack(leaves) {
+  return leaves.some((p) => p.origin_code != null);
+}
+
+// Site label from page labels (null = not labeled): the one label every labeled page shares,
+// else MX. `record` is what a labeled pack's record must sign: null while any page is not labeled.
+function siteLabelOf(labels) {
+  const counts = Object.fromEntries([...LABEL_CODES.map((c) => [c, 0]), ["none", 0]]);
+  for (const l of labels) counts[l ?? "none"] += 1;
+  const used = LABEL_CODES.filter((c) => counts[c] > 0);
+  const label = used.length === 0 ? null : (used.length === 1 ? used[0] : MIXED);
+  return { label, record: counts.none ? null : label, counts };
 }
 
 // Proof steps stored as one string: "l" or "r" then the sibling hash, per level.
@@ -105,4 +137,4 @@ function checkPack(record, bytes) {
   return checkPackBody(record, bytes);
 }
 
-module.exports = { checkPack, checkPackBody, pageProofs, pagePartIds, pagePictures, encodeProof, decodeProof, packError };
+module.exports = { checkPack, checkPackBody, pageProofs, pagePartIds, pagePictures, encodeProof, decodeProof, packError, isLabeledPack, siteLabelOf };

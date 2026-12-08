@@ -38,8 +38,8 @@ const { withTxId } = require(path.join(SRC, "services", "helpers"));
 const { createSiteService } = require(path.join(SRC, "services", "site-service"));
 const { createContentService } = require(path.join(SRC, "services", "content-service"));
 const { createPrescanJobs } = require(path.join(SRC, "services", "prescan-jobs"));
-const { createSiteIngest, pageKeyFor, partKeyFor, pageKeyOfPart, checkPack } = require(path.join(SRC, "perceptual", "site-ingest"));
-const { pageProofs, decodeProof, pagePartIds } = require(path.join(SRC, "perceptual", "site-pack"));
+const { createSiteIngest, pageKeyFor, partKeyFor, pageKeyOfPart, checkPack, nextLabel } = require(path.join(SRC, "perceptual", "site-ingest"));
+const { pageProofs, decodeProof, pagePartIds, siteLabelOf } = require(path.join(SRC, "perceptual", "site-pack"));
 const { matchSitePassages, findSimilar } = require(path.join(SRC, "perceptual", "similar"));
 const { matchText } = require(path.join(SRC, "perceptual", "matcher"));
 const snapshotSchema = require(path.join(SRC, "schemas", "site-snapshot"));
@@ -176,7 +176,10 @@ describe("pack checks and indexing", () => {
     const st = await fx.dag.getSiteIngest(tx.tx_id);
     expect(st).toEqual(expect.objectContaining({ state: "done", pages: 30, offsite: 0, source: SOURCE, attempts: 1, last_error: null }));
     expect(await fx.dag.listSitePages(tx.tx_id)).toHaveLength(30);
-    expect((await fx.siteService.getSnapshot(tx.tx_id)).ingest).toEqual({ state: "done", pages: 30, offsite: 0, attempts: 1, last_error: null });
+    expect((await fx.siteService.getSnapshot(tx.tx_id)).ingest).toEqual({
+      state: "done", pages: 30, offsite: 0, attempts: 1, last_error: null,
+      labels: { OH: 0, AA: 0, AG: 0, MX: 0, none: 30 }, site_label: null,
+    });
 
     const page = await fx.siteService.getPage(SITE, { url: firstUrl });
     expect(page).toEqual(expect.objectContaining({ domain: SITE, url: firstUrl, seq: 1, tx_id: tx.tx_id, root: real.root, changed: null, kept: null }));
@@ -328,7 +331,7 @@ describe("versions", () => {
   });
 
   // Two snapshots that arrive by state sync, the later one with the lower tx id.
-  function installedPair() {
+  function installedPair({ clock = null } = {}) {
     const v2 = repack({
       seq: 2,
       mutate: (lines) => {
@@ -339,8 +342,8 @@ describe("versions", () => {
         return lines;
       },
     });
-    const fx = setup({ routes: { [route(real)]: real.bytes, [route(v2)]: v2.bytes } });
-    const t = nowMs();
+    const fx = setup({ routes: { [route(real)]: real.bytes, [route(v2)]: v2.bytes }, clock });
+    const t = clock ? clock.t : nowMs();
     const save = (txId, seq, prev, pack, at) => fx.dag.saveSiteSnapshot({
       tx_id: txId, domain: SITE, seq, prev_snapshot_tx: prev, root: pack.root, page_count: pack.page_count,
       template_hash: TEST1.template_hash, profile: pack.profile, wacz_hash: hex("c"), pack_hash: shake256(pack.bytes),
@@ -363,9 +366,14 @@ describe("versions", () => {
     expect(await storeOf(fx.dag, pageKeyFor(tx2, firstUrl))).toBe(pageKeyFor(tx1, firstUrl));
   });
 
-  test("a row indexed before its predecessor stored no change; the page read derives it the same way ingest does", async () => {
-    const { fx, tx1, tx2 } = installedPair();
-    await fx.siteIngest.processSnapshot(tx2);
+  test("a snapshot waits for its unindexed predecessor; past the wait it indexes alone, and the page read derives the change as ingest does", async () => {
+    const clock = { t: nowMs() };
+    const { fx, tx1, tx2 } = installedPair({ clock });
+    expect(await fx.siteIngest.processSnapshot(tx2)).toEqual(expect.objectContaining({ state: "pending", last_error: "waiting for version 1" }));
+    expect(await fx.dag.listSitePages(tx2)).toHaveLength(0);
+    clock.t += SITE_INGEST.LABEL_BASE_WAIT_MS;
+    expect(await fx.siteIngest.processSnapshot(tx2)).toEqual(expect.objectContaining({ state: "done" }));
+    expect(fx.log.warn.mock.calls.flat().join("\n")).toMatch(/label_base_skipped, version 1/);
     await fx.siteIngest.processSnapshot(tx1);
     expect((await fx.dag.getSitePage(pageKeyFor(tx2, LINES[2].url))).changed).toBeNull();
     const before = LINES[2].paragraph_keys.length;
@@ -1010,7 +1018,7 @@ describe("private snapshots", () => {
     const snap = await fx.siteService.getSnapshot(tx.tx_id);
     expect(snap).toEqual(expect.objectContaining({ visibility: "private" }));
     expect(snap.ingest.state).toBe("private");
-    expect(fx.siteService.listSnapshots(SITE).snapshots[0].visibility).toBe("private");
+    expect((await fx.siteService.listSnapshots(SITE)).snapshots[0].visibility).toBe("private");
     await expect(fx.siteService.getPage(SITE, { url: firstUrl }))
       .rejects.toEqual(expect.objectContaining({ status: 404, code: "site_snapshot_private" }));
 
@@ -1049,7 +1057,8 @@ describe("URL lookups", () => {
     const out = await svc.listByUrls({ urls: [l.url, `https://${SITE}/not-in-the-snapshot`, "https://elsewhere.example/a"] });
     expect(out.results[0].site_page).toEqual({
       domain: SITE, url: l.url, seq: 1, snapshot_tx: tx.tx_id, captured_at: expect.any(Number), signer_tip_id: OWNER,
-      origin_code: "OH", origin_label: "Original Human", text_hash: l.text_hash, page_hash: l.page_hash,
+      origin_code: "OH", origin_label: "Original Human", origin_at: Number(fx.dag.getSiteSnapshot(tx.tx_id).registered_at), origin_locked: false,
+      text_hash: l.text_hash, page_hash: l.page_hash,
     });
     expect(out.results.slice(1).map((r) => r.site_page)).toEqual([null, null]);
     expect(out.results.map((r) => r.items)).toEqual([[], [], []]);
@@ -1083,5 +1092,150 @@ describe("URL lookups", () => {
     await commitSnapshot(fx, real, { seq: 2, prev: first.tx_id, ts: t0 + 15 * MIN, visibility: "private" });
     const page = (await contentServiceFor(fx).listByUrls({ urls: [line().url] })).results[0].site_page;
     expect(page).toEqual(expect.objectContaining({ seq: 1, snapshot_tx: first.tx_id, origin_code: null }));
+  });
+});
+
+// Pack bytes written line by line, so a test sets every field a builder may send (origin_code).
+function labeledPack({ seq = 1, labels = {} } = {}) {
+  const p = repack({ seq });
+  const header = web.readPack(p.bytes).header;
+  const lines = p.lines.map((l) => (Object.prototype.hasOwnProperty.call(labels, l.url) ? { ...l, origin_code: labels[l.url] } : l));
+  const body = `${[header, ...lines].map((x) => JSON.stringify(x)).join("\n")}\n`;
+  return { ...p, bytes: new Uint8Array(zlib.gzipSync(Buffer.from(body))), lines };
+}
+
+describe("page labels", () => {
+  const DAY = 24 * 60 * MIN;
+  const urls = LINES.filter((l) => !l.skipped).map((l) => l.url);
+  const [A, B, C] = urls;
+  const allAs = (code, over = {}) => ({ ...Object.fromEntries(urls.map((u) => [u, code])), ...over });
+  const rowOf = (fx, tx, url) => fx.dag.getSitePage(pageKeyFor(tx.tx_id, url));
+  const codeOf = (fn) => { try { fn(); return null; } catch (err) { return err.code; } };
+
+  test("a label changes once within 24 hours of the first label, never after and never to none; a first label is free; the site label follows the pages", () => {
+    const at = 1_800_000_000_000;
+    const oh = { origin_code: "OH", origin_at: at, origin_changes: 0 };
+    expect(nextLabel(null, "OH", at)).toEqual(oh);
+    expect(nextLabel(null, undefined, at)).toEqual({ origin_code: null, origin_at: null, origin_changes: 0 });
+    expect(nextLabel(oh, undefined, at + 9 * DAY)).toEqual(oh);
+    expect(nextLabel(oh, "OH", at + 9 * DAY)).toEqual(oh);
+    expect(nextLabel(oh, "AA", at + DAY)).toEqual({ origin_code: "AA", origin_at: at, origin_changes: 1 });
+    expect(codeOf(() => nextLabel(oh, "AA", at + DAY + 1))).toBe("label_locked");
+    expect(codeOf(() => nextLabel({ ...oh, origin_code: "AA", origin_changes: 1 }, "OH", at + 1))).toBe("label_locked");
+    expect(codeOf(() => nextLabel(oh, null, at + 1))).toBe("label_removed");
+    expect(nextLabel({ origin_code: null, origin_at: null, origin_changes: 0 }, "AG", at + 9 * DAY)).toEqual({ origin_code: "AG", origin_at: at + 9 * DAY, origin_changes: 0 });
+
+    expect(siteLabelOf(["OH", "OH"])).toEqual(expect.objectContaining({ label: "OH", record: "OH" }));
+    expect(siteLabelOf(["OH", "AA"])).toEqual(expect.objectContaining({ label: "MX", record: "MX" }));
+    expect(siteLabelOf(["OH", null])).toEqual({ label: "OH", record: null, counts: { OH: 1, AA: 0, AG: 0, MX: 0, none: 1 } });
+    expect(siteLabelOf([null, null])).toEqual(expect.objectContaining({ label: null, record: null }));
+  });
+
+  test("a labeled pack gives each page its own label; the version counts them and derives the site label", async () => {
+    const v1 = labeledPack({ labels: allAs("OH", { [B]: "AA" }) });
+    const fx = setup({ routes: { [route(v1)]: v1.bytes } });
+    const tx = await commitSnapshot(fx, v1, { origin: "MX" });
+    const view = (await fx.siteService.getSnapshot(tx.tx_id)).ingest;
+    expect(view).toEqual(expect.objectContaining({ state: "done", site_label: "MX", labels: { OH: urls.length - 1, AA: 1, AG: 0, MX: 0, none: 0 } }));
+    expect(await fx.siteService.getPage(SITE, { url: B })).toEqual(expect.objectContaining({
+      origin_code: "AA", origin_label: "AI-Assisted", origin_at: Number(fx.dag.getSiteSnapshot(tx.tx_id).registered_at), origin_locked: false,
+    }));
+    expect((await fx.siteService.listSnapshots(SITE)).snapshots[0]).toEqual(expect.objectContaining({ origin_code: "MX", site_label: "MX" }));
+  });
+
+  test("a labeled pack whose record is not its pages' site label, or with an unknown label, is refused and indexes nothing", async () => {
+    const partial = labeledPack({ labels: allAs("OH", { [A]: null }) });
+    const unknown = labeledPack({ labels: allAs("OH", { [A]: "XX" }) });
+    for (const [pack, origin, code] of [[partial, "OH", "site_label_mismatch"], [unknown, "MX", "pack_label_invalid"]]) {
+      const fx = setup({ routes: { [route(pack)]: pack.bytes } });
+      const tx = await commitSnapshot(fx, pack, { origin });
+      expect(await fx.dag.getSiteIngest(tx.tx_id)).toEqual(expect.objectContaining({ state: "mismatch", last_error: expect.stringContaining(code) }));
+      expect(await fx.dag.listSitePages(tx.tx_id)).toHaveLength(0);
+    }
+  });
+
+  test("a legacy pack's record labels every page; an empty record states nothing, so pages keep theirs and a new page has none", async () => {
+    const added = `https://${SITE}/a-new-page`;
+    const v2 = repack({ seq: 2, mutate: (lines) => [...lines, { ...lines.find((x) => x.text && x.text.tier === "char"), url: added }] });
+    const fx = setup({ routes: { [route(real)]: real.bytes, [route(v2)]: v2.bytes } });
+    const t0 = nowMs() - 30 * MIN;
+    const tx1 = await commitSnapshot(fx, real, { ts: t0, origin: "AA" });
+    const tx2 = await commitSnapshot(fx, v2, { seq: 2, prev: tx1.tx_id, ts: t0 + 15 * MIN });
+    const first = await rowOf(fx, tx1, A);
+    expect(first).toEqual(expect.objectContaining({ origin_code: "AA", origin_changes: 0 }));
+    expect(await rowOf(fx, tx2, A)).toEqual(expect.objectContaining({ origin_code: "AA", origin_at: first.origin_at, origin_changes: 0 }));
+    expect((await rowOf(fx, tx2, added)).origin_code).toBeNull();
+    expect((await fx.siteService.getSnapshot(tx2.tx_id)).ingest).toEqual(expect.objectContaining({
+      state: "done", site_label: "AA", labels: expect.objectContaining({ AA: urls.length, none: 1 }),
+    }));
+  });
+
+  test("over versions: first labels, one change, then refused relabels and removals are skipped as bases, and a late first label still goes", async () => {
+    const t0 = nowMs() - 3 * DAY;
+    const packs = {
+      v1: real,                                                              // legacy, empty record: nothing labeled
+      v2: labeledPack({ seq: 2, labels: { [A]: "OH", [B]: "AA" } }),
+      v3: labeledPack({ seq: 3, labels: { [A]: "AA", [B]: "AA" } }),       // A changes once, within 24 h
+      v4: labeledPack({ seq: 4, labels: { [A]: "OH", [B]: "AA" } }),       // a second change: locked
+      v5: labeledPack({ seq: 5, labels: { [A]: "AA", [B]: "OH" } }),       // B, 28 h after its first label: locked
+      v6: labeledPack({ seq: 6, labels: { [A]: "AA" } }),                  // B's label dropped: removed
+      v7: labeledPack({ seq: 7, labels: { [A]: "AA", [B]: "AA", [C]: "AG" } }),
+    };
+    const fx = setup({ routes: Object.fromEntries(Object.values(packs).map((p) => [route(p), p.bytes])) });
+    const at = { v1: t0, v2: t0 + 2 * 60 * MIN, v3: t0 + 3 * 60 * MIN, v4: t0 + 4 * 60 * MIN, v5: t0 + 30 * 60 * MIN, v6: t0 + 31 * 60 * MIN, v7: t0 + 32 * 60 * MIN };
+    const tx = {};
+    let prev = null;
+    for (const [name, pack] of Object.entries(packs)) {
+      tx[name] = await commitSnapshot(fx, pack, { seq: Number(name.slice(1)), prev, ts: at[name] });
+      prev = tx[name].tx_id;
+    }
+    const state = async (name) => fx.dag.getSiteIngest(tx[name].tx_id);
+    expect(await rowOf(fx, tx.v2, A)).toEqual(expect.objectContaining({ origin_code: "OH", origin_at: at.v2, origin_changes: 0 }));
+    expect(await rowOf(fx, tx.v3, A)).toEqual(expect.objectContaining({ origin_code: "AA", origin_at: at.v2, origin_changes: 1 }));
+    expect(await state("v4")).toEqual(expect.objectContaining({ state: "mismatch", last_error: expect.stringContaining("label_locked") }));
+    expect(await state("v5")).toEqual(expect.objectContaining({ state: "mismatch", last_error: expect.stringContaining("label_locked") }));
+    expect(await state("v6")).toEqual(expect.objectContaining({ state: "mismatch", last_error: expect.stringContaining("label_removed") }));
+    for (const name of ["v4", "v5", "v6"]) expect(await fx.dag.listSitePages(tx[name].tx_id)).toHaveLength(0);
+    expect(await state("v7")).toEqual(expect.objectContaining({ state: "done", site_label: "MX" }));
+    expect(await rowOf(fx, tx.v7, A)).toEqual(expect.objectContaining({ origin_code: "AA", origin_at: at.v2, origin_changes: 1 }));
+    expect(await rowOf(fx, tx.v7, C)).toEqual(expect.objectContaining({ origin_code: "AG", origin_at: at.v7, origin_changes: 0 }));
+    const listed = await fx.siteService.listPages(SITE, { label: "AG" });
+    expect(listed).toEqual(expect.objectContaining({ seq: 7, snapshot_tx: tx.v7.tx_id }));
+    // Given 40 h before this read, so locked by now.
+    expect(listed.pages).toEqual([expect.objectContaining({ url: C, origin_code: "AG", origin_at: at.v7, origin_locked: true })]);
+    expect((await fx.siteService.listPages(SITE, { label: "AA" })).pages.every((p) => p.origin_locked)).toBe(true);
+  });
+
+  test("GET pages lists every page of the newest indexed version with its label, filtered by label or address and paged by cursor", async () => {
+    const v1 = labeledPack({ labels: allAs("OH", { [A]: "AA" }) });
+    const fx = setup({ routes: { [route(v1)]: v1.bytes } });
+    const tx = await commitSnapshot(fx, v1, { origin: "MX" });
+    const all = await fx.siteService.listPages(SITE);
+    expect(all).toEqual(expect.objectContaining({ domain: SITE, seq: 1, snapshot_tx: tx.tx_id, next_cursor: null }));
+    expect(all.pages.map((p) => p.url)).toEqual([...urls].sort());
+    expect(all.pages.find((p) => p.url === A)).toEqual({
+      url: A, text_hash: LINES[0].text_hash, offsite: false, origin_code: "AA", origin_label: "AI-Assisted",
+      origin_at: Number(fx.dag.getSiteSnapshot(tx.tx_id).registered_at), origin_locked: false,
+    });
+    expect((await fx.siteService.listPages(SITE, { label: "AA" })).pages.map((p) => p.url)).toEqual([A]);
+    expect((await fx.siteService.listPages(SITE, { label: "none" })).pages).toEqual([]);
+    const deep = urls.find((u) => new URL(u).pathname.length > 1);
+    const word = new URL(deep).pathname.split("/").filter(Boolean).pop();
+    const found = (await fx.siteService.listPages(SITE, { q: word.toUpperCase() })).pages.map((p) => p.url);
+    expect(found).toContain(deep);
+    expect(found.every((u) => u.toLowerCase().includes(word.toLowerCase()))).toBe(true);
+
+    const walked = [];
+    let cursor;
+    do {
+      const page = await fx.siteService.listPages(SITE, { limit: 2, ...(cursor ? { cursor } : {}) });
+      walked.push(...page.pages.map((p) => p.url));
+      cursor = page.next_cursor;
+    } while (cursor);
+    expect(walked).toEqual([...urls].sort());
+
+    await expect(fx.siteService.listPages(SITE, { label: "ZZ" })).rejects.toEqual(expect.objectContaining({ status: 400, code: "label_invalid" }));
+    await expect(fx.siteService.listPages(SITE, { limit: SITE_INGEST.PAGES_LIST_MAX + 1 })).rejects.toEqual(expect.objectContaining({ status: 400, code: "limit_invalid" }));
+    expect(await fx.siteService.listPages("nothing-here.example")).toEqual({ domain: "nothing-here.example", seq: null, snapshot_tx: null, pages: [], next_cursor: null });
   });
 });

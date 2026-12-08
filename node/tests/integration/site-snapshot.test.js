@@ -274,7 +274,7 @@ describe("snapshot built from page fingerprints alone", () => {
     const row = fx.dag.getSiteSnapshot(tx.tx_id);
     expect(row).toEqual({ ...p, tx_id: tx.tx_id, witness_vp_id: null, registered_at: Math.max(tx.timestamp, cert) });
     expect(row).not.toHaveProperty("wacz_hash");
-    expect(fx.siteService.listSnapshots(SITE).snapshots[0]).toEqual(expect.objectContaining({ origin_code: "OH", wacz_hash: null }));
+    expect((await fx.siteService.listSnapshots(SITE)).snapshots[0]).toEqual(expect.objectContaining({ origin_code: "OH", wacz_hash: null }));
     expect(verifyStateRootConsistency(fx.dag).consistent).toBe(true);
   });
 
@@ -313,7 +313,7 @@ describe("API and commit", () => {
     const row = fx.dag.getSiteSnapshot(tx.tx_id);
     expect(row).toEqual({ ...p, tx_id: tx.tx_id, witness_vp_id: null, registered_at: Math.max(tx.timestamp, cert) });
     expect(await fx.siteService.getSnapshot(tx.tx_id)).toEqual(expect.objectContaining({ seq: 1, signature: tx.signature, witness: null }));
-    expect(fx.siteService.listSnapshots("WWW.MyBlog.example")).toEqual({
+    expect(await fx.siteService.listSnapshots("WWW.MyBlog.example")).toEqual({
       domain: SITE, next_before: null,
       snapshots: [expect.objectContaining({ seq: 1, tx_id: tx.tx_id, root: hex("a"), wacz_hash: hex("c") })],
     });
@@ -360,7 +360,7 @@ describe("API and commit", () => {
     const replay = snapshotTx(fx, p1, fx.keys.owner, { ts: nowMs() - 1000 });
     expect(commit(fx, [replay]).committed).toBe(0);
     expect(reasonOf(fx, replay)).toBe(TX_REJECTION_REASON.SITE_SNAPSHOT_STALE);
-    expect(fx.siteService.listSnapshots(SITE).snapshots.map(s => s.seq)).toEqual([2, 1]);
+    expect((await fx.siteService.listSnapshots(SITE)).snapshots.map(s => s.seq)).toEqual([2, 1]);
   });
 
   test("two snapshots of one site in a batch: the first commits, the second is stale", () => {

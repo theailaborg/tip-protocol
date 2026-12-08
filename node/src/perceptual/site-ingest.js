@@ -12,10 +12,11 @@ const { performance } = require("perf_hooks");
 const { PROFILE: IMAGE_PROFILE } = require("tip-content-fingerprint/src/image");
 const { shake256, shake256Incremental } = require("../../../shared/crypto");
 const { nowMs } = require("../../../shared/time");
-const { SITE_INGEST, SITE_SNAPSHOT } = require("../../../shared/constants");
+const { SITE_INGEST, SITE_SNAPSHOT, ORIGIN_LABELS } = require("../../../shared/constants");
+const { CONTENT_GRACE } = require("../../../shared/protocol-constants");
 const { siteKey, liveBindingFor } = require("../validators/business-rules");
 const { buildIngestRows } = require("./ingest");
-const { checkPack, packError: _fail, pagePictures } = require("./site-pack");
+const { checkPack, packError: _fail, pagePictures, siteLabelOf } = require("./site-pack");
 const { writesBehind } = require("./index-lane");
 
 const { PENDING, INDEXING, DONE, FAILED, MISMATCH, PRIVATE, PRUNED } = SITE_INGEST.STATES;
@@ -74,10 +75,13 @@ const _yield = () => new Promise((resolve) => setImmediate(resolve));
 
 // Checks the pack on a worker thread and yields its leaf pages a batch at a
 // time; the bytes move to the worker without a copy.
-async function* _packBatches(record, bytes, onWorker) {
+async function* _packBatches(record, bytes, onWorker, info = {}) {
   const worker = new Worker(WORKER_FILE, {
     workerData: {
-      record: { domain: record.domain, seq: Number(record.seq), page_count: Number(record.page_count), root: record.root, profile: record.profile },
+      record: {
+        domain: record.domain, seq: Number(record.seq), page_count: Number(record.page_count), root: record.root,
+        profile: record.profile, origin_code: record.origin_code ?? null,
+      },
       bytes,
       batchPages: SITE_INGEST.PACK_BATCH_PAGES,
     },
@@ -108,7 +112,7 @@ async function* _packBatches(record, bytes, onWorker) {
       if (!m) throw _fail(`pack worker stopped (exit ${exit})`, "pack_check_failed");
       if (m.type === "error") throw _fail(m.message, m.code, m.permanent);
       // The timeout bounds the check; indexing then paces itself on the write queue.
-      if (m.type === "ready") clearTimeout(timer);
+      if (m.type === "ready") { clearTimeout(timer); info.labeled = !!m.labeled; }
       if (m.type === "done") return;
       if (m.type === "batch") yield m.pages;
       worker.postMessage("next");
@@ -134,6 +138,39 @@ function pageChange(prev, pageHash, keys) {
   return {
     changed: prev.page_hash !== pageHash,
     kept: prevKeys.length ? prevKeys.filter((k) => have.has(k)).length / prevKeys.length : null,
+  };
+}
+
+// Sites are not AI-scanned, so a page label gets the content rule's unflagged window.
+const labelChangeWindowMs = () => CONTENT_GRACE.UNFLAGGED_MS;
+
+// A page's label in this snapshot from its row in the base version (null: a new page) and the
+// label the pack states (undefined: no statement, the state carries over). A change follows
+// UPDATE_ORIGIN for content: once, within the window from the first label; never removed.
+function nextLabel(prior, stated, atMs, url = "") {
+  const was = prior && prior.origin_code != null ? prior.origin_code : null;
+  if (stated === undefined || stated === was) {
+    return was === null
+      ? { origin_code: null, origin_at: null, origin_changes: 0 }
+      : { origin_code: was, origin_at: Number(prior.origin_at), origin_changes: Number(prior.origin_changes) || 0 };
+  }
+  if (was === null) return { origin_code: stated, origin_at: atMs, origin_changes: 0 };
+  if (stated === null) throw _fail(`${url}: label ${was} cannot be removed`, "label_removed", true);
+  if (Number(prior.origin_changes) || atMs - Number(prior.origin_at) > labelChangeWindowMs()) {
+    throw _fail(`${url}: label ${was} is locked`, "label_locked", true);
+  }
+  return { origin_code: stated, origin_at: Number(prior.origin_at), origin_changes: 1 };
+}
+
+// A page row's label as the API shows it. A labeled page is locked once changed or past the
+// window; an unlabeled one can still get its first label.
+function pageLabelView(row, atMs) {
+  const code = row && row.origin_code != null ? row.origin_code : null;
+  return {
+    origin_code: code,
+    origin_label: code ? ORIGIN_LABELS[code] : null,
+    origin_at: code && row.origin_at != null ? Number(row.origin_at) : null,
+    origin_locked: !!code && (Number(row.origin_changes) > 0 || atMs - Number(row.origin_at) > labelChangeWindowMs()),
   };
 }
 
@@ -311,6 +348,31 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
     return older.length;
   }
 
+  // The version a snapshot's page labels are checked against: the newest earlier public one
+  // this node indexed. Mismatched ones never count. A newer one still unresolved is waited for,
+  // so nodes decide from the same history, until LABEL_BASE_WAIT_MS after this commit.
+  async function _labelBase(record) {
+    const patient = now() - Number(record.registered_at) < SITE_INGEST.LABEL_BASE_WAIT_MS;
+    let before = Number(record.seq);
+    let skipped = null;
+    while (before > 1) {
+      const snaps = dag.listSiteSnapshots(record.domain, { before, limit: SITE_SNAPSHOT.LIST_MAX });
+      if (!snaps.length) break;
+      for (const snap of snaps) {
+        if (snap.visibility === SITE_SNAPSHOT.VISIBILITY.PRIVATE) continue;
+        const st = await dag.getSiteIngest(snap.tx_id);
+        if (st && st.state === MISMATCH) continue;
+        if (st && st.state === DONE) return { base: snap, waitFor: null, skipped };
+        // Its rows are gone; only an old snapshot indexed late meets one.
+        if (st && st.state === PRUNED) return { base: null, waitFor: null, skipped };
+        if (patient) return { base: null, waitFor: snap, skipped };
+        skipped = skipped || snap;
+      }
+      before = Number(snaps[snaps.length - 1].seq);
+    }
+    return { base: null, waitFor: null, skipped };
+  }
+
   // Index rows are reused from the newest earlier snapshot this node fully indexed:
   // the previous one, unless it was private, failed or mismatched.
   async function _reuseSourceTx(record) {
@@ -347,13 +409,24 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
   // slice (SLICE_MS of work or MAX_SLICE_ROWS rows), one call per table; the ingest
   // then waits for those writes to land and rests as long as they took, so commits
   // never queue behind more than one small slice and a pack never piles up rows.
-  async function indexSnapshot(record, batches, onProgress = () => {}) {
+  // `labelBase`: the version page labels are checked against (null: every page is new).
+  // `info.labeled` is set by the pack worker before the first batch.
+  async function indexSnapshot(record, batches, onProgress = () => {}, labelBase = null, info = {}) {
     const createdAt = now();
     const owner = snapshotOwner(dag, record);
     const prevByUrl = new Map();
     if (record.prev_snapshot_tx) {
       for (const r of await dag.listSitePages(record.prev_snapshot_tx)) prevByUrl.set(r.url, r);
     }
+    let priorByUrl = new Map();
+    if (labelBase && labelBase.tx_id === record.prev_snapshot_tx) {
+      priorByUrl = prevByUrl;
+    } else if (labelBase) {
+      for (const r of await dag.listSitePages(labelBase.tx_id)) priorByUrl.set(r.url, r);
+    }
+    const committedAt = Number(record.registered_at);
+    const recordLabel = record.origin_code ?? null;
+    const labels = [];
     const reuseByUrl = await _reusableParts(record);
     const pending = { pages: [], parts: [], fingerprints: [], bands: [], codes: [], passages: [] };
     const pendingRows = () => Object.values(pending).reduce((n, list) => n + list.length, 0);
@@ -411,11 +484,16 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
           ? [...new Set(extras.paragraph_keys.filter((k) => typeof k === "string" && k.length <= 16 && !own.has(k)))] : [];
         const away = !onSite(p.url, record.domain);
         const prev = prevByUrl.get(p.url);
+        // A legacy pack's record labels every page; an empty one states nothing.
+        const stated = info.labeled ? (p.origin_code ?? null) : (recordLabel === null ? undefined : recordLabel);
+        const label = nextLabel(priorByUrl.get(p.url) || null, stated, committedAt, p.url);
+        labels.push(label.origin_code);
         pending.pages.push({
           page_key: key, snapshot_tx: record.tx_id, domain: record.domain, seq: record.seq, url: p.url,
           text_hash: p.text_hash, page_hash: p.page_hash, offsite: away,
           ...pageChange(prev, p.page_hash, keys),
           paragraph_keys: keys.join(" "), proof: typeof p.proof === "string" ? p.proof : null, created_at: createdAt,
+          ...label,
         });
         pages++;
         if (away) {
@@ -451,7 +529,8 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
     await writeSlice();
     await dag.flush();
     if (offsite) log.warn?.(`site ingest: ${record.domain} seq ${record.seq}: ${offsite} off-site page(s) kept out of the index`);
-    return { pages, offsite };
+    const site = siteLabelOf(labels);
+    return { pages, offsite, labels: site.counts, site_label: site.label };
   }
 
   async function processSnapshot(snapshotTx) {
@@ -476,19 +555,32 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
       dag.saveSiteIngest(row);
       return row;
     }
+    const { base: labelBase, waitFor, skipped } = await _labelBase(record);
+    if (waitFor) {
+      const row = { ...base, attempts: base.attempts - 1, state: PENDING, next_attempt_at: now() + SITE_INGEST.RETRY_BASE_MS, last_error: `waiting for version ${waitFor.seq}` };
+      dag.saveSiteIngest(row);
+      return row;
+    }
+    if (skipped) log.warn?.(`site ingest: ${record.domain} seq ${record.seq}: label_base_skipped, version ${skipped.seq} is not indexed; labels are checked against ${labelBase ? `version ${labelBase.seq}` : "no earlier version"}`);
+    let began = false;
     try {
       const { bytes, source } = await fetchPack(record);
       if (prior && (prior.state === INDEXING || prior.state === FAILED)) await _clearPartial(snapshotTx);
       const indexing = (pages) => dag.saveSiteIngest({ ...base, state: INDEXING, pages, next_attempt_at: 0, last_error: null, source });
       indexing(0);
+      began = true;
       let saved = now();
       const progress = (pages) => {
         if (now() - saved < SITE_INGEST.PROGRESS_MS) return;
         saved = now();
         indexing(pages);
       };
-      const out = await indexSnapshot(record, _packBatches(record, bytes, (w) => { worker = w; }), progress);
-      const row = { ...base, state: DONE, next_attempt_at: 0, last_error: null, pages: out.pages, offsite: out.offsite, source };
+      const info = { labeled: false };
+      const out = await indexSnapshot(record, _packBatches(record, bytes, (w) => { worker = w; }, info), progress, labelBase, info);
+      const row = {
+        ...base, state: DONE, next_attempt_at: 0, last_error: null, pages: out.pages, offsite: out.offsite, source,
+        labels: JSON.stringify(out.labels), site_label: out.site_label,
+      };
       dag.saveSiteIngest(row);
       log.info?.(`site ingest: ${record.domain} seq ${record.seq} indexed, ${out.pages} pages (${out.offsite} off-site) from ${source}`);
       try {
@@ -502,6 +594,10 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
       return row;
     } catch (err) {
       if (err.code === "ingest_stopped" || stopped) return null;
+      // A label refusal surfaces mid-index: a mismatch is never retried, so its rows go now.
+      if (err.permanent && began) {
+        await _clearPartial(snapshotTx).catch((e) => log.warn?.(`site ingest: clearing ${snapshotTx.slice(0, 16)} failed: ${e.message}`));
+      }
       const delay = Math.min(SITE_INGEST.RETRY_BASE_MS * 2 ** (base.attempts - 1), SITE_INGEST.RETRY_MAX_MS);
       const row = {
         ...base, state: err.permanent ? MISMATCH : FAILED, last_error: `${err.code || "error"}: ${err.message}`.slice(0, 2000),
@@ -561,4 +657,4 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
   return { enqueue, idle, processSnapshot, pruneDomain, reconcile, retryDue, start, stop };
 }
 
-module.exports = { createSiteIngest, checkPack, pageKeyFor, partKeyFor, pageKeyOfPart, isExtrasPart, isSitePageKey, snapshotTxOf, snapshotOwner, onSite, keysOf, pageChange };
+module.exports = { createSiteIngest, checkPack, pageKeyFor, partKeyFor, pageKeyOfPart, isExtrasPart, isSitePageKey, snapshotTxOf, snapshotOwner, onSite, keysOf, pageChange, nextLabel, pageLabelView };

@@ -197,6 +197,15 @@ upgrades before it; `TIP_SITE_SNAPSHOT_ACTIVATION_MS` overrides it outside produ
   ingest (`site_page.proof`, migration `021_site_page_proof`, which clears pages indexed
   without one so they are rebuilt) instead of rebuilding the tree. A snapshot holds at
   most 1,000,000 pages; how many a node indexes is bounded by the pack caps.
+- Page labels: each page keeps its own origin label (`origin_code` on its pack line,
+  signed through `pack_hash`), so a capture or a later run never relabels earlier pages.
+  A labeled pack's record must sign the label its pages derive (`MX` when they differ,
+  absent while any page is unlabeled); a legacy pack's record labels every page, and an
+  absent one states nothing. As for content, a label changes once within 24 hours of the
+  first and is never removed (`label_locked`, `label_removed`); a first label is free.
+  Page reads, URL cards and the new `GET /v1/site/:domain/pages` show each page's label;
+  snapshot lists show `labels` and `site_label` (migration `026_site_page_labels`
+  re-indexes the site index in seq order).
 - Similar search: archived pages are found by text and pictures, and by documents
   through paragraph keys weighted by how many site owners hold them, needing at least 2
   distinct shared keys so one common phrase alone does not match; returned apart from

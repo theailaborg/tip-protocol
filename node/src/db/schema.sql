@@ -65,9 +65,9 @@ CREATE TABLE IF NOT EXISTS `rotation_participation` (`node_id` varchar(512) not 
 
 CREATE TABLE IF NOT EXISTS `scores` (`tip_id` varchar(512), `score` integer not null default '500', `offense_count` integer not null default '0', `last_updated` bigint not null, primary key (`tip_id`));
 
-CREATE TABLE IF NOT EXISTS `site_ingest` (`snapshot_tx` varchar(64), `domain` varchar(253) not null, `seq` bigint not null, `state` varchar(16) not null, `attempts` integer not null default '0', `next_attempt_at` bigint not null default '0', `last_error` text null, `pages` integer null, `offsite` integer null, `source` text null, `updated_at` bigint not null, primary key (`snapshot_tx`));
+CREATE TABLE IF NOT EXISTS `site_ingest` (`snapshot_tx` varchar(64), `domain` varchar(253) not null, `seq` bigint not null, `state` varchar(16) not null, `attempts` integer not null default '0', `next_attempt_at` bigint not null default '0', `last_error` text null, `pages` integer null, `offsite` integer null, `source` text null, `updated_at` bigint not null, `labels` text null, `site_label` varchar(2) null, primary key (`snapshot_tx`));
 
-CREATE TABLE IF NOT EXISTS "site_page" (`page_key` varchar(96), `snapshot_tx` varchar(64) NOT NULL, `domain` varchar(253) NOT NULL, `seq` bigint NOT NULL, `url` text NOT NULL, `text_hash` varchar(64) NOT NULL, `page_hash` varchar(64) NOT NULL, `offsite` integer NOT NULL DEFAULT '0', `changed` integer NULL, `kept` float NULL, `paragraph_keys` text NOT NULL, `created_at` bigint NOT NULL, `proof` text NULL, PRIMARY KEY (`page_key`));
+CREATE TABLE IF NOT EXISTS "site_page" (`page_key` varchar(96), `snapshot_tx` varchar(64) NOT NULL, `domain` varchar(253) NOT NULL, `seq` bigint NOT NULL, `url` text NOT NULL, `text_hash` varchar(64) NOT NULL, `page_hash` varchar(64) NOT NULL, `offsite` integer NOT NULL DEFAULT '0', `changed` integer NULL, `kept` float NULL, `paragraph_keys` text NOT NULL, `created_at` bigint NOT NULL, `proof` text NULL, `origin_code` varchar(2) null, `origin_at` bigint null, `origin_changes` integer not null default '0', PRIMARY KEY (`page_key`));
 
 CREATE TABLE IF NOT EXISTS `site_page_part` (`page_key` varchar(96) not null, `store_key` varchar(128) not null, `part_hash` varchar(64) null, `kind` varchar(16) not null, `seq` bigint not null, `snapshot_tx` varchar(64) not null, primary key (`page_key`, `store_key`));
 

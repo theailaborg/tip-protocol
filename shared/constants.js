@@ -1274,8 +1274,12 @@ const SITE_INGEST = Object.freeze({
   // and index rows go, except index rows a kept page still points at. Records stay.
   KEEP_SNAPSHOTS: 12,
   PRUNE_BATCH: 200,                      // page rows deleted per paced batch
+  // A page's label is checked against its row in the newest earlier indexed version, so a
+  // version waits for that one; past this (from its commit) it uses the newest done version.
+  LABEL_BASE_WAIT_MS: 24 * 60 * 60 * 1000,
+  PAGES_LIST_MAX: 500,                   // GET /v1/site/:domain/pages page size cap
   // failed: retried with backoff. mismatch: the pack named by pack_hash does not
-  // match its record (header, pages, root), never retried; shown as not verified.
+  // match its record (header, pages, root, page labels), never retried; shown as not verified.
   // private: a private snapshot, never fetched. indexing: pack checked, pages being
   // indexed (pages = indexed so far); a restart resumes it. pruned: older than the
   // KEEP_SNAPSHOTS newest (pages = rows kept because newer pages still use them).

@@ -364,6 +364,7 @@ function _sitePageRow(r) {
     text_hash: r.text_hash, page_hash: r.page_hash, offsite: r.offsite ? 1 : 0,
     changed: r.changed == null ? null : (r.changed ? 1 : 0), kept: r.kept ?? null,
     paragraph_keys: r.paragraph_keys, proof: r.proof ?? null, created_at: r.created_at,
+    origin_code: r.origin_code ?? null, origin_at: r.origin_at ?? null, origin_changes: r.origin_changes ?? 0,
   };
 }
 function _sitePartRow(r) {
@@ -378,6 +379,7 @@ function _siteIngestRow(r) {
     snapshot_tx: r.snapshot_tx, domain: r.domain, seq: r.seq, state: r.state, attempts: r.attempts ?? 0,
     next_attempt_at: r.next_attempt_at ?? 0, last_error: r.last_error ?? null, pages: r.pages ?? null,
     offsite: r.offsite ?? null, source: r.source ?? null, updated_at: r.updated_at,
+    labels: r.labels ?? null, site_label: r.site_label ?? null,
   };
 }
 function _canonVP(r) {
@@ -1520,6 +1522,16 @@ class MemoryStore {
   listSitePages(snapshotTx) {
     return [...this._sitePages.values()].filter(r => r.snapshot_tx === snapshotTx)
       .sort((a, b) => cmpBin(a.page_key, b.page_key)).map(r => ({ ...r }));
+  }
+  // One page of a snapshot's pages in URL byte order; label "none" means not labeled.
+  listSitePagesPaged(snapshotTx, { label = null, q = null, cursor = null, limit }) {
+    const needle = q ? q.toLowerCase() : null;
+    return [...this._sitePages.values()]
+      .filter(r => r.snapshot_tx === snapshotTx
+        && (label === null || (label === "none" ? r.origin_code == null : r.origin_code === label))
+        && (needle === null || r.url.toLowerCase().includes(needle))
+        && (cursor === null || cmpBin(r.url, cursor) > 0))
+      .sort((a, b) => cmpBin(a.url, b.url)).slice(0, limit).map(r => ({ ...r }));
   }
   deleteSitePages(pageKeys) {
     for (const k of pageKeys || []) this._sitePages.delete(k);
@@ -3508,8 +3520,10 @@ class SQLiteStore {
 
       saveSitePage: this.db.prepare(
         `INSERT OR IGNORE INTO site_page
-         (page_key, snapshot_tx, domain, seq, url, text_hash, page_hash, offsite, changed, kept, paragraph_keys, proof, created_at)
-         VALUES (@page_key, @snapshot_tx, @domain, @seq, @url, @text_hash, @page_hash, @offsite, @changed, @kept, @paragraph_keys, @proof, @created_at)`
+         (page_key, snapshot_tx, domain, seq, url, text_hash, page_hash, offsite, changed, kept, paragraph_keys, proof, created_at,
+          origin_code, origin_at, origin_changes)
+         VALUES (@page_key, @snapshot_tx, @domain, @seq, @url, @text_hash, @page_hash, @offsite, @changed, @kept, @paragraph_keys, @proof, @created_at,
+          @origin_code, @origin_at, @origin_changes)`
       ),
       saveSitePagePart: this.db.prepare(
         `INSERT OR IGNORE INTO site_page_part (page_key, store_key, part_hash, kind, seq, snapshot_tx)
@@ -3528,8 +3542,8 @@ class SQLiteStore {
       listSitePages: this.db.prepare("SELECT * FROM site_page WHERE snapshot_tx=? ORDER BY page_key"),
       saveSiteIngest: this.db.prepare(
         `INSERT OR REPLACE INTO site_ingest
-         (snapshot_tx, domain, seq, state, attempts, next_attempt_at, last_error, pages, offsite, source, updated_at)
-         VALUES (@snapshot_tx, @domain, @seq, @state, @attempts, @next_attempt_at, @last_error, @pages, @offsite, @source, @updated_at)`
+         (snapshot_tx, domain, seq, state, attempts, next_attempt_at, last_error, pages, offsite, source, updated_at, labels, site_label)
+         VALUES (@snapshot_tx, @domain, @seq, @state, @attempts, @next_attempt_at, @last_error, @pages, @offsite, @source, @updated_at, @labels, @site_label)`
       ),
       getSiteIngest: this.db.prepare("SELECT * FROM site_ingest WHERE snapshot_tx=?"),
       listSiteIngestsDue: this.db.prepare("SELECT * FROM site_ingest WHERE state <> 'done' AND next_attempt_at <= ? ORDER BY domain, seq"),
@@ -4557,6 +4571,16 @@ class SQLiteStore {
   }
   getSitePage(pageKey) { return this._stmts.getSitePage.get(pageKey) || null; }
   listSitePages(snapshotTx) { return this._stmts.listSitePages.all(snapshotTx); }
+  listSitePagesPaged(snapshotTx, { label = null, q = null, cursor = null, limit }) {
+    const where = ["snapshot_tx = ?"];
+    const args = [snapshotTx];
+    if (label === "none") where.push("origin_code IS NULL");
+    else if (label !== null) { where.push("origin_code = ?"); args.push(label); }
+    if (q) { where.push("instr(lower(url), ?) > 0"); args.push(q.toLowerCase()); }
+    if (cursor !== null) { where.push("url > ?"); args.push(cursor); }
+    args.push(limit);
+    return this.db.prepare(`SELECT * FROM site_page WHERE ${where.join(" AND ")} ORDER BY url LIMIT ?`).all(...args);
+  }
   saveSitePageParts(rows) {
     if (!rows || !rows.length) return;
     this.db.transaction((list) => { for (const r of list) this._stmts.saveSitePagePart.run(_sitePartRow(r)); })(rows);
@@ -5921,6 +5945,7 @@ function _buildDagHandle(store, config) {
     saveSitePages: (rows) => store.saveSitePages(rows),
     getSitePage: (pageKey) => store.getSitePage(pageKey),
     listSitePages: (snapshotTx) => store.listSitePages(snapshotTx),
+    listSitePagesPaged: (snapshotTx, opts) => store.listSitePagesPaged(snapshotTx, opts),
     saveSitePageParts: (rows) => store.saveSitePageParts(rows),
     listSitePageParts: (snapshotTx) => store.listSitePageParts(snapshotTx),
     getSitePageParts: (pageKey) => store.getSitePageParts(pageKey),

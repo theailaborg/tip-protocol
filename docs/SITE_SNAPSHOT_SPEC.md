@@ -100,7 +100,7 @@ All timestamps are integer epoch ms. Every hash is SHAKE-256, 64 lowercase hex c
 | `wacz_hash` | 64 hex or absent | yes, when present | SHAKE-256 of the WACZ `datapackage.json` bytes; absent for a snapshot built from page fingerprints alone (no replay archive) |
 | `pack_hash` | 64 hex | yes | SHAKE-256 of the pack's gzip bytes |
 | `ai_signals_hash` | 64 hex or absent | yes, when present | SHAKE-256 of the robots.txt / AI-use capture; absent when none was captured |
-| `origin_code` | `OH`, `AA`, `AG`, `MX` or absent | yes, when present | the owner's origin statement for every page; URL lookups show it on the page |
+| `origin_code` | `OH`, `AA`, `AG`, `MX` or absent | yes, when present | the site label. With per-page labels in the pack it must equal the label the pages derive (absent while any page is unlabeled); in a legacy pack it labels every page. See "Page labels" |
 | `captured_at` | int ms | yes | capture end time |
 | `signer_tip_id` | tip id | yes | |
 | `visibility` | `"private"` or absent | yes, when present | optional. Absent or null is a public snapshot; `"private"` is signed (see "Private snapshots") |
@@ -141,6 +141,15 @@ For an archive only its owner may open (pages behind a login, compliance records
 - A later public snapshot of the same site is indexed as usual, with nothing earlier to compare (`changed` and `kept` are null).
 - A page proof for a private snapshot comes from the owner's own copy of the pack (the VP keeps it with the archive) and is checked against the on-chain root with `web.verifyPage`.
 
+### Page labels (built, off-DAG)
+Each page has its own origin label, so one run never relabels another run's pages.
+- **Where:** an optional `origin_code` on each pack line (`OH`, `AA`, `AG`, `MX`; absent = not labeled). The pack is bound by the signed `pack_hash`, so every page label is the owner's; the signed record, leaf and root do not change, and there is no activation.
+- **Labeled pack** (some line carries a label): each page has its line's label or none. The record's `origin_code` must equal the derived site label (the label every labeled page shares, else `MX`), absent while any page is unlabeled: otherwise `mismatch` (`site_label_mismatch`). An unknown code is `pack_label_invalid`.
+- **Legacy pack** (no line carries one; every version before this, or all pages unlabeled): the record's label labels every page; an absent record label states nothing, so each page keeps its earlier label and a new page has none.
+- **Lock rule, the content rule (`canUpdateOrigin`):** a page's label changes once, within `CONTENT_GRACE.UNFLAGGED_MS` (24 h) of its first label; it is never removed. A first label is allowed any time. Sites are not AI-scanned, so the flagged 48 h window does not apply. Checked at ingest against the base version: the newest earlier public snapshot this node indexed, skipping mismatched ones and waiting for an unindexed newer one up to `SITE_INGEST.LABEL_BASE_WAIT_MS` (24 h) after this commit. A breach is `mismatch` (`label_locked`, `label_removed`) and its rows are cleared.
+- **Stored:** `site_page.origin_code`, `origin_at` (commit time of the snapshot that first gave the label) and `origin_changes`; `site_ingest.labels` (counts) and `site_label` (migration `026_site_page_labels`, which clears the site index so every node re-indexes in seq order).
+- **Read:** page reads, URL cards and `GET /v1/site/:domain/pages` show the page's own label with `origin_locked`; snapshot lists show `labels` and `site_label`.
+
 ### Activation gate (built)
 - `shared/constants.js`: `SITE_SNAPSHOT.ACTIVATION_MS`, the mainnet date (provisional 2026-12-15 00:00 UTC, fixed at release).
 - `validators/website-gate.js`: `siteSnapshotOn(atMs)`, beside the domain release gate. The env override `TIP_SITE_SNAPSHOT_ACTIVATION_MS` is honoured only when `NODE_ENV !== "production"` and warns at boot.
@@ -172,7 +181,8 @@ For an archive only its owner may open (pages behind a login, compliance records
 ### Read API shapes
 - `GET /v1/site/:domain/snapshots?before=&limit=` → `{ domain, snapshots: [{ seq, tx_id, root, page_count, captured_at, registered_at, wacz_hash, pack_hash, witness_vp_id, visibility }], next_before }`, `visibility` being `"public"` or `"private"` (built).
 - `GET /v1/site/snapshot/:tx` → the full record with the owner's `signature` and `witness: { vp_id, signature } | null`, so a viewer can check both (built).
-- `GET /v1/site/:domain/page?url=&at=` → `{ domain, url, seq, tx_id, captured_at, registered_at, root, text_hash, page_hash, leaf, proof, changed, kept }` from the ingested pack, or 404 (`site_snapshot_private` when the snapshot covering that time is private); only for that domain's URLs (built). `changed` alone is too coarse for news sites: between captures a few hours apart, npr.org and bbc.com/hindi kept almost no page hash (side lists and "2 hours ago" lines change, and they shift the template), while the share of paragraph keys kept on changed pages had a median of 88% and 92% (99-100% on Wix and Squarespace). `kept` (or MinHash similarity from the pack's text fingerprints) gives the VP history list a degree of change.
+- `GET /v1/site/:domain/pages?label=&q=&cursor=&limit=` → `{ domain, seq, snapshot_tx, pages: [{ url, text_hash, offsite, origin_code, origin_label, origin_at, origin_locked }], next_cursor }`: every page of the newest indexed public snapshot, for builders and the owner's page lists (built).
+- `GET /v1/site/:domain/page?url=&at=` → `{ domain, url, seq, tx_id, captured_at, registered_at, root, text_hash, page_hash, leaf, proof, changed, kept, origin_code, origin_label, origin_at, origin_locked }` from the ingested pack, or 404 (`site_snapshot_private` when the snapshot covering that time is private); only for that domain's URLs (built). `changed` alone is too coarse for news sites: between captures a few hours apart, npr.org and bbc.com/hindi kept almost no page hash (side lists and "2 hours ago" lines change, and they shift the template), while the share of paragraph keys kept on changed pages had a median of 88% and 92% (99-100% on Wix and Squarespace). `kept` (or MinHash similarity from the pack's text fingerprints) gives the VP history list a degree of change.
 
 ---
 

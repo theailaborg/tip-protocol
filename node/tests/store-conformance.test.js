@@ -957,6 +957,32 @@ describe.each(STORES)("store contract: %s", (storeName, makeDag, caps) => {
     expect(dag.getSiteSnapshot(tx)).toBeNull();
   });
 
+  test("site page labels persist and a snapshot's pages page by URL, filtered by label and address text", async () => {
+    const dag = await makeDag();
+    const tx = uniqHex();
+    const page = (n, url, over = {}) => ({
+      page_key: `site:${tx}:${n}`, snapshot_tx: tx, domain: "a.example", seq: 1, url, text_hash: "a".repeat(64), page_hash: "b".repeat(64),
+      offsite: false, changed: null, kept: null, paragraph_keys: "", created_at: T0, ...over,
+    });
+    dag.saveSitePages([
+      page(1, "https://a.example/p_1", { origin_code: "OH", origin_at: T0, origin_changes: 0 }),
+      page(2, "https://a.example/p_2", { origin_code: "AA", origin_at: T0, origin_changes: 1 }),
+      page(3, "https://a.example/pq1"),
+    ]);
+    dag.saveSiteIngest({ snapshot_tx: tx, domain: "a.example", seq: 1, state: "done", attempts: 1, next_attempt_at: 0, labels: '{"OH":1}', site_label: "OH", updated_at: T0 });
+    await dag.flush();
+    const two = await dag.getSitePage(`site:${tx}:2`);
+    expect([two.origin_code, Number(two.origin_at), Number(two.origin_changes)]).toEqual(["AA", T0, 1]);
+    expect((await dag.getSitePage(`site:${tx}:3`)).origin_code ?? null).toBeNull();
+    expect(await dag.getSiteIngest(tx)).toEqual(expect.objectContaining({ labels: '{"OH":1}', site_label: "OH" }));
+    const urls = async (opts) => (await dag.listSitePagesPaged(tx, { limit: 10, ...opts })).map((r) => r.url.slice(-3));
+    expect(await urls({})).toEqual(["p_1", "p_2", "pq1"]);
+    expect(await urls({ limit: 1, cursor: "https://a.example/p_1" })).toEqual(["p_2"]);
+    expect(await urls({ label: "none" })).toEqual(["pq1"]);
+    expect(await urls({ label: "OH" })).toEqual(["p_1"]);
+    expect(await urls({ q: "P_1" })).toEqual(["p_1"]);
+  });
+
   test("bylined content: credited in authors[] without being author_tip_id, in both the lookup and the list filter", async () => {
     const dag = await makeDag();
     const org = uniq("GB-org");

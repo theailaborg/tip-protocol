@@ -2,14 +2,14 @@
 
 const { nowMs } = require("../../../shared/time");
 const web = require("tip-content-fingerprint/src/web");
-const { TX_TYPES, SITE_SNAPSHOT, SITE_INGEST, SIGNED_BY_KIND } = require("../../../shared/constants");
+const { TX_TYPES, SITE_SNAPSHOT, SITE_INGEST, SIGNED_BY_KIND, ORIGIN_LABELS } = require("../../../shared/constants");
 const siteSnapshotSchema = require("../schemas/site-snapshot");
 const { isValidDomain } = require("../schemas/register-domain");
 const { schemaError } = require("../schemas/_common");
 const { validateTransaction } = require("../validators/tx-validator");
 const { siteKey, liveBindingFor } = require("../validators/business-rules");
 const { withTxId } = require("./helpers");
-const { pageKeyFor, onSite, keysOf, pageChange } = require("../perceptual/site-ingest");
+const { pageKeyFor, onSite, keysOf, pageChange, pageLabelView } = require("../perceptual/site-ingest");
 const { decodeProof } = require("../perceptual/site-pack");
 const { log } = require("../logger");
 
@@ -29,13 +29,24 @@ function _summary(row) {
   };
 }
 
+// Page label counts and the site label derived from them, once a snapshot is indexed
+// (a pruned one keeps them).
+function _labelsView(row) {
+  const { DONE, PRUNED } = SITE_INGEST.STATES;
+  if (!row || (row.state !== DONE && row.state !== PRUNED) || !row.labels) return { labels: null, site_label: null };
+  let labels = null;
+  try { labels = JSON.parse(row.labels); } catch { labels = null; }
+  return { labels, site_label: row.site_label || null };
+}
+
 // While indexing, `pages` is the count indexed so far and `total` the snapshot's page count.
 function _ingestView(row, total) {
-  if (!row) return { state: SITE_INGEST.STATES.PENDING, pages: null, offsite: null, attempts: 0, last_error: null };
+  if (!row) return { state: SITE_INGEST.STATES.PENDING, pages: null, offsite: null, attempts: 0, last_error: null, labels: null, site_label: null };
   return {
     state: row.state, pages: row.pages == null ? null : Number(row.pages), offsite: row.offsite == null ? null : Number(row.offsite),
     attempts: Number(row.attempts), last_error: row.last_error || null,
     ...(row.state === SITE_INGEST.STATES.INDEXING ? { total: Number(total) } : {}),
+    ..._labelsView(row),
   };
 }
 
@@ -172,11 +183,62 @@ function createSiteService({ dag, submitTx, websitePages }) {
       root: snap.root, text_hash: page.text_hash, page_hash: page.page_hash,
       leaf: web.leafHash(url, page.text_hash), proof,
       ...change,
+      ...pageLabelView(page, nowMs()),
+    };
+  }
+
+  // The newest public snapshot this node has fully indexed. Pruned ones only get older.
+  async function _newestIndexed(domain) {
+    const { DONE, PRUNED } = SITE_INGEST.STATES;
+    let before = null;
+    while (true) {
+      const rows = dag.listSiteSnapshots(domain, { before, limit: SITE_SNAPSHOT.LIST_MAX });
+      if (!rows.length) return null;
+      for (const snap of rows) {
+        if (snap.visibility === SITE_SNAPSHOT.VISIBILITY.PRIVATE) continue;
+        const st = await dag.getSiteIngest(snap.tx_id);
+        if (st && st.state === DONE) return snap;
+        if (st && st.state === PRUNED) return null;
+      }
+      before = rows[rows.length - 1].seq;
+      if (before <= 1) return null;
+    }
+  }
+
+  function _optionalText(value) {
+    return value === undefined || value === null || value === "" ? null : String(value);
+  }
+
+  // ── GET /v1/site/:domain/pages?label=&q=&cursor=&limit= ──────────────
+  // Every page of the newest indexed public snapshot with its own label, off-site ones too
+  // (they are in the root). Builders read all of it to carry labels a record no longer states.
+  async function listPages(rawDomain, query = {}) {
+    const domain = _domainParam(rawDomain);
+    const limit = query.limit === undefined ? SITE_INGEST.PAGES_LIST_MAX : Number(query.limit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > SITE_INGEST.PAGES_LIST_MAX) {
+      throw schemaError(400, `limit must be an integer from 1 to ${SITE_INGEST.PAGES_LIST_MAX}`, "limit_invalid");
+    }
+    const label = _optionalText(query.label);
+    if (label !== null && label !== "none" && !Object.prototype.hasOwnProperty.call(ORIGIN_LABELS, label)) {
+      throw schemaError(400, `label must be one of ${Object.keys(ORIGIN_LABELS).join(", ")}, or none`, "label_invalid");
+    }
+    const q = _optionalText(query.q);
+    if (q !== null && q.length > 200) throw schemaError(400, "q must be at most 200 characters", "q_invalid");
+    const cursor = _optionalText(query.cursor);
+    const snap = await _newestIndexed(domain);
+    if (!snap) return { domain, seq: null, snapshot_tx: null, pages: [], next_cursor: null };
+    const rows = await dag.listSitePagesPaged(snap.tx_id, { label, q, cursor, limit: limit + 1 });
+    const page = rows.slice(0, limit);
+    const at = nowMs();
+    return {
+      domain, seq: Number(snap.seq), snapshot_tx: snap.tx_id,
+      pages: page.map((r) => ({ url: r.url, text_hash: r.text_hash, offsite: Boolean(Number(r.offsite)), ...pageLabelView(r, at) })),
+      next_cursor: rows.length > limit ? page[page.length - 1].url : null,
     };
   }
 
   // ── GET /v1/site/:domain/snapshots?before=&limit= ────────────────────
-  function listSnapshots(rawDomain, query = {}) {
+  async function listSnapshots(rawDomain, query = {}) {
     const domain = _domainParam(rawDomain);
     const limit = query.limit === undefined ? 20 : Number(query.limit);
     if (!Number.isInteger(limit) || limit < 1 || limit > SITE_SNAPSHOT.LIST_MAX) {
@@ -188,14 +250,16 @@ function createSiteService({ dag, submitTx, websitePages }) {
     }
     const rows = dag.listSiteSnapshots(domain, { before, limit });
     const last = rows[rows.length - 1];
+    const snapshots = [];
+    for (const row of rows) snapshots.push({ ..._summary(row), ..._labelsView(await dag.getSiteIngest(row.tx_id)) });
     return {
       domain,
-      snapshots: rows.map(_summary),
+      snapshots,
       next_before: rows.length === limit && last && last.seq > 1 ? last.seq : null,
     };
   }
 
-  return { submitSnapshot, getSnapshot, listSnapshots, getPage };
+  return { submitSnapshot, getSnapshot, listSnapshots, getPage, listPages };
 }
 
 module.exports = { createSiteService };

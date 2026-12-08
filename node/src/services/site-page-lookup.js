@@ -1,16 +1,17 @@
 "use strict";
 
 const web = require("tip-content-fingerprint/src/web");
-const { SITE_INGEST, SITE_SNAPSHOT, ORIGIN_LABELS } = require("../../../shared/constants");
+const { SITE_INGEST, SITE_SNAPSHOT } = require("../../../shared/constants");
+const { nowMs } = require("../../../shared/time");
 const { siteKey } = require("../validators/business-rules");
-const { pageKeyFor } = require("../perceptual/site-ingest");
+const { pageKeyFor, pageLabelView } = require("../perceptual/site-ingest");
 
-function _card(snap, page) {
-  const origin = snap.origin_code || null;
+// The label is the page's own (not the snapshot's): each page keeps the label it was given.
+function _card(snap, page, atMs) {
   return {
     domain: snap.domain, url: page.url, seq: Number(snap.seq), snapshot_tx: snap.tx_id,
     captured_at: Number(snap.captured_at), signer_tip_id: snap.signer_tip_id,
-    origin_code: origin, origin_label: origin ? ORIGIN_LABELS[origin] : null,
+    ...pageLabelView(page, atMs),
     text_hash: page.text_hash, page_hash: page.page_hash,
   };
 }
@@ -45,7 +46,7 @@ function createSitePageLookup({ dag }) {
       if (!snaps.has(domain)) snaps.set(domain, await _indexedSnapshot(domain));
       const snap = snaps.get(domain);
       const page = snap ? await dag.getSitePage(pageKeyFor(snap.tx_id, url)) : null;
-      out.set(raw, page && !Number(page.offsite) ? _card(snap, page) : null);
+      out.set(raw, page && !Number(page.offsite) ? _card(snap, page, nowMs()) : null);
     }
     return out;
   }

@@ -92,6 +92,35 @@ describe("site_snapshots on the KnexAdapter", () => {
     expect(a.listSiteSnapshotsAfter("", 10).map(r => r.seq)).toEqual([1, 2]);
   });
 
+  test("page labels and label counts persist; pages page by URL, filtered by label and by address text", async () => {
+    const tx = hex("7");
+    const page = (n, over) => ({
+      page_key: `site:${tx}:${String(n).repeat(16)}`, snapshot_tx: tx, domain: "theailab.org", seq: 7,
+      url: `https://theailab.org/p_${n}`, text_hash: hex("a"), page_hash: hex("b"), offsite: false,
+      paragraph_keys: "", created_at: T0, ...over,
+    });
+    a.saveSitePages([
+      page(1, { origin_code: "OH", origin_at: T0, origin_changes: 0 }),
+      page(2, { origin_code: "AA", origin_at: T0, origin_changes: 1 }),
+      page(3, {}),
+      page(4, { url: "https://theailab.org/pq1" }),
+    ]);
+    a.saveSiteIngest({ snapshot_tx: tx, domain: "theailab.org", seq: 7, state: "done", attempts: 1, next_attempt_at: 0, labels: '{"OH":1,"AA":1,"AG":0,"MX":0,"none":1}', site_label: "MX", updated_at: T0 });
+    await a.flush();
+    expect(await a.getSitePage(page(2).page_key)).toEqual(expect.objectContaining({ origin_code: "AA", origin_changes: 1 }));
+    expect(await a.getSiteIngest(tx)).toEqual(expect.objectContaining({ site_label: "MX", labels: '{"OH":1,"AA":1,"AG":0,"MX":0,"none":1}' }));
+    const urls = async (opts) => (await a.listSitePagesPaged(tx, { limit: 10, ...opts })).map((r) => r.url.slice(-3));
+    expect(await urls({})).toEqual(["p_1", "p_2", "p_3", "pq1"]);
+    expect(await urls({ limit: 2 })).toEqual(["p_1", "p_2"]);
+    expect(await urls({ cursor: "https://theailab.org/p_1" })).toEqual(["p_2", "p_3", "pq1"]);
+    expect(await urls({ label: "none" })).toEqual(["p_3", "pq1"]);
+    expect(await urls({ label: "AA" })).toEqual(["p_2"]);
+    expect(await urls({ q: "P_3" })).toEqual(["p_3"]);
+    // "_" is a LIKE wildcard; searched as text it must match the character itself, not "q".
+    expect(await urls({ q: "p_1" })).toEqual(["p_1"]);
+    expect(await urls({ q: "p3" })).toEqual([]);
+  });
+
   test("a private snapshot keeps visibility in the DB; a page keeps its proof", async () => {
     a.saveSiteSnapshot(snap("private.example", 1, null, hex("5"), { visibility: "private" }));
     a.saveSitePages([{
