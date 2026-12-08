@@ -14,9 +14,10 @@ checks that its content hash is SHAKE-256 of the seal's digest, that the
 signer is the site that signed the seal, that the record is on the DAG, and
 that the seal's sealed_at is not after the record's registered_at.
 
-Open point for the TIP team (open question 30): which origin code such a
-record should carry. This example uses AG (the record is produced by
-software, not written by a person); the code is a parameter.
+Origin code: AG is this example's own choice for these records (the record
+is produced by software, not written by a person), and the code is a
+parameter. Which code such records should carry on TIP is open question 30,
+still open.
 
 License: TIPCL-1.0 (see ../../LICENSE.txt).
 """

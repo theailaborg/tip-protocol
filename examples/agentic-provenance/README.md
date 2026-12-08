@@ -316,7 +316,7 @@ approval challenge and goes through on the second round trip with a TIP
 Approval. The agent's client pins the approved tool manifest's digest
 (Section 15.2) and refuses to call a tool whose description changed until
 the principal approves it again. The standard does not name the `_meta`
-keys; the ones used here are listed in the module.
+keys; the names used here are this example's own, listed in the module.
 
 ## Checked in Node with TIP's own crypto
 

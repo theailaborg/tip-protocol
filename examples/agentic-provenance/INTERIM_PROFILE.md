@@ -58,5 +58,5 @@ endpoints the node already serves.
 | Open question (Section 26) | Evidence in this example |
 |---|---|
 | 42. Should sites use signed leases from a counter service during an outage, so they do not pass limits together? | Escrow leases signed by the shared ledger (`shared_ledger.py`), kept crash-safe in `durable_ledger.py`, with tests that limits hold across sites during an outage and across a restart |
-| 30. Should a pool or log digest be registered as a content record? | Yes, and it works today: `seal_anchor.py` registers seal digests (and approval and stop notice digests) as ordinary content records on a running node and verifies them back. The open point is the origin code such records should carry (this example uses `AG`) |
+| 30. Should a pool or log digest be registered as a content record? | Yes, and it works today: `seal_anchor.py` registers seal digests (and approval and stop notice digests) as ordinary content records on a running node and verifies them back. `AG` is this example's own origin code for these records; which code they should carry on TIP is still open |
 | 29. Should counts of people get a sliding window form? | Not yet; counts are per purpose without a window |

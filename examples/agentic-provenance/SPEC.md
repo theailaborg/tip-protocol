@@ -58,7 +58,7 @@ TIP-IDs; `tip-agent:<16 hex>` is an illustrative agent identifier
 
 ### delegation (a Mandate)
 
-Signed by the principal (`issuer_key`). Authorises one agent key.
+Signed by the principal (`issuer_key`). Authorizes one agent key.
 
 | Field | Meaning |
 |---|---|

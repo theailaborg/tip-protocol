@@ -12,7 +12,7 @@ the principal approves the tool, and the agent's signer refuses to act
 through a tool whose description changed until the principal approves it
 again (tool poisoning and "rug pulls").
 
-The standard does not name the `_meta` keys. This example uses:
+The standard does not name the `_meta` keys. These names are this example's own:
 
     tip/request        the agent's signed Action Request
     tip/mandates       the mandate chain, root first
