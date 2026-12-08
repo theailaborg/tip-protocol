@@ -9,6 +9,25 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+**Oversight view for the operator** (read only, no consensus change and no
+activation; mixed versions are safe)
+- `GET /v1/oversight`, always behind `TIP_OVERSIGHT_TOKEN` (403 when unset,
+  401 without the bearer). One snapshot of every open content review (reviewer,
+  age, when the 48h SLA hands it back, no-shows on the post, earlier
+  reviewers), posts waiting or coming up, reviews waiting on the creator, every
+  open jury and expert panel with each seat's commit and reveal state, whether
+  a verdict is still reachable, per-person workload and missed deadlines,
+  opted-in pool sizes, the review desk roster, and an attention list. It reads
+  committed state with the protocol's own helpers and constants and emits
+  nothing.
+- Flags two ways a case can stall today: a dispute with no jury summoned (too
+  few opted-in jurors, or the 24h auto-escalation, which files the dispute
+  without drawing a jury), and a reveal deadline well past with no verdict.
+- `TIP_OVERSIGHT_TOKEN` added to `.env.example` and to the credentials the
+  node env generator never writes.
+
 ### Changed
 
 **Node 2.9.16: lookups by TIP-ID and CTID read per-owner lists** (API time

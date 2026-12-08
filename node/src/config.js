@@ -250,6 +250,9 @@ function loadConfig() {
     // When set, GET /metrics requires `Authorization: Bearer <token>` so the
     // endpoint can ride the public API port and still be scrape-only.
     metricsToken: process.env.TIP_METRICS_TOKEN || null,
+    // GET /v1/oversight (the operator's view of every review, jury and expert
+    // panel seat) answers only with this bearer token; unset = 403.
+    oversightToken: process.env.TIP_OVERSIGHT_TOKEN || null,
 
     // ── Logging ───────────────────────────────────────────────────────────────
     logLevel: process.env.TIP_LOG_LEVEL || "info",
