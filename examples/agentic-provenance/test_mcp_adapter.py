@@ -138,3 +138,29 @@ def test_a_request_refused_for_any_other_reason_cannot_come_back():
     assert "root mandate's issuer" in r["result"]["_meta"]["tip/receipt"]["body"]["reason"]
     again = server.handle(sent[-1], {"Mcp-Method": "tools/call"})
     assert again["result"]["_meta"]["tip/receipt"]["body"]["reason"] == "replayed request"
+
+
+# --- Refuse first (review of #413, fix 4; TIP for AI Agents 1.12, Section 9.1) --
+
+def test_a_stopped_agent_is_refused_before_anyone_is_asked_to_approve():
+    c, m, server, client = setup()
+    issued = []
+    real = c.gw.approval_desk.challenge
+    c.gw.approval_desk.challenge = lambda *a, **k: (issued.append(1), real(*a, **k))[1]
+    c.directory.publish_stop(ta.issue_stop_all(c.owner, c.owner_id, c.now), c.now)
+    r = client.call("delete_note", {"record": "note-1"}, tick(c), base=c.gw.store[DOCS + "note-1"])
+    rb = r["result"]["_meta"]["tip/receipt"]["body"]
+    assert rb["decision"] == "rejected" and "Stop All" in rb["reason"]
+    assert r["result"].get("status") != "input_required" and issued == []
+
+
+def test_a_request_the_site_would_refuse_never_reaches_the_approval_step():
+    c, m, server, client = setup()
+    issued = []
+    real = c.gw.approval_desk.challenge
+    c.gw.approval_desk.challenge = lambda *a, **k: (issued.append(1), real(*a, **k))[1]
+    # The note changed since the agent read it, so the delete would be refused.
+    r = client.call("delete_note", {"record": "note-1"}, tick(c), base="00" * 32)
+    rb = r["result"]["_meta"]["tip/receipt"]["body"]
+    assert rb["decision"] == "rejected" and "changed since the agent read it" in rb["reason"]
+    assert issued == []

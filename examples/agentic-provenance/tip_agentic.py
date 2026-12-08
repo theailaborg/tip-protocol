@@ -1919,16 +1919,23 @@ class SiteGateway:
             if why is not None:
                 return why
             extra.update(fields)
-        # Item 16: TIP Approval from a second device, registered on TIP before
-        # the action; the challenge is consumed in this atomic step.
-        if v in interim_profile.APPROVAL_VERBS:
-            if self.approval_desk is None:
-                return "approval_required: this site takes no TIP Approval"
-            why, fields = self.approval_desk.check(approval, request, root, anchor_ctid)
-            if why is not None:
-                return why
-            self.approval_desk.consume(approval)
-            extra.update(fields)
+        # Item 16's TIP Approval is checked later, in _interim_approval, once
+        # every other check has passed (refuse first, Section 9.1).
+        return None
+
+    def _interim_approval(self, request, root, approval, anchor_ctid, extra) -> str | None:
+        """Item 16: TIP Approval from a second device, registered on TIP before
+        the action; the challenge is consumed in this atomic step. Called only
+        after stops, limits and every other check have passed, so a person is
+        never asked to approve what the site would refuse anyway (Section 9.1,
+        TIP for AI Agents 1.12)."""
+        if self.approval_desk is None:
+            return "approval_required: this site takes no TIP Approval"
+        why, fields = self.approval_desk.check(approval, request, root, anchor_ctid)
+        if why is not None:
+            return why
+        self.approval_desk.consume(approval)
+        extra.update(fields)
         return None
 
     def endpoint_definition(self) -> dict:
@@ -2214,6 +2221,19 @@ class SiteGateway:
                     return decide("rejected", "combined access would exceed the principal's data-subject limit")
                 exposure_state["subjects_after"] = len(seen) + (1 if new_subject else 0)
 
+        # Refuse first: under the interim profile the approval step for item 16
+        # verbs comes only now, after stops, limits and all other checks, so a
+        # challenge is never issued for an action the site would refuse.
+        if self.profile == "interim":
+            import interim_profile
+            if interim_profile.verb(body["action"]) in interim_profile.APPROVAL_VERBS:
+                why = self._interim_approval(request, by_id[body["chain"][0]], approval, anchor_ctid, extra)
+                if why is not None:
+                    if why.startswith("approval_required: no tip-approval/1"):
+                        # Nothing was done: the same signed request may come back
+                        # with its TIP Approval (MCP input_required, second round).
+                        self._seen.pop(reserved_replay_key, None)
+                    return decide("rejected", why)
         alerts = []
         for kind, state, used, limit in (
                 ("budget", budget_state, "spent_after", "total"),
