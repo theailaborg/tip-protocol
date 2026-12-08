@@ -16,6 +16,7 @@ const request = require("supertest");
 
 const SRC = path.resolve(__dirname, "../../src");
 const oversightRoutes = require(path.join(SRC, "routes", "oversight"));
+const { toIso } = require(path.resolve(__dirname, "../../../shared/time"));
 
 function makeApp(oversightToken) {
   const app = express();
@@ -47,5 +48,21 @@ describe("GET /v1/oversight", () => {
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ totals: { juries_open: 2 } });
     expect(res.headers["cache-control"]).toBe("no-store");
+  });
+
+  test("on the wire, timestamps become ISO 8601 and durations stay numbers (the VP converts back)", async () => {
+    const { createTimestampFormat } = require(path.join(SRC, "middleware", "timestamp-format"));
+    const app = express();
+    app.use(createTimestampFormat({ outgoing: true }));
+    const at = 1796742801804;
+    const oversightService = { snapshot: () => ({ generated_at_ms: at, reviews: { assigned: [{ triggered_at_ms: at, age_ms: 3600000, remaining_ms: -60000, auto_recuse_at_ms: at }] }, juries: [{ commit_deadline_ms: at, next_deadline_ms: null }] }) };
+    app.use("/v1", oversightRoutes.createRouter({ oversightService, config: { oversightToken: "t" } }));
+    const res = await request(app).get("/v1/oversight").set("Authorization", "Bearer t");
+    const row = res.body.reviews.assigned[0];
+    expect(res.body.generated_at_ms).toBe(toIso(at));
+    expect(row.triggered_at_ms).toBe(toIso(at));
+    expect(row.age_ms).toBe(3600000);
+    expect(row.remaining_ms).toBe(-60000);
+    expect(res.body.juries[0].commit_deadline_ms).toBe(toIso(at));
   });
 });

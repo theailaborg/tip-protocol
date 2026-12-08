@@ -269,8 +269,62 @@ describe("oversight snapshot: pools and constants", () => {
   test("counts opted-in pools and echoes the protocol's own constants", () => {
     const fx = _setup();
     const snap = fx.service.snapshot({ now: fx.now });
-    expect(snap.pools).toMatchObject({ jurors_opted_in: 7, jurors_at_min_score: 7, experts_opted_in: 5, experts_at_min_score: 5, reviewers_opted_in: 1 });
+    expect(snap.pools).toMatchObject({ jurors_opted_in: 7, jurors_at_min_score: 7, experts_opted_in: 5, experts_at_min_score: 5, reviewers_opted_in: 1, reviewer_can_be_drawn: true, counted: true });
     expect(snap.constants).toMatchObject({ jury_size: 7, jury_quorum: 5, jury_majority: 3, expert_panel_size: 5, expert_min_votes: 3, review_sla_ms: REVIEWER.AUTO_RECUSE_AGE_MS });
     expect(snap.node).toEqual({ node_id: NODE_ID, version: "test" });
+  });
+});
+
+describe("oversight snapshot: bounded cost on a live node", () => {
+  test("route calls share one snapshot for 30s; a caller passing now always gets a fresh one", () => {
+    const fx = _setup();
+    const spy = jest.spyOn(fx.dag, "getTxsByType");
+    const a = fx.service.snapshot();
+    const b = fx.service.snapshot();
+    expect(b).toBe(a);
+    const calls = spy.mock.calls.length;
+    fx.service.snapshot({ now: fx.now });
+    expect(spy.mock.calls.length).toBeGreaterThan(calls);
+  });
+
+  test("reads every identity once per snapshot and never runs the reviewer pool listing", () => {
+    const fx = _setup();
+    const all = jest.spyOn(fx.dag, "getAllIdentities");
+    fx.service.snapshot({ now: fx.now });
+    expect(all).toHaveBeenCalledTimes(1);
+  });
+
+  test("nobody can be drawn as a reviewer while posts wait: red", () => {
+    const fx = _setup();
+    fx.dag.saveIdentity({ ...fx.dag.getIdentity(REVIEWER_1), reviewer_consent: false });
+    _content(fx.dag, "tip://c/waits", { prescan_tier: "high", prescan_status: "completed", prescan_completed_at: fx.now - 49 * HOUR });
+    const snap = fx.service.snapshot({ now: fx.now });
+    expect(snap.reviews.waiting.map(w => w.ctid)).toContain("tip://c/waits");
+    expect(snap.pools).toMatchObject({ reviewers_opted_in: 0, reviewer_can_be_drawn: false });
+    expect(snap.attention).toEqual(expect.arrayContaining([expect.objectContaining({ severity: "red", kind: "reviewer_pool_empty", count: 1 })]));
+  });
+
+  test("the quick reviewer check agrees with the protocol's own draw", () => {
+    const { selectReviewer } = require(path.join(SRC, "reviewer-selection"));
+    const fx = _setup();
+    const draws = () => selectReviewer(fx.dag, initScoring(fx.dag, {}), { reviewId: "x", ctid: "x", round: 0, authorTipId: null }).pass > 0;
+    const quick = () => fx.service.snapshot({ now: fx.now }).pools.reviewer_can_be_drawn;
+    expect([quick(), draws()]).toEqual([true, true]);
+    fx.dag.setScore(REVIEWER_1, 400, 0, fx.now);              // below every pass
+    expect([quick(), draws()]).toEqual([false, false]);
+    fx.dag.setScore(REVIEWER_1, 550, 0, fx.now);              // only the fallback pass
+    expect([quick(), draws()]).toEqual([true, true]);
+    fx.dag.saveIdentity({ ...fx.dag.getIdentity(REVIEWER_1), reviewer_consent: false });
+    expect([quick(), draws()]).toEqual([false, false]);
+  });
+
+  test("past the identity ceiling pool counts are skipped, not computed", () => {
+    const fx = _setup();
+    const { _internal } = require(path.join(SRC, "services", "oversight-service"));
+    jest.spyOn(fx.dag, "identityCount").mockReturnValue(_internal.POOL_MAX_IDENTITIES + 1);
+    const all = jest.spyOn(fx.dag, "getAllIdentities");
+    const snap = fx.service.snapshot({ now: fx.now });
+    expect(all).not.toHaveBeenCalled();
+    expect(snap.pools).toMatchObject({ counted: false, identity_count: _internal.POOL_MAX_IDENTITIES + 1, jurors_opted_in: null });
   });
 });

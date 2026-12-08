@@ -34,6 +34,15 @@ const OVERDUE_SLACK_MS = 10 * 60000;
 // "Due soon" windows for the attention list.
 const REVIEW_DUE_SOON_MS = 6 * HOUR;
 const VOTE_DUE_SOON_MS = 12 * HOUR;
+// The node is single-threaded and consensus shares the thread, so the view
+// bounds its own cost: one snapshot per 30s however many tabs ask, and pool
+// counts (one pass over every identity) at most every 10 minutes.
+const SNAPSHOT_TTL_MS = 30 * 1000;
+const POOL_TTL_MS = 10 * 60 * 1000;
+// Listing every identity joins each one to its active key by a scan of the
+// key table, so its cost grows with the square of the identity count. Above
+// this many identities the view skips pool counts rather than stall the node.
+const POOL_MAX_IDENTITIES = 5000;
 
 // Deadlines are written as epoch ms; older rows may carry ISO strings.
 function toMs(v) {
@@ -95,7 +104,74 @@ function createOversightService({ dag, scoring, config, reviewService }) {
     };
   }
 
+  let _snap = null;      // { at, value }
+  let _pools = null;     // { at, value }
+
+  // Whether the next reviewer draw can find anyone: the cascade's widest pass
+  // (selectReviewer in reviewer-selection.js) is its hard filters plus a score
+  // of at least JURY.MIN_SCORE_FALLBACK, so one such person is enough. Stops
+  // at the first. Kept in step with selectReviewer by a test.
+  function _someoneDrawable(identities) {
+    for (const id of identities) {
+      if (!id || !id.tip_id || !isPersonal(id) || !consented(id.reviewer_consent)) continue;
+      if (dag.isRevoked(id.tip_id)) continue;
+      if (getReviewerNoShowCount(dag, id.tip_id) > REVIEWER.MAX_NOSHOW_RECUSALS) continue;
+      if (scoring && scoring.getScore(id.tip_id).score >= JURY.MIN_SCORE_FALLBACK) return true;
+    }
+    return false;
+  }
+
+  // Opted-in pools, at most every 10 minutes and only on a network small
+  // enough that listing every identity is cheap.
+  function _poolCounts(now, fresh) {
+    if (!fresh && _pools && now - _pools.at < POOL_TTL_MS) return _pools.value;
+    const count = typeof dag.identityCount === "function" ? dag.identityCount() : null;
+    const pools = {
+      identity_count: count, counted: false, counted_at_ms: now,
+      reviewers_opted_in: null, reviewer_can_be_drawn: null,
+      jurors_opted_in: null, jurors_at_min_score: null, jurors_at_fallback: null,
+      experts_opted_in: null, experts_at_min_score: null, experts_at_fallback: null,
+    };
+    if (count != null && count <= POOL_MAX_IDENTITIES) {
+      const identities = dag.getAllIdentities();
+      Object.assign(pools, {
+        counted: true, reviewers_opted_in: 0,
+        jurors_opted_in: 0, jurors_at_min_score: 0, jurors_at_fallback: 0,
+        experts_opted_in: 0, experts_at_min_score: 0, experts_at_fallback: 0,
+      });
+      for (const id of identities) {
+        if (!isPersonal(id) || dag.isRevoked(id.tip_id)) continue;
+        if (consented(id.reviewer_consent)) pools.reviewers_opted_in++;
+        const juror = consented(id.juror_consent);
+        const expert = consented(id.expert_consent);
+        if (!juror && !expert) continue;
+        const score = scoring ? scoring.getScore(id.tip_id).score : 0;
+        if (juror) {
+          pools.jurors_opted_in++;
+          if (score >= JURY.MIN_SCORE) pools.jurors_at_min_score++;
+          if (score >= JURY.MIN_SCORE_FALLBACK) pools.jurors_at_fallback++;
+        }
+        if (expert) {
+          pools.experts_opted_in++;
+          if (score >= APPEAL.MIN_EXPERT_SCORE) pools.experts_at_min_score++;
+          if (score >= APPEAL.MIN_EXPERT_SCORE_FALLBACK) pools.experts_at_fallback++;
+        }
+      }
+      pools.reviewer_can_be_drawn = _someoneDrawable(identities);
+    }
+    _pools = { at: now, value: pools };
+    return pools;
+  }
+
   function snapshot(opts = {}) {
+    // A caller passing `now` (tests, tools) always gets a fresh build.
+    if (!Number.isFinite(opts.now) && _snap && nowMs() - _snap.at < SNAPSHOT_TTL_MS) return _snap.value;
+    const value = _build(opts);
+    if (!Number.isFinite(opts.now)) _snap = { at: value.generated_at_ms, value };
+    return value;
+  }
+
+  function _build(opts) {
     const now = Number.isFinite(opts.now) ? opts.now : nowMs();
     const names = new Map();
     const nameOf = (tip) => {
@@ -359,29 +435,8 @@ function createOversightService({ dag, scoring, config, reviewService }) {
     panels.sort(byDeadline);
 
     // ── Pools ─────────────────────────────────────────────────────────────
-    const pools = { reviewers_eligible: null, jurors_opted_in: 0, jurors_at_min_score: 0, jurors_at_fallback: 0, experts_opted_in: 0, experts_at_min_score: 0, experts_at_fallback: 0, reviewers_opted_in: 0 };
-    for (const id of dag.getAllIdentities()) {
-      if (!isPersonal(id) || dag.isRevoked(id.tip_id)) continue;
-      const juror = consented(id.juror_consent);
-      const expert = consented(id.expert_consent);
-      if (consented(id.reviewer_consent)) pools.reviewers_opted_in++;
-      if (!juror && !expert) continue;
-      const score = scoring ? scoring.getScore(id.tip_id).score : 0;
-      if (juror) {
-        pools.jurors_opted_in++;
-        if (score >= JURY.MIN_SCORE) pools.jurors_at_min_score++;
-        if (score >= JURY.MIN_SCORE_FALLBACK) pools.jurors_at_fallback++;
-      }
-      if (expert) {
-        pools.experts_opted_in++;
-        if (score >= APPEAL.MIN_EXPERT_SCORE) pools.experts_at_min_score++;
-        if (score >= APPEAL.MIN_EXPERT_SCORE_FALLBACK) pools.experts_at_fallback++;
-      }
-    }
-    if (reviewService && typeof reviewService.listReviewerPool === "function") {
-      try { pools.reviewers_eligible = reviewService.listReviewerPool().count; } catch { pools.reviewers_eligible = null; }
-    }
-    if (waiting.length && pools.reviewers_eligible === 0) {
+    const pools = _poolCounts(now, Number.isFinite(opts.now));
+    if (waiting.length && pools.reviewer_can_be_drawn === false) {
       attention.push({ severity: "red", kind: "reviewer_pool_empty", count: waiting.length, due_ms: null });
     }
 
@@ -431,4 +486,4 @@ function createOversightService({ dag, scoring, config, reviewService }) {
   return { snapshot };
 }
 
-module.exports = { createOversightService, _internal: { toMs, OVERDUE_SLACK_MS } };
+module.exports = { createOversightService, _internal: { toMs, OVERDUE_SLACK_MS, POOL_MAX_IDENTITIES } };

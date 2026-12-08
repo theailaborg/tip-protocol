@@ -27,6 +27,13 @@ activation; mixed versions are safe)
   without drawing a jury), and a reveal deadline well past with no verdict.
 - `TIP_OVERSIGHT_TOKEN` added to `.env.example` and to the credentials the
   node env generator never writes.
+- Bounded cost, since the node is single-threaded and consensus shares the
+  thread: one snapshot per 30s however many tabs ask; pool counts at most
+  every 10 minutes and only up to 5,000 identities (listing every identity
+  costs the square of the count); "can a reviewer be drawn" stops at the
+  first match. Measured: 2 ms at mainnet size, about 20 ms at 190,000 txs and
+  5,000 identities, about 130 ms at 200,000 and 20,000 (5.6 s before the
+  bounds).
 
 ### Changed
 
