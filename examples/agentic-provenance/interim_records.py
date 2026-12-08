@@ -150,9 +150,19 @@ def check_registered(record: dict, ctid: str, node_url: str, directory: ta.Ident
                 why = origin_bound(node_url, source, holder)
                 if why:
                     return why, None
-    status, reply = sa._http("GET", node_url.rstrip("/") + "/v1/content/" + sa.urllib.parse.quote(ctid, safe=""))
-    if status == 200 and (reply.get("data", reply).get("status") == "retracted"):
-        return "record_withdrawn: the content record was retracted", None
+    if hasattr(directory, "content_withdrawn"):
+        # Item 6 (1.12): every configured node is read; one operator alone
+        # reporting the retraction stops the chain but is not taken as fact.
+        seen = directory.content_withdrawn(ctid)
+        if seen == "withdrawn":
+            return "record_withdrawn: the content record was retracted", None
+        if seen == "disputed":
+            return ("status_unavailable: one node alone reports this record retracted; "
+                    "see status_seen.dissent"), None
+    else:
+        status, reply = sa._http("GET", node_url.rstrip("/") + "/v1/content/" + sa.urllib.parse.quote(ctid, safe=""))
+        if status == 200 and (reply.get("data", reply).get("status") == "retracted"):
+            return "record_withdrawn: the content record was retracted", None
     ok, why, ledger_time = sa.read_digest_anchor(node_url, digest(record), ctid, holder)
     if not ok:
         return f"record not registered: {why}", None
@@ -202,7 +212,9 @@ def subject_record_check(node_url: str, directory: ta.IdentityDirectory,
                     and check_registered(other, other_ctid, node_url, directory, now)[0] is None:
                 return "interim_not_allowed: the key is shown under two controllers"
         why, _ = check_registered(rec, subject_record["ctid"], node_url, directory, now)
-        return None if why is None else (why if why.startswith("record_withdrawn") else f"interim_not_allowed: {why}")
+        if why is None or why.startswith(("record_withdrawn", "status_unavailable")):
+            return why
+        return f"interim_not_allowed: {why}"
     return check
 
 

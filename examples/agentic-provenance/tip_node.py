@@ -411,6 +411,32 @@ class TipNodeDirectory(ta.IdentityDirectory):
         from `nodes`; `open` says whether the node still reports it."""
         return [{**d, "open": k in self._open_disputes} for k, d in self._dissent.items()]
 
+    def content_withdrawn(self, ctid: str) -> str | None:
+        """Item 6 (1.12) for an interim record: "withdrawn" where nodes of two
+        operators report the content record retracted (or only one operator is
+        configured), "disputed" where one operator alone reports it, else None.
+        The node does not point a content record at its retraction transaction,
+        so a lone report cannot be verified here; it stops the chain with
+        status_unavailable and the node is kept in dissent."""
+        reporting = []
+        for node in self.nodes:
+            try:
+                reply = self._fetch(node["url"], "/v1/content/" + urllib.parse.quote(ctid, safe=""))
+            except Exception:
+                continue
+            data = reply.get("data", reply) if isinstance(reply, dict) else {}
+            if isinstance(data, dict) and data.get("status") == "retracted":
+                reporting.append(node)
+        if not reporting:
+            return None
+        operators = {n["operator"] for n in self.nodes}
+        if len(operators) < 2 or len({n["operator"] for n in reporting}) >= 2:
+            return "withdrawn"
+        for node in reporting:
+            self._dispute(node["url"], node["operator"], "record_withdrawn", ctid,
+                          "alone reports the interim record retracted")
+        return "disputed"
+
     def identity_inactive(self, tip_identity: str) -> bool:
         return tip_identity in self._inactive
 

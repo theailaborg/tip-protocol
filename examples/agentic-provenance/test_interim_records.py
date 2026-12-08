@@ -10,7 +10,7 @@ import rfc9162
 import seal_anchor as sa
 import tip_agentic as ta
 from test_seal_anchor import HOUR, Site, commit, node  # noqa: F401  (module fixture)
-from test_tip_node import post, pytestmark  # noqa: F401
+from test_tip_node import node_b, post, pytestmark  # noqa: F401
 from tip_node import TipNodeDirectory
 
 DAY = 24 * HOUR
@@ -188,3 +188,43 @@ def test_receipt_and_launcher_keys_count_only_for_origins_bound_to_the_owner(nod
     with pytest.raises(ValueError):
         ir.key_record(owner.signer, owner.tip, ta.Signer.generate(), use="launcher", log_id="l",
                       not_before=t, expires=t + DAY)
+
+
+def _retract(node, site, ctid):
+    out = post(f"{node}/v1/content/{ctid.replace('/', '%2F').replace(':', '%3A')}/retract",
+               ir.retract_body(site.signer, site.tip, ctid))
+    assert "data" in out or out.get("ok"), out
+    commit(node)
+
+
+def test_a_retraction_one_operator_reports_alone_stops_the_chain_as_dissent(node, node_b):
+    # Item 6 (1.12) applied to withdrawn interim records: a lone report is not
+    # taken as fact, but the record is not used either.
+    controller = Site(node, 45)
+    agent = ta.Signer.generate()
+    d = TipNodeDirectory([{"url": node, "operator": "operator-1"}, {"url": node_b, "operator": "operator-2"}])
+    post(f"{node_b}/_harness/identity", {"tip_id": controller.tip, "seed_hex": controller.seed.hex()})
+    d.follow(controller.tip)
+    assert d.sync()
+    rec, ctid = registered_agent_record(node, controller, agent)
+    assert ir.check_registered(rec, ctid, node, d, now())[0] is None
+    _retract(node, controller, ctid)
+    why, _ = ir.check_registered(rec, ctid, node, d, now())
+    assert why.startswith("status_unavailable")
+    [entry] = d.dissent()
+    assert (entry["operator"], entry["kind"], entry["subject"]) == ("operator-1", "record_withdrawn", ctid)
+    check = ir.subject_record_check(node, d, {ctid: rec})
+    assert check({"ctid": ctid, "digest": ir.digest(rec)}, agent.public_key_hex, now()).startswith("status_unavailable")
+
+
+def test_a_retraction_two_operators_report_is_a_withdrawal(node):
+    controller = Site(node, 46)
+    agent = ta.Signer.generate()
+    # Two operators reading the same ledger state.
+    d = TipNodeDirectory([{"url": node, "operator": "operator-1"}, {"url": node, "operator": "operator-2"}])
+    d.follow(controller.tip)
+    assert d.sync()
+    rec, ctid = registered_agent_record(node, controller, agent)
+    _retract(node, controller, ctid)
+    assert ir.check_registered(rec, ctid, node, d, now())[0] == "record_withdrawn: the content record was retracted"
+    assert d.dissent() == []

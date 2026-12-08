@@ -1885,6 +1885,8 @@ class SiteGateway:
             if why is not None:
                 if why.startswith("record_withdrawn"):
                     self.withdrawn_agent_keys.add(body["agent_key"])
+                if why.startswith("status_unavailable"):
+                    extra.setdefault("status_seen", {})["dissent"] = copy.deepcopy(self.directory.dissent())
                 return why
         elif body["agent_key"] in self.withdrawn_agent_keys:
             return "record_withdrawn: this key's interim agent record was withdrawn"
