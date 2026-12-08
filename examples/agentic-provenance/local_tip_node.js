@@ -166,6 +166,21 @@ async function main() {
     res.json({ domain, tip_id });
   });
 
+  // A hostile or faulty node for the item 6 tests: it lists a revocation
+  // with no signed transaction behind it, or reports a TIP-ID as inactive.
+  // Only this node is changed; the other nodes keep the true state.
+  harness.post("/fake-revocation", (req, res) => {
+    const at = nowMs();
+    dag.addRevocation(req.body.tip_id, "REVOKE_VOLUNTARY", at, req.body.tx_id || null);
+    res.json({ tip_id: req.body.tip_id, timestamp: at });
+  });
+
+  harness.post("/set-status", (req, res) => {
+    const rec = dag.getIdentity(req.body.tip_id);
+    dag.saveIdentity({ ...rec, status: req.body.status });
+    res.json({ tip_id: req.body.tip_id, status: req.body.status });
+  });
+
   harness.post("/commit", (req, res) => {
     round += 1;
     const txs = queued.splice(0);

@@ -637,6 +637,17 @@ class IdentityDirectory:
         TipNodeDirectory). The in-memory copy reads no nodes: None."""
         return None
 
+    def disputed(self, tip_identity: str) -> list[dict]:
+        """Unverified refusals about this TIP-ID that still stop its chains
+        (item 6). The in-memory copy has none; TipNodeDirectory keeps them."""
+        return []
+
+    def dissent(self) -> list[dict]:
+        return []
+
+    def identity_inactive(self, tip_identity: str) -> bool:
+        return False
+
     def identity_revoked_at(self, tip_identity: str) -> int | None:
         """When the TIP-ID itself was revoked on TIP, or None. The in-memory
         copy has no TIP-ID revocations; a node-backed directory does."""
@@ -1897,7 +1908,7 @@ class SiteGateway:
                     return f"status_unavailable: {self.directory.last_sync_error}"
             if now - self.directory.last_sync_at > limit:
                 return "status_unavailable: the status read is older than max_status_age"
-            extra["status_seen"] = {"read_at": self.directory.last_sync_at,
+            extra["status_seen"] = {**extra.get("status_seen", {}), "read_at": self.directory.last_sync_at,
                                     "ledger_tx": self.directory.last_ledger_tx,
                                     "operators": list(self.directory.last_sync_operators)}
         # Item 13: a fresh live statement for anything beyond read and inspect
@@ -2039,11 +2050,25 @@ class SiteGateway:
         for rv in revocations:
             self.directory.publish_revocation(rv, now, delegations)
         by_id = {record_id(d): d for d in delegations}
+        # Item 6 (1.12): a refusal reported by one node that this site could
+        # not verify still stops the chain, never degraded, and names the node.
+        # It is decided before the chain's signatures, so a disputed key change
+        # answers status_unavailable rather than a signature failure.
+        dissent = self.directory.dissent()
+        if dissent:
+            extra.setdefault("status_seen", {})["dissent"] = copy.deepcopy(dissent)
+        first = by_id.get(body["chain"][0]) if body.get("chain") else None
+        root_issuer = (first or {}).get("body", {}).get("issuer") if isinstance(first, dict) else None
+        if isinstance(root_issuer, str) and self.directory.disputed(root_issuer):
+            return decide("rejected", "status_unavailable: a node reports a refusal for the root issuer "
+                                      "that could not be verified; see status_seen.dissent")
         auth = check_authority(body, by_id, revocations, self.directory, now)
         if self.profile == "interim":
             extra["profile"] = "interim"
         if auth.status != VALID:
             return decide("rejected", auth.reason)
+        if self.directory.identity_inactive(auth.principal):
+            return decide("rejected", "issuer_inactive: the root issuer's TIP-ID is not active")
         if self.profile == "interim":
             why = self._interim_checks(request, body, by_id, approval, anchor_ctid, now, extra)
             if why is not None:

@@ -89,6 +89,11 @@ def dead_url():
         return f"http://127.0.0.1:{s.getsockname()[1]}"
 
 
+def get(url):
+    with urllib.request.urlopen(url, timeout=10) as resp:
+        return json.loads(resp.read())
+
+
 def post(url, body):
     req = urllib.request.Request(url, json.dumps(body).encode(), {"content-type": "application/json"})
     try:
@@ -502,3 +507,74 @@ def test_api_keys_are_checked_before_use_and_stay_in_the_header(node):
     assert h.directory._api_keys[node] == HARNESS_KEY
     assert NodeRateLimited.kind == "rate_limited" and NodeKeyRefused.kind == "api_key_refused"
     assert issubclass(NodeRateLimited, NodeUnavailable) and issubclass(NodeKeyRefused, NodeUnavailable)
+
+
+# -- Item 6 (TIP for AI Agents 1.12): refusals one node reports alone ---------
+
+def _receipt(out):
+    return out["receipt"]["body"]
+
+
+def test_a_revocation_one_node_lists_without_a_signed_transaction_stops_the_chain(node, node_b):
+    h = Hospital(node, node_b)
+    assert decision(h.read(0, 1)[1])[0] == "committed"
+    post(f"{node_b}/_harness/fake-revocation", {"tip_id": h.tip})      # no transaction behind it
+    assert h.directory.sync()
+    assert h.directory.identity_revoked_at(h.tip) is None             # not confirmed
+    rb = _receipt(h.read(0, 1)[1])
+    assert rb["decision"] == "rejected" and rb["reason"].startswith("status_unavailable")
+    [d] = rb["status_seen"]["dissent"]
+    assert d["operator"] == "operator-2" and d["kind"] == "revocation" and d["subject"] == h.tip and d["open"]
+    assert "status_mode" not in rb                                      # never degraded
+
+
+def test_a_revocation_one_node_lists_with_a_verified_transaction_is_applied(node, node_b):
+    h = Hospital(node, node_b)
+    h.revoke(on=[node_b])                                             # a real REVOKE, signed by the VP
+    assert h.directory.sync()
+    assert h.directory.identity_revoked_at(h.tip) is not None
+    assert h.directory.dissent() == []
+    assert "was revoked" in decision(h.read(0, 1)[1])[1]
+
+
+def test_a_transaction_for_another_tip_id_does_not_verify(node, node_b):
+    other = Hospital(node, node_b)
+    other.revoke(on=[node_b])
+    tx_id = next(r["tx_id"] for r in get(f"{node_b}/v1/revocations")["data"]["revocations"]
+                 if r["tip_id"] == other.tip)
+    h = Hospital(node, node_b)
+    post(f"{node_b}/_harness/fake-revocation", {"tip_id": h.tip, "tx_id": tx_id})
+    assert h.directory.sync()
+    assert h.directory.identity_revoked_at(h.tip) is None
+    assert decision(h.read(0, 1)[1])[1].startswith("status_unavailable")
+
+
+def test_an_inactive_tip_id_from_one_node_is_dissent_and_from_two_operators_is_a_refusal(node, node_b):
+    h = Hospital(node, node_b)
+    post(f"{node_b}/_harness/set-status", {"tip_id": h.tip, "status": "suspended"})
+    assert h.directory.sync()
+    rb = _receipt(h.read(0, 1)[1])
+    assert rb["reason"].startswith("status_unavailable")
+    assert [d["kind"] for d in rb["status_seen"]["dissent"]] == ["inactive"]
+    post(f"{node}/_harness/set-status", {"tip_id": h.tip, "status": "suspended"})
+    assert h.directory.sync()
+    assert decision(h.read(0, 1)[1])[1].startswith("issuer_inactive")
+
+
+def test_a_key_change_one_node_reports_alone_is_dissent(node, node_b):
+    h = Hospital(node, node_b)
+    h.rotate(bytes([0xEC]) * 32, on=[node])
+    assert h.directory.sync()
+    rb = _receipt(h.read(0, 1)[1])
+    assert rb["decision"] == "rejected"
+    assert {(d["operator"], d["kind"]) for d in rb["status_seen"]["dissent"]} == {("operator-1", "key_change")}
+
+
+def test_the_dissent_record_stays_until_the_operator_removes_the_node(node, node_b):
+    h = Hospital(node, node_b)
+    post(f"{node_b}/_harness/fake-revocation", {"tip_id": h.tip})
+    assert h.directory.sync() and h.directory.sync()
+    assert len(h.directory.dissent()) == 1                         # a later read does not drop it
+    h.directory.nodes = [n for n in h.directory.nodes if n["url"] != node_b.rstrip("/")]
+    assert h.directory.sync()
+    assert h.directory.dissent() == [] and h.directory.disputed(h.tip) == []
