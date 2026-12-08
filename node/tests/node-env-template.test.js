@@ -17,6 +17,7 @@ const { renderEnvFromExample, productionEnvDefaults } = require(path.resolve(__d
 const CREDENTIALS = [
   "TIP_CLASSIFIER_KEY",
   "TIP_METRICS_TOKEN",
+  "TIP_OVERSIGHT_TOKEN",
   "TIP_NODE_PRIVATE_KEY",
   "DATABASE_URL",
   "AWS_ACCESS_KEY_ID",
