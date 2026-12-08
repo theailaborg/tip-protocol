@@ -136,9 +136,13 @@ class Clinic:
         self.responder = ls.Responder(ta.Signer.generate(), "operator-live", "https://live.example/o", self.now,
                                       {ORIGIN: self.site_key.public_key_hex})
         self.gw.live_check = ls.LiveCheck(self.site_key, ORIGIN, lambda uri, r: self.responder.answer(r))
+        # Item 18: the approval device's record, on a stand-in ledger here;
+        # test_interim_devices.py reads device records from a node.
+        import interim_devices as idev
         self.device = tap.Authenticator()
-        self.gw.approval_desk = tap.ApprovalDesk(self.site_key, self.now, {self.owner.tip: self.device.public_key_pem},
-                                                 tap.anchor_check(node))
+        self.devices = idev.MemoryLedger()
+        self.chain = idev.enroll_first_device(self.devices, self.owner.tip, self.device, self.now() - 48 * HOUR)
+        self.gw.approval_desk = tap.ApprovalDesk(self.site_key, self.now, self.devices, tap.anchor_check(node))
         fields = {"profile": "interim", "issuer_epoch": 0, "max_status_age": 60, "on_status_unavailable": "refuse",
                   "subject_record": {"ctid": rctid, "digest": ir.digest(rec)},
                   "approval_policy": {"threshold": 1, "approvers": [self.owner.tip], "timeout": 300},
@@ -154,7 +158,8 @@ class Clinic:
 
     def approve(self, req, register=True, registrar=None):
         ch = self.gw.approval_desk.challenge(req)
-        ap = tap.make_approval(self.owner.tip, req, ch, self.device, self.now() - 1000, self.now() + 600_000)
+        ap = tap.make_approval(self.owner.tip, req, ch, self.device, self.now() - 1000, self.now() + 600_000,
+                               device_chain=self.chain)
         ctid = (sa.register_digest(self.node, tap.approval_digest(ap), (registrar or self.owner).sign_register)["ctid"]
                 if register else None)
         return ap, ctid

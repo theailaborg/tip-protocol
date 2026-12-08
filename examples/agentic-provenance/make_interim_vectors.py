@@ -28,6 +28,7 @@ import rfc9162
 import run_profile as rp
 import stop_notice as sn
 import tip_agentic as ta
+import interim_devices as idev
 import tip_approval as tap
 
 T0 = 1_800_000_000_000
@@ -95,6 +96,23 @@ def build() -> dict:
                           content=b"x", base=b"synthetic")
     desk_a = tap.ApprovalDesk(s["site"], lambda: now[0], {}, lambda a, c: (False, "", None))
     add("tip-challenge/1", desk_a.challenge(req), "signed_by_field", key_field="receipt_key")
+    # Item 18 (1.12): a first device endorsed by the Verification Provider, and
+    # a later device endorsed by the first device's WebAuthn assertion.
+    vp = ta.Signer.from_seed(bytes([9]) * 32)
+    phone = tap.Authenticator(private_value=0x1001)
+    key = tap.Authenticator(private_value=0x2002)
+    first_body = idev.device_body(pid, phone, "separate_device", label="phone", endorsed_by="verified",
+                                  not_before=T0, expires=T0 + 365 * 24 * HOUR,
+                                  vp={"vp_id": "tip://vp/v_vectors", "key_thumbprint": idev.vp_thumbprint(vp.public_key_hex)},
+                                  verified_at=T0)
+    first = idev.first_device(vp, first_body)
+    add("tip-interim-device/1 first device", first, "device_first", public_key=vp.public_key_hex,
+        context=idev.CONTEXT.decode(), digest=idev.digest(first_body))
+    later_body = idev.device_body(pid, key, "roaming", label="security key",
+                                  endorsed_by={"ctid": "tip://c/AG-device-1", "digest": idev.digest(first_body)},
+                                  not_before=T0 + 25 * HOUR, expires=T0 + 60 * 24 * HOUR)
+    add("tip-interim-device/1 later device", idev.later_device(phone, later_body), "device_later",
+        endorser=first_body, digest=idev.digest(later_body), origins=list(tap.ORIGINS))
     launcher = rp.Launcher(s["launcher"], ta.tip_id("IN", s["launcher"].public_key_hex), "https://runs.example",
                            lambda: now[0])
     rreq = rp.run_request(s["principal"], pid, trigger={"kind": "manual", "source": pid}, launcher=launcher.owner,
@@ -121,8 +139,11 @@ def build() -> dict:
         {"name": "tip-interim-agent/1 with the signatures swapped",
          "object": {**agent_rec, "agent_key_signature": agent_rec["controller_signature"]},
          "public_key": s["agent"].public_key_hex, "field": "agent_key_signature"},
+        {"name": "tip-interim-device/1 signed by the provider without the context",
+         "object": {"body": first_body, "endorsement": {"vp_signature": vp._sk.sign(idev.body_bytes(first_body)).hex()}},
+         "public_key": vp.public_key_hex, "device_context": idev.CONTEXT.decode()},
     ]
-    return {"version": 1, "standard": "TIP for AI Agents 1.11, Section 23.2", "records": records,
+    return {"version": 1, "standard": "TIP for AI Agents 1.11 and 1.12, Section 23.2", "records": records,
             "rfc9162": proofs, "negative": negative}
 
 

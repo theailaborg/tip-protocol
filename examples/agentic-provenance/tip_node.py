@@ -427,15 +427,86 @@ class TipNodeDirectory(ta.IdentityDirectory):
             data = reply.get("data", reply) if isinstance(reply, dict) else {}
             if isinstance(data, dict) and data.get("status") == "retracted":
                 reporting.append(node)
+        seen = self._settle_lone(reporting, "record_withdrawn", ctid, "alone reports the interim record retracted")
+        return {"confirmed": "withdrawn", "disputed": "disputed"}.get(seen)
+
+    def _settle_lone(self, reporting: list[dict], kind: str, subject: str, detail: str) -> str | None:
+        """Item 6 for one subject: "confirmed" where nodes of two operators
+        report it (or one operator is configured), "disputed" where one
+        operator alone does (the nodes are kept in dissent), else None."""
         if not reporting:
             return None
-        operators = {n["operator"] for n in self.nodes}
-        if len(operators) < 2 or len({n["operator"] for n in reporting}) >= 2:
-            return "withdrawn"
+        if len({n["operator"] for n in self.nodes}) < 2 or len({n["operator"] for n in reporting}) >= 2:
+            return "confirmed"
         for node in reporting:
-            self._dispute(node["url"], node["operator"], "record_withdrawn", ctid,
-                          "alone reports the interim record retracted")
+            self._dispute(node["url"], node["operator"], kind, subject, detail)
         return "disputed"
+
+    def digest_retracted(self, owner: str, record_digest: str) -> str | None:
+        """Item 18 (1.12): a device record whose digest the ledger shows
+        registered and then retracted never counts again, under any later
+        registration of the same bytes. Each node's retracted registrations by
+        `owner` (GET /v1/content?author=&status=retracted) are searched for the
+        digest. Returns "withdrawn", "disputed" (one operator alone) or None."""
+        want = ta.shake256(record_digest)          # the node hashes the registered text
+        reporting = []
+        for node in self.nodes:
+            cursor, found, pages = None, False, 0
+            try:
+                while not found and pages < 20:
+                    q = {"author": owner, "status": "retracted", "limit": 100}
+                    if cursor:
+                        q["cursor"] = cursor
+                    page = self._fetch(node["url"], "/v1/content?" + urllib.parse.urlencode(q))
+                    page = page.get("data", page) if isinstance(page, dict) else {}
+                    for item in page.get("items", []):
+                        rec = self._fetch(node["url"], "/v1/content/" + urllib.parse.quote(item["ctid"], safe=""))
+                        rec = rec.get("data", rec) if isinstance(rec, dict) else {}
+                        if rec.get("content_hash") == want and rec.get("status") == "retracted":
+                            found = True
+                            break
+                    cursor, pages = page.get("next_cursor"), pages + 1
+                    if not cursor:
+                        break
+            except Exception:
+                continue
+            if found:
+                reporting.append(node)
+        seen = self._settle_lone(reporting, "record_withdrawn", record_digest,
+                                 "alone reports the device record retracted")
+        return {"confirmed": "withdrawn", "disputed": "disputed"}.get(seen)
+
+    def vp_record(self, vp_id) -> tuple[str, str | None]:
+        """Item 18 (1.12): the Verification Provider's record, read from every
+        node under item 6. ("active", key) only where every node read serves
+        it active with the same key; ("inactive", key) where two operators say
+        so; ("disputed", None) where one operator alone reports it inactive or
+        the nodes serve different keys; ("unavailable", None) otherwise."""
+        if not isinstance(vp_id, str) or not vp_id:
+            return "unavailable", None
+        reads = []
+        for node in self.nodes:
+            try:
+                vp = self._get(node["url"], f"/v1/vp/{urllib.parse.quote(vp_id, safe='')}")
+            except Exception:
+                continue
+            vp = vp.get("data", vp)
+            reads.append((node, vp.get("status"), vp.get("public_key")))
+        if len({n["operator"] for n, _, _ in reads}) < min(2, len({n["operator"] for n in self.nodes})):
+            return "unavailable", None
+        keys = {k for _, _, k in reads}
+        if len(keys) != 1 or not isinstance(next(iter(keys)), str):
+            for node, _, _ in reads:
+                self._dispute(node["url"], node["operator"], "vp_key", vp_id, "serves a different provider key")
+            return "disputed", None
+        key = keys.pop()
+        inactive = [n for n, status, _ in reads if status != "active"]
+        seen = self._settle_lone(inactive, "vp_inactive", vp_id, "alone reports the provider inactive")
+        if seen == "confirmed":
+            return "inactive", key
+        if seen == "disputed":
+            return "disputed", None
+        return "active", key
 
     def identity_inactive(self, tip_identity: str) -> bool:
         return tip_identity in self._inactive

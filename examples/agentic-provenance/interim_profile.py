@@ -193,6 +193,8 @@ def verify(bundle: dict, directory: ta.IdentityDirectory) -> dict:
     qualifiers = ["approved"] if "approval" in receipt else []
     if receipt.get("anchor_ctid"):
         qualifiers.append("anchored_each")
+    if base.answers.get("device_checked"):                                 # item 18 (1.12)
+        qualifiers.append("device_checked")
     if receipt.get("run_ref"):                                              # item 14
         qualifiers.append("run_bound")
         if receipt.get("trigger_seen") == "launcher_stated":

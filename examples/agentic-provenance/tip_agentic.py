@@ -342,6 +342,10 @@ class IdentityDirectory:
         # False when this copy holds identity keys but not the revocation
         # registry, so it cannot show that nothing was revoked.
         self.registry_available = True
+        # Item 18 (1.12): ledger reads for interim device records
+        # (interim_devices.DeviceLedger), so a verifier can check a TIP
+        # Approval's device chain; None leaves it not_checked.
+        self.approval_devices = None
 
     def without_registry(self) -> "IdentityDirectory":
         """A copy with identity keys only, as a verifier holding an identity
@@ -1946,6 +1950,8 @@ class SiteGateway:
             return "approval_required: this site takes no TIP Approval"
         why, fields = self.approval_desk.check(approval, request, root, anchor_ctid)
         if why is not None:
+            if "status_seen.dissent" in why and hasattr(self.directory, "dissent"):
+                extra.setdefault("status_seen", {})["dissent"] = copy.deepcopy(self.directory.dissent())
             return why
         self.approval_desk.consume(approval)
         extra.update(fields)
@@ -2516,14 +2522,18 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
             if isinstance(approval, dict) and approval.get("typ") == "tip-approval/1" \
                     and rb.get("profile") == "interim":
                 # Section 23.2 item 16: a TIP Approval's one signature is its
-                # registration on TIP (anchor_ctid); the WebAuthn assertion is
-                # checked when the approver's credential key is known.
+                # registration on TIP (anchor_ctid). Item 18 (1.12): its device
+                # chain and assertion are checked where the verifier can read
+                # the ledger (directory.approval_devices), and the result
+                # carries device_checked; otherwise they are not_checked.
                 import tip_approval
                 problem, unchecked = tip_approval.verify_recorded(
-                    approval, request, rb, auth.principal, bundle.get("approver_credential"))
+                    approval, request, rb, auth.principal, getattr(directory, "approval_devices", None))
                 if problem is not None:
                     return Verdict(INVALID, [problem], answers)
                 not_checked.extend(unchecked)
+                if not unchecked:
+                    answers["device_checked"] = True
             else:
                 if not isinstance(approval, dict) or not isinstance(approval.get("body"), dict) \
                         or record_id(approval) != rb["approval"]:

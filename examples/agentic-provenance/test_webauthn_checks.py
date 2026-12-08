@@ -56,7 +56,10 @@ def test_the_site_remembers_sign_counts_so_a_cloned_credential_is_refused():
     owner_id = ta.tip_id("IN", owner.public_key_hex)
     now = [1_800_000_000_000]
     d = tap.Authenticator()
-    desk = tap.ApprovalDesk(site, lambda: now[0], {owner_id: d.public_key_pem}, lambda a, c: (True, "", now[0]))
+    import interim_devices as idev
+    devices = idev.MemoryLedger()
+    chain = idev.enroll_first_device(devices, owner_id, d, now[0] - 2 * 86_400_000)
+    desk = tap.ApprovalDesk(site, lambda: now[0], devices, lambda a, c: (True, "", now[0]))
     root = {"body": {"issuer": owner_id}}
 
     def approve(state=None):
@@ -65,7 +68,7 @@ def test_the_site_remembers_sign_counts_so_a_cloned_credential_is_refused():
         saved = d.sign_count
         if state is not None:
             d.sign_count = state                       # a clone that starts from an old count
-        ap = tap.make_approval(owner_id, req, ch, d, now[0], now[0] + 60_000)
+        ap = tap.make_approval(owner_id, req, ch, d, now[0], now[0] + 60_000, device_chain=chain)
         if state is not None:
             d.sign_count = saved
         return req, ap

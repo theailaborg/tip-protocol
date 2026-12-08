@@ -1,7 +1,8 @@
 """
-TIP Approval under the interim profile of TIP for AI Agents 1.11
+TIP Approval under the interim profile of TIP for AI Agents 1.11 and 1.12
 (Section 23.2 item 16, Section 12.13), with a WebAuthn assertion from a
-second device.
+second device that an interim device record names (item 18, from 1.12; see
+interim_devices.py).
 
 Flow, for the five approval verbs (this example's endpoints grant only
 delete; transfer, purchase, send_message and publish have no endpoint here,
@@ -14,19 +15,21 @@ so make_scope refuses them):
    assertion over the challenge digest. user presence and user verification
    must both be set; the class is separate_device or roaming.
 3. The approver's client builds tip-approval/1 {approver, request,
-   challenge, authenticator_class, webauthn, issued_at, expires_at} and
+   challenge, authenticator_class, webauthn, device_chain, issued_at,
+   expires_at} and
    registers its digest on TIP. That registration's one signature, under the
    approver's TIP-ID, is the approval's signature: the object carries no
    other signature.
 4. The agent sends the approval and the registration's CTID. The site checks
-   the challenge is its own, unused and unexpired, the assertion against the
-   credential key recorded for the approver, then that the registration is
+   the challenge is its own, unused and unexpired, the device chain and the
+   assertion under the approving device's recorded key (device_not_usable
+   otherwise), then that the registration is
    committed, by the approver, of this digest, inside the window
    (anchor_unavailable otherwise), and consumes the challenge in the same
    atomic step as its decision.
 
 WebAuthn here is ES256 (P-256, ECDSA with SHA-256): authenticatorData flags
-UP (0x01) and UV (0x04), clientDataJSON {type: "webauthn.get", challenge,
+UP (0x01) and UV (0x04) set and BE (0x08, backup eligible) clear, clientDataJSON {type: "webauthn.get", challenge,
 origin}, signature over authenticatorData || SHA-256(clientDataJSON).
 
 License: TIPCL-1.0 (see ../../LICENSE.txt).
@@ -57,7 +60,7 @@ MAX_OPEN_CHALLENGES = 5
 
 class ChallengeRefused(ValueError):
     """The site will not issue another approval challenge right now."""
-UP, UV = 0x01, 0x04
+UP, UV, BE = 0x01, 0x04, 0x08
 # The relying party and origin this example's approval client runs on. A
 # deployment sets its own; an assertion made for any other is refused.
 RP_ID = "approve.example"
@@ -76,10 +79,15 @@ class Authenticator:
     """A software stand-in for a second device (tests only): an ES256
     credential that signs WebAuthn assertions."""
 
-    def __init__(self, rp_id: str = "approve.example", user_verified: bool = True) -> None:
-        self._sk = ec.generate_private_key(ec.SECP256R1())
-        self.credential_id = b64u(secrets.token_bytes(16))
+    def __init__(self, rp_id: str = "approve.example", user_verified: bool = True,
+                 backup_eligible: bool = False, private_value: int | None = None) -> None:
+        # private_value fixes the key, for test vectors only.
+        self._sk = (ec.derive_private_key(private_value, ec.SECP256R1()) if private_value
+                    else ec.generate_private_key(ec.SECP256R1()))
+        self.credential_id = b64u(hashlib.sha256(b"cred" + private_value.to_bytes(32, "big")).digest()[:16]
+                                  if private_value else secrets.token_bytes(16))
         self.rp_id, self.user_verified = rp_id, user_verified
+        self.backup_eligible = backup_eligible   # a synced passkey sets this
         self.sign_count = 0
 
     @property
@@ -89,7 +97,7 @@ class Authenticator:
 
     def assert_(self, challenge: bytes, origin: str = "https://approve.example") -> dict:
         self.sign_count += 1
-        flags = UP | (UV if self.user_verified else 0)
+        flags = UP | (UV if self.user_verified else 0) | (BE if self.backup_eligible else 0)
         auth_data = hashlib.sha256(self.rp_id.encode()).digest() + bytes([flags]) + self.sign_count.to_bytes(4, "big")
         client = json.dumps({"type": "webauthn.get", "challenge": b64u(challenge), "origin": origin},
                             separators=(",", ":")).encode()
@@ -126,6 +134,8 @@ def verify_assertion(assertion: dict, challenge: bytes, public_key_pem: str,
         return "the WebAuthn assertion was made at another origin"
     if not auth[32] & UP or not auth[32] & UV:
         return "the authenticator did not verify the user (UP and UV flags)"
+    if auth[32] & BE:
+        return "the credential is backup eligible (a synced credential never counts)"
     count = int.from_bytes(auth[33:37], "big")
     if prior_sign_count is not None and (count or prior_sign_count) and count <= prior_sign_count:
         return "the authenticator's sign count did not move forward (possible cloned credential)"
@@ -144,12 +154,14 @@ class ApprovalDesk:
     """The site's side of TIP Approval: issues challenges, checks approvals."""
 
     def __init__(self, site_signer: ta.Signer, clock: Callable[[], int],
-                 credentials: dict[str, str], anchor: Callable[[dict, str], tuple[bool, str, int | None]],
+                 devices, anchor: Callable[[dict, str], tuple[bool, str, int | None]],
                  rp_id: str = RP_ID, origins: tuple[str, ...] = ORIGINS) -> None:
         self.site_signer, self.clock = site_signer, clock
+        # rp_id is the default for an Authenticator; each assertion is checked
+        # against its device record's rp_id and these origins (item 18).
         self.rp_id, self.origins = rp_id, tuple(origins)
-        self._sign_counts: dict[str, int] = {}   # credential public key -> last sign count seen
-        self.credentials = credentials           # approver TIP-ID -> credential public key (PEM)
+        self._sign_counts: dict[str, int] = {}   # device public key (COSE) -> last sign count seen
+        self.devices = devices                   # interim_devices.DeviceLedger (item 18)
         self.anchor = anchor                     # (approval, ctid) -> (ok, reason, ledger time)
         self._open: dict[str, dict] = {}         # challenge_id -> challenge
         self._used: set[str] = set()
@@ -212,29 +224,37 @@ class ApprovalDesk:
             return "approval_required: the challenge expired", {}
         if approval.get("authenticator_class") not in CLASSES:
             return "approval_required: approval_authenticator_class must be separate_device or roaming", {}
-        pem = self.credentials.get(approval["approver"])
-        if pem is None:
-            return "approval_required: no credential is recorded for the approver", {}
-        why = verify_assertion(approval.get("webauthn") or {}, challenge_digest(ch), pem,
-                               self.rp_id, self.origins, self._sign_counts.get(pem))
+        # Item 18 (1.12): the device must be one an interim device record names,
+        # in effect, unwithdrawn and past its wait; the assertion is verified
+        # under that record's key. The UV flag alone is never enough.
+        import interim_devices
+        chain = approval.get("device_chain")
+        try:
+            prior = self._sign_counts.get(chain[0]["record"]["body"]["public_key"])
+        except (TypeError, KeyError, IndexError):
+            prior = None
+        why, device = interim_devices.check_chain(chain, approval["approver"], now, self.devices, self.origins,
+                                                  approval.get("webauthn") or {}, challenge_digest(ch), prior)
         if why:
-            return f"approval_required: {why}", {}
+            return f"device_not_usable: {why}", {}
+        if device["class"] != approval["authenticator_class"]:
+            return "device_not_usable: the approval states a class its device record does not", {}
         if not isinstance(ctid, str):
             return "anchor_unavailable: no registration CTID was sent", {}
         ok, why, ledger_time = self.anchor(approval, ctid)
         if not ok:
             return f"anchor_unavailable: {why}", {}
         return None, {"approval": approval_digest(approval), "anchor_ctid": ctid, "anchor_ledger_time": ledger_time,
-                      "approval_authenticator_class": approval["authenticator_class"]}
+                      "approval_authenticator_class": approval["authenticator_class"],
+                      "approval_device": device["ctid"]}
 
     def consume(self, approval: dict) -> None:
         cid = approval["challenge"]["body"]["challenge_id"]
         self._used.add(cid)
         self._open.pop(cid, None)
         self._issuer_of.pop(cid, None)
-        pem = self.credentials.get(approval["approver"])
-        if pem is not None:
-            self._sign_counts[pem] = sign_count(approval["webauthn"])
+        key = approval["device_chain"][0]["record"]["body"]["public_key"]
+        self._sign_counts[key] = sign_count(approval["webauthn"])
 
 
 def approval_digest(approval: dict) -> str:
@@ -242,25 +262,32 @@ def approval_digest(approval: dict) -> str:
 
 
 def make_approval(approver_id: str, request: dict, challenge: dict, authenticator: Authenticator,
-                  issued_at: int, expires_at: int, authenticator_class: str = "separate_device") -> dict:
+                  issued_at: int, expires_at: int, authenticator_class: str = "separate_device",
+                  device_chain: list | None = None) -> dict:
     """The approver's client: the person approves on the second device. The
-    result is registered on TIP (its one signature) before it is returned."""
+    approval carries device_chain (item 18): the device's record and every
+    record back to a first device. The result is registered on TIP (its one
+    signature) before it is returned."""
     return {"typ": "tip-approval/1", "v": 1, "approver": approver_id, "request": ta.record_id(request),
             "challenge": challenge, "authenticator_class": authenticator_class,
             "webauthn": authenticator.assert_(challenge_digest(challenge)),
-            "issued_at": issued_at, "expires_at": expires_at}
+            "device_chain": list(device_chain or []), "issued_at": issued_at, "expires_at": expires_at}
 
 
 def verify_recorded(approval: dict, request: dict, receipt: dict, principal: str,
-                    credential_pem: str | None) -> tuple[str | None, list[str]]:
+                    devices=None, skew_ms: int = 300_000, origins: tuple[str, ...] = ORIGINS
+                    ) -> tuple[str | None, list[str]]:
     """For a verifier reading a receipt later: the TIP Approval the receipt
     names, for this request, by the root issuer, on a challenge the site
-    signed with the key that signed the receipt, anchored.
+    signed with the key that signed the receipt, anchored, from a device its
+    chain shows usable (item 18).
 
     Returns (problem, not_checked). A problem means the approval is invalid.
-    Without the approver's credential the WebAuthn assertion cannot be
-    checked, so it is listed in not_checked and the verdict can be no better
-    than indeterminate (Appendix B); it never passes unchecked."""
+    Without ledger reads (`devices`, an interim_devices.DeviceLedger) the
+    device chain and the assertion cannot be checked, so they are listed in
+    not_checked and the verdict can be no better than indeterminate
+    (Appendix B); they never pass unchecked. The wait is compared with
+    decided_at less the allowed skew."""
     if approval_digest(approval) != receipt.get("approval"):
         return "approval differs from the one the Receipt names", []
     if approval.get("approver") != principal or approval.get("request") != ta.record_id(request):
@@ -271,11 +298,16 @@ def verify_recorded(approval: dict, request: dict, receipt: dict, principal: str
         return "the approval's challenge was not signed by this site for this request", []
     if not receipt.get("anchor_ctid") or receipt.get("anchor_ledger_time") is None:
         return "the approval was not anchored before the action", []
-    if credential_pem is None:
-        return None, ["approval_assertion"]
-    why = verify_assertion(approval.get("webauthn") or {}, challenge_digest(ch), credential_pem)
+    if devices is None:
+        return None, ["approval_device"]
+    import interim_devices
+    why, device = interim_devices.check_chain(approval.get("device_chain"), principal,
+                                              receipt["decided_at"] - skew_ms, devices, origins,
+                                              approval.get("webauthn") or {}, challenge_digest(ch))
     if why:
-        return why, []
+        return f"device_not_usable: {why}", []
+    if receipt.get("approval_device") not in (None, device["ctid"]):
+        return "the receipt names another approval device", []
     return None, []
 
 

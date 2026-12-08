@@ -85,7 +85,8 @@ def test_delete_steps_up_with_input_required_and_a_tip_approval():
     c, m, server, client = setup()
 
     def owner_approves(request, challenge):
-        ap = tap.make_approval(c.owner_id, request, challenge, c.device, c.now, c.now + 300_000)
+        ap = tap.make_approval(c.owner_id, request, challenge, c.device, c.now, c.now + 300_000,
+                               device_chain=c.chain)
         ctid = "tip://c/AG-approval-1"
         c.ledger[ctid] = (tap.approval_digest(ap), c.owner_id)        # registered before it is returned
         return ap, ctid
@@ -112,7 +113,8 @@ def test_after_the_approved_delete_the_same_request_is_a_replay():
     client.server = lambda msg, h: (sent.append(msg), server.handle(msg, h))[1]
 
     def owner_approves(request, challenge):
-        ap = tap.make_approval(c.owner_id, request, challenge, c.device, c.now, c.now + 300_000)
+        ap = tap.make_approval(c.owner_id, request, challenge, c.device, c.now, c.now + 300_000,
+                               device_chain=c.chain)
         c.ledger["tip://c/AG-a2"] = (tap.approval_digest(ap), c.owner_id)
         return ap, "tip://c/AG-a2"
 
@@ -129,7 +131,8 @@ def test_a_request_refused_for_any_other_reason_cannot_come_back():
     client.server = lambda msg, h: (sent.append(msg), server.handle(msg, h))[1]
 
     def stranger_approves(request, challenge):
-        ap = tap.make_approval(c.other_id, request, challenge, c.device, c.now, c.now + 300_000)
+        ap = tap.make_approval(c.other_id, request, challenge, c.device, c.now, c.now + 300_000,
+                               device_chain=c.chain)
         c.ledger["tip://c/AG-a3"] = (tap.approval_digest(ap), c.other_id)
         return ap, "tip://c/AG-a3"
 

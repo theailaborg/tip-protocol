@@ -1,6 +1,7 @@
 """The interim-profile vectors, checked in Node with TIP's own crypto
 (verify_interim_vectors.js), and a tampered copy refused."""
 
+import base64
 import copy
 import json
 import pathlib
@@ -25,7 +26,32 @@ def test_node_checks_every_interim_record_and_proof():
     assert r.returncode == 0, r.stdout + r.stderr
     assert "FAIL" not in r.stdout and r.stdout.strip().endswith("checks passed")
     assert "PASS  tip-live/1: and not without it" in r.stdout      # the context is required
-    assert r.stdout.count("PASS  refused:") == 3
+    assert "PASS  tip-interim-device/1 first device: and not without it" in r.stdout
+    assert r.stdout.count("PASS  refused:") == 4
+
+
+@pytest.mark.parametrize("change", ["first_class", "later_label", "later_backup_flag", "later_origin"])
+def test_a_tampered_device_record_is_refused(tmp_path, change):
+    # Item 18 (1.12): a device record whose class, body or endorsing assertion
+    # is changed fails the independent Node.js check.
+    v = json.loads(FILE.read_text())
+    first = next(r for r in v["records"] if r["kind"] == "device_first")
+    later = next(r for r in v["records"] if r["kind"] == "device_later")
+    if change == "first_class":
+        first["object"]["body"]["class"] = "platform"
+    elif change == "later_label":
+        later["object"]["body"]["label"] = "another key"
+    elif change == "later_backup_flag":
+        a = later["object"]["endorsement"]["webauthn"]
+        raw = bytearray(base64.urlsafe_b64decode(a["authenticator_data"] + "=" * (-len(a["authenticator_data"]) % 4)))
+        raw[32] |= 0x08
+        a["authenticator_data"] = base64.urlsafe_b64encode(bytes(raw)).rstrip(b"=").decode()
+    else:
+        later["origins"] = ["https://other.example"]
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps(v))
+    r = run(path)
+    assert r.returncode == 1 and "FAIL  tip-interim-device/1" in r.stdout, r.stdout[-2000:]
 
 
 @pytest.mark.parametrize("where", ["stop", "live", "seal", "admission", "proof"])

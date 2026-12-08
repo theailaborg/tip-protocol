@@ -3,6 +3,7 @@ Synthetic data only."""
 
 import pytest
 
+import interim_devices as idev
 import interim_profile as ip
 import live_status as ls
 import tip_agentic as ta
@@ -40,10 +41,15 @@ class Clinic:
         self.gw.live_check = ls.LiveCheck(site, ORIGIN, lambda uri, req: self.responder.answer(req))
         # Item 16: the owner's second device, and the site's approval desk. The
         # anchor here is a stand-in ledger; test_seal_anchor.py uses a real node.
+        # Item 18 (1.12): the device is named by an interim device record,
+        # recorded two days earlier, on a stand-in ledger (test_interim_devices.py
+        # covers the record's rules and a real node).
         self.device = tap.Authenticator()
         self.ledger = {}
-        self.gw.approval_desk = tap.ApprovalDesk(site, lambda: self.now, {self.owner_id: self.device.public_key_pem},
-                                                 self.anchor)
+        self.devices = idev.MemoryLedger()
+        self.chain = idev.enroll_first_device(self.devices, self.owner_id, self.device, T0 - 2 * 24 * HOUR)
+        self.directory.approval_devices = self.devices
+        self.gw.approval_desk = tap.ApprovalDesk(site, lambda: self.now, self.devices, self.anchor)
         # These tests step through many approvals at one instant; the
         # challenge rate limit has its own tests (test_approval_limits.py).
         self.gw.approval_desk.max_per_window = self.gw.approval_desk.max_open = 100
@@ -70,7 +76,8 @@ class Clinic:
 
     def approve(self, req, approver=None, device=None, register=True):
         ch = self.gw.approval_desk.challenge(req)
-        ap = tap.make_approval(approver or self.owner_id, req, ch, device or self.device, self.now, self.now + 5 * MIN)
+        ap = tap.make_approval(approver or self.owner_id, req, ch, device or self.device, self.now, self.now + 5 * MIN,
+                               device_chain=self.chain)
         ctid = f"tip://c/AG-{len(self.ledger)}"
         if register:
             self.ledger[ctid] = (tap.approval_digest(ap), ap["approver"])
@@ -257,6 +264,10 @@ def test_item_13_stopped_suspended_narrowed_stale_and_forked_statements():
     entry = c2.responder.mandates[ta.record_id(m2)]
     entry["narrow"] = {"resources": [DOCS]}                      # changed without raising the version
     assert decided(c2.act([m2], "edit")[1])[1] == "live_stopped: two different statements with one version"
+    # Once seen, the site treats the mandate as stopped for good: a later,
+    # higher version that looks fine is still refused.
+    entry["narrow"], entry["version"] = None, entry["version"] + 1
+    assert decided(c2.act([m2], "edit")[1])[1].startswith("live_stopped")
     # A statement signed by another key is not accepted.
     c3 = Clinic()
     m3 = c3.mandate(["edit"])
@@ -286,10 +297,17 @@ def test_item_16_delete_needs_a_tip_approval_from_a_second_device_registered_fir
     ap, ctid = c.approve(req)
     c.device.user_verified = True
     assert "did not verify the user" in decided(c.act([m], "delete", request=req, approval=ap, anchor_ctid=ctid)[1])[1]
-    # Approved on a device whose credential is not the one recorded for the owner.
+    # Approved on a device no interim device record names (item 18).
     req = delete_request(c, m)
     ap, ctid = c.approve(req, device=tap.Authenticator())
-    assert "does not verify" in decided(c.act([m], "delete", request=req, approval=ap, anchor_ctid=ctid)[1])[1]
+    assert decided(c.act([m], "delete", request=req, approval=ap, anchor_ctid=ctid)[1])[1] \
+        == "device_not_usable: the assertion is not from the recorded credential"
+    req = delete_request(c, m)
+    ap, ctid = c.approve(req)
+    bare = {**ap, "device_chain": []}
+    c.ledger[ctid] = (tap.approval_digest(bare), bare["approver"])
+    assert decided(c.act([m], "delete", request=req, approval=bare, anchor_ctid=ctid)[1])[1] \
+        == "device_not_usable: no device_chain was sent"
     # Not registered on TIP before the action.
     req = delete_request(c, m)
     ap, ctid = c.approve(req, register=False)
@@ -313,18 +331,20 @@ def test_item_16_delete_needs_a_tip_approval_from_a_second_device_registered_fir
     b = out["receipt"]["body"]
     assert b["approval"] == tap.approval_digest(ap) and b["anchor_ctid"] == ctid
     assert b["approval_authenticator_class"] == "separate_device"
-    bundle = {**ta.evidence_bundle(req, out, [m], approval=ap), "approver_credential": c.device.public_key_pem}
+    assert b["approval_device"] == c.chain[0]["ctid"]
+    bundle = ta.evidence_bundle(req, out, [m], approval=ap)
     v = ip.verify(bundle, c.directory)
-    assert v["result"] == "indeterminate" and v["qualifiers"] == ["approved", "anchored_each"], v
+    assert v["result"] == "indeterminate" and v["qualifiers"] == ["approved", "anchored_each", "device_checked"], v
     forged = {**bundle, "approval": {**ap, "request": "00" * 32}}
     assert ip.verify(forged, c.directory)["result"] == "invalid"
-    # Without the approver's credential the assertion cannot be checked: the
-    # verdict names that check and is indeterminate, with no "approved".
-    no_cred = ta.evidence_bundle(req, out, [m], approval=ap)
-    base = ta.verify_evidence(no_cred, c.directory)
-    assert base.status == ta.INDETERMINATE and base.answers["not_checked"] == ["approval_assertion"]
-    v = ip.verify(no_cred, c.directory)
-    assert v["result"] == "indeterminate" and v["qualifiers"] == [] and v["not_checked"] == ["approval_assertion"]
+    # Without ledger reads the device chain and assertion cannot be checked:
+    # the verdict names that check and is indeterminate, with no "approved".
+    c.directory.approval_devices = None
+    base = ta.verify_evidence(bundle, c.directory)
+    assert base.status == ta.INDETERMINATE and base.answers["not_checked"] == ["approval_device"]
+    v = ip.verify(bundle, c.directory)
+    assert v["result"] == "indeterminate" and v["qualifiers"] == [] and v["not_checked"] == ["approval_device"]
+    c.directory.approval_devices = c.devices
     c.gw.store[DOCS + "note-1"] = b"synthetic note 1 again"
     assert "already used" in c.gw.approval_desk.check(ap, req, m, ctid)[0]
 

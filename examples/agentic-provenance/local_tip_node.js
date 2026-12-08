@@ -181,6 +181,13 @@ async function main() {
     res.json({ tip_id: req.body.tip_id, status: req.body.status });
   });
 
+  // The Verification Provider's status, as a governance decision would set it.
+  harness.post("/set-vp-status", (req, res) => {
+    const vp = dag.getVP(req.body.vp_id || VP_ID);
+    dag.saveVP({ ...vp, status: req.body.status });
+    res.json({ vp_id: vp.vp_id, status: req.body.status });
+  });
+
   harness.post("/commit", (req, res) => {
     round += 1;
     const txs = queued.splice(0);
