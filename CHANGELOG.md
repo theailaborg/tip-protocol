@@ -9,6 +9,17 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+**Node 2.9.18: Oversight no longer counts an escalated review as waiting on
+the creator** (oversight view only, no consensus change, mixed versions are
+safe)
+- A review can stay `confirmed` after its dispute is filed. On mainnet two
+  such reviews showed as "the creator window ended but the dispute was not
+  opened" and as waiting on the creator, though their disputes were open.
+  `GET /v1/oversight` now skips a confirmed review whose post already has a
+  `CONTENT_DISPUTED`, the same check the escalation trigger makes.
+
 ### Added
 
 **Node 2.9.17: oversight view for the operator** (read only, no consensus change and no
