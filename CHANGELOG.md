@@ -9,6 +9,20 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+**Jury History, the Inbox dashboard and the dispute list no longer crash on a
+second row** (API reads only, no consensus change, mixed versions are safe)
+- Eight read paths sorted transactions with `timestamp.localeCompare`, but tx
+  timestamps are epoch ms numbers, so any list with two rows threw. Jury
+  History failed for anyone summoned to a second case. Because the dashboard
+  and the dispute list's appeal offers walk every verdict of the last 48 hours,
+  one verdict on a post with two disputes broke `/v1/users/:tip_id/dashboard`
+  and `/v1/disputes?tip_id=` for every user. A reviewer who disputed twice in
+  one review window lost their review history.
+- They now sort numerically (newest or oldest first as before) with `tx_id`
+  as a stable tie-break. Covered by `tests/services/dispute-sort-numeric.test.js`.
+
 ### Changed
 
 **Node 2.9.16: lookups by TIP-ID and CTID read per-owner lists** (API time
