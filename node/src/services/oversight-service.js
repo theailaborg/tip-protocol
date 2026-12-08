@@ -265,7 +265,13 @@ function createOversightService({ dag, scoring, config, reviewService }) {
     // CONFIRMED rows: the creator has the decision window, then the network
     // escalates to a dispute. Every confirmed row has confirmed_at <= now, so
     // a cutoff one window ahead returns all of them.
+    // A review can stay CONFIRMED after its dispute is filed (the commit
+    // flips it only when the dispute finds it open). The escalation trigger
+    // skips any post that already has a CONTENT_DISPUTED, so do the same:
+    // that post's case is in the dispute now, not waiting on the creator.
+    const alreadyDisputed = (ctid) => (dag.getTxsByTypeAndCtid(TX_TYPES.CONTENT_DISPUTED, ctid) || []).length > 0;
     const awaitingCreator = (dag.getReviewsNeedingAutoEscalation(now + REVIEWER.CREATOR_DECISION_WINDOW_MS) || [])
+      .filter(r => !alreadyDisputed(r.ctid))
       .map(r => {
         const confirmed = toMs(r.confirmed_at_ms);
         const escalates = confirmed != null ? confirmed + REVIEWER.CREATOR_DECISION_WINDOW_MS : null;

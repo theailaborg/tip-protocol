@@ -159,6 +159,26 @@ describe("oversight snapshot: content reviews", () => {
     })]);
     expect(snap.people.find(p => p.tip_id === REVIEWER_1)).toMatchObject({ reviews_awaiting_creator: 1, reviews_open: 0 });
   });
+
+  test("a review left confirmed after its dispute was filed is not waiting on the creator", () => {
+    // Seen on mainnet 2026-12-08: the auto-escalation dispute landed but the
+    // review row stayed CONFIRMED, so it read as an overdue escalation twice.
+    const fx = _setup();
+    const ctid = "tip://c/esc";
+    _content(fx.dag, ctid, { status: CONTENT_STATUS.DISPUTED });
+    const confirmedAt = fx.now - 12 * 24 * HOUR;
+    fx.dag.savePrescanReview({ review_id: "rv_e", ctid, creator_tip_id: AUTHOR, assigned_reviewer: REVIEWER_1, triggered_at_round: 1, decided_at_round: 2, confirmed_at_round: 2, confirmed_at_ms: confirmedAt, suggested_origin: "AG", state: PRESCAN_REVIEW_STATES.CONFIRMED });
+
+    const before = fx.service.snapshot({ now: fx.now });
+    expect(before.attention.map(a => a.kind)).toContain("escalation_overdue");
+
+    _dispute(fx.dag, ctid, confirmedAt + REVIEWER.CREATOR_DECISION_WINDOW_MS + 500, { disputer_tip_id: null, auto_escalation: true });
+    const snap = fx.service.snapshot({ now: fx.now });
+    expect(snap.reviews.awaiting_creator).toEqual([]);
+    expect(snap.totals.reviews_awaiting_creator).toBe(0);
+    expect(snap.attention.map(a => a.kind)).not.toContain("escalation_overdue");
+    expect((snap.people.find(p => p.tip_id === REVIEWER_1) || {}).reviews_awaiting_creator || 0).toBe(0);
+  });
 });
 
 describe("oversight snapshot: juries and expert panels", () => {
