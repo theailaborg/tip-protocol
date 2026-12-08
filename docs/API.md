@@ -483,6 +483,17 @@ bucket. A key the service refused is answered `401` with
 configured, or the service unreachable) is ignored and the request is served
 as a keyless one. Checking a TIP-ID or CTID never needs a key.
 
+### Oversight (operators)
+
+`GET /v1/oversight` returns one snapshot of every adjudication seat on the
+network for the operator's internal dashboard: open content reviews and who
+holds each, posts waiting for a reviewer or still in the grace window, reviews
+waiting on the creator, open juries and expert panels with each seat's commit
+and reveal state, per-person workload, pool sizes, the review desk roster, the
+protocol constants the view reads, and an attention list. It always requires
+`Authorization: Bearer <TIP_OVERSIGHT_TOKEN>` (403 `not_configured` when the
+node has no token, 401 otherwise) and is never cached. Read only.
+
 ### Lookup counts (operators)
 
 The node counts public lookups (TIP-ID resolution, content record resolution,

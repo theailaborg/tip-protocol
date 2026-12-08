@@ -36,6 +36,7 @@ const { createRevocationService } = require("./services/revocation-service");
 const { createGovernanceService } = require("./services/governance-service");
 const { createDomainService } = require("./services/domain-service");
 const { createReviewService } = require("./services/review-service");
+const { createOversightService } = require("./services/oversight-service");
 const { createStatsService } = require("./services/stats-service");
 const { createMediaService } = require("./services/media-service");
 const { createMediaStorage } = require("./services/media-storage");
@@ -58,6 +59,7 @@ const disputeRoutes = require("./routes/dispute");
 const disputeDetailsRoutes = require("./routes/dispute-details");
 const revocationRoutes = require("./routes/revocation");
 const governanceRoutes = require("./routes/governance");
+const oversightRoutes = require("./routes/oversight");
 const dagRoutes = require("./routes/dag");
 const domainRoutes = require("./routes/domain");
 const reviewRoutes = require("./routes/reviews");
@@ -136,6 +138,7 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
   const governanceService = createGovernanceService(ctx);
   const domainService = createDomainService(ctx);
   const reviewService = createReviewService(ctx);
+  const oversightService = createOversightService({ ...ctx, reviewService });
   const statsService = createStatsService(ctx);
 
   // ── Build Express app ──────────────────────────────────────────────────────
@@ -261,6 +264,7 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
   app.use(API_VERSION, governanceRoutes.createRouter({ governanceService }));
   app.use(API_VERSION, domainRoutes.createRouter({ domainService }));
   app.use(API_VERSION, reviewRoutes.createRouter({ reviewService }));
+  app.use(API_VERSION, oversightRoutes.createRouter({ oversightService, config }));
   app.use(API_VERSION, mediaRoutes.createRouter({ mediaService, chunkedUploadService }));
   app.use(API_VERSION, dagRoutes.createRouter(ctx));
   app.use(API_VERSION, nodesRoutes.createRouter({ dag, config }));
