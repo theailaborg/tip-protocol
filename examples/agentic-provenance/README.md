@@ -19,7 +19,7 @@ outside the RFC process. A protocol-level version would go through an RFC.
 
 | If you want to... | Run or read |
 |---|---|
-| See how far this implements TIP for AI Agents 1.11, item by item | `python3 interim_conformance.py`, then [`INTERIM_PROFILE.md`](INTERIM_PROFILE.md) |
+| See how far this implements TIP for AI Agents 1.11 and 1.12, item by item | `python3 interim_conformance.py`, then [`INTERIM_PROFILE.md`](INTERIM_PROFILE.md) |
 | Run everything | `npm install` at the repository root, then `python -m pytest -q` here (518 tests; 35 start a TIP node from this repository) |
 | Check the records with TIP's own JavaScript | `node verify_vectors.js` and `node verify_interim_vectors.js` |
 | Read the record format | [`SPEC.md`](SPEC.md) |
@@ -218,11 +218,13 @@ cd examples/agentic-provenance
 python -m pytest -q test_tip_node.py
 ```
 
-## The interim profile of TIP for AI Agents 1.11
+## The interim profile of TIP for AI Agents 1.11 and 1.12
 
 [`INTERIM_PROFILE.md`](INTERIM_PROFILE.md) goes through Section 23.2 of TIP
-for AI Agents 1.11 (the interim profile The AI Lab deploys now) item by item.
-All 17 items are implemented and tested; a site opts in with
+for AI Agents (the interim profile The AI Lab deploys now) item by item: the
+17 items of Version 1.11, the changes Version 1.12 makes to items 6, 16 and
+Section 9.1, and its new item 18 (approval devices). All 18 items are
+implemented and tested; a site opts in with
 `SiteGateway(..., profile="interim")`, and the default behavior of the
 example is unchanged. The sections below describe each part.
 
@@ -230,7 +232,7 @@ example is unchanged. The sections below describe each part.
 
     python3 interim_conformance.py
 
-runs the tests behind each item of Section 23.2 of TIP for AI Agents 1.11 and
+runs the tests behind each item of Section 23.2 of TIP for AI Agents 1.12 and
 prints each item beside what just passed.
 An item whose tests fail is reported FAIL and the command exits non-zero.
 [`INTERIM_PROFILE.md`](INTERIM_PROFILE.md) says, for each item, what is done
@@ -279,14 +281,24 @@ For item 16 the site also reads status from the nodes at the moment of action
 and writes `status_seen` into the receipt. The tests run against
 `local_tip_node.js`, the node's own API, DAG and commit handler in memory.
 
-## Live status, TIP Approval and agent runs (items 13, 16, 14)
+## Live status, TIP Approval, approval devices and agent runs (items 13, 16, 18, 14)
 
 [`live_status.py`](live_status.py) is the issuer's responder and the site's
 check of `tip-live/1` statements: any write needs a fresh active statement,
 and a stopped or forked one ends the mandate. [`tip_approval.py`](tip_approval.py)
 is TIP Approval: a challenge signed by the site, a user-verified WebAuthn
 assertion from a second device, the approval registered on TIP as its one
-signature before the site acts, used once. [`run_profile.py`](run_profile.py)
+signature before the site acts, used once. The site asks for an approval
+only after every other check has passed, and limits how many challenges an
+issuer can open (Section 9.1 in 1.12).
+[`interim_devices.py`](interim_devices.py) is item 18: the second device
+counts only through a `tip-interim-device/1` record that the owner's TIP-ID
+registered on TIP. A first device is endorsed by the Verification Provider in
+a verified session, every later one by a device already usable; each waits 24
+hours before it approves or endorses, a synced (backup-eligible) credential
+never counts, a retracted record never counts again, and the approval carries
+the device chain back to the first device, refused with `device_not_usable`
+otherwise. [`run_profile.py`](run_profile.py)
 is the run profile: launchers, admissions, `run_ref`, generations, run stops
 and a sealed run log. `test_emergency_stop.py` runs item 17 end to end on a
 node: a fresh biometric, the stop to a known site and to the responder (which
@@ -312,12 +324,16 @@ keys; the ones used here are listed in the module.
 interim profile adds (`tip-stop/1`, `tip-stop-ack/1`, `tip-seal/1`,
 `tip-live/1`, `tip-interim-agent/1`, `tip-interim-key/1`,
 `tip-challenge/1`, `tip-run-request/1`, `tip-run-admission/1`,
-`tip-run-event/1`, `tip-run-stop/1`, `tip-run-stop-ack/1`) and RFC 9162
+`tip-run-event/1`, `tip-run-stop/1`, `tip-run-stop-ack/1`,
+`tip-interim-device/1`) and RFC 9162
 proofs. `node verify_interim_vectors.js` checks them all with
 `shared/crypto.js` and `@noble`, written separately from the Python code:
 signatures, the FIPS 204 context on live statements, both signatures on
 interim records, salted audiences, seal links and consistency, run
-admissions, and three records that must be refused (79 checks).
+admissions, device records (the provider's signature under its FIPS 204
+context, and the endorsing device's ES256 WebAuthn assertion with its flags,
+relying party and origin), and four records that must be refused (96
+checks).
 `make_interim_vectors.py` writes the file.
 
 ## A shared limit that survives crashes
@@ -385,7 +401,7 @@ node examples/agentic-provenance/verify_with_tip.js examples/agentic-provenance/
 | Post-quantum agility | every record names its signature and hash algorithm; an unlisted, missing or relabeled algorithm is refused even when the signature maths is valid |
 | Accountability checks | published site keys, roles and rotation; Stop All that ends earlier Mandates for good, including back-dated records; human approval bound to one request; purpose on every Mandate; `unknown` for missing evidence; early warning before shared limits; personal record paths kept out of Receipts; concurrent edits from one base (see `test_conformance.py`) |
 | Further checks | reconciliation of agent claims with Receipts; refusal on the next request at every gateway; signed conformance report; input and output fingerprints with Origin Codes; a shared limit ledger with escrow leases; retention profiles; ML-KEM-768 sealing (`test_conformance.py`) |
-| TIP for AI Agents 1.11 | every Section 23.2 item (`interim_conformance.py`): mandate fields, live statements (stale, stopped, suspended, forked, narrowed), TIP Approval (wrong approver, no user verification, wrong device, not registered, reused, another request), stop notices and acknowledgments, the emergency stop on a node with a key change, agent and key records (two signatures, two controllers, replaced keys, unbound origins, withdrawal), seals and forks, runs (missing, unknown, stale, stopped, expired, over `max_runs`), MCP tool calls (changed manifest, mismatched request, wrong header, forged receipt) |
+| TIP for AI Agents 1.11 and 1.12 | every Section 23.2 item (`interim_conformance.py`): mandate fields, live statements (stale, stopped, suspended, forked, narrowed), TIP Approval (wrong approver, no user verification, wrong device, not registered, reused, another request, another relying party or origin, a sign count that went back, too many challenges, asked only after every other check), approval devices (within the 24-hour wait, expired, registered late, an inactive or disputed provider, a forged endorsement, a synced credential, retracted, a chain over ten), refusals one node reports alone (a revocation without a verifiable transaction, an inactive TIP-ID, a key change, a retracted record), stop notices and acknowledgments, the emergency stop on a node with a key change, agent and key records (two signatures, two controllers, replaced keys, unbound origins, withdrawal), seals and forks, runs (missing, unknown, stale, stopped, expired, over `max_runs`), MCP tool calls (changed manifest, mismatched request, wrong header, forged receipt) |
 | Education | scholarship over-reading, vendor support scope and window, grade changes after results day, back-dated certificates and re-issues, proctoring early warning and Stop All, a campus offline (`test_education.py`) |
 
 Each safety check was also removed one at a time to confirm that at least one test fails without it.

@@ -1,6 +1,6 @@
 """
 One command to see how far this example implements the interim profile of
-TIP for AI Agents 1.11 (Section 23.2), computed from the tests.
+TIP for AI Agents 1.11 and 1.12 (Section 23.2), computed from the tests.
 
     python3 interim_conformance.py            # table on stdout
     python3 interim_conformance.py --json out.json
@@ -44,7 +44,14 @@ ITEMS = {
          "test_tip_node.py::test_when_nodes_differ_on_a_key_change_the_refusing_answer_wins",
          "test_tip_node.py::test_a_bad_node_answer_is_never_trusted",
          "test_seal_anchor.py::test_status_must_be_read_fresh_from_the_nodes",
-         "test_seal_anchor.py::test_an_approved_delete_acts_only_after_its_registration_commits"]),
+         "test_seal_anchor.py::test_an_approved_delete_acts_only_after_its_registration_commits",
+         "test_tip_node.py::test_a_revocation_one_node_lists_",
+         "test_tip_node.py::test_a_transaction_for_another_tip_id_does_not_verify",
+         "test_tip_node.py::test_an_inactive_tip_id_from_one_node_",
+         "test_tip_node.py::test_a_key_change_one_node_reports_alone_is_dissent",
+         "test_tip_node.py::test_the_dissent_record_stays_until_the_operator_removes_the_node",
+         "test_interim_records.py::test_a_retraction_",
+         "test_interim_devices.py::test_the_providers_status_is_read_under_item_6"]),
     7: ("Stop notices (tip-stop/1, tip-stop-ack/1)", "yes",
         ["test_stop_notice.py::test_a_stopped_mandate_is_refused_and_others_carry_on",
          "test_stop_notice.py::test_the_ack_is_provable_in_the_receipt_log",
@@ -82,11 +89,18 @@ ITEMS = {
          ["test_interim_profile.py::test_item_16_",
           "test_seal_anchor.py::test_an_approved_delete_acts_only_after_its_registration_commits",
           "test_seal_anchor.py::test_a_wrong_or_missing_anchor_is_refused",
-          "test_seal_anchor.py::test_a_registration_outside_the_approvals_window_is_refused"]),
+          "test_seal_anchor.py::test_a_registration_outside_the_approvals_window_is_refused",
+          "test_webauthn_checks.py::",
+          "test_approval_limits.py::",
+          "test_mcp_adapter.py::test_a_stopped_agent_is_refused_before_anyone_is_asked_to_approve",
+          "test_mcp_adapter.py::test_a_request_the_site_would_refuse_never_reaches_the_approval_step"]),
     17: ("Emergency stop (not TIP Stop All)", "yes",
          ["test_stop_notice.py::test_emergency_stop_reaches_every_site_and_the_agent_signer",
           "test_seal_anchor.py::test_the_emergency_stop_notice_is_registered_on_tip",
           "test_emergency_stop.py::"]),
+    18: ("Approval devices (1.12): device records, endorsements, 24-hour wait", "yes",
+         ["test_interim_devices.py::",
+          "test_interim_vectors.py::test_a_tampered_device_record_is_refused"]),
 }
 NOT_COVERED: dict[int, str] = {}
 
@@ -123,9 +137,9 @@ def main() -> int:
     ap.add_argument("--json", help="also write the result as JSON to this path")
     args = ap.parse_args()
     result = run()
-    print("TIP for AI Agents 1.11, Section 23.2 (interim profile): status computed from the tests\n")
+    print("TIP for AI Agents 1.11 and 1.12, Section 23.2 (interim profile): status computed from the tests\n")
     print(f"{'Item':<5} {'Result':<8} {'Declared':<9} {'Tests':<14} Rule")
-    for item in range(1, 18):
+    for item in range(1, 19):
         if item in result:
             r = result[item]
             tests = f"{r['passed']} pass" + (f", {r['failed']} fail" if r["failed"] else "") + (
@@ -134,7 +148,7 @@ def main() -> int:
         else:
             print(f"{item:<5} {'-':<8} {'-':<9} {'':<14} {NOT_COVERED[item]}")
     if args.json:
-        Path(args.json).write_text(json.dumps({"standard": "TIP for AI Agents 1.11, Section 23.2",
+        Path(args.json).write_text(json.dumps({"standard": "TIP for AI Agents 1.11 and 1.12, Section 23.2",
                                                "items": result, "not_covered": NOT_COVERED}, indent=2))
     return 1 if any(r["status"] == "FAIL" for r in result.values()) else 0
 
