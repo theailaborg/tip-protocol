@@ -289,7 +289,7 @@ async function main() {
     fail(`Registration failed: ${err.message}`);
     if (err.data) console.error("  ", JSON.stringify(err.data, null, 2));
     if (labIssued) {
-      warn(`${scheme.display} stays reserved in the VP ledger with no TIP-ID. Once sure it did not commit, void it:`);
+      warn(`${scheme.display} stays reserved in the VP ledger with no TIP-ID. If it has not committed after 10 minutes, void it:`);
       console.log(`    node --experimental-vm-modules scripts/lab-org-id.js --void ${scheme.display} --founded ${incorporated} --reason "registration failed" --vp-file <VP_KEY_FILE> --vp-url ${vpUrl} --node-url ${nodeUrl}`);
     }
     process.exit(1);

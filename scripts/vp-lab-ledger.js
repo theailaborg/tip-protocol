@@ -63,7 +63,8 @@ function buildVoid({ labId, reason, vpId }, vpPrivateKey, at = nowMs()) {
 
 function postJson(baseUrl, path, body) {
   return new Promise((resolve, reject) => {
-    const url = new URL(path, baseUrl);
+    // Appended, not resolved: a VP served under a sub-path keeps its prefix.
+    const url = new URL(String(baseUrl).replace(/\/+$/, "") + path);
     const lib = url.protocol === "https:" ? https : http;
     const payload = JSON.stringify(body);
     const req = lib.request({

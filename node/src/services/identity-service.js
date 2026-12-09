@@ -5,7 +5,7 @@ const {
 } = require("../../../shared/crypto");
 const { nowMs } = require("../../../shared/time");
 const { verifyDedupProof } = require("../../../shared/zk");
-const { TX_TYPES, TX_TYPE_SET, SIGNED_BY_KIND, TIP_ID_TYPES, TIP_ID_TYPE_VALUES, ORG_MEMBERS, ORG_ID_BASIS } = require("../../../shared/constants");
+const { TX_TYPES, TX_TYPE_SET, SIGNED_BY_KIND, TIP_ID_TYPES, TIP_ID_TYPE_VALUES, ORG_MEMBERS } = require("../../../shared/constants");
 const { SCORE, SOCIAL_LINK } = require("../../../shared/protocol-constants");
 const registerIdentitySchema = require("../schemas/register-identity");
 const orgRegistryAttachedSchema = require("../schemas/org-registry-attached");
@@ -16,7 +16,7 @@ const bioFetcher = require("./bio-fetcher");
 const { schemaError, verifyPayload, sortCosignatures } = require("../schemas/_common");
 const { validateTransaction } = require("../validators/tx-validator");
 const rules = require("../validators/business-rules");
-const { withTxId } = require("./helpers");
+const { withTxId, orgIdBasisOf } = require("./helpers");
 const { validate } = require("../middleware/validate");
 const { log } = require("../logger");
 
@@ -291,9 +291,7 @@ function createIdentityService({ dag, scoring, config, submitTx, seatAllowance }
       creator_name: rec.creator_name || null,
       tip_id_type: rec.tip_id_type || TIP_ID_TYPES.PERSONAL,
       org_type: rec.org_type || null,
-      // Orgs registered before the flag existed rest on a registry number.
-      org_id_basis: rec.tip_id_type === TIP_ID_TYPES.ORGANIZATION
-        ? (rec.org_id_basis || ORG_ID_BASIS.REGISTRY) : null,
+      org_id_basis: orgIdBasisOf(rec),
       ..._rosterSummary(rec),
       verification: { tx_exists: !!tx, tx_id_valid: txValid, on_dag: true },
     };

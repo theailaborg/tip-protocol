@@ -24,7 +24,7 @@ const { createRegisteredAgain, isNeverACopy } = require("./registered-again");
 const { createSitePageLookup } = require("./site-page-lookup");
 const { createIndexLane } = require("../perceptual/index-lane");
 const { pageKeyOfPart } = require("../perceptual/site-ingest");
-const { withTxId, buildPrescanDescriptor } = require("./helpers");
+const { withTxId, buildPrescanDescriptor, orgIdBasisOf } = require("./helpers");
 const contentType = require("./content-type");
 // Imported via the module reference (not destructured) so tests can
 // jest.spyOn(helpers, "preScanContent") to drive specific tier scenarios.
@@ -943,6 +943,7 @@ function createContentService({ dag, scoring, config, submitTx, assertAdmission 
       tip_id: tipId,
       name: id ? (id.creator_name || null) : null,
       tip_id_type: id ? (id.tip_id_type || TIP_ID_TYPES.PERSONAL) : null,
+      org_id_basis: orgIdBasisOf(id),
     };
   }
 
@@ -970,6 +971,7 @@ function createContentService({ dag, scoring, config, submitTx, assertAdmission 
         member_role: membership ? membership.role : null,
         tier: sc ? sc.tier.name : null,
         revoked: dag.isRevoked(a.tip_id),
+        org_id_basis: orgIdBasisOf(id),
         relationship,
       };
     });
