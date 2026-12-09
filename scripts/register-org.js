@@ -344,14 +344,28 @@ async function main() {
   }
 
   if (labIssued) {
+    const retry = `node scripts/lab-org-id.js --confirm --key-file ${credPath} --vp-file <VP_KEY_FILE> --vp-url ${vpUrl} --node-url ${nodeUrl}`;
+    info("Waiting for the registration to commit before confirming it to the VP...");
+    let onChain = false;
     try {
-      await labLedger.confirm(vpUrl, labLedger.buildConfirmation({
-        labId: scheme.display, tipId: finalTipId, dedupHash, vpId: vp.vp_id,
-      }, vp.private_key));
-      ok(`VP ledger confirmed: ${scheme.display} -> ${finalTipId}`);
+      onChain = await labLedger.waitForIdentity(nodeUrl, finalTipId);
     } catch (err) {
-      warn(`Registered, but the VP ledger did not confirm (${err.message}). Re-send with:`);
-      console.log(`    node scripts/lab-org-id.js --confirm --key-file ${credPath} --vp-file <VP_KEY_FILE> --vp-url ${vpUrl}`);
+      warn(`Could not check the chain: ${err.message}`);
+    }
+    if (!onChain) {
+      warn(`${finalTipId} is not on chain yet, so the VP was not told. Once it is, confirm with:`);
+      console.log(`    ${retry}`);
+      warn("If it never commits, void the reservation after 10 minutes (lab-org-id.js --void).");
+    } else {
+      try {
+        await labLedger.confirm(vpUrl, labLedger.buildConfirmation({
+          labId: scheme.display, tipId: finalTipId, dedupHash, vpId: vp.vp_id,
+        }, vp.private_key));
+        ok(`Committed on chain; VP ledger confirmed: ${scheme.display} -> ${finalTipId}`);
+      } catch (err) {
+        warn(`Committed, but the VP ledger did not confirm (${err.message}). Re-send with:`);
+        console.log(`    ${retry}`);
+      }
     }
   }
 

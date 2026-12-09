@@ -67,8 +67,8 @@ describe("signed bodies", () => {
   });
 
   test("a void carries exactly the agreed fields and verifies with the VP key", () => {
-    const body = ledger.buildVoid({ labId: LAB_ID, reason: "registration failed", vpId: "tip://vp/US-0e7db4040667073a" }, vpKp.privateKey, AT);
-    expect(Object.keys(_unsigned(body)).sort()).toEqual(["lab_id", "reason", "requested_at", "vp_id"]);
+    const body = ledger.buildVoid({ labId: LAB_ID, foundedOn: "2026-11-03", reason: "registration failed", vpId: "tip://vp/US-0e7db4040667073a" }, vpKp.privateKey, AT);
+    expect(Object.keys(_unsigned(body)).sort()).toEqual(["founded_on", "lab_id", "reason", "requested_at", "vp_id"]);
     expect(verifyPayload(_unsigned(body), body.signature, vpKp.publicKey)).toBe(true);
     expect(verifyPayload({ ..._unsigned(body), reason: "other" }, body.signature, vpKp.publicKey)).toBe(false);
   });
@@ -100,7 +100,7 @@ describe("delivery", () => {
   test("reserve, confirm and void POST the signed bodies to their paths", async () => {
     await ledger.reserve(url, _reservation());
     await ledger.confirm(url, _confirmation());
-    await ledger.voidReservation(url, ledger.buildVoid({ labId: LAB_ID, reason: "registration failed", vpId: "tip://vp/x" }, vpKp.privateKey, AT));
+    await ledger.voidReservation(url, ledger.buildVoid({ labId: LAB_ID, foundedOn: "2026-11-03", reason: "registration failed", vpId: "tip://vp/x" }, vpKp.privateKey, AT));
     expect(seen.map((s) => [s.method, s.path])).toEqual([
       ["POST", "/api/lab-org-ids"],
       ["POST", `/api/lab-org-ids/${encodeURIComponent(LAB_ID)}/registered`],
@@ -114,6 +114,25 @@ describe("delivery", () => {
   test("a VP served under a sub-path keeps its prefix", async () => {
     await ledger.reserve(`${url}/vp/`, _reservation());
     expect(seen.map((s) => s.path)).toEqual(["/vp/api/lab-org-ids"]);
+  });
+
+  test("identityOnChain reads the node's identity record; waitForIdentity gives up after its window", async () => {
+    const hits = [];
+    const node = http.createServer((req, res) => {
+      hits.push(req.url);
+      const known = req.url === `/v1/identity/${encodeURIComponent("tip://id/US-0123456789abcdef")}`;
+      res.writeHead(known ? 200 : 404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(known ? { data: { tip_id: "tip://id/US-0123456789abcdef" } } : { error: "not found" }));
+    });
+    await new Promise((r) => node.listen(0, "127.0.0.1", r));
+    const nodeUrl = `http://127.0.0.1:${node.address().port}/`;
+    try {
+      expect(await ledger.identityOnChain(nodeUrl, "tip://id/US-0123456789abcdef")).toBe(true);
+      expect(await ledger.waitForIdentity(nodeUrl, "tip://id/US-ffffffffffffffff", 300, 100)).toBe(false);
+      expect(hits.length).toBeGreaterThanOrEqual(3);
+    } finally {
+      await new Promise((r) => node.close(r));
+    }
   });
 
   test("a refusal surfaces with its status and body", async () => {
