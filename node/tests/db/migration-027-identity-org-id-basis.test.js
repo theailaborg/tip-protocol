@@ -1,6 +1,6 @@
 /**
- * @file tests/db/migration-017-identity-org-id-basis.test.js
- * @description Migration 017 adds the nullable identities.org_id_basis column,
+ * @file tests/db/migration-027-identity-org-id-basis.test.js
+ * @description Migration 027 adds the nullable identities.org_id_basis column,
  * leaves existing rows null (so their state-root leaf is unchanged), rolls back
  * cleanly, re-applies, and does not crash a boot where schema.sql already
  * created the column (the SQLite path runs schema.sql before knex migrations).
@@ -18,10 +18,10 @@ const knexLib = require("knex");
 
 const MIGRATIONS_DIR = path.resolve(__dirname, "../../src/db/migrations");
 const SCHEMA_SQL = path.resolve(__dirname, "../../src/db/schema.sql");
-const NAME = "017_identity_org_id_basis.js";
+const NAME = "027_identity_org_id_basis.js";
 
 let tmpDir;
-beforeAll(() => { tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tip-mig-017-")); });
+beforeAll(() => { tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tip-mig-027-")); });
 afterAll(() => { if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true }); });
 
 function open(file) {

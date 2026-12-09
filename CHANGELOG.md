@@ -37,7 +37,7 @@ env `TIP_LAB_ISSUED_ORGS_ACTIVATION_MS`; every node must run the release before 
   (`POST /v1/identity/:tipId/registry`, `scripts/attach-org-registry.js`).
 - `GET /v1/identity/:tipId` returns `org_id_basis` for organizations. Key
   recovery takes an optional `dedup_hash` so an attached org can prove either hash.
-- Migration 017 adds the nullable `identities.org_id_basis`, hashed only when
+- Migration 027 adds the nullable `identities.org_id_basis`, hashed only when
   set, so existing identities keep their state-root leaf and signed bytes.
 - The US state-number scheme now requires a real state code (`US-AI-…` no longer passes).
 - From the same activation a dedup hash must be canonical (no leading zero, below
