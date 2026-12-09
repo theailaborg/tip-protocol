@@ -74,6 +74,7 @@
 "use strict";
 
 const { signPayload, verifyPayload, schemaError } = require("./_common");
+const { isCanonicalDedupHash } = require("./register-identity");
 const {
   TX_TYPES, SIGNATURE_SCOPE, SIGNED_BY_KIND, VP_ID_FIELDS,
   SIGNATURE_ALGORITHM_VALUES, SIGNATURE_ALGORITHM_DEFAULT,
@@ -114,8 +115,8 @@ function validateRequest(body, deps) {
     throw schemaError(400, "zk_proof is required", "zk_proof_required");
   }
   // Optional, unsigned: picks which of the identity's dedup hashes the proof binds to.
-  if (body.dedup_hash !== undefined && (typeof body.dedup_hash !== "string" || !/^[0-9]{1,78}$/.test(body.dedup_hash))) {
-    throw schemaError(400, "dedup_hash must be a decimal string", "dedup_hash_invalid");
+  if (body.dedup_hash !== undefined && !isCanonicalDedupHash(body.dedup_hash)) {
+    throw schemaError(400, "dedup_hash must be a canonical decimal field element", "dedup_hash_invalid");
   }
   const algorithm = body.algorithm == null ? SIGNATURE_ALGORITHM_DEFAULT : body.algorithm;
   if (!SIGNATURE_ALGORITHM_VALUES.has(algorithm)) {

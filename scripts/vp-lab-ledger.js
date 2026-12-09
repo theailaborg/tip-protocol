@@ -52,8 +52,9 @@ function buildConfirmation({ labId, tipId, dedupHash, vpId }, vpPrivateKey, at =
 }
 
 // Only for a reservation that never reached the chain; the VP refuses a registered row.
-function buildVoid({ labId, reason, vpId }, vpPrivateKey, at = nowMs()) {
+function buildVoid({ labId, foundedOn, reason, vpId }, vpPrivateKey, at = nowMs()) {
   return signed({
+    founded_on: foundedOn,
     lab_id: labId,
     reason,
     requested_at: at,
@@ -91,6 +92,39 @@ function postJson(baseUrl, path, body) {
   });
 }
 
+function getJson(url) {
+  return new Promise((resolve, reject) => {
+    const lib = new URL(url).protocol === "https:" ? https : http;
+    const req = lib.get(url, { timeout: 15000 }, (res) => {
+      let data = "";
+      res.on("data", (c) => { data += c; });
+      res.on("end", () => {
+        let body = null;
+        try { body = JSON.parse(data); } catch { /* non-JSON body */ }
+        resolve({ status: res.statusCode, body: body && (body.data || body) });
+      });
+    });
+    req.on("timeout", () => req.destroy(new Error("node did not answer within 15 s")));
+    req.on("error", reject);
+  });
+}
+
+// The ledger only ever records a TIP-ID that committed: a registration accepted
+// with 202 can still be dropped at commit, and a registered row cannot be voided.
+async function identityOnChain(nodeUrl, tipId) {
+  const r = await getJson(`${String(nodeUrl).replace(/\/+$/, "")}/v1/identity/${encodeURIComponent(tipId)}`);
+  return r.status === 200 && r.body && r.body.tip_id === tipId;
+}
+
+async function waitForIdentity(nodeUrl, tipId, timeoutMs = 60000, everyMs = 2000) {
+  const until = Date.now() + timeoutMs;
+  while (true) {
+    if (await identityOnChain(nodeUrl, tipId)) return true;
+    if (Date.now() >= until) return false;
+    await new Promise((r) => setTimeout(r, everyMs));
+  }
+}
+
 const reserve = (vpUrl, body) => postJson(vpUrl, RESERVE_PATH, body);
 const confirm = (vpUrl, body) => postJson(vpUrl, confirmPath(body.lab_id), body);
 const voidReservation = (vpUrl, body) => postJson(vpUrl, voidPath(body.lab_id), body);
@@ -98,5 +132,6 @@ const voidReservation = (vpUrl, body) => postJson(vpUrl, voidPath(body.lab_id), 
 module.exports = {
   buildReservation, buildConfirmation, buildVoid,
   reserve, confirm, voidReservation,
+  getJson, identityOnChain, waitForIdentity,
   RESERVE_PATH, confirmPath, voidPath,
 };

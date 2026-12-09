@@ -8,7 +8,7 @@
  *
  * Usage:
  *   node scripts/lab-org-id.js --check TIPORG-US-… --region US
- *   node scripts/lab-org-id.js --confirm --key-file <org .tip.json> --vp-file <VP_KEY_FILE> --vp-url <VP URL>
+ *   node scripts/lab-org-id.js --confirm --key-file <org .tip.json> --vp-file <VP_KEY_FILE> --vp-url <VP URL> [--node-url <node URL>]
  *   node --experimental-vm-modules scripts/lab-org-id.js --void TIPORG-US-… --founded YYYY-MM-DD \
  *     --reason "registration failed" --vp-file <VP_KEY_FILE> --vp-url <VP URL> --node-url <node URL>
  *
@@ -20,8 +20,6 @@
 
 const fs = require("fs");
 const path = require("path");
-const http = require("http");
-const https = require("https");
 const { parseLabOrgId } = require("../shared/org-id-schemes");
 const labLedger = require("./vp-lab-ledger");
 
@@ -37,23 +35,6 @@ function loadVp(vpFile) {
   return vp;
 }
 
-function getStatus(url) {
-  return new Promise((resolve, reject) => {
-    const lib = new URL(url).protocol === "https:" ? https : http;
-    const req = lib.get(url, { timeout: 15000 }, (res) => {
-      let data = "";
-      res.on("data", (c) => { data += c; });
-      res.on("end", () => {
-        let body = null;
-        try { body = JSON.parse(data); } catch { /* non-JSON body */ }
-        resolve({ status: res.statusCode, body });
-      });
-    });
-    req.on("timeout", () => req.destroy(new Error("node did not answer within 15 s")));
-    req.on("error", reject);
-  });
-}
-
 async function confirmFromKeyFile() {
   const keyFile = getArg("--key-file");
   const vpFile = getArg("--vp-file");
@@ -64,6 +45,11 @@ async function confirmFromKeyFile() {
   const org = JSON.parse(fs.readFileSync(path.resolve(keyFile), "utf8"));
   if (!org.lab_org_id) throw new Error(`${keyFile} is not a Lab-issued organization's key file`);
   const vp = loadVp(vpFile);
+  const nodeUrl = getArg("--node-url") || org.registered_on;
+  if (!nodeUrl) throw new Error("--confirm needs --node-url (the key file names no node)");
+  if (!(await labLedger.identityOnChain(nodeUrl, org.tipId))) {
+    throw new Error(`${org.tipId} is not on chain at ${nodeUrl}; nothing confirmed (void after 10 minutes if it never commits)`);
+  }
 
   const { initCrypto } = require("../shared/crypto");
   await initCrypto();
@@ -79,14 +65,14 @@ const RECHECK_MS = 60 * 1000;
 // ready, unhalted node answering "not registered" twice, a minute apart, counts. The
 // VP also refuses to void a reservation younger than 10 minutes, or a registered row.
 async function assertNotOnChain(nodeUrl, dedupHash, display) {
-  const ready = await getStatus(`${nodeUrl}/ready`);
-  const r = (ready.body && (ready.body.data || ready.body)) || {};
+  const ready = await labLedger.getJson(`${nodeUrl}/ready`);
+  const r = ready.body || {};
   if (ready.status !== 200 || r.ready !== true || r.halted !== false || r.join_state !== "ready") {
     throw new Error(`node at ${nodeUrl} is not ready and in sync (${JSON.stringify(r)}); nothing voided`);
   }
-  const onChain = await getStatus(`${nodeUrl}/v1/identity/by-dedup-hash/${encodeURIComponent(dedupHash)}`);
+  const onChain = await labLedger.getJson(`${nodeUrl}/v1/identity/by-dedup-hash/${encodeURIComponent(dedupHash)}`);
   if (onChain.status === 200) {
-    const tipId = (onChain.body && (onChain.body.data || onChain.body).tip_id) || "an identity";
+    const tipId = (onChain.body && onChain.body.tip_id) || "an identity";
     throw new Error(`${display} reached the chain as ${tipId}; it cannot be voided. Re-send the confirmation instead.`);
   }
   if (onChain.status !== 404) throw new Error(`could not check the chain (node answered HTTP ${onChain.status}); nothing voided`);
@@ -116,7 +102,10 @@ async function voidReservation() {
   await new Promise((r) => setTimeout(r, RECHECK_MS));
   await assertNotOnChain(nodeUrl, dedupHash, lab.display);
 
-  await labLedger.voidReservation(vpUrl, labLedger.buildVoid({ labId: lab.display, reason, vpId: vp.vp_id }, vp.private_key));
+  // founded_on lets the VP refuse a void whose chain check used a mistyped date.
+  await labLedger.voidReservation(vpUrl, labLedger.buildVoid({
+    labId: lab.display, foundedOn: founded, reason, vpId: vp.vp_id,
+  }, vp.private_key));
   console.log(`voided: ${lab.display} (not on chain at ${nodeUrl})`);
 }
 
