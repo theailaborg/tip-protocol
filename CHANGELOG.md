@@ -25,7 +25,7 @@ safe)
 **Lab-issued organizations** (commit-rule change, activation `LAB_ISSUED_ORGS.ACTIVATION_MS`,
 env `TIP_LAB_ISSUED_ORGS_ACTIVATION_MS`; every node must run the release before it)
 - An organization with no registry number yet registers with a Lab-issued ID
-  (`TIPORG-<CC>-<12>-<2>`). `register-org.js --lab-issued --reason … --vp-url …`
+  (`TIPORG-<CC>-<12>-<2>`). `register-org.js --lab-issued --vp-url …`
   generates it, reserves it in the VP's ledger (signed with the VP key; an
   unreachable or refusing VP stops the run), registers, waits for the identity to
   commit, and only then confirms the TIP-ID to the VP. Only the dedup hash reaches

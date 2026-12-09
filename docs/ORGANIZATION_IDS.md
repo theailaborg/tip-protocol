@@ -79,7 +79,7 @@ signed bytes of every other registration are unchanged
 ([SIGNING_VERSIONING.md](./SIGNING_VERSIONING.md)). The founding date stands in
 for the incorporation date in the dedup hash.
 
-`scripts/register-org.js --lab-issued --reason "…" --vp-url <VP>` does the whole
+`scripts/register-org.js --lab-issued --vp-url <VP>` does the whole
 flow in one run, signed with the approving VP's key:
 
 1. generates the Lab ID;
@@ -104,7 +104,7 @@ SHAKE-256 of the canonical JSON (sorted keys, no whitespace) of the body without
 
 | Call | Body |
 |---|---|
-| `POST /api/lab-org-ids` (reserve) | `{ lab_id, org_name, region, founded_on, reason, vp_id, node_url, requested_at, signature }` |
+| `POST /api/lab-org-ids` (reserve) | `{ lab_id, org_name, region, founded_on, vp_id, node_url, requested_at, signature }` |
 | `POST /api/lab-org-ids/{lab_id}/registered` (confirm) | `{ lab_id, tip_id, dedup_hash, vp_id, requested_at, signature }` |
 | `POST /api/lab-org-ids/{lab_id}/void` (void) | `{ lab_id, founded_on, reason, vp_id, requested_at, signature }` |
 

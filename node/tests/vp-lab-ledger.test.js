@@ -36,7 +36,7 @@ function _unsigned(body) {
 function _reservation() {
   return ledger.buildReservation({
     labId: LAB_ID, orgName: "IETE PAC USA", region: "US", foundedOn: "2026-11-03",
-    reason: "new chapter, no EIN yet", vpId: "tip://vp/US-0e7db4040667073a", nodeUrl: "https://node.theailab.org",
+    vpId: "tip://vp/US-0e7db4040667073a", nodeUrl: "https://node.theailab.org",
   }, vpKp.privateKey, AT);
 }
 
@@ -50,7 +50,7 @@ describe("signed bodies", () => {
   test("a reservation carries exactly the agreed fields and verifies with the VP key", () => {
     const body = _reservation();
     expect(Object.keys(_unsigned(body)).sort()).toEqual(
-      ["founded_on", "lab_id", "node_url", "org_name", "reason", "region", "requested_at", "vp_id"]);
+      ["founded_on", "lab_id", "node_url", "org_name", "region", "requested_at", "vp_id"]);
     expect(body.requested_at).toBe(AT);
     expect(verifyPayload(_unsigned(body), body.signature, vpKp.publicKey)).toBe(true);
   });

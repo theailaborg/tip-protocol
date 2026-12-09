@@ -29,8 +29,7 @@
  *   --reg-number 16846775     Company registration number (required unless --lab-issued)
  *   --lab-issued              No registry number yet: generate a Lab-issued org ID, reserve
  *                             it in the VP's ledger, register as lab_issued, confirm the
- *                             TIP-ID to the VP. Needs --reason and --vp-url
- *   --reason "text"           Why there is no registry number (recorded by the VP)
+ *                             TIP-ID to the VP. Needs --vp-url
  *   --vp-url URL              The VP whose ledger keeps the Lab ID (e.g. https://vp.theailab.org)
  *   --incorporated YYYY-MM-DD Date of incorporation, or of founding for a --lab-issued org (required)
  *   --region GB               ISO-3166-1 alpha-2 country of incorporation (default GB)
@@ -103,7 +102,6 @@ function getArg(name, fallback) {
 const orgName = getArg("--name", null);
 const regNumber = getArg("--reg-number", null);
 const labIssuedFlag = args.includes("--lab-issued");
-const labReason = getArg("--reason", null);
 const vpUrl = getArg("--vp-url", null);
 const incorporated = getArg("--incorporated", null);
 const region = (getArg("--region", "GB") || "GB").toUpperCase();
@@ -162,7 +160,6 @@ async function main() {
   const missing = [];
   if (!orgName) missing.push("--name");
   if (!regNumber && !labIssuedFlag) missing.push("--reg-number (or --lab-issued)");
-  if (labIssuedFlag && !labReason) missing.push("--reason");
   if (labIssuedFlag && !vpUrl) missing.push("--vp-url");
   if (!incorporated) missing.push("--incorporated");
   if (missing.length) {
@@ -264,7 +261,7 @@ async function main() {
     try {
       await labLedger.reserve(vpUrl, labLedger.buildReservation({
         labId: scheme.display, orgName, region, foundedOn: incorporated,
-        reason: labReason, vpId: vp.vp_id, nodeUrl,
+        vpId: vp.vp_id, nodeUrl,
       }, vp.private_key));
       ok("Reserved in the VP ledger");
     } catch (err) {

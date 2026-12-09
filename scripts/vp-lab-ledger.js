@@ -28,13 +28,12 @@ function signed(body, vpPrivateKey) {
   return { ...body, signature: signPayload(body, vpPrivateKey) };
 }
 
-function buildReservation({ labId, orgName, region, foundedOn, reason, vpId, nodeUrl }, vpPrivateKey, at = nowMs()) {
+function buildReservation({ labId, orgName, region, foundedOn, vpId, nodeUrl }, vpPrivateKey, at = nowMs()) {
   return signed({
     founded_on: foundedOn,
     lab_id: labId,
     node_url: nodeUrl,
     org_name: orgName,
-    reason,
     region,
     requested_at: at,
     vp_id: vpId,
