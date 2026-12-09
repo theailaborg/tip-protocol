@@ -115,6 +115,10 @@ const SCHEMA = {
       claimed_at: "number", signer_tip_id: "string",
     },
   },
+  [TX_TYPES.ORG_REGISTRY_ATTACHED]: {
+    required: ["tip_id", "dedup_hash", "zk_proof", "vp_id", "cosignatures"],
+    types: { tip_id: "string", dedup_hash: "string", vp_id: "string" },
+  },
   [TX_TYPES.CONTENT_DISPUTED]: {
     required: ["ctid"],
     types: { ctid: "string" },
@@ -586,6 +590,7 @@ function validateBusinessRules(tx, dag = null) {
       break;
     }
 
+    case TX_TYPES.ORG_REGISTRY_ATTACHED:
     case TX_TYPES.ORG_MEMBER_INVITED:
     case TX_TYPES.ORG_MEMBER_INVITE_CANCELLED:
     case TX_TYPES.ORG_MEMBER_ADDED:
@@ -786,6 +791,11 @@ function validateState(tx, dag) {
     case TX_TYPES.ORG_MEMBER_INVITE_CANCELLED:
     case TX_TYPES.ORG_MEMBER_REMOVED: {
       if (d.signer_tip_id && dag.isRevoked(d.signer_tip_id)) errors.push(`TIP-ID is revoked: ${d.signer_tip_id}`);
+      break;
+    }
+
+    case TX_TYPES.ORG_REGISTRY_ATTACHED: {
+      if (d.tip_id && dag.isRevoked(d.tip_id)) errors.push(`TIP-ID is revoked: ${d.tip_id}`);
       break;
     }
 

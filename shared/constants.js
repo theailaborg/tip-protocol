@@ -470,6 +470,31 @@ const ISO_3166_ALPHA2 = new Set((
   "TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW XK"
 ).split(" "));
 
+// US state and territory codes accepted inside a namespaced state number (US-<ST>-<number>).
+const US_STATE_CODES = new Set((
+  "AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ " +
+  "NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC PR GU VI AS MP"
+).split(" "));
+
+// Lab-issued org ID, for an organization with no registry number yet. The VP
+// issues and records it; only the dedup hash derived from it reaches the chain.
+// Display form TIPORG-<CC>-<12 random>-<2 check digits>, ISO 7064 MOD 97-10.
+const LAB_ORG_ID = Object.freeze({
+  PREFIX: "TIPORG",
+  RANDOM_CHARS: 12,
+  ALPHABET: "0123456789ABCDEFGHJKMNPQRSTVWXYZ",
+});
+
+// What an organization's dedup hash rests on. Absent on an org means REGISTRY.
+const ORG_ID_BASIS = Object.freeze({
+  LAB_ISSUED: "lab_issued",
+  REGISTRY: "registry",
+});
+// Commit-rule change: registering lab_issued orgs and attaching a registry number later.
+const LAB_ISSUED_ORGS = Object.freeze({
+  ACTIVATION_MS: 1799971200000, // 2027-01-15 00:00:00 UTC, provisional, set at release
+});
+
 // ─── Domain binding ──────────────────────────────────────────────────────────
 // Org-only claim of "TIP-ID X operates publishing surface at <domain>".
 // Two-step flow: user-signed claim → node-verified DNS/HTTP proof → DAG tx
@@ -704,6 +729,9 @@ const TX_TYPES = Object.freeze({
   ORG_MEMBER_INVITE_CANCELLED: "ORG_MEMBER_INVITE_CANCELLED",
   ORG_MEMBER_ADDED: "ORG_MEMBER_ADDED",
   ORG_MEMBER_REMOVED: "ORG_MEMBER_REMOVED",
+  // A lab_issued org's real registry number, attached to the same TIP-ID.
+  // VP-signed, org-cosigned; see schemas/org-registry-attached.js.
+  ORG_REGISTRY_ATTACHED: "ORG_REGISTRY_ATTACHED",
   // GH #60 — key rotation + recovery. Both append a new entity_keys row
   // and close the prior active one atomically at commit. KEY_ROTATED is
   // signed by the OLD key (user proves possession); KEY_RECOVERY is
@@ -1526,6 +1554,10 @@ module.exports = {
   OAUTH_REQUIRED_PLATFORMS,
   PRIVATE_NETWORK_CIDRS,
   ISO_3166_ALPHA2,
+  US_STATE_CODES,
+  LAB_ORG_ID,
+  ORG_ID_BASIS,
+  LAB_ISSUED_ORGS,
   PRESCAN_JOB,
   PRESCAN_FAIL_OPEN_AFTER_MS,
   RETRACTION_PENALTY,

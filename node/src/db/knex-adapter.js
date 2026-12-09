@@ -923,6 +923,7 @@ class KnexAdapter {
       biometric_commit: rec.biometric_commit || null,
       tx_id: rec.tx_id || null,
       org_type: rec.org_type || null,
+      org_id_basis: rec.org_id_basis || null,
     };
     this._ff(() => this._dbInsert("identities", "tip_id", row, "merge"));
   }

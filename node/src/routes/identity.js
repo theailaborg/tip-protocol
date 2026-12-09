@@ -27,6 +27,10 @@ function createRouter({ identityService, profileService, keyService, orgMemberSe
     res.json(identityService.search(req.query));
   }));
 
+  router.post("/identity/:tipId/registry", asyncHandler(async (req, res) => {
+    res.status(202).json(await identityService.attachRegistry(req.params.tipId, req.body));
+  }));
+
   router.get("/identity/:tipId", asyncHandler((req, res) => {
     res.json(metered("tipid", req, () => identityService.resolve(req.params.tipId)));
   }));

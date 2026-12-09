@@ -9,12 +9,13 @@
  * and commit-handler (consensus replay) import this module — the field
  * list, default-fill rules, and verifier all live here.
  *
- * Quick summary of the 11 signed fields (alphabetical):
+ * Quick summary of the 12 signed fields (alphabetical):
  *
  *   algorithm         string,       new key's algorithm (default ml-dsa-65)
  *   biometric_commit  string,       optional (VP-attested face-template SHAKE-256 hex; strip-when-absent)
  *   creator_name      string,       optional (VP-attested display name)
  *   dedup_hash        string,       required (Poseidon field element from ZK proof)
+ *   org_id_basis      string,       optional ("lab_issued" only; organizations; strip-when-absent)
  *   org_type          string,       optional (organization identities only; strip-when-absent)
  *   public_key        string,       required (raw ML-DSA-65 hex, 3904 chars)
  *   region            string,       default "US", uppercased
@@ -59,10 +60,12 @@ function _boundedRegion(region) {
   return upper;
 }
 const { buildSignedPayload } = require("../../../shared/crypto");
+const { nowMs } = require("../../../shared/time");
 const {
   TX_TYPES, TIP_ID_TYPES, TIP_ID_TYPE_VALUES,
   SIGNATURE_SCOPE, SIGNED_BY_KIND,
   SIGNATURE_ALGORITHM_VALUES, SIGNATURE_ALGORITHM_DEFAULT,
+  ORG_ID_BASIS, LAB_ISSUED_ORGS,
 } = require("../../../shared/constants");
 
 const TX_TYPE = TX_TYPES.REGISTER_IDENTITY;
@@ -174,15 +177,27 @@ function validateRequest(body, deps) {
       throw schemaError(400, "biometric_commit must be a 64-char lowercase hex string", "biometric_commit_invalid");
     }
   }
+  checkOrgIdBasisOpen(body, Number.isFinite(deps.now) ? deps.now : nowMs(), deps);
   // DAG presence — VP must exist and be active.
   resolveVP(body.vp_id, deps.dag);
 }
 
+// A commit-rule change: until activation every node refuses the field, so a
+// node not yet upgraded (which drops it from the signed bytes) never disagrees.
+function checkOrgIdBasisOpen(d, atMs, opts = {}) {
+  if (d.org_id_basis == null) return;
+  const opensAt = Number.isFinite(opts.labIssuedOrgsActivationMs)
+    ? opts.labIssuedOrgsActivationMs : LAB_ISSUED_ORGS.ACTIVATION_MS;
+  if (!(atMs >= opensAt)) {
+    throw schemaError(409, "Lab-issued organizations are not accepted yet", "org_id_basis_not_open");
+  }
+}
+
 /**
  * Build the canonical signed payload (8 required fields always present;
- * defaults fill in for omitted optionals). The 3 optional fields
- * (biometric_commit, creator_name, org_type) are stripped when absent, so the
- * payload carries 8-11 keys. Reject-on-extra: picks exactly these keys.
+ * defaults fill in for omitted optionals). The 4 optional fields
+ * (biometric_commit, creator_name, org_type, org_id_basis) are stripped when
+ * absent, so the payload carries 8-12 keys. Reject-on-extra: picks exactly these keys.
  */
 function buildSigningPayload(input) {
   if (!input || typeof input !== "object") {
@@ -248,6 +263,16 @@ function buildSigningPayload(input) {
     throw schemaError(400, "org_type must be 2-64 chars, lowercase letters, digits or hyphens", "org_type_invalid");
   }
 
+  // A lab_issued org's dedup hash rests on a VP-issued ID, not a registry
+  // number. Registration attests only lab_issued; absent means registry.
+  const orgIdBasis = input.org_id_basis == null ? undefined : input.org_id_basis;
+  if (orgIdBasis !== undefined && tipIdType !== TIP_ID_TYPES.ORGANIZATION) {
+    throw schemaError(400, "org_id_basis is only valid for organizations", "org_field_on_person");
+  }
+  if (orgIdBasis !== undefined && orgIdBasis !== ORG_ID_BASIS.LAB_ISSUED) {
+    throw schemaError(400, `org_id_basis must be "${ORG_ID_BASIS.LAB_ISSUED}" when present`, "org_id_basis_invalid");
+  }
+
   // biometric_commit: optional VP-attested face-template commitment (SHAKE-256
   // hex digest computed by the VP over the off-DAG embedding + model + landmarks).
   // The node treats it as an opaque hex string — it never recomputes it. When
@@ -273,13 +298,14 @@ function buildSigningPayload(input) {
     zk_proof: input.zk_proof,
     creator_name: input.creator_name,
     org_type: orgType,
+    org_id_basis: orgIdBasis,
   };
   return buildSignedPayload(normalised, {
     required: [
       "algorithm", "dedup_hash", "public_key", "region",
       "tip_id_type", "verification_tier", "vp_id", "zk_proof",
     ],
-    optional: ["biometric_commit", "creator_name", "org_type"],
+    optional: ["biometric_commit", "creator_name", "org_type", "org_id_basis"],
   });
 }
 
@@ -339,6 +365,7 @@ module.exports = {
   TIP_ID_TYPE_VALUES,
   VERIFICATION_TIERS,
   validateRequest,
+  checkOrgIdBasisOpen,
   resolveVP,
   buildSigningPayload,
   sign,
