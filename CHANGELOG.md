@@ -37,6 +37,9 @@ env `TIP_LAB_ISSUED_ORGS_ACTIVATION_MS`; every node must run the release before 
 - Migration 017 adds the nullable `identities.org_id_basis`, hashed only when
   set, so existing identities keep their state-root leaf and signed bytes.
 - The US state-number scheme now requires a real state code (`US-AI-…` no longer passes).
+- From the same activation a dedup hash must be canonical (no leading zero, below
+  the BN254 field order). A padded copy of a registered hash passed its proof and
+  missed the dedup check, so it could have minted a second identity.
 
 **Node 2.9.17: oversight view for the operator** (read only, no consensus change and no
 activation; mixed versions are safe)

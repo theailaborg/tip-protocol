@@ -1159,7 +1159,7 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         const r = rules.canRegisterIdentity(dag, { tip_id: d.tip_id, dedup_hash: d.dedup_hash, vp_id: d.vp_id });
         if (!r.valid) return { valid: false, error: r.error.message };
         try {
-          registerIdentitySchema.checkOrgIdBasisOpen(d, certTimestamp > 0 ? certTimestamp : now, {
+          registerIdentitySchema.checkActivationRules(d, certTimestamp > 0 ? certTimestamp : now, {
             labIssuedOrgsActivationMs: config ? config.labIssuedOrgsActivationMs : undefined,
           });
         } catch (err) {

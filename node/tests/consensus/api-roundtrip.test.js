@@ -875,6 +875,14 @@ describe("key recovery for an organization with an attached registry number", ()
     )).rejects.toMatchObject({ code: "dedup_hash_not_owned" });
   });
 
+  test("a dedup_hash that is not a decimal string is a 400, never a store error", async () => {
+    const h = makeHarness();
+    const o = await attachedAndCommitted(h, "rec-f");
+    await expect(h.services.key.recoverKey(
+      recoveryBody(h, o.tipId, o.orgKp, o.registry.zk_proof, { a: 1 }),
+    )).rejects.toMatchObject({ status: 400, code: "dedup_hash_invalid" });
+  });
+
   test("a proof for the other hash than the one named is refused", async () => {
     const h = makeHarness();
     const o = await attachedAndCommitted(h, "rec-e");

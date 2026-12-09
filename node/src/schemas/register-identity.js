@@ -65,8 +65,14 @@ const {
   TX_TYPES, TIP_ID_TYPES, TIP_ID_TYPE_VALUES,
   SIGNATURE_SCOPE, SIGNED_BY_KIND,
   SIGNATURE_ALGORITHM_VALUES, SIGNATURE_ALGORITHM_DEFAULT,
-  ORG_ID_BASIS, LAB_ISSUED_ORGS,
+  ORG_ID_BASIS, LAB_ISSUED_ORGS, BN254_SCALAR_FIELD,
 } = require("../../../shared/constants");
+
+// One spelling per field element: snarkjs parses "0123" as 123, so a padded
+// copy of a registered hash would pass its proof and miss the exact-string dedup check.
+function isCanonicalDedupHash(v) {
+  return typeof v === "string" && /^(0|[1-9][0-9]{0,77})$/.test(v) && BigInt(v) < BN254_SCALAR_FIELD;
+}
 
 const TX_TYPE = TX_TYPES.REGISTER_IDENTITY;
 
@@ -177,19 +183,22 @@ function validateRequest(body, deps) {
       throw schemaError(400, "biometric_commit must be a 64-char lowercase hex string", "biometric_commit_invalid");
     }
   }
-  checkOrgIdBasisOpen(body, Number.isFinite(deps.now) ? deps.now : nowMs(), deps);
+  checkActivationRules(body, Number.isFinite(deps.now) ? deps.now : nowMs(), deps);
   // DAG presence — VP must exist and be active.
   resolveVP(body.vp_id, deps.dag);
 }
 
-// A commit-rule change: until activation every node refuses the field, so a
-// node not yet upgraded (which drops it from the signed bytes) never disagrees.
-function checkOrgIdBasisOpen(d, atMs, opts = {}) {
-  if (d.org_id_basis == null) return;
+// Commit-rule changes, identical on the API and at commit. Before activation every
+// node refuses org_id_basis (a node not yet upgraded drops it from the signed bytes).
+function checkActivationRules(d, atMs, opts = {}) {
   const opensAt = Number.isFinite(opts.labIssuedOrgsActivationMs)
     ? opts.labIssuedOrgsActivationMs : LAB_ISSUED_ORGS.ACTIVATION_MS;
-  if (!(atMs >= opensAt)) {
+  const open = atMs >= opensAt;
+  if (d.org_id_basis != null && !open) {
     throw schemaError(409, "Lab-issued organizations are not accepted yet", "org_id_basis_not_open");
+  }
+  if (open && !isCanonicalDedupHash(d.dedup_hash)) {
+    throw schemaError(400, "dedup_hash must be a canonical decimal field element", "dedup_hash_invalid");
   }
 }
 
@@ -365,7 +374,8 @@ module.exports = {
   TIP_ID_TYPE_VALUES,
   VERIFICATION_TIERS,
   validateRequest,
-  checkOrgIdBasisOpen,
+  checkActivationRules,
+  isCanonicalDedupHash,
   resolveVP,
   buildSigningPayload,
   sign,

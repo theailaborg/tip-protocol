@@ -490,10 +490,13 @@ const ORG_ID_BASIS = Object.freeze({
   LAB_ISSUED: "lab_issued",
   REGISTRY: "registry",
 });
-// Commit-rule change: registering lab_issued orgs and attaching a registry number later.
+// Commit-rule change: lab_issued orgs, attaching a registry number later, and
+// canonical-only dedup hashes (a leading zero hashed the same but dodged the dedup check).
 const LAB_ISSUED_ORGS = Object.freeze({
   ACTIVATION_MS: 1799971200000, // 2027-01-15 00:00:00 UTC, provisional, set at release
 });
+// BN254 scalar field order: a dedup hash is a field element below it.
+const BN254_SCALAR_FIELD = 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
 
 // ─── Domain binding ──────────────────────────────────────────────────────────
 // Org-only claim of "TIP-ID X operates publishing surface at <domain>".
@@ -1558,6 +1561,7 @@ module.exports = {
   LAB_ORG_ID,
   ORG_ID_BASIS,
   LAB_ISSUED_ORGS,
+  BN254_SCALAR_FIELD,
   PRESCAN_JOB,
   PRESCAN_FAIL_OPEN_AFTER_MS,
   RETRACTION_PENALTY,

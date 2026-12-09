@@ -22,20 +22,17 @@
 "use strict";
 
 const {
-  signPayload, verifyPayload, schemaError, canonicalJson, verifyCosignatures,
+  signPayload, verifyPayload, schemaError, canonicalJson,
 } = require("./_common");
 const {
   TX_TYPES, SIGNATURE_SCOPE, SIGNED_BY_KIND, TIP_ID_TYPES, ORG_ID_BASIS, LAB_ISSUED_ORGS,
 } = require("../../../shared/constants");
 const { nowMs } = require("../../../shared/time");
-const { resolveVP } = require("./register-identity");
+const { resolveVP, isCanonicalDedupHash } = require("./register-identity");
 
 const TX_TYPE = TX_TYPES.ORG_REGISTRY_ATTACHED;
 const SIGNATURE_SCOPE_VALUE = SIGNATURE_SCOPE.BODY;
 const SIGNED_BY = SIGNED_BY_KIND.VP;
-
-// A Poseidon output is a BN254 field element: at most 78 decimal digits.
-const DEDUP_HASH_RE = /^[0-9]{1,78}$/;
 
 function fail(status, error, code) {
   return { ok: false, status, error, code };
@@ -85,8 +82,8 @@ function buildSigningPayload(input) {
   if (typeof input.tip_id !== "string" || !input.tip_id.startsWith("tip://id/")) {
     throw schemaError(400, "tip_id is required (tip://id/...)", "tip_id_required");
   }
-  if (typeof input.dedup_hash !== "string" || !DEDUP_HASH_RE.test(input.dedup_hash)) {
-    throw schemaError(400, "dedup_hash must be a decimal field element", "dedup_hash_invalid");
+  if (!isCanonicalDedupHash(input.dedup_hash)) {
+    throw schemaError(400, "dedup_hash must be a canonical decimal field element", "dedup_hash_invalid");
   }
   if (typeof input.vp_id !== "string" || !input.vp_id.startsWith("tip://vp/")) {
     throw schemaError(400, "vp_id is required (tip://vp/...)", "vp_id_required");
@@ -155,7 +152,10 @@ function verifySignature(payload, signatureHex, publicKeyHex) {
   return verifyPayload(payload, signatureHex, publicKeyHex);
 }
 
-/** opts: { atMs, labIssuedOrgsActivationMs }. atMs must be the same on every node. */
+/**
+ * opts: { atMs, labIssuedOrgsActivationMs }. atMs must be the same on every node.
+ * Signatures, the org's cosignature included, are checked by the commit dispatcher.
+ */
 function verifyTx(tx, dag, opts = {}) {
   const d = (tx && tx.data) || {};
   const open = checkOpen(Number.isFinite(opts.atMs) ? opts.atMs : tx.timestamp, opts);
@@ -166,10 +166,7 @@ function verifyTx(tx, dag, opts = {}) {
     if (err && err.status) return fail(err.status, err.error, err.code);
     throw err;
   }
-  const r = checkAttach(d, dag);
-  if (!r.ok) return r;
-  const cosig = verifyCosignatures(tx, getCosignatureContract(tx), dag);
-  return cosig.ok ? { ok: true } : fail(403, cosig.error, cosig.code);
+  return checkAttach(d, dag);
 }
 
 module.exports = {

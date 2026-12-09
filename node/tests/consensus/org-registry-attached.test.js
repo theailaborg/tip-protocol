@@ -266,3 +266,50 @@ describe("stores agree after a rotated org is attached", () => {
     }
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// snarkjs parses "0123" as 123, so a padded copy of a held hash passes its proof.
+// The dedup check compares strings, so only one spelling may ever be accepted.
+describe("canonical dedup hashes", () => {
+  const { BN254_SCALAR_FIELD } = require(path.join(SHARED, "constants"));
+  const base = { tip_id: "tip://id/US-0000000000000001", vp_id: VP_ID, zk_proof: ZK };
+
+  test.each([
+    ["a leading zero", "0123"],
+    ["the field order itself", BN254_SCALAR_FIELD.toString()],
+    ["a sign", "+123"],
+    ["a non-string", 123],
+  ])("the schema refuses %s", (_label, v) => {
+    expect(() => attachSchema.buildSigningPayload({ ...base, dedup_hash: v }))
+      .toThrow(expect.objectContaining({ code: "dedup_hash_invalid" }));
+  });
+
+  test("the bound is the curve order snarkjs verifies against", async () => {
+    const { buildBn128 } = await import("ffjavascript");
+    const curve = await buildBn128(true);
+    try {
+      expect(BN254_SCALAR_FIELD).toBe(BigInt(curve.r.toString()));
+    } finally {
+      await curve.terminate();
+    }
+  }, 60000);
+
+  test("the largest field element and zero are accepted", () => {
+    expect(() => attachSchema.buildSigningPayload({ ...base, dedup_hash: (BN254_SCALAR_FIELD - 1n).toString() })).not.toThrow();
+    expect(() => attachSchema.buildSigningPayload({ ...base, dedup_hash: "0" })).not.toThrow();
+  });
+
+  test("a padded copy of a hash another identity holds is refused at commit", () => {
+    const fx = _setup();
+    const first = _registered(fx);
+    const second = _registered(fx);
+    const raw = { dedup_hash: `0${first.org.dedup_hash}`, tip_id: second.org.tip_id, vp_id: VP_ID, zk_proof: ZK };
+    const tx = _finish(fx.dag, {
+      tx_type: TX_TYPES.ORG_REGISTRY_ATTACHED, timestamp: T_ATTACH, prev: [],
+      data: { ...raw, cosignatures: [{ signer_kind: SIGNED_BY_KIND.SUBJECT, signer_ref: second.org.tip_id, signature: attachSchema.sign(raw, second.orgKp.privateKey) }] },
+      signature: attachSchema.sign(raw, fx.vpKp.privateKey),
+    });
+    expect(commit(fx, [tx]).committed).toBe(0);
+    expect(fx.dag.getIdentity(second.org.tip_id).org_id_basis).toBe("lab_issued");
+  });
+});

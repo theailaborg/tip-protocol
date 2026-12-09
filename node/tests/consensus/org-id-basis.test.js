@@ -216,3 +216,29 @@ describe("state root", () => {
     expect(new Set(roots).size).toBe(3);
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// From activation a registration's dedup hash must be canonical, so a padded copy
+// of a held hash cannot mint a second identity. Before activation nothing changes.
+describe("canonical dedup hash at registration", () => {
+  const padded = () => {
+    const data = _orgData();
+    return { ...data, dedup_hash: `0${data.dedup_hash}` };
+  };
+
+  test("API refuses a padded hash from activation, not before", () => {
+    const dag = { getVP: () => ({ status: "active" }) };
+    const body = { ...padded(), vp_signature: "aa" };
+    expect(() => registerIdentitySchema.validateRequest(body, { dag, now: OPENS, labIssuedOrgsActivationMs: OPENS }))
+      .toThrow(expect.objectContaining({ code: "dedup_hash_invalid" }));
+    expect(() => registerIdentitySchema.validateRequest(body, { dag, now: BEFORE, labIssuedOrgsActivationMs: OPENS }))
+      .not.toThrow();
+  });
+
+  test("commit refuses a padded hash from activation and keeps accepting it before", () => {
+    const after = _setup();
+    expect(after.handler.commitOrderedTxs([_tx(after.dag, after.vpKp, padded(), AFTER)], 1, { certTimestamp: AFTER }).committed).toBe(0);
+    const before = _setup();
+    expect(before.handler.commitOrderedTxs([_tx(before.dag, before.vpKp, padded(), BEFORE)], 1, { certTimestamp: BEFORE }).committed).toBe(1);
+  });
+});
