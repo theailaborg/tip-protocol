@@ -66,6 +66,13 @@ describe("signed bodies", () => {
     expect(verifyPayload({ ..._unsigned(body), [field]: `${body[field]}x` }, body.signature, vpKp.publicKey)).toBe(false);
   });
 
+  test("a void carries exactly the agreed fields and verifies with the VP key", () => {
+    const body = ledger.buildVoid({ labId: LAB_ID, reason: "registration failed", vpId: "tip://vp/US-0e7db4040667073a" }, vpKp.privateKey, AT);
+    expect(Object.keys(_unsigned(body)).sort()).toEqual(["lab_id", "reason", "requested_at", "vp_id"]);
+    expect(verifyPayload(_unsigned(body), body.signature, vpKp.publicKey)).toBe(true);
+    expect(verifyPayload({ ..._unsigned(body), reason: "other" }, body.signature, vpKp.publicKey)).toBe(false);
+  });
+
   test("another key's signature does not verify", () => {
     const body = _confirmation();
     expect(verifyPayload(_unsigned(body), body.signature, generateMLDSAKeypair().publicKey)).toBe(false);
@@ -90,12 +97,14 @@ describe("delivery", () => {
   afterAll(() => new Promise((r) => server.close(r)));
   beforeEach(() => { seen = []; reply = { status: 200, body: { ok: true } }; });
 
-  test("reserve and confirm POST the signed bodies to their paths", async () => {
+  test("reserve, confirm and void POST the signed bodies to their paths", async () => {
     await ledger.reserve(url, _reservation());
     await ledger.confirm(url, _confirmation());
+    await ledger.voidReservation(url, ledger.buildVoid({ labId: LAB_ID, reason: "registration failed", vpId: "tip://vp/x" }, vpKp.privateKey, AT));
     expect(seen.map((s) => [s.method, s.path])).toEqual([
       ["POST", "/api/lab-org-ids"],
       ["POST", `/api/lab-org-ids/${encodeURIComponent(LAB_ID)}/registered`],
+      ["POST", `/api/lab-org-ids/${encodeURIComponent(LAB_ID)}/void`],
     ]);
     // ML-DSA signing is hedged (randomised): compare the fields, verify what arrived.
     expect(_unsigned(seen[0].body)).toEqual(_unsigned(_reservation()));

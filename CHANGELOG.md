@@ -30,7 +30,7 @@ env `TIP_LAB_ISSUED_ORGS_ACTIVATION_MS`; every node must run the release before 
   unreachable or refusing VP stops the run), registers, and confirms the TIP-ID
   to the VP. Only the dedup hash reaches the chain, and the identity carries the
   signed, optional `org_id_basis: "lab_issued"`. `scripts/lab-org-id.js` checks
-  an ID or re-sends a confirmation.
+  an ID, re-sends a confirmation, or voids a reservation that never reached the chain.
 - `ORG_REGISTRY_ATTACHED` adds the real registry number's dedup hash to the
   same TIP-ID once the organization has one, and sets `org_id_basis` to
   `registry`. Signed by the VP that registered the org, cosigned by the org
