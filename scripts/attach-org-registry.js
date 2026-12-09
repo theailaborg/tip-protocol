@@ -82,6 +82,7 @@ function post(url, body) {
     const req = lib.request({
       hostname: parsed.hostname, port: parsed.port, path: parsed.pathname, method: "POST",
       headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) },
+      timeout: 30000,
     }, (res) => {
       let data = "";
       res.on("data", c => { data += c; });
@@ -94,6 +95,7 @@ function post(url, body) {
         reject(err);
       });
     });
+    req.on("timeout", () => req.destroy(new Error("node did not answer within 30 s; check GET /v1/identity/:tipId before retrying")));
     req.on("error", reject);
     req.write(payload);
     req.end();

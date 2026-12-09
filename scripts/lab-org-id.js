@@ -73,8 +73,25 @@ async function confirmFromKeyFile() {
   console.log(`confirmed: ${org.lab_org_id} -> ${org.tipId}`);
 }
 
-// The VP refuses to void a registered row too; checking the chain first catches
-// a registration whose confirm never reached the VP.
+const RECHECK_MS = 60 * 1000;
+
+// A registration accepted just before a POST timeout can still be in flight: only a
+// ready, unhalted node answering "not registered" twice, a minute apart, counts. The
+// VP also refuses to void a reservation younger than 10 minutes, or a registered row.
+async function assertNotOnChain(nodeUrl, dedupHash, display) {
+  const ready = await getStatus(`${nodeUrl}/ready`);
+  const r = (ready.body && (ready.body.data || ready.body)) || {};
+  if (ready.status !== 200 || r.ready !== true || r.halted !== false || r.join_state !== "ready") {
+    throw new Error(`node at ${nodeUrl} is not ready and in sync (${JSON.stringify(r)}); nothing voided`);
+  }
+  const onChain = await getStatus(`${nodeUrl}/v1/identity/by-dedup-hash/${encodeURIComponent(dedupHash)}`);
+  if (onChain.status === 200) {
+    const tipId = (onChain.body && (onChain.body.data || onChain.body).tip_id) || "an identity";
+    throw new Error(`${display} reached the chain as ${tipId}; it cannot be voided. Re-send the confirmation instead.`);
+  }
+  if (onChain.status !== 404) throw new Error(`could not check the chain (node answered HTTP ${onChain.status}); nothing voided`);
+}
+
 async function voidReservation() {
   const labId = getArg("--void");
   const founded = getArg("--founded");
@@ -94,12 +111,10 @@ async function voidReservation() {
   const { generateDedupProof } = require("../shared/zk");
   await initCrypto();
   const { dedup_hash: dedupHash } = await generateDedupProof(lab.normalized, founded, cc);
-  const onChain = await getStatus(`${nodeUrl}/v1/identity/by-dedup-hash/${encodeURIComponent(dedupHash)}`);
-  if (onChain.status === 200) {
-    const tipId = (onChain.body && (onChain.body.data || onChain.body).tip_id) || "an identity";
-    throw new Error(`${lab.display} reached the chain as ${tipId}; it cannot be voided. Re-send the confirmation instead.`);
-  }
-  if (onChain.status !== 404) throw new Error(`could not check the chain (node answered HTTP ${onChain.status}); nothing voided`);
+  await assertNotOnChain(nodeUrl, dedupHash, lab.display);
+  console.log(`not on chain at ${nodeUrl}; checking again in ${RECHECK_MS / 1000} s`);
+  await new Promise((r) => setTimeout(r, RECHECK_MS));
+  await assertNotOnChain(nodeUrl, dedupHash, lab.display);
 
   await labLedger.voidReservation(vpUrl, labLedger.buildVoid({ labId: lab.display, reason, vpId: vp.vp_id }, vp.private_key));
   console.log(`voided: ${lab.display} (not on chain at ${nodeUrl})`);

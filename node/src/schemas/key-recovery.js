@@ -113,6 +113,10 @@ function validateRequest(body, deps) {
   if (!body.zk_proof || typeof body.zk_proof !== "object" || Array.isArray(body.zk_proof)) {
     throw schemaError(400, "zk_proof is required", "zk_proof_required");
   }
+  // Optional, unsigned: picks which of the identity's dedup hashes the proof binds to.
+  if (body.dedup_hash !== undefined && (typeof body.dedup_hash !== "string" || !/^[0-9]{1,78}$/.test(body.dedup_hash))) {
+    throw schemaError(400, "dedup_hash must be a decimal string", "dedup_hash_invalid");
+  }
   const algorithm = body.algorithm == null ? SIGNATURE_ALGORITHM_DEFAULT : body.algorithm;
   if (!SIGNATURE_ALGORITHM_VALUES.has(algorithm)) {
     throw schemaError(

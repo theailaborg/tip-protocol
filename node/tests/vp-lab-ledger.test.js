@@ -111,6 +111,11 @@ describe("delivery", () => {
     expect(verifyPayload(_unsigned(seen[0].body), seen[0].body.signature, vpKp.publicKey)).toBe(true);
   });
 
+  test("a VP served under a sub-path keeps its prefix", async () => {
+    await ledger.reserve(`${url}/vp/`, _reservation());
+    expect(seen.map((s) => s.path)).toEqual(["/vp/api/lab-org-ids"]);
+  });
+
   test("a refusal surfaces with its status and body", async () => {
     reply = { status: 409, body: { error: "a Lab ID is already issued for this organization" } };
     await expect(ledger.reserve(url, _reservation())).rejects.toMatchObject({ status: 409, data: reply.body });

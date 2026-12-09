@@ -118,9 +118,6 @@ function createKeyService({ dag, submitTx }) {
     // caller may prove either. Not signed: it only selects what the proof binds to.
     let boundHash = originalDedupHash;
     if (normalised.dedup_hash !== undefined && normalised.dedup_hash !== originalDedupHash) {
-      if (typeof normalised.dedup_hash !== "string" || !/^[0-9]{1,78}$/.test(normalised.dedup_hash)) {
-        throw schemaError(400, "dedup_hash must be a decimal string", "dedup_hash_invalid");
-      }
       const reg = dag.getDedupRegistration(normalised.dedup_hash);
       if (!reg || reg.tip_id !== normalised.tip_id) {
         throw schemaError(403, "dedup_hash is not registered to this tip_id", "dedup_hash_not_owned");
