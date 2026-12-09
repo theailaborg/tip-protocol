@@ -1,0 +1,84 @@
+/**
+ * @file scripts/vp-lab-ledger.js
+ * @description Messages from the registration machine to the VP's Lab-issued
+ * org ID ledger. register-org.js reserves the ID before anything reaches the
+ * chain and confirms the TIP-ID after; lab-org-id.js re-sends a confirmation.
+ *
+ * Every body is signed with the VP key that approves the registration, the same
+ * recipe as every TIP body signature: ML-DSA-65 over the ASCII hex of
+ * SHAKE-256(canonical JSON of the body without `signature`).
+ *
+ * © 2026 The AI Lab Intelligence Unobscured, Inc.
+ * License: TIPCL-1.0
+ */
+
+"use strict";
+
+const http = require("http");
+const https = require("https");
+const { signPayload } = require("../node/src/schemas/_common");
+const { nowMs } = require("../shared/time");
+
+const RESERVE_PATH = "/api/lab-org-ids";
+const confirmPath = (labId) => `/api/lab-org-ids/${encodeURIComponent(labId)}/registered`;
+
+function signed(body, vpPrivateKey) {
+  return { ...body, signature: signPayload(body, vpPrivateKey) };
+}
+
+function buildReservation({ labId, orgName, region, foundedOn, reason, vpId, nodeUrl }, vpPrivateKey, at = nowMs()) {
+  return signed({
+    founded_on: foundedOn,
+    lab_id: labId,
+    node_url: nodeUrl,
+    org_name: orgName,
+    reason,
+    region,
+    requested_at: at,
+    vp_id: vpId,
+  }, vpPrivateKey);
+}
+
+function buildConfirmation({ labId, tipId, dedupHash, vpId }, vpPrivateKey, at = nowMs()) {
+  return signed({
+    dedup_hash: dedupHash,
+    lab_id: labId,
+    requested_at: at,
+    tip_id: tipId,
+    vp_id: vpId,
+  }, vpPrivateKey);
+}
+
+function postJson(baseUrl, path, body) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(path, baseUrl);
+    const lib = url.protocol === "https:" ? https : http;
+    const payload = JSON.stringify(body);
+    const req = lib.request({
+      hostname: url.hostname, port: url.port, path: url.pathname, method: "POST",
+      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) },
+      timeout: 15000,
+    }, (res) => {
+      let data = "";
+      res.on("data", (c) => { data += c; });
+      res.on("end", () => {
+        let parsed = null;
+        try { parsed = JSON.parse(data); } catch { /* non-JSON body */ }
+        if (res.statusCode >= 200 && res.statusCode < 300) return resolve(parsed);
+        const err = new Error(`VP answered HTTP ${res.statusCode}`);
+        err.status = res.statusCode;
+        err.data = parsed || data;
+        reject(err);
+      });
+    });
+    req.on("timeout", () => req.destroy(new Error("VP did not answer within 15 s")));
+    req.on("error", reject);
+    req.write(payload);
+    req.end();
+  });
+}
+
+const reserve = (vpUrl, body) => postJson(vpUrl, RESERVE_PATH, body);
+const confirm = (vpUrl, body) => postJson(vpUrl, confirmPath(body.lab_id), body);
+
+module.exports = { buildReservation, buildConfirmation, reserve, confirm, RESERVE_PATH, confirmPath };

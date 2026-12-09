@@ -26,10 +26,13 @@
  *
  * Options:
  *   --name "Legal Name"       Registered legal name (required; orgs must attest one)
- *   --reg-number 16846775     Company registration number (required unless --lab-id)
- *   --lab-id TIPORG-US-...    Lab-issued org ID from the VP, for an organization with
- *                             no registry number yet; marks it lab_issued on chain
- *   --incorporated YYYY-MM-DD Date of incorporation, or of founding for a --lab-id org (required)
+ *   --reg-number 16846775     Company registration number (required unless --lab-issued)
+ *   --lab-issued              No registry number yet: generate a Lab-issued org ID, reserve
+ *                             it in the VP's ledger, register as lab_issued, confirm the
+ *                             TIP-ID to the VP. Needs --reason and --vp-url
+ *   --reason "text"           Why there is no registry number (recorded by the VP)
+ *   --vp-url URL              The VP whose ledger keeps the Lab ID (e.g. https://vp.theailab.org)
+ *   --incorporated YYYY-MM-DD Date of incorporation, or of founding for a --lab-issued org (required)
  *   --region GB               ISO-3166-1 alpha-2 country of incorporation (default GB)
  *   --node-url URL            API to register against (default http://localhost:4000)
  *   --vp-file PATH            Founding VP .tip.json. Defaults to the VP found in
@@ -69,7 +72,8 @@ const {
   generateTIPID,
 } = require("../shared/crypto");
 const { generateDedupProof } = require("../shared/zk");
-const { resolveIdScheme, parseLabOrgId } = require("../shared/org-id-schemes");
+const { resolveIdScheme, generateLabOrgId, parseLabOrgId } = require("../shared/org-id-schemes");
+const labLedger = require("./vp-lab-ledger");
 const registerIdentitySchema = require("../node/src/schemas/register-identity");
 const { loadVpBackup } = require("./genesis-backups");
 const { writePartnerReadme } = require("./partner-readme");
@@ -98,7 +102,9 @@ function getArg(name, fallback) {
 
 const orgName = getArg("--name", null);
 const regNumber = getArg("--reg-number", null);
-const labId = getArg("--lab-id", null);
+const labIssuedFlag = args.includes("--lab-issued");
+const labReason = getArg("--reason", null);
+const vpUrl = getArg("--vp-url", null);
 const incorporated = getArg("--incorporated", null);
 const region = (getArg("--region", "GB") || "GB").toUpperCase();
 // Legal form as the jurisdiction names it (private-limited-company, llc, gmbh).
@@ -155,15 +161,17 @@ async function main() {
   //    here mints an identity that can never be reconciled with the real one.
   const missing = [];
   if (!orgName) missing.push("--name");
-  if (!regNumber && !labId) missing.push("--reg-number (or --lab-id)");
+  if (!regNumber && !labIssuedFlag) missing.push("--reg-number (or --lab-issued)");
+  if (labIssuedFlag && !labReason) missing.push("--reason");
+  if (labIssuedFlag && !vpUrl) missing.push("--vp-url");
   if (!incorporated) missing.push("--incorporated");
   if (missing.length) {
     fail(`missing required: ${missing.join(", ")}`);
     console.log("\n  see the header of this file for usage\n");
     process.exit(1);
   }
-  if (regNumber && labId) {
-    fail("pass --reg-number or --lab-id, not both: an organization has one identifier at registration");
+  if (regNumber && labIssuedFlag) {
+    fail("pass --reg-number or --lab-issued, not both: an organization has one identifier at registration");
     process.exit(1);
   }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(incorporated)) {
@@ -179,14 +187,14 @@ async function main() {
   // identifier costs nothing; past this point the inputs are permanent.
   let scheme;
   try {
-    scheme = labId ? parseLabOrgId(labId, region) : resolveIdScheme(region, regNumber);
+    scheme = labIssuedFlag ? parseLabOrgId(generateLabOrgId(region), region) : resolveIdScheme(region, regNumber);
   } catch (err) {
     fail(err.message);
     process.exit(1);
   }
   const labIssued = scheme.key === "lab";
   ok(`${region} identifier: ${scheme.name} (${labIssued ? scheme.display : scheme.normalized})`);
-  if (labIssued) warn("Lab-issued: not a government registration. The VP must already hold this ID in its ledger.");
+  if (labIssued) warn("Lab-issued: not a government registration. Reserved in the VP's ledger before registering.");
 
   await initCrypto();
 
@@ -238,13 +246,32 @@ async function main() {
   label("Reg number", `${labIssued ? scheme.display : scheme.normalized} (${scheme.name})`);
   label(labIssued ? "Founded" : "Incorporated", incorporated);
   if (labIssued) label("On-chain flag", ORG_ID_BASIS.LAB_ISSUED);
+  if (labIssued) label("VP ledger", `${vpUrl} (reserve, then confirm the TIP-ID)`);
   label("Org type", orgType || "(none)");
   label("Target", nodeUrl);
   console.log("");
 
   if (dryRun) {
+    if (labIssued) warn("--dry-run: the VP was not contacted; the real run generates a new Lab ID, like the TIP-ID");
     warn("--dry-run: nothing was registered and no files were written");
     return;
+  }
+
+  // Reserve first: the VP must hold every Lab ID that reaches the chain, since
+  // org key recovery needs it. An unreachable or refusing VP stops the run here.
+  if (labIssued) {
+    info(`Reserving ${scheme.display} in the VP ledger...`);
+    try {
+      await labLedger.reserve(vpUrl, labLedger.buildReservation({
+        labId: scheme.display, orgName, region, foundedOn: incorporated,
+        reason: labReason, vpId: vp.vp_id, nodeUrl,
+      }, vp.private_key));
+      ok("Reserved in the VP ledger");
+    } catch (err) {
+      fail(`VP ledger refused or unreachable, nothing registered: ${err.message}`);
+      if (err.data) console.error("  ", JSON.stringify(err.data, null, 2));
+      process.exit(1);
+    }
   }
 
   // 6. Register.
@@ -261,6 +288,7 @@ async function main() {
   } catch (err) {
     fail(`Registration failed: ${err.message}`);
     if (err.data) console.error("  ", JSON.stringify(err.data, null, 2));
+    if (labIssued) warn(`${scheme.display} stays reserved in the VP ledger with no TIP-ID; void it there.`);
     process.exit(1);
   }
 
@@ -293,9 +321,9 @@ async function main() {
     // The canonical value is what was hashed; the as-provided form is kept so a
     // later audit can read it back against the certificate it was copied from.
     registration_number: scheme.normalized,
-    registration_number_as_provided: labId || regNumber,
+    registration_number_as_provided: labIssued ? scheme.display : regNumber,
     registration_scheme: scheme.name,
-    ...(labIssued ? { org_id_basis: ORG_ID_BASIS.LAB_ISSUED } : {}),
+    ...(labIssued ? { org_id_basis: ORG_ID_BASIS.LAB_ISSUED, lab_org_id: scheme.display, vp_ledger: vpUrl } : {}),
     incorporated,
     dedup_hash: dedupHash,
     registered_at: result.registered_at || nowMs(),
@@ -310,6 +338,18 @@ async function main() {
   const reread = readKeyFile(credPath, datePassword(incorporated));
   if (reread.private_key !== keypair.privateKey || reread.public_key !== keypair.publicKey || reread.tip_id !== finalTipId) {
     throw new Error(`${credPath} did not decrypt back to the generated keypair`);
+  }
+
+  if (labIssued) {
+    try {
+      await labLedger.confirm(vpUrl, labLedger.buildConfirmation({
+        labId: scheme.display, tipId: finalTipId, dedupHash, vpId: vp.vp_id,
+      }, vp.private_key));
+      ok(`VP ledger confirmed: ${scheme.display} -> ${finalTipId}`);
+    } catch (err) {
+      warn(`Registered, but the VP ledger did not confirm (${err.message}). Re-send with:`);
+      console.log(`    node scripts/lab-org-id.js --confirm --key-file ${credPath} --vp-file <VP_KEY_FILE> --vp-url ${vpUrl}`);
+    }
   }
 
   console.log("");
