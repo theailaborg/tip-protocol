@@ -51,11 +51,10 @@ function buildConfirmation({ labId, tipId, dedupHash, vpId }, vpPrivateKey, at =
 }
 
 // Only for a reservation that never reached the chain; the VP refuses a registered row.
-function buildVoid({ labId, foundedOn, reason, vpId }, vpPrivateKey, at = nowMs()) {
+function buildVoid({ labId, foundedOn, vpId }, vpPrivateKey, at = nowMs()) {
   return signed({
     founded_on: foundedOn,
     lab_id: labId,
-    reason,
     requested_at: at,
     vp_id: vpId,
   }, vpPrivateKey);

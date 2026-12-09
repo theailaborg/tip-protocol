@@ -106,7 +106,7 @@ SHAKE-256 of the canonical JSON (sorted keys, no whitespace) of the body without
 |---|---|
 | `POST /api/lab-org-ids` (reserve) | `{ lab_id, org_name, region, founded_on, vp_id, node_url, requested_at, signature }` |
 | `POST /api/lab-org-ids/{lab_id}/registered` (confirm) | `{ lab_id, tip_id, dedup_hash, vp_id, requested_at, signature }` |
-| `POST /api/lab-org-ids/{lab_id}/void` (void) | `{ lab_id, founded_on, reason, vp_id, requested_at, signature }` |
+| `POST /api/lab-org-ids/{lab_id}/void` (void) | `{ lab_id, founded_on, vp_id, requested_at, signature }` |
 
 Rules a VP applies:
 
