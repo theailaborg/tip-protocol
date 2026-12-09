@@ -117,10 +117,10 @@ async function identityOnChain(nodeUrl, tipId) {
 }
 
 async function waitForIdentity(nodeUrl, tipId, timeoutMs = 60000, everyMs = 2000) {
-  const until = Date.now() + timeoutMs;
+  const until = nowMs() + timeoutMs;
   while (true) {
     if (await identityOnChain(nodeUrl, tipId)) return true;
-    if (Date.now() >= until) return false;
+    if (nowMs() >= until) return false;
     await new Promise((r) => setTimeout(r, everyMs));
   }
 }
