@@ -27,16 +27,21 @@ env `TIP_LAB_ISSUED_ORGS_ACTIVATION_MS`; every node must run the release before 
 - An organization with no registry number yet registers with a Lab-issued ID
   (`TIPORG-<CC>-<12>-<2>`). `register-org.js --lab-issued --reason … --vp-url …`
   generates it, reserves it in the VP's ledger (signed with the VP key; an
-  unreachable or refusing VP stops the run), registers, and confirms the TIP-ID
-  to the VP. Only the dedup hash reaches the chain, and the identity carries the
-  signed, optional `org_id_basis: "lab_issued"`. `scripts/lab-org-id.js` checks
-  an ID, re-sends a confirmation, or voids a reservation that never reached the chain.
+  unreachable or refusing VP stops the run), registers, waits for the identity to
+  commit, and only then confirms the TIP-ID to the VP. Only the dedup hash reaches
+  the chain, and the identity carries the signed, optional
+  `org_id_basis: "lab_issued"`. `scripts/lab-org-id.js` checks an ID, re-sends a
+  confirmation once the identity is on chain, or voids a reservation that never
+  reached the chain (the void carries `founded_on`, so the VP can refuse a typed
+  date that differs from the reservation). Reference: `docs/ORGANIZATION_IDS.md`.
 - `ORG_REGISTRY_ATTACHED` adds the real registry number's dedup hash to the
   same TIP-ID once the organization has one, and sets `org_id_basis` to
   `registry`. Signed by the VP that registered the org, cosigned by the org
   (`POST /v1/identity/:tipId/registry`, `scripts/attach-org-registry.js`).
-- `GET /v1/identity/:tipId` returns `org_id_basis` for organizations. Key
-  recovery takes an optional `dedup_hash` so an attached org can prove either hash.
+- `GET /v1/identity/:tipId` returns `org_id_basis` for organizations, and
+  `GET /v1/content/:ctid` carries it on `publisher` and each `authors_resolved`
+  entry. Key recovery takes an optional, canonical `dedup_hash` so an attached org
+  can prove either hash.
 - Migration 027 adds the nullable `identities.org_id_basis`, hashed only when
   set, so existing identities keep their state-root leaf and signed bytes.
 - The US state-number scheme now requires a real state code (`US-AI-…` no longer passes).

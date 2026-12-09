@@ -99,6 +99,13 @@ Register a new TIP-ID. Requires VP signature.
 - `409`: TIP-ID already registered
 - `422`: Duplicate identity (dedup_hash exists)
 - `403`: Invalid VP signature or VP not accredited
+- `409` `org_id_basis_not_open`: `org_id_basis` sent before the Lab-issued organizations activation
+- `400` `dedup_hash_invalid`: from that activation, `dedup_hash` must be a canonical decimal field element (no leading zero)
+
+Organizations send `tip_id_type: "organization"`, `creator_name` and an optional
+`org_type`. An organization with no registry number yet also sends
+`org_id_basis: "lab_issued"` (signed, organizations only); its dedup hash rests on
+a Lab-issued org ID. See [ORGANIZATION_IDS.md](./ORGANIZATION_IDS.md).
 
 #### `GET /v1/identity/:tipId`
 Resolve a TIP-ID. URL-encode the TIP-ID.
@@ -117,7 +124,36 @@ Resolve a TIP-ID. URL-encode the TIP-ID.
 }
 ```
 
+`org_id_basis` is what an organization's dedup hash rests on: `"registry"` (a
+government registry number, and every organization registered before the field
+existed) or `"lab_issued"` (a Lab-issued org ID; show "Lab-issued ID, not yet
+registry-verified"). It is `null` for persons.
+
 **Errors:** `404`: TIP-ID not found
+
+#### `POST /v1/identity/:tipId/registry`
+Attach a `lab_issued` organization's new registry number to the same TIP-ID
+(`ORG_REGISTRY_ATTACHED`). Its `org_id_basis` becomes `registry`; the TIP-ID, keys
+and everything signed with them are unchanged. Commit-rule change, refused before
+the Lab-issued organizations activation.
+
+**Request body:**
+```json
+{
+  "tip_id":        "tip://id/US-a3f8c91b2d4e7021",
+  "dedup_hash":    "[Poseidon(registry number, incorporation date, country), decimal]",
+  "zk_proof":      "[Groth16 proof for dedup_hash]",
+  "vp_id":         "[the VP that registered the organization]",
+  "vp_signature":  "[ML-DSA-65 over { dedup_hash, tip_id, vp_id, zk_proof }]",
+  "org_signature": "[the organization's ML-DSA-65 over the same body]"
+}
+```
+
+**Response 202:** `{ "tip_id": "...", "tx_id": "...", "confirmation": "proposed" }`
+
+**Errors:** `400` `zk_proof_invalid`; `403` `vp_mismatch` (another VP),
+`signature_invalid`, `org_signature_invalid`; `409` `not_lab_issued`,
+`dedup_hash_taken`, `org_registry_attach_not_open`; `412` `tip_id_not_found`.
 
 #### `GET /v1/identity/:tipId/score`
 Get trust score only (lightweight endpoint for embedding).
@@ -227,6 +263,10 @@ Resolve a content provenance record.
 ```
 
 `is_email` is true for an email registration. `origin_basis` (node 2.9.4) says what backs `origin_code`: `open_to_review` (the AI prescan where it applies, and disputes) or `self_declared` (an email: the sender's own statement, never scanned and not disputable).
+
+`publisher` (the signer) and each `authors_resolved[]` entry carry `org_id_basis`,
+with the same values as `GET /v1/identity/:tipId`, so a page that already has
+`authors_resolved` can show the Lab-issued label without another lookup.
 
 `media[]` carries public storage facts (type, size, whether the bytes are still stored) and the per-file AI score from the verdict. The bytes themselves are not here, fetch them via the role-gated media endpoint below. `ai_probability` is `null` until prescan completes.
 
@@ -340,6 +380,14 @@ Allowed callers: author (always), assigned reviewer (until the review closes), d
 
 #### `GET /v1/identity/:tipId/keys`
 Public key-rotation chain for an identity, oldest first: `{ tip_id, rotations, keys: [{ public_key, algorithm, valid_from_ts, valid_to_ts, source_tx_id }] }`. Used for client-side verification: `tip_id` anchors `shake256(keys[0].public_key)`, and each later key is introduced by the signed rotation tx in `source_tx_id`.
+
+#### `POST /v1/identity/:tipId/keys/recover`
+VP-assisted recovery: the VP signs, the new key proves possession, and a fresh
+`zk_proof` proves a dedup hash of the identity. Normally that is the hash from
+registration. An organization that later attached a registry number holds two:
+send the optional, unsigned `dedup_hash` to name the one the proof is for
+(`403 dedup_hash_not_owned` if it belongs to another identity, `400
+dedup_hash_invalid` if it is not canonical).
 
 ---
 
