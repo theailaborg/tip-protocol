@@ -124,6 +124,7 @@ describe("subjectTipIds — completeness guard (every tx_type classified)", () =
     [TX_TYPES.REGISTER_IDENTITY]: ["tip_id"],
     [TX_TYPES.UPDATE_DEVICE_BINDING]: ["tip_id"],
     [TX_TYPES.UPDATE_PROFILE]: ["tip_id"],
+    [TX_TYPES.ORG_REGISTRY_ATTACHED]: ["tip_id"],
     [TX_TYPES.LINK_PLATFORM]: ["tip_id"],
     [TX_TYPES.UNLINK_PLATFORM]: ["tip_id"],
     [TX_TYPES.KEY_ROTATED]: ["tip_id"],

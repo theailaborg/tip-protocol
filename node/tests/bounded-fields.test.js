@@ -183,6 +183,7 @@ describe("no unreviewed bounded columns", () => {
       vp_id: "DAG-resolved", verification_tier: "enum", score_display_mode: "enum",
       tip_id_type: "enum", status: "server-set", tx_id: "server-derived",
       org_type: "regex 2-64", biometric_commit: "64-hex regex, both paths",
+      org_id_basis: "enum, both paths (lab_issued); registry is server-set",
     },
     domain_bindings: {
       domain: "assertBounded, both paths", tip_id: "DAG-resolved",

@@ -113,6 +113,8 @@ function _canonIdentity(r) {
     // rolling upgrade — old-vs-new nodes agree on every pre-existing identity, and
     // only identities that actually carry a commit contribute it to the root.
     biometric_commit: r.biometric_commit || undefined,
+    // Same strip rule: only lab_issued / registry orgs carry it, every older leaf is unchanged.
+    org_id_basis: r.org_id_basis || undefined,
     tx_id: r.tx_id || null,
   };
 }
@@ -2848,6 +2850,9 @@ class SQLiteStore {
     if (!idCols.includes("biometric_commit")) {
       this.db.exec("ALTER TABLE identities ADD COLUMN biometric_commit TEXT");
     }
+    if (!idCols.includes("org_id_basis")) {
+      this.db.exec("ALTER TABLE identities ADD COLUMN org_id_basis TEXT");
+    }
     // #50: backfill anchor_batch_hash column for pre-existing commits tables.
     // Older rows (written before #50) have NULL — snapshot serving still
     // tries the cert lookup as a fallback for them, which fails if the
@@ -3042,8 +3047,8 @@ class SQLiteStore {
             reviewer_consent,juror_consent,expert_consent,
             interests,
             registered_at,creator_name,tx_id,
-            org_type,biometric_commit)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+            org_type,biometric_commit,org_id_basis)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
       ),
       // GH #60 — JOIN with active entity_keys row so existing callers
       // of getIdentity(id).public_key keep working. valid_to_ts IS NULL
@@ -3834,7 +3839,7 @@ class SQLiteStore {
       rec.expert_consent ? 1 : 0,
       JSON.stringify(Array.isArray(rec.interests) ? rec.interests : []),
       rec.registered_at, rec.creator_name || null, rec.tx_id || null,
-      rec.org_type || null, rec.biometric_commit || null
+      rec.org_type || null, rec.biometric_commit || null, rec.org_id_basis || null
     );
   }
   getIdentity(id) {

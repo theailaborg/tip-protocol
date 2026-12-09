@@ -16,6 +16,7 @@ const {
   ORIGIN, PRESCAN_TIERS,
   CONFIDENCE_LABELS, PRESCAN_ACTIONS,
   PRESCAN_CONSEQUENCES, PRESCAN_NEXT_STEPS,
+  TIP_ID_TYPES, ORG_ID_BASIS,
 } = require("../../../shared/constants");
 const { log } = require("../logger");
 
@@ -400,8 +401,16 @@ function buildPrescanDescriptor({ preScan, originCode, registeredAt, originChang
   };
 }
 
+// What an organization's dedup hash rests on, as every API reports it. Orgs from
+// before the flag rest on a registry number; persons and unknown ids have none.
+function orgIdBasisOf(identity) {
+  if (!identity || identity.tip_id_type !== TIP_ID_TYPES.ORGANIZATION) return null;
+  return identity.org_id_basis || ORG_ID_BASIS.REGISTRY;
+}
+
 module.exports = {
   initTxPrev,
+  orgIdBasisOf,
   withTxId,
   nodeSignedAuto,
   createTxSubmitter,

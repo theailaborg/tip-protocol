@@ -66,6 +66,7 @@ function subjectTipIds(tx) {
     case TX_TYPES.KEY_ROTATED:
     case TX_TYPES.KEY_RECOVERY:
     case TX_TYPES.UPDATE_PROFILE:
+    case TX_TYPES.ORG_REGISTRY_ATTACHED:
     case TX_TYPES.BIND_DOMAIN:   // d.tip_id is the claimant identity
       return _clean([d.tip_id]);
 
