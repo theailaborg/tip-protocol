@@ -35,6 +35,7 @@ const SCHEMA_FOR_TX_TYPE = Object.freeze({
   [TX_TYPES.ORG_MEMBER_ADDED]: require("./org-member-added"),
   [TX_TYPES.ORG_MEMBER_REMOVED]: require("./org-member-removed"),
   [TX_TYPES.SITE_SNAPSHOT]: require("./site-snapshot"),
+  [TX_TYPES.ORG_REGISTRY_ATTACHED]: require("./org-registry-attached"),
 });
 
 module.exports = { SCHEMA_FOR_TX_TYPE };

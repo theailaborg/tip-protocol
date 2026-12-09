@@ -20,7 +20,7 @@
 
 const { nowMs } = require("../../../shared/time");
 
-const { TX_TYPES, CONTENT_STATUS, VERDICT, TX_REJECTION_REASON, DOMAIN_HEALTHY_EXPIRY_MS, DOMAIN_QUORUM, PRESCAN_REVIEW_STATES, REGISTER_CREDIT, ORG_MEMBER_STATUS, KEY_RETIREMENT_GRACE_MS, KEY_RETIREMENT_ACTIVATION_MS, PRESCAN_REVIEW_CAP } = require("../../../shared/constants");
+const { TX_TYPES, CONTENT_STATUS, VERDICT, TX_REJECTION_REASON, DOMAIN_HEALTHY_EXPIRY_MS, DOMAIN_QUORUM, PRESCAN_REVIEW_STATES, REGISTER_CREDIT, ORG_MEMBER_STATUS, KEY_RETIREMENT_GRACE_MS, KEY_RETIREMENT_ACTIVATION_MS, PRESCAN_REVIEW_CAP, ORG_ID_BASIS } = require("../../../shared/constants");
 const { regCreditSums, regCreditRemaining } = require("../reg-credit");
 const { inAnchorDedupActive } = require("./sealed-requeue-gate");
 const { validateTransaction } = require("../validators/tx-validator");
@@ -53,6 +53,7 @@ const orgMemberInvitedSchema = require("../schemas/org-member-invited");
 const orgMemberInviteCancelledSchema = require("../schemas/org-member-invite-cancelled");
 const orgMemberAddedSchema = require("../schemas/org-member-added");
 const orgMemberRemovedSchema = require("../schemas/org-member-removed");
+const orgRegistryAttachedSchema = require("../schemas/org-registry-attached");
 const orgRoster = require("../schemas/_org-members");
 const { verifyTxSignature: unifiedVerifyTxSignature, verifyCosignatures, checkSignerKeysCurrent } = require("../schemas/_common");
 const { TX_SIGNATURE_REGISTRY } = require("../schemas/_registry");
@@ -158,6 +159,11 @@ const CONTENT_STATUS_MUTATORS = Object.freeze([
   TX_TYPES.PRESCAN_REVIEW_CLAIMED,
 ]);
 
+function _claimsDedupHash(tx, hash) {
+  return (tx.tx_type === TX_TYPES.REGISTER_IDENTITY || tx.tx_type === TX_TYPES.ORG_REGISTRY_ATTACHED)
+    && tx.data?.dedup_hash === hash;
+}
+
 /**
  * Extract the acting identity's tip_id from a tx — the tip_id that
  * `isRevoked` is checked against in that tx's business-rule or schema guard.
@@ -174,6 +180,7 @@ function _actorTipId(tx) {
     case TX_TYPES.LINK_PLATFORM:
     case TX_TYPES.UNLINK_PLATFORM:
     case TX_TYPES.UPDATE_PROFILE:
+    case TX_TYPES.ORG_REGISTRY_ATTACHED:
       return d.tip_id ?? null;
     // Org roster: the signing party.
     case TX_TYPES.ORG_MEMBER_INVITED:
@@ -747,10 +754,19 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         );
         if (inBatchByTipId) return { valid: false, error: `REGISTER_IDENTITY already in this batch for ${d.tip_id}` };
         if (d.dedup_hash) {
-          const inBatchByDedup = validated.find(t =>
-            t.tx_type === TX_TYPES.REGISTER_IDENTITY && t.data?.dedup_hash === d.dedup_hash
-          );
+          const inBatchByDedup = validated.find(t => _claimsDedupHash(t, d.dedup_hash));
           if (inBatchByDedup) return { valid: false, error: `REGISTER_IDENTITY in-batch dedup_hash collision for ${d.tip_id}` };
+        }
+        return { valid: true };
+      }
+
+      // One attach per organization per batch, and a hash claimed once across
+      // both claiming tx types, whichever comes first in canonical order.
+      case TX_TYPES.ORG_REGISTRY_ATTACHED: {
+        const sameOrg = validated.find(t => t.tx_type === TX_TYPES.ORG_REGISTRY_ATTACHED && t.data?.tip_id === d.tip_id);
+        if (sameOrg) return { valid: false, error: `ORG_REGISTRY_ATTACHED already in this batch for ${d.tip_id}` };
+        if (d.dedup_hash && validated.find(t => _claimsDedupHash(t, d.dedup_hash))) {
+          return { valid: false, error: `ORG_REGISTRY_ATTACHED in-batch dedup_hash collision for ${d.tip_id}` };
         }
         return { valid: true };
       }
@@ -1159,7 +1175,16 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
 
       case TX_TYPES.REGISTER_IDENTITY: {
         const r = rules.canRegisterIdentity(dag, { tip_id: d.tip_id, dedup_hash: d.dedup_hash, vp_id: d.vp_id });
-        return r.valid ? { valid: true } : { valid: false, error: r.error.message };
+        if (!r.valid) return { valid: false, error: r.error.message };
+        try {
+          registerIdentitySchema.checkActivationRules(d, certTimestamp > 0 ? certTimestamp : now, {
+            labIssuedOrgsActivationMs: config ? config.labIssuedOrgsActivationMs : undefined,
+          });
+        } catch (err) {
+          if (err && err.status) return { valid: false, error: err.error };
+          throw err;
+        }
+        return { valid: true };
       }
 
       case TX_TYPES.VP_REGISTERED: {
@@ -1420,6 +1445,14 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         return r.ok ? { valid: true } : { valid: false, error: r.error };
       }
 
+      case TX_TYPES.ORG_REGISTRY_ATTACHED: {
+        const r = orgRegistryAttachedSchema.verifyTx(tx, dag, {
+          atMs: certTimestamp > 0 ? certTimestamp : now,
+          labIssuedOrgsActivationMs: config ? config.labIssuedOrgsActivationMs : undefined,
+        });
+        return r.ok ? { valid: true } : { valid: false, error: r.error };
+      }
+
       default:
         return { valid: true };
     }
@@ -1529,6 +1562,7 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
             creator_name: d.creator_name || null,
             org_type: d.org_type || null,
             biometric_commit: d.biometric_commit || null,
+            org_id_basis: d.org_id_basis || null,
           });
         }
         // Score effect (initial score for new identity) is applied in
@@ -2025,6 +2059,20 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
             ...row, status: ORG_MEMBER_STATUS.REMOVED,
             removed_at: tx.timestamp, remove_tx_id: tx.tx_id, removed_by: d.signer_tip_id,
           });
+        }
+        break;
+      }
+
+      case TX_TYPES.ORG_REGISTRY_ATTACHED: {
+        if (d.dedup_hash && !dag.hasDedupHash(d.dedup_hash)) {
+          dag.addDedupHash(d.dedup_hash, Math.floor(tx.timestamp / 1000), d.tip_id);
+        }
+        const org = dag.getIdentity(d.tip_id);
+        if (org) {
+          // tx_id stays the REGISTER_IDENTITY id (hashed, and key recovery finds the
+          // first hash through it). Keys are dropped so entity_keys is not rewritten.
+          const { public_key, algorithm, ...attrs } = org;
+          dag.saveIdentity({ ...attrs, org_id_basis: ORG_ID_BASIS.REGISTRY });
         }
         break;
       }

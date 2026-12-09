@@ -40,10 +40,28 @@ const REGISTER_CONTENT_BASE = {
   authors: [{ key_mode: "attribution", role: "byline", signed: false, tip_id: "tip://id/US-author", tip_id_type: "personal" }],
 };
 
+// REGISTER_IDENTITY predates org_id_basis; the first three cases are byte-identical
+// to the recipe before it was added (checked against main when they were frozen).
+const REGISTER_IDENTITY_BASE = {
+  public_key: "pubkey-hex", dedup_hash: "123456789", vp_id: "tip://vp/appr", region: "US",
+  zk_proof: { pi_a: ["1"], pi_b: [["1"]], pi_c: ["1"], protocol: "groth16" },
+};
+const REGISTER_IDENTITY_ORG = {
+  ...REGISTER_IDENTITY_BASE, tip_id_type: "organization", creator_name: "Example Org LLC", org_type: "llc",
+};
+
 // [tx_type key in TX_TYPES, case label, sample data].
 // required_only / with_optional pairs pin the strip rule (absent optional must
 // not appear in the bytes; present optional must).
 const CASES = [
+  ["REGISTER_IDENTITY", "required_only", REGISTER_IDENTITY_BASE],
+  ["REGISTER_IDENTITY", "with_biometric", { ...REGISTER_IDENTITY_BASE, biometric_commit: "a".repeat(64), creator_name: "Jane Doe" }],
+  ["REGISTER_IDENTITY", "org_registry", REGISTER_IDENTITY_ORG],
+  ["REGISTER_IDENTITY", "org_lab_issued", { ...REGISTER_IDENTITY_ORG, org_id_basis: "lab_issued" }],
+  ["ORG_REGISTRY_ATTACHED", "base", {
+    tip_id: "tip://id/US-org", dedup_hash: "987654321", vp_id: "tip://vp/appr",
+    zk_proof: { pi_a: ["1"], pi_b: [["1"]], pi_c: ["1"], protocol: "groth16" },
+  }],
   ["CONTENT_VERIFIED", "base", { verifier_tip_id: "tip://id/US-verif", ctid: "ctid-deadbeef", verdict: "OH" }],
   ["UPDATE_ORIGIN", "base", { author_tip_id: "tip://id/US-author", ctid: "ctid-deadbeef", new_origin_code: "AA" }],
   ["UPDATE_REGISTERED_URLS", "base", { author_tip_id: "tip://id/US-author", ctid: "ctid-deadbeef", registered_urls: ["https://example.com/a/", "https://example.com/b/"] }],

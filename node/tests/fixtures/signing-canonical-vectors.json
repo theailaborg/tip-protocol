@@ -1,4 +1,132 @@
 {
+  "REGISTER_IDENTITY:required_only": {
+    "tx_type": "REGISTER_IDENTITY",
+    "data": {
+      "public_key": "pubkey-hex",
+      "dedup_hash": "123456789",
+      "vp_id": "tip://vp/appr",
+      "region": "US",
+      "zk_proof": {
+        "pi_a": [
+          "1"
+        ],
+        "pi_b": [
+          [
+            "1"
+          ]
+        ],
+        "pi_c": [
+          "1"
+        ],
+        "protocol": "groth16"
+      }
+    },
+    "canonical": "{\"algorithm\":\"ml-dsa-65\",\"dedup_hash\":\"123456789\",\"public_key\":\"pubkey-hex\",\"region\":\"US\",\"tip_id_type\":\"personal\",\"verification_tier\":\"T1\",\"vp_id\":\"tip://vp/appr\",\"zk_proof\":{\"pi_a\":[\"1\"],\"pi_b\":[[\"1\"]],\"pi_c\":[\"1\"],\"protocol\":\"groth16\"}}"
+  },
+  "REGISTER_IDENTITY:with_biometric": {
+    "tx_type": "REGISTER_IDENTITY",
+    "data": {
+      "public_key": "pubkey-hex",
+      "dedup_hash": "123456789",
+      "vp_id": "tip://vp/appr",
+      "region": "US",
+      "zk_proof": {
+        "pi_a": [
+          "1"
+        ],
+        "pi_b": [
+          [
+            "1"
+          ]
+        ],
+        "pi_c": [
+          "1"
+        ],
+        "protocol": "groth16"
+      },
+      "biometric_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "creator_name": "Jane Doe"
+    },
+    "canonical": "{\"algorithm\":\"ml-dsa-65\",\"biometric_commit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"creator_name\":\"Jane Doe\",\"dedup_hash\":\"123456789\",\"public_key\":\"pubkey-hex\",\"region\":\"US\",\"tip_id_type\":\"personal\",\"verification_tier\":\"T1\",\"vp_id\":\"tip://vp/appr\",\"zk_proof\":{\"pi_a\":[\"1\"],\"pi_b\":[[\"1\"]],\"pi_c\":[\"1\"],\"protocol\":\"groth16\"}}"
+  },
+  "REGISTER_IDENTITY:org_registry": {
+    "tx_type": "REGISTER_IDENTITY",
+    "data": {
+      "public_key": "pubkey-hex",
+      "dedup_hash": "123456789",
+      "vp_id": "tip://vp/appr",
+      "region": "US",
+      "zk_proof": {
+        "pi_a": [
+          "1"
+        ],
+        "pi_b": [
+          [
+            "1"
+          ]
+        ],
+        "pi_c": [
+          "1"
+        ],
+        "protocol": "groth16"
+      },
+      "tip_id_type": "organization",
+      "creator_name": "Example Org LLC",
+      "org_type": "llc"
+    },
+    "canonical": "{\"algorithm\":\"ml-dsa-65\",\"creator_name\":\"Example Org LLC\",\"dedup_hash\":\"123456789\",\"org_type\":\"llc\",\"public_key\":\"pubkey-hex\",\"region\":\"US\",\"tip_id_type\":\"organization\",\"verification_tier\":\"T1\",\"vp_id\":\"tip://vp/appr\",\"zk_proof\":{\"pi_a\":[\"1\"],\"pi_b\":[[\"1\"]],\"pi_c\":[\"1\"],\"protocol\":\"groth16\"}}"
+  },
+  "REGISTER_IDENTITY:org_lab_issued": {
+    "tx_type": "REGISTER_IDENTITY",
+    "data": {
+      "public_key": "pubkey-hex",
+      "dedup_hash": "123456789",
+      "vp_id": "tip://vp/appr",
+      "region": "US",
+      "zk_proof": {
+        "pi_a": [
+          "1"
+        ],
+        "pi_b": [
+          [
+            "1"
+          ]
+        ],
+        "pi_c": [
+          "1"
+        ],
+        "protocol": "groth16"
+      },
+      "tip_id_type": "organization",
+      "creator_name": "Example Org LLC",
+      "org_type": "llc",
+      "org_id_basis": "lab_issued"
+    },
+    "canonical": "{\"algorithm\":\"ml-dsa-65\",\"creator_name\":\"Example Org LLC\",\"dedup_hash\":\"123456789\",\"org_id_basis\":\"lab_issued\",\"org_type\":\"llc\",\"public_key\":\"pubkey-hex\",\"region\":\"US\",\"tip_id_type\":\"organization\",\"verification_tier\":\"T1\",\"vp_id\":\"tip://vp/appr\",\"zk_proof\":{\"pi_a\":[\"1\"],\"pi_b\":[[\"1\"]],\"pi_c\":[\"1\"],\"protocol\":\"groth16\"}}"
+  },
+  "ORG_REGISTRY_ATTACHED:base": {
+    "tx_type": "ORG_REGISTRY_ATTACHED",
+    "data": {
+      "tip_id": "tip://id/US-org",
+      "dedup_hash": "987654321",
+      "vp_id": "tip://vp/appr",
+      "zk_proof": {
+        "pi_a": [
+          "1"
+        ],
+        "pi_b": [
+          [
+            "1"
+          ]
+        ],
+        "pi_c": [
+          "1"
+        ],
+        "protocol": "groth16"
+      }
+    },
+    "canonical": "{\"dedup_hash\":\"987654321\",\"tip_id\":\"tip://id/US-org\",\"vp_id\":\"tip://vp/appr\",\"zk_proof\":{\"pi_a\":[\"1\"],\"pi_b\":[[\"1\"]],\"pi_c\":[\"1\"],\"protocol\":\"groth16\"}}"
+  },
   "CONTENT_VERIFIED:base": {
     "tx_type": "CONTENT_VERIFIED",
     "data": {
