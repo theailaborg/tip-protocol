@@ -10,7 +10,7 @@
  *   node scripts/lab-org-id.js --check TIPORG-US-… --region US
  *   node scripts/lab-org-id.js --confirm --key-file <org .tip.json> --vp-file <VP_KEY_FILE> --vp-url <VP URL> [--node-url <node URL>]
  *   node --experimental-vm-modules scripts/lab-org-id.js --void TIPORG-US-… --founded YYYY-MM-DD \
- *     --reason "registration failed" --vp-file <VP_KEY_FILE> --vp-url <VP URL> --node-url <node URL>
+ *     --vp-file <VP_KEY_FILE> --vp-url <VP URL> --node-url <node URL>
  *
  * © 2026 The AI Lab Intelligence Unobscured, Inc.
  * License: TIPCL-1.0
@@ -81,12 +81,11 @@ async function assertNotOnChain(nodeUrl, dedupHash, display) {
 async function voidReservation() {
   const labId = getArg("--void");
   const founded = getArg("--founded");
-  const reason = getArg("--reason");
   const vpFile = getArg("--vp-file");
   const vpUrl = getArg("--vp-url");
   const nodeUrl = getArg("--node-url");
-  if (!labId || !founded || !reason || !vpFile || !vpUrl || !nodeUrl) {
-    throw new Error("--void needs the Lab ID, --founded, --reason, --vp-file, --vp-url and --node-url");
+  if (!labId || !founded || !vpFile || !vpUrl || !nodeUrl) {
+    throw new Error("--void needs the Lab ID, --founded, --vp-file, --vp-url and --node-url");
   }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(founded)) throw new Error(`--founded must be YYYY-MM-DD, got: ${founded}`);
   const cc = String(labId).toUpperCase().replace(/[^A-Z0-9]/g, "").slice(6, 8);
@@ -104,7 +103,7 @@ async function voidReservation() {
 
   // founded_on lets the VP refuse a void whose chain check used a mistyped date.
   await labLedger.voidReservation(vpUrl, labLedger.buildVoid({
-    labId: lab.display, foundedOn: founded, reason, vpId: vp.vp_id,
+    labId: lab.display, foundedOn: founded, vpId: vp.vp_id,
   }, vp.private_key));
   console.log(`voided: ${lab.display} (not on chain at ${nodeUrl})`);
 }

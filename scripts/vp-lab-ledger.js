@@ -28,13 +28,12 @@ function signed(body, vpPrivateKey) {
   return { ...body, signature: signPayload(body, vpPrivateKey) };
 }
 
-function buildReservation({ labId, orgName, region, foundedOn, reason, vpId, nodeUrl }, vpPrivateKey, at = nowMs()) {
+function buildReservation({ labId, orgName, region, foundedOn, vpId, nodeUrl }, vpPrivateKey, at = nowMs()) {
   return signed({
     founded_on: foundedOn,
     lab_id: labId,
     node_url: nodeUrl,
     org_name: orgName,
-    reason,
     region,
     requested_at: at,
     vp_id: vpId,
@@ -52,11 +51,10 @@ function buildConfirmation({ labId, tipId, dedupHash, vpId }, vpPrivateKey, at =
 }
 
 // Only for a reservation that never reached the chain; the VP refuses a registered row.
-function buildVoid({ labId, foundedOn, reason, vpId }, vpPrivateKey, at = nowMs()) {
+function buildVoid({ labId, foundedOn, vpId }, vpPrivateKey, at = nowMs()) {
   return signed({
     founded_on: foundedOn,
     lab_id: labId,
-    reason,
     requested_at: at,
     vp_id: vpId,
   }, vpPrivateKey);
