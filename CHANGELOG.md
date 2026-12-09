@@ -9,6 +9,57 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+**Node 2.9.18: Oversight no longer counts an escalated review as waiting on
+the creator** (oversight view only, no consensus change, mixed versions are
+safe)
+- A review can stay `confirmed` after its dispute is filed. On mainnet two
+  such reviews showed as "the creator window ended but the dispute was not
+  opened" and as waiting on the creator, though their disputes were open.
+  `GET /v1/oversight` now skips a confirmed review whose post already has a
+  `CONTENT_DISPUTED`, the same check the escalation trigger makes.
+
+### Added
+
+**Node 2.9.17: oversight view for the operator** (read only, no consensus change and no
+activation; mixed versions are safe)
+- `GET /v1/oversight`, always behind `TIP_OVERSIGHT_TOKEN` (403 when unset,
+  401 without the bearer). One snapshot of every open content review (reviewer,
+  age, when the 48h SLA hands it back, no-shows on the post, earlier
+  reviewers), posts waiting or coming up, reviews waiting on the creator, every
+  open jury and expert panel with each seat's commit and reveal state, whether
+  a verdict is still reachable, per-person workload and missed deadlines,
+  opted-in pool sizes, the review desk roster, and an attention list. It reads
+  committed state with the protocol's own helpers and constants and emits
+  nothing.
+- Flags two ways a case can stall today: a dispute with no jury summoned (too
+  few opted-in jurors, or the 24h auto-escalation, which files the dispute
+  without drawing a jury), and a reveal deadline well past with no verdict.
+- `TIP_OVERSIGHT_TOKEN` added to `.env.example` and to the credentials the
+  node env generator never writes.
+- Bounded cost, since the node is single-threaded and consensus shares the
+  thread: one snapshot per 30s however many tabs ask; pool counts at most
+  every 10 minutes and only up to 5,000 identities (listing every identity
+  costs the square of the count); "can a reviewer be drawn" stops at the
+  first match. Measured: 2 ms at mainnet size, about 20 ms at 190,000 txs and
+  5,000 identities, about 130 ms at 200,000 and 20,000 (5.6 s before the
+  bounds).
+
+### Fixed
+
+**Node 2.9.17: Jury History, the Inbox dashboard and the dispute list no longer crash on a
+second row** (API reads only, no consensus change, mixed versions are safe)
+- Eight read paths sorted transactions with `timestamp.localeCompare`, but tx
+  timestamps are epoch ms numbers, so any list with two rows threw. Jury
+  History failed for anyone summoned to a second case. Because the dashboard
+  and the dispute list's appeal offers walk every verdict of the last 48 hours,
+  one verdict on a post with two disputes broke `/v1/users/:tip_id/dashboard`
+  and `/v1/disputes?tip_id=` for every user. A reviewer who disputed twice in
+  one review window lost their review history.
+- They now sort numerically (newest or oldest first as before) with `tx_id`
+  as a stable tie-break. Covered by `tests/services/dispute-sort-numeric.test.js`.
+
 ### Changed
 
 **Node 2.9.16: lookups by TIP-ID and CTID read per-owner lists** (API time
