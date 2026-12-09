@@ -49,12 +49,8 @@ function checkPackBody(record, bytes) {
     throw packError(`pack pages do not form a tree: ${err.message}`, "pack_root_mismatch", true);
   }
   if (root !== record.root) throw packError("pack pages do not give the record's root", "pack_root_mismatch", true);
+  // readPack already refused a line label other than OH, AA, AG, MX.
   if (isLabeledPack(leaves)) {
-    for (const p of leaves) {
-      if (p.origin_code != null && !LABEL_CODES.includes(p.origin_code)) {
-        throw packError(`page ${p.url} has origin_code ${JSON.stringify(p.origin_code)}`, "pack_label_invalid", true);
-      }
-    }
     const signed = record.origin_code ?? null;
     const derived = siteLabelOf(leaves.map((p) => p.origin_code ?? null)).record;
     if (signed !== derived) {

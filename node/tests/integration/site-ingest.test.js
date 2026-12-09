@@ -1143,10 +1143,13 @@ describe("page labels", () => {
     expect((await fx.siteService.listSnapshots(SITE)).snapshots[0]).toEqual(expect.objectContaining({ origin_code: "MX", site_label: "MX" }));
   });
 
-  test("a labeled pack whose record is not its pages' site label, or with an unknown label, is refused and indexes nothing", async () => {
-    const partial = labeledPack({ labels: allAs("OH", { [A]: null }) });
+  test("a labeled pack whose record is not its pages' site label, or with an unknown or null label, is refused and indexes nothing", async () => {
+    const { [A]: _unlabeled, ...others } = allAs("OH");
+    const partial = labeledPack({ labels: others });
+    // The library's reader refuses any line label but OH, AA, AG, MX (null and "" too).
     const unknown = labeledPack({ labels: allAs("OH", { [A]: "XX" }) });
-    for (const [pack, origin, code] of [[partial, "OH", "site_label_mismatch"], [unknown, "MX", "pack_label_invalid"]]) {
+    const explicitNull = labeledPack({ labels: allAs("OH", { [A]: null }) });
+    for (const [pack, origin, code] of [[partial, "OH", "site_label_mismatch"], [unknown, "MX", "pack_unreadable"], [explicitNull, "MX", "pack_unreadable"]]) {
       const fx = setup({ routes: { [route(pack)]: pack.bytes } });
       const tx = await commitSnapshot(fx, pack, { origin });
       expect(await fx.dag.getSiteIngest(tx.tx_id)).toEqual(expect.objectContaining({ state: "mismatch", last_error: expect.stringContaining(code) }));
