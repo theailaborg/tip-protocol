@@ -22,8 +22,9 @@ safe)
 
 ### Added
 
-**Lab-issued organizations** (commit-rule change, activation `LAB_ISSUED_ORGS.ACTIVATION_MS`,
-env `TIP_LAB_ISSUED_ORGS_ACTIVATION_MS`; every node must run the release before it)
+**Node 2.9.19: Lab-issued organizations** (commit-rule change, activation
+`LAB_ISSUED_ORGS.ACTIVATION_MS` = 2026-12-09 17:00 UTC, env `TIP_LAB_ISSUED_ORGS_ACTIVATION_MS`;
+migration 027; every node must run the release before a Lab-issued registration is sent)
 - An organization with no registry number yet registers with a Lab-issued ID
   (`TIPORG-<CC>-<12>-<2>`). `register-org.js --lab-issued --vp-url …`
   generates it, reserves it in the VP's ledger (signed with the VP key; an

@@ -493,7 +493,7 @@ const ORG_ID_BASIS = Object.freeze({
 // Commit-rule change: lab_issued orgs, attaching a registry number later, and
 // canonical-only dedup hashes (a leading zero hashed the same but dodged the dedup check).
 const LAB_ISSUED_ORGS = Object.freeze({
-  ACTIVATION_MS: 1799971200000, // 2027-01-15 00:00:00 UTC, provisional, set at release
+  ACTIVATION_MS: 1796835600000, // 2026-12-09 17:00:00 UTC
 });
 // BN254 scalar field order: a dedup hash is a field element below it.
 const BN254_SCALAR_FIELD = 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
