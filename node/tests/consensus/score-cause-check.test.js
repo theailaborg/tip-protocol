@@ -18,6 +18,7 @@ const SRC = path.resolve(__dirname, "../../src");
 const { initCrypto, generateMLDSAKeypair, signTransaction, computeTxId, shake256 } = require(path.join(SHARED, "crypto"));
 const { TX_TYPES, VERDICT, VOTE, CONTENT_STATUS, REGISTER_CREDIT, SCORE_CAUSE_CHECK_ACTIVATION_MS } = require(path.join(SHARED, "constants"));
 const { JURY, APPEAL, DISPUTE, REVIEWER, REPUTATION, SCORE_EVENTS } = require(path.join(SHARED, "protocol-constants"));
+const { fromIso, toIso } = require(path.join(SHARED, "time"));
 const { seedAnchorTx } = require(path.join(__dirname, "..", "helpers", "seed-anchor-tx"));
 const { initDAG } = require(path.join(SRC, "dag"));
 const { initScoring } = require(path.join(SRC, "scoring"));
@@ -28,7 +29,7 @@ beforeAll(async () => { await initCrypto(); });
 
 const DAY = 86_400_000;
 const T0 = 1767225600000;               // 2026-01-01
-const CERT = Date.parse("2026-12-01T00:10:00Z");
+const CERT = fromIso("2026-12-01T00:10:00Z");
 const CTID = "tip://c/OH-scorecause0000-0001";
 const AUTHOR = "tip://id/author";
 const DISPUTER = "tip://id/disputer";
@@ -263,8 +264,8 @@ describe("checker", () => {
 
   test("clean-record bonus: eligible identity, right day, no cause", () => {
     const fx = _fx();
-    const date = new Date(CERT).toISOString().slice(0, 10);
-    const dayStart = Date.parse(`${date}T00:00:00Z`);
+    const date = toIso(CERT).slice(0, 10);
+    const dayStart = fromIso(`${date}T00:00:00Z`);
     const cutoff = dayStart - REPUTATION.CLEAN_PERIOD_DAYS * DAY;
     fx.dag.saveIdentity({ ...fx.dag.getIdentity(AUTHOR), registered_at: cutoff - DAY });
     _committed(fx, TX_TYPES.REGISTER_CONTENT, { ctid: CTID, signer_tip_id: AUTHOR, origin_code: "OH" }, cutoff + DAY);
@@ -275,7 +276,7 @@ describe("checker", () => {
     expect(_check(fx, _su(fx, { ...base, ctid: CTID })).code).toBe("bad_cause");
     expect(_check(fx, _su(fx, { ...base, reason: "clean_record_bonus:2026-06-01" })).code).toBe("stale_date");
     // The day before still counts (a round that crosses midnight).
-    const prev = new Date(dayStart - DAY).toISOString().slice(0, 10);
+    const prev = toIso(dayStart - DAY).slice(0, 10);
     expect(_check(fx, _su(fx, { ...base, reason: `clean_record_bonus:${prev}` })).code).not.toBe("stale_date");
   });
 
@@ -286,6 +287,55 @@ describe("checker", () => {
     expect(_check(fx, _su(fx, base)).ok).toBe(true);
     expect(_check(fx, _su(fx, { ...base, tipId: AUTHOR })).code).toBe("bad_target");
     expect(_check(fx, _su(fx, { ...base, reason: "review_dismissed:rv2" })).code).toBe("bad_target");
+  });
+
+  test("no-show penalties: a summoned juror with no recorded vote, from the verdict or the escalation", () => {
+    const fx = _fx();
+    const adj = _adj(fx, { juror_votes: [
+      { juror_tip_id: JURORS[0], vote: VOTE.MISMATCH }, { juror_tip_id: JURORS[1], vote: VOTE.MISMATCH },
+    ] });
+    const ns = { tipId: JURORS[2], delta: -JURY.JUROR_NO_REVEAL_PENALTY, reason: `Jury no-reveal on ${CTID}`, related: adj.tx_id };
+    expect(_check(fx, _su(fx, ns), [adj]).ok).toBe(true);
+    expect(_check(fx, _su(fx, { ...ns, tipId: OUTSIDER }), [adj]).code).toBe("bad_target");
+    const esc = _committed(fx, TX_TYPES.APPEAL_FILED, { ctid: CTID, appellant_tip_id: "SYSTEM_AUTO_ESCALATION", stake: 0 });
+    const nc = { tipId: JURORS[0], delta: -JURY.JUROR_NO_COMMIT_PENALTY, reason: `Jury no-commit on ${CTID}`, related: esc.tx_id };
+    expect(_check(fx, _su(fx, nc)).ok).toBe(true);
+    expect(_check(fx, _su(fx, { ...nc, delta: -JURY.JUROR_NO_REVEAL_PENALTY })).code).toBe("bad_amount");
+  });
+
+  test("experts are checked against the appeal summons, not the jury", () => {
+    const fx = _fx();
+    _committed(fx, TX_TYPES.JURY_SUMMONS, { ctid: CTID, juror_tip_id: OUTSIDER, is_appeal: true, commit_deadline: T0 + DAY, reveal_deadline: T0 + 2 * DAY });
+    const apr = _signed(fx, TX_TYPES.APPEAL_RESULT, {
+      ctid: CTID, verdict: VERDICT.UPHELD, overturned: false, author_tip_id: AUTHOR, disputer_tip_id: DISPUTER,
+      expert_votes: [{ juror_tip_id: OUTSIDER, vote: VOTE.MISMATCH }], original_author_delta: -20, overturn_author_delta: 0,
+    });
+    const ok = { tipId: OUTSIDER, delta: JURY.EXPERT_MAJORITY_BONUS, reason: `Expert majority vote on ${CTID}`, related: apr.tx_id };
+    expect(_check(fx, _su(fx, ok), [apr]).ok).toBe(true);
+    // A stage-2 juror is not an expert.
+    const ns = { tipId: JURORS[0], delta: -JURY.EXPERT_NO_REVEAL_PENALTY, reason: `Expert no-reveal on ${CTID}`, related: apr.tx_id };
+    expect(_check(fx, _su(fx, ns), [apr]).code).toBe("bad_target");
+  });
+
+  test("reviewer bonus on an accepted correction goes to that review's reviewer", () => {
+    const fx = _fx();
+    fx.dag.savePrescanReview({
+      review_id: "rv9", ctid: CTID, creator_tip_id: AUTHOR, assigned_reviewer: OUTSIDER,
+      triggered_at_round: 1, state: "confirmed",
+    });
+    const upd = _committed(fx, TX_TYPES.UPDATE_ORIGIN, { ctid: CTID, old_origin_code: "OH", new_origin_code: "AA", author_tip_id: AUTHOR });
+    const rev = { tipId: OUTSIDER, delta: REVIEWER.CORRECT_BONUS, reason: "review_accepted_private:rv9", related: upd.tx_id };
+    expect(_check(fx, _su(fx, rev)).ok).toBe(true);
+    expect(_check(fx, _su(fx, { ...rev, tipId: AUTHOR })).code).toBe("bad_target");
+    const acc = { tipId: AUTHOR, delta: REVIEWER.ACCEPT_CORRECTION_SCORE_DELTA, reason: "accept_correction:rv9", related: upd.tx_id };
+    expect(_check(fx, _su(fx, acc)).ok).toBe(true);
+    expect(_check(fx, _su(fx, { ...acc, tipId: OUTSIDER })).code).toBe("bad_target");
+  });
+
+  test("a clean-record date that is not a real day is refused", () => {
+    const fx = _fx();
+    const r = _check(fx, _su(fx, { tipId: AUTHOR, delta: REPUTATION.CLEAN_PERIOD_BONUS, reason: "clean_record_bonus:2026-02-31", ctid: null }));
+    expect(r.ok).toBe(false);
   });
 
   test("malformed input never throws", () => {
@@ -330,8 +380,8 @@ describe("commit handler", () => {
     expect(fx.handler.metrics().score_cause_rejected).toBe(0);
   });
 
-  test("the mainnet start time is in the future of every round already committed", () => {
-    expect(SCORE_CAUSE_CHECK_ACTIVATION_MS).toBe(Date.parse("2027-01-06T15:00:00Z"));
+  test("the mainnet start time is 2027-01-06 15:00 UTC", () => {
+    expect(SCORE_CAUSE_CHECK_ACTIVATION_MS).toBe(fromIso("2027-01-06T15:00:00Z"));
   });
 
   test("a verdict and its score changes in one batch commit together", () => {
