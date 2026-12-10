@@ -193,7 +193,7 @@ const FAMILIES = [
   { name: "dispute_refund_no_quorum", exact: onCtid("Dispute refunded (terminal no-quorum)"), causes: [...ADJ, ...APR],
     target: (d, x, e) => (x.tx_type === T.ADJUDICATION_RESULT
       ? x.data.verdict === VERDICT.NO_QUORUM && x.data.terminal === true
-      : x.data.defaulted === true) && _disputer(e, d.ctid, x) === d.tip_id,
+      : x.data.defaulted === true && _afterNoQuorum(x)) && _disputer(e, d.ctid, x) === d.tip_id,
     amount: (d) => d.delta === DISPUTE.DISPUTER_STAKE },
   { name: "author_penalty", exact: onCtid("Author penalty: UPHELD"), causes: ADJ,
     target: (d, x, e) => x.data.verdict === VERDICT.UPHELD && _author(e, d.ctid, x) === d.tip_id,
@@ -300,19 +300,21 @@ function _matchFamily(d) {
  */
 function createScoreCauseCheck({ dag }) {
 
-  // Latest committed clean-record bonus per identity, built once per batch.
-  function _lastCleanBonus(ctx) {
-    if (!ctx.memo.cleanLast) {
-      const m = new Map();
-      for (const t of dag.getTxsByType(T.SCORE_UPDATE) || []) {
-        const d = t?.data;
-        if (!d || typeof d.reason !== "string" || !d.reason.startsWith(CLEAN_PREFIX)) continue;
-        if (!m.has(d.tip_id) || t.timestamp > m.get(d.tip_id)) m.set(d.tip_id, t.timestamp);
-      }
-      ctx.memo.cleanLast = m;
-      ctx.memo.cleanGranted = new Set();
+  // The trigger's eligibility rules for one identity, from that identity's own
+  // records: an OH or AA registration it signed in the window, no UPHELD
+  // verdict against it in the window, no bonus in the window.
+  function _cleanEligible(tipId, cutoff) {
+    let content = false;
+    for (const t of dag.getTxsBySubject(tipId) || []) {
+      const x = t && t.data;
+      if (!x || !(t.timestamp >= cutoff)) continue;
+      if (t.tx_type === T.REGISTER_CONTENT && x.signer_tip_id === tipId
+        && (x.origin_code === "OH" || x.origin_code === "AA")) content = true;
+      else if (t.tx_type === T.ADJUDICATION_RESULT && x.author_tip_id === tipId && x.verdict === VERDICT.UPHELD) return false;
+      else if (t.tx_type === T.SCORE_UPDATE && x.tip_id === tipId
+        && typeof x.reason === "string" && x.reason.startsWith(CLEAN_PREFIX)) return false;
     }
-    return ctx.memo.cleanLast;
+    return content;
   }
 
   function _cleanRecord(tx, d, ctx) {
@@ -333,11 +335,10 @@ function createScoreCauseCheck({ dag }) {
     if (!id || id.status !== "active" || dag.isRevoked(d.tip_id)) return { ok: false, code: "bad_target" };
     const periodMs = REPUTATION.CLEAN_PERIOD_DAYS * MS_PER_DAY;
     if (typeof id.registered_at !== "number" || id.registered_at > dayStart - periodMs) return { ok: false, code: "bad_target" };
-    // At most one bonus per identity per period, counting this batch.
-    const last = _lastCleanBonus(ctx).get(d.tip_id);
-    if (last !== undefined && last > dayStart - periodMs) return { ok: false, code: "bad_target" };
-    if (ctx.memo.cleanGranted.has(d.tip_id)) return { ok: false, code: "bad_target" };
-    ctx.memo.cleanGranted.add(d.tip_id);
+    const granted = ctx.memo.cleanGranted || (ctx.memo.cleanGranted = new Set());
+    if (granted.has(d.tip_id)) return { ok: false, code: "bad_target" };
+    if (!_cleanEligible(d.tip_id, dayStart - periodMs)) return { ok: false, code: "bad_target" };
+    granted.add(d.tip_id);
     return { ok: true };
   }
 

@@ -760,6 +760,7 @@ function buildAppealBatch(ctid, reveals, summons, dag, scoring, config) {
         stage2_verdict: stage2Verdict || null,
         pre_dispute_status: preStatus,
         match_count: matchCount, mismatch_count: mismatchCount, abstain_count: abstainCount,
+        expert_votes: filteredReveals.map(r => ({ juror_tip_id: r.data.juror_tip_id, vote: r.data.vote })),
       },
     }, config, dag);
     txs.push(resultTx);
