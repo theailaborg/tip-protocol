@@ -16,12 +16,17 @@ const path = require("path");
 const PARTNER_README = `# Your TIP credentials, and how to handle them
 
 Everything in this bundle proves your organization and your node on the
-TIP production network. Treat each file the way you treat a signing
+TIP network (the test network or production, as our email says). Treat each file the way you treat a signing
 certificate or an HSM-backed key: these are not credentials we can
 reissue on request. Take an offline backup of both key files before you
 deploy, store the backups with your company signing material, and tell
 us immediately if any file here is ever lost or exposed, so we can act
 on it with you.
+
+In the zip the files sit side by side: ORG-IDENTITY__...tip.json is the
+org/ file below, NODE-KEY__...tip.json and node.env are the node/ files.
+A test bundle also holds genesis.json, the test network's genesis. The
+setup commands come from us in a separate message.
 
 ## org/ : your organization identity
 
@@ -32,7 +37,7 @@ It is not needed to run your node. Keep it off the node host entirely,
 stored wherever you keep company signing material. File mode 0600,
 never committed to version control, never sent over an unencrypted
 channel. The private key inside is locked with your date of
-incorporation: import the file into the TIP VP app and enter that date
+incorporation (your founding date if you hold a Lab-issued ID): import the file into the TIP VP app and enter that date
 (MM/DD/YYYY) to sign as your organization.
 
 ## node/ : your node identity and configuration

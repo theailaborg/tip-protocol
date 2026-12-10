@@ -34,6 +34,13 @@ every node must run the release before the activation)
 
 ### Fixed
 
+**Test bundles carry the test genesis** (bundle script only, no node change)
+- `make-secure-bundle.sh` dropped a `genesis.json` placed in a
+  `generated/<partner>/` folder, so a test partner's deploy stopped at the
+  genesis check. It now ships it when present; mainnet folders hold none, so
+  mainnet bundles are unchanged. The partner README no longer says
+  "production" in a test bundle and names the files as they appear in the zip.
+
 **Node 2.9.18: Oversight no longer counts an escalated review as waiting on
 the creator** (oversight view only, no consensus change, mixed versions are
 safe)
