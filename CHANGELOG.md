@@ -22,6 +22,16 @@ every node must run the release before the activation)
   `tip_commit_score_cause_rejected_total`. History replays unchanged.
 - The clean-record bonus measures its window from the start of the UTC day.
 
+**register-node.js writes every founding node into `TIP_BOOTSTRAP_PEERS`**
+(registration script only, no node change)
+- The generated env used to list only the node named by `--node-url`, so a new
+  node depended on that one peer to join and staff added the others by hand.
+  It now lists every active founding node: the target first, then the rest
+  from `/v1/nodes`, each address read from that node's `/health`. A founding
+  node that does not answer within 15 s is named in the output for the
+  operator to add; if `/v1/nodes` cannot be read, the target alone is written,
+  as before.
+
 ### Fixed
 
 **Node 2.9.18: Oversight no longer counts an escalated review as waiting on
