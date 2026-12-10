@@ -23,6 +23,7 @@ const { seedAnchorTx } = require(path.join(__dirname, "..", "helpers", "seed-anc
 const { initDAG } = require(path.join(SRC, "dag"));
 const { initScoring } = require(path.join(SRC, "scoring"));
 const { createCommitHandler } = require(path.join(SRC, "consensus", "commit-handler"));
+const { createCleanRecordTrigger } = require(path.join(SRC, "consensus", "clean-record-trigger"));
 const { createScoreCauseCheck, FAMILIES, _matchFamily } = require(path.join(SRC, "consensus", "score-cause-check"));
 
 beforeAll(async () => { await initCrypto(); });
@@ -267,6 +268,9 @@ describe("checker", () => {
     const date = toIso(CERT).slice(0, 10);
     const dayStart = fromIso(`${date}T00:00:00Z`);
     const base = { tipId: AUTHOR, delta: REPUTATION.CLEAN_PERIOD_BONUS, reason: `clean_record_bonus:${date}`, ctid: null };
+    // No OH or AA registration in the window yet.
+    expect(_check(fx, _su(fx, base)).code).toBe("bad_target");
+    _committed(fx, TX_TYPES.REGISTER_CONTENT, { ctid: CTID, signer_tip_id: AUTHOR, origin_code: "OH" }, dayStart - 20 * DAY);
     expect(_check(fx, _su(fx, base)).ok).toBe(true);
     expect(_check(fx, _su(fx, { ...base, delta: 100 })).code).toBe("bad_amount");
     expect(_check(fx, _su(fx, { ...base, ctid: CTID })).code).toBe("bad_cause");
@@ -280,8 +284,27 @@ describe("checker", () => {
     fx.dag.saveIdentity({ ...fx.dag.getIdentity(OUTSIDER), registered_at: dayStart - 10 * DAY });
     expect(_check(fx, _su(fx, { ...base, tipId: OUTSIDER })).code).toBe("bad_target");
     // A bonus inside the last period already counts.
+    _committed(fx, TX_TYPES.REGISTER_CONTENT, { ctid: "tip://c/OH-d1", signer_tip_id: DISPUTER, origin_code: "AA" }, dayStart - 20 * DAY);
+    expect(_check(fx, _su(fx, { ...base, tipId: DISPUTER })).ok).toBe(true);
     _committed(fx, TX_TYPES.SCORE_UPDATE, { tip_id: DISPUTER, delta: REPUTATION.CLEAN_PERIOD_BONUS, reason: "clean_record_bonus:2026-11-01", ctid: null }, dayStart - 30 * DAY);
     expect(_check(fx, _su(fx, { ...base, tipId: DISPUTER })).code).toBe("bad_target");
+    // An UPHELD verdict against the author inside the window disqualifies.
+    _committed(fx, TX_TYPES.ADJUDICATION_RESULT, { ctid: CTID, verdict: VERDICT.UPHELD, author_tip_id: AUTHOR, disputer_tip_id: DISPUTER }, dayStart - 5 * DAY);
+    expect(_check(fx, _su(fx, base)).code).toBe("bad_target");
+  });
+
+  test("what the clean-record trigger proposes passes, and commits after the start time", () => {
+    const fx = _fx();
+    const dayStart = Math.floor(CERT / DAY) * DAY;
+    _committed(fx, TX_TYPES.REGISTER_CONTENT, { ctid: CTID, signer_tip_id: AUTHOR, origin_code: "OH" }, dayStart - 20 * DAY);
+    _committed(fx, TX_TYPES.REGISTER_CONTENT, { ctid: "tip://c/AA-j1", signer_tip_id: JURORS[0], origin_code: "AA" }, dayStart - 3 * DAY);
+    const proposed = [];
+    const trigger = createCleanRecordTrigger({ dag: fx.dag, scoring: fx.scoring, config: fx.config, submitBatch: (txs) => proposed.push(...txs) });
+    trigger.checkPending(CERT);
+    expect(proposed.map(t => t.data.tip_id).sort()).toEqual([AUTHOR, JURORS[0]].sort());
+    for (const t of proposed) expect(_check(fx, t)).toEqual({ ok: true, family: "clean_record" });
+    const r = fx.handler.commitOrderedTxs(proposed, 10, { certTimestamp: CERT + 60_000 });
+    expect(r.committed).toBe(proposed.length);
   });
 
   test("two clean-record bonuses for one identity in one batch: only the first", () => {
@@ -289,6 +312,7 @@ describe("checker", () => {
     const date = toIso(CERT).slice(0, 10);
     const dayStart = fromIso(`${date}T00:00:00Z`);
     const prev = toIso(dayStart - DAY).slice(0, 10);
+    _committed(fx, TX_TYPES.REGISTER_CONTENT, { ctid: CTID, signer_tip_id: AUTHOR, origin_code: "OH" }, dayStart - 20 * DAY);
     const chk = createScoreCauseCheck({ dag: fx.dag });
     const ctx = { certTimestamp: CERT, memo: {}, findCause: () => null };
     const a = _su(fx, { tipId: AUTHOR, delta: REPUTATION.CLEAN_PERIOD_BONUS, reason: `clean_record_bonus:${date}`, ctid: null });
@@ -339,8 +363,12 @@ describe("checker", () => {
     const lost = _signed(fx, TX_TYPES.APPEAL_RESULT, { ctid: CTID, verdict: VERDICT.UPHELD, overturned: false, author_tip_id: AUTHOR, disputer_tip_id: DISPUTER });
     const ap = { tipId: AUTHOR, delta: APPEAL.APPELLANT_STAKE, reason: `Appeal stake refunded (no result) on ${CTID}`, related: lost.tx_id };
     expect(_check(fx, _su(fx, ap), [lost]).code).toBe("bad_target");
-    const def = _signed(fx, TX_TYPES.APPEAL_RESULT, { ctid: CTID, verdict: VERDICT.DISMISSED, overturned: false, defaulted: true, author_tip_id: AUTHOR, disputer_tip_id: DISPUTER });
+    const def = _signed(fx, TX_TYPES.APPEAL_RESULT, { ctid: CTID, verdict: VERDICT.DISMISSED, overturned: false, defaulted: true, stage2_verdict: VERDICT.UPHELD, author_tip_id: AUTHOR, disputer_tip_id: DISPUTER });
     expect(_check(fx, _su(fx, { ...ap, related: def.tx_id }), [def]).ok).toBe(true);
+    // The disputer was settled at Stage 2; a defaulted appeal does not refund them again.
+    expect(_check(fx, _su(fx, { ...refund, related: def.tx_id }), [def]).code).toBe("bad_target");
+    const defNq = _signed(fx, TX_TYPES.APPEAL_RESULT, { ctid: CTID, verdict: VERDICT.DISMISSED, overturned: false, defaulted: true, stage2_verdict: VERDICT.NO_QUORUM, author_tip_id: AUTHOR, disputer_tip_id: DISPUTER });
+    expect(_check(fx, _su(fx, { ...refund, related: defNq.tx_id }), [defNq]).ok).toBe(true);
   });
 
   test("experts are checked against the appeal summons, not the jury", () => {
