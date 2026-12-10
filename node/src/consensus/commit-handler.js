@@ -20,9 +20,10 @@
 
 const { nowMs } = require("../../../shared/time");
 
-const { TX_TYPES, CONTENT_STATUS, VERDICT, TX_REJECTION_REASON, DOMAIN_HEALTHY_EXPIRY_MS, DOMAIN_QUORUM, PRESCAN_REVIEW_STATES, REGISTER_CREDIT, ORG_MEMBER_STATUS, KEY_RETIREMENT_GRACE_MS, KEY_RETIREMENT_ACTIVATION_MS, PRESCAN_REVIEW_CAP, ORG_ID_BASIS } = require("../../../shared/constants");
+const { TX_TYPES, CONTENT_STATUS, VERDICT, TX_REJECTION_REASON, DOMAIN_HEALTHY_EXPIRY_MS, DOMAIN_QUORUM, PRESCAN_REVIEW_STATES, REGISTER_CREDIT, ORG_MEMBER_STATUS, KEY_RETIREMENT_GRACE_MS, KEY_RETIREMENT_ACTIVATION_MS, SCORE_CAUSE_CHECK_ACTIVATION_MS, PRESCAN_REVIEW_CAP, ORG_ID_BASIS } = require("../../../shared/constants");
 const { regCreditSums, regCreditRemaining } = require("../reg-credit");
 const { inAnchorDedupActive } = require("./sealed-requeue-gate");
+const { createScoreCauseCheck } = require("./score-cause-check");
 const { validateTransaction } = require("../validators/tx-validator");
 const rules = require("../validators/business-rules");
 const { noteTakeovers } = require("../services/url-takeovers");
@@ -232,7 +233,12 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
 
   // O(1) counter for /metrics (was a per-scrape 10k-row scan); benign re-broadcast
   // duplicates excluded to match the metric's intent.
-  const _metrics = { committee_rotation_failures: 0, in_anchor_duplicates_skipped: 0 };
+  const _metrics = {
+    committee_rotation_failures: 0, in_anchor_duplicates_skipped: 0,
+    score_cause_mismatches: 0, score_cause_rejected: 0,
+  };
+  const _scoreCause = createScoreCauseCheck({ dag });
+  let _scoreCauseLogged = 0;
 
   // Dead ids must be tombstoned or gossip resurrects them into endless
   // drain->stale->drop churn. Local mirror covers the no-mempool path;
@@ -294,7 +300,33 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
     // dedup below, so for them only node-local rejection rows change.
     const seenInAnchor = inAnchorDedupActive(certTimestamp) ? new Set() : null;
 
-    for (const tx of orderedTxs) {
+    // Score-change cause lookups for this batch: accepted siblings, and the
+    // first position of every tx so a cause ordered later can be resolved
+    // once phase 1 is done.
+    const validatedIds = new Set();
+    let orderIndex = null;
+    const scoreCtx = {
+      certTimestamp,
+      memo: {},
+      position: -1,
+      findCause: (id) => {
+        const committed = dag.getTx(id);
+        if (committed) return { tx: committed, state: "committed" };
+        if (validatedIds.has(id)) return { tx: validated.find(t => t.tx_id === id), state: "accepted" };
+        if (!orderIndex) {
+          orderIndex = new Map();
+          orderedTxs.forEach((t, i) => { if (t && t.tx_id && !orderIndex.has(t.tx_id)) orderIndex.set(t.tx_id, i); });
+        }
+        const at = orderIndex.get(id);
+        if (at !== undefined && at > scoreCtx.position) return { tx: orderedTxs[at], state: "later" };
+        return null;
+      },
+    };
+    const scorePending = [];
+    const scoreEnforce = _scoreCauseActive(certTimestamp);
+
+    for (let _i = 0; _i < orderedTxs.length; _i++) {
+      const tx = orderedTxs[_i];
       if (!tx || !tx.tx_id || !tx.tx_type) {
         dropped++;
         continue;
@@ -354,6 +386,19 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         }
       }
 
+      // Runs before the dedup below so a score change with no valid cause
+      // never takes the place of the one that has it.
+      if (tx.tx_type === TX_TYPES.SCORE_UPDATE) {
+        scoreCtx.position = _i;
+        const sc = _checkScoreCause(tx, scoreCtx, round, scoreEnforce);
+        if (sc.reject) {
+          _persistRejection(tx, TX_REJECTION_REASON.REVALIDATION_FAILED, sc.detail, { round });
+          dropped++;
+          continue;
+        }
+        if (sc.pendingCauseId) scorePending.push({ tx, causeId: sc.pendingCauseId });
+      }
+
       // Business-rule guard — first-wins dedup for verdict txs and
       // reveal-window enforcement for jury reveals. Closes #15 (and the
       // multi-submitter race in #13: when N nodes' schedulers each
@@ -376,6 +421,22 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
       }
 
       validated.push(tx);
+      validatedIds.add(tx.tx_id);
+    }
+
+    // A score change whose cause sat later in this batch stands only if that
+    // cause was accepted.
+    for (const { tx, causeId } of scorePending) {
+      if (validatedIds.has(causeId)) continue;
+      const detail = _noteScoreCause(tx, { code: "no_cause" }, round, certTimestamp, scoreEnforce);
+      if (!scoreEnforce) continue;
+      const at = validated.indexOf(tx);
+      if (at >= 0) {
+        validated.splice(at, 1);
+        validatedIds.delete(tx.tx_id);
+        _persistRejection(tx, TX_REJECTION_REASON.REVALIDATION_FAILED, detail, { round });
+        dropped++;
+      }
     }
 
     // Phase 2: write all validated txs in one atomic transaction, in the
@@ -1467,6 +1528,39 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         ? TX_SIGNATURE_REGISTRY[tt]
         : null);
     return source ? (source.getCosignatureContract(tx) || []) : [];
+  }
+
+  function _scoreCauseActive(certTimestamp) {
+    const gate = config && Number.isFinite(config.scoreCauseCheckActivationMs)
+      ? config.scoreCauseCheckActivationMs : SCORE_CAUSE_CHECK_ACTIVATION_MS;
+    return certTimestamp > 0 && certTimestamp >= gate;
+  }
+
+  // Counts and logs a mismatch; returns the rejection detail.
+  function _noteScoreCause(tx, res, round, certTimestamp, enforce) {
+    const detail = `score change does not match its record (${res.code}${res.family ? `, ${res.family}` : ""})`;
+    // Only rounds near the wall clock count toward the metric, so a fresh
+    // node replaying history does not report old records as live.
+    if (certTimestamp > 0 && Math.abs(nowMs() - certTimestamp) < 15 * 60_000) _metrics.score_cause_mismatches++;
+    if (enforce) _metrics.score_cause_rejected++;
+    _scoreCauseLogged++;
+    if (_scoreCauseLogged <= 50 || _scoreCauseLogged % 500 === 0) {
+      log.warn(`Round ${round}: ${enforce ? "rejected" : "noted"} SCORE_UPDATE ${tx.tx_id.slice(0, 16)} for ${tx.data?.tip_id}: ${detail}`);
+    }
+    return detail;
+  }
+
+  function _checkScoreCause(tx, ctx, round, enforce) {
+    let res;
+    try {
+      res = _scoreCause.check(tx, ctx);
+    } catch (err) {
+      res = { ok: false, code: "check_error" };
+      log.warn(`Round ${round}: score cause check failed for ${tx.tx_id.slice(0, 16)}: ${err.message}`);
+    }
+    if (res.ok) return { reject: false, pendingCauseId: res.pendingCauseId || null };
+    const detail = _noteScoreCause(tx, res, round, ctx.certTimestamp, enforce);
+    return { reject: enforce, detail };
   }
 
   function _keyRetirementActive(certTimestamp) {
