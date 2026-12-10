@@ -11,7 +11,7 @@
 "use strict";
 
 const { TX_TYPES, VERDICT, VOTE, REGISTER_CREDIT } = require("../../../shared/constants");
-const { DISPUTE, APPEAL, JURY, REVIEWER, REPUTATION, SCORE_EVENTS } = require("../../../shared/protocol-constants");
+const { DISPUTE, APPEAL, JURY, REVIEWER, REPUTATION, SCORE_EVENTS, VERIFY_CAPS } = require("../../../shared/protocol-constants");
 const { fromIso, toIso } = require("../../../shared/time");
 
 const MS_PER_DAY = 86_400_000;
@@ -135,8 +135,9 @@ const FAMILIES = [
     target: (d, x) => x.data.author_tip_id === d.tip_id,
     amount: (d) => d.delta === SCORE_EVENTS.CONTENT_RETRACTION.delta },
   { name: "verified", exact: (c) => `Content verified (${c})`, causes: [T.CONTENT_VERIFIED],
-    target: (d, x) => x.data.author_tip_id === d.tip_id,
-    amount: (d, x) => d.delta > 0 && d.delta === x.data.weighted_delta },
+    target: (d, x, e) => x.data.author_tip_id === d.tip_id && e.dag.getContent(d.ctid)?.author_tip_id === d.tip_id,
+    amount: (d, x) => d.delta > 0 && d.delta === x.data.weighted_delta
+      && d.delta <= Math.max(VERIFY_CAPS.HIGH_TRUST_DELTA, VERIFY_CAPS.BASE_DELTA) },
   { name: "reg_credit", exact: (c) => `${REGISTER_CREDIT.AWARD_REASON_PREFIX}${c}`, causes: [T.REGISTER_CONTENT],
     target: (d, x) => x.data.signer_tip_id === d.tip_id && !_isEmail(x),
     amount: (d) => Number.isInteger(d.delta) && d.delta >= 1 && d.delta <= REGISTER_CREDIT.BASE },
@@ -371,6 +372,7 @@ function createScoreCauseCheck({ dag }) {
     if (typeof causeId !== "string" || !causeId) return out({ ok: false, code: "no_cause" });
     const found = ctx.findCause(causeId);
     if (!found || !found.tx) return out({ ok: false, code: "no_cause" });
+    if (found.state === "refused") return out({ ok: false, code: "cause_refused" });
     const cause = found.tx;
     if (!f.causes.includes(cause.tx_type) || !cause.data) return out({ ok: false, code: "bad_cause" });
     if (!f.noCtidOnCause && (cause.data.ctid || null) !== (d.ctid || null)) {
