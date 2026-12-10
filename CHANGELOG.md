@@ -9,6 +9,19 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+**Node 2.9.20: Score changes are checked against the record that caused them**
+(commit-rule change, activation `SCORE_CAUSE_CHECK_ACTIVATION_MS` = 2027-01-06
+15:00 UTC on the round's certificate time, env `TIP_SCORE_CAUSE_CHECK_ACTIVATION_MS`;
+every node must run the release before the activation)
+- From the activation a `SCORE_UPDATE` commits only when it matches the record
+  that caused it. Before the activation nothing is refused: a mismatch is
+  logged and counted in `tip_commit_score_cause_mismatches_total`, so operators
+  can see it ahead of time. Refusals after the activation are counted in
+  `tip_commit_score_cause_rejected_total`. History replays unchanged.
+- The clean-record bonus measures its window from the start of the UTC day.
+
 ### Fixed
 
 **Node 2.9.18: Oversight no longer counts an escalated review as waiting on
