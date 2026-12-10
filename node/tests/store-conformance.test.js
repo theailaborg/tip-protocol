@@ -304,6 +304,35 @@ describe.each(STORES)("store contract: %s", (storeName, makeDag, caps) => {
     expect(rowsAfter).toBe(rowsBefore);
   });
 
+  test("re-saving a rotated identity with its current key leaves entity_keys unchanged", async () => {
+    // KEY_ROTATED closes the registration key at the rotation time and opens
+    // the new key there. A later UPDATE_PROFILE re-saves the identity record,
+    // which still carries the current public_key and registered_at. That
+    // re-save must not touch the key history on any store, or the stores'
+    // state roots part.
+    const dag = await makeDag();
+    const tipId = uniq("US-resave");
+    const T_ROT = T0 + 1000;
+    dag.saveIdentity(identityRec(tipId, { registered_at: T0 }));
+    const open = dag.getEntityKeyHistory("identity", tipId).find(r => r.valid_to_ts == null);
+    dag.saveEntityKey({ ...open, entity_type: "identity", entity_id: tipId, valid_to_ts: T_ROT });
+    dag.saveEntityKey({
+      entity_type: "identity", entity_id: tipId, public_key: `pk2-${tipId}`,
+      algorithm: "ml-dsa-65", valid_from_ts: T_ROT, valid_to_ts: null, source_tx_id: "tx-rotation",
+    });
+    const history = () => dag.getEntityKeyHistory("identity", tipId)
+      .map(r => [r.public_key, Number(r.valid_from_ts), r.valid_to_ts == null ? null : Number(r.valid_to_ts)]);
+    const before = history();
+    expect(before).toEqual([[`pk-${tipId}`, T0, T_ROT], [`pk2-${tipId}`, T_ROT, null]]);
+
+    // The UPDATE_PROFILE re-save: the merged record, current key, original registered_at.
+    dag.saveIdentity({ ...identityRec(tipId, { registered_at: T0, public_key: `pk2-${tipId}` }), juror_opt_in: true });
+
+    expect(history()).toEqual(before);
+    expect(dag.getKeyValidAt("identity", tipId, T0 + 500).public_key).toBe(`pk-${tipId}`);
+    expect(dag.getActiveKey("identity", tipId).public_key).toBe(`pk2-${tipId}`);
+  });
+
   test("identityCount reflects saved identities (metrics accessor)", async () => {
     const dag = await makeDag();
     const before = dag.identityCount();
