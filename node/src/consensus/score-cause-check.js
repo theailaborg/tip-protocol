@@ -12,6 +12,7 @@
 
 const { TX_TYPES, VERDICT, VOTE, REGISTER_CREDIT } = require("../../../shared/constants");
 const { DISPUTE, APPEAL, JURY, REVIEWER, REPUTATION, SCORE_EVENTS } = require("../../../shared/protocol-constants");
+const { fromIso, toIso } = require("../../../shared/time");
 
 const MS_PER_DAY = 86_400_000;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -277,8 +278,9 @@ function createScoreCauseCheck({ dag }) {
     if (!DATE_RE.test(date)) return { ok: false, code: "bad_reason" };
     if (d.ctid || d.related_tx_id) return { ok: false, code: "bad_cause" };
     if (d.delta !== REPUTATION.CLEAN_PERIOD_BONUS) return { ok: false, code: "bad_amount" };
-    const dayStart = Date.parse(`${date}T00:00:00.000Z`);
-    if (!Number.isFinite(dayStart)) return { ok: false, code: "bad_reason" };
+    let dayStart;
+    try { dayStart = fromIso(`${date}T00:00:00.000Z`); } catch { return { ok: false, code: "bad_reason" }; }
+    if (toIso(dayStart).slice(0, 10) !== date) return { ok: false, code: "bad_reason" };
     const certDay = Math.floor(ctx.certTimestamp / MS_PER_DAY) * MS_PER_DAY;
     if (dayStart !== certDay && dayStart !== certDay - MS_PER_DAY) return { ok: false, code: "stale_date" };
     const cutoff = dayStart - REPUTATION.CLEAN_PERIOD_DAYS * MS_PER_DAY;
