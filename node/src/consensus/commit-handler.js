@@ -235,7 +235,7 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
   // duplicates excluded to match the metric's intent.
   const _metrics = {
     committee_rotation_failures: 0, in_anchor_duplicates_skipped: 0,
-    score_cause_mismatches: 0, score_cause_rejected: 0,
+    score_cause_mismatches: 0, score_cause_rejected: 0, score_cause_check_errors: 0,
   };
   const _scoreCause = createScoreCauseCheck({ dag });
   let _scoreCauseLogged = 0;
@@ -396,7 +396,12 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
           dropped++;
           continue;
         }
-        if (sc.pendingCauseId) scorePending.push({ tx, causeId: sc.pendingCauseId });
+        if (sc.pendingCauseId) {
+          scorePending.push({ tx, causeId: sc.pendingCauseId });
+          // Enforced: decided after phase 1, so an unconfirmed cause never
+          // holds the dedup slot of a change whose cause is confirmed.
+          if (scoreEnforce) continue;
+        }
       }
 
       // Business-rule guard — first-wins dedup for verdict txs and
@@ -427,16 +432,23 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
     // A score change whose cause sat later in this batch stands only if that
     // cause was accepted.
     for (const { tx, causeId } of scorePending) {
-      if (validatedIds.has(causeId)) continue;
-      const detail = _noteScoreCause(tx, { code: "no_cause" }, round, certTimestamp, scoreEnforce);
-      if (!scoreEnforce) continue;
-      const at = validated.indexOf(tx);
-      if (at >= 0) {
-        validated.splice(at, 1);
-        validatedIds.delete(tx.tx_id);
-        _persistRejection(tx, TX_REJECTION_REASON.REVALIDATION_FAILED, detail, { round });
-        dropped++;
+      if (!validatedIds.has(causeId)) {
+        const detail = _noteScoreCause(tx, { code: "no_cause" }, round, certTimestamp, scoreEnforce);
+        if (scoreEnforce) {
+          _persistRejection(tx, TX_REJECTION_REASON.REVALIDATION_FAILED, detail, { round });
+          dropped++;
+        }
+        continue;
       }
+      if (!scoreEnforce) continue;
+      const business = _validateBusinessRules(tx, validated, certTimestamp, round);
+      if (!business.valid) {
+        _persistRejection(tx, _mapBusinessRuleReason(business.error), business.error, { round });
+        dropped++;
+        continue;
+      }
+      validated.push(tx);
+      validatedIds.add(tx.tx_id);
     }
 
     // Phase 2: write all validated txs in one atomic transaction, in the
@@ -1555,8 +1567,10 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
     try {
       res = _scoreCause.check(tx, ctx);
     } catch (err) {
-      res = { ok: false, code: "check_error" };
+      // A fault in the check itself never refuses a tx on one node alone.
+      _metrics.score_cause_check_errors++;
       log.warn(`Round ${round}: score cause check failed for ${tx.tx_id.slice(0, 16)}: ${err.message}`);
+      return { reject: false, pendingCauseId: null };
     }
     if (res.ok) return { reject: false, pendingCauseId: res.pendingCauseId || null };
     const detail = _noteScoreCause(tx, res, round, ctx.certTimestamp, enforce);

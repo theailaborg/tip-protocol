@@ -262,22 +262,39 @@ describe("checker", () => {
     expect(_check(fx, _su(fx, { ...pen, delta: -200, related: adj.tx_id }), [adj]).code).toBe("bad_amount");
   });
 
-  test("clean-record bonus: eligible identity, right day, no cause", () => {
+  test("clean-record bonus: once per period, signed on the day it names, no cause", () => {
     const fx = _fx();
     const date = toIso(CERT).slice(0, 10);
     const dayStart = fromIso(`${date}T00:00:00Z`);
-    const cutoff = dayStart - REPUTATION.CLEAN_PERIOD_DAYS * DAY;
-    fx.dag.saveIdentity({ ...fx.dag.getIdentity(AUTHOR), registered_at: cutoff - DAY });
-    _committed(fx, TX_TYPES.REGISTER_CONTENT, { ctid: CTID, signer_tip_id: AUTHOR, origin_code: "OH" }, cutoff + DAY);
     const base = { tipId: AUTHOR, delta: REPUTATION.CLEAN_PERIOD_BONUS, reason: `clean_record_bonus:${date}`, ctid: null };
     expect(_check(fx, _su(fx, base)).ok).toBe(true);
-    expect(_check(fx, _su(fx, { ...base, tipId: OUTSIDER })).code).toBe("bad_target");
     expect(_check(fx, _su(fx, { ...base, delta: 100 })).code).toBe("bad_amount");
     expect(_check(fx, _su(fx, { ...base, ctid: CTID })).code).toBe("bad_cause");
     expect(_check(fx, _su(fx, { ...base, reason: "clean_record_bonus:2026-06-01" })).code).toBe("stale_date");
+    // Dated back to slip under an earlier bonus.
+    expect(_check(fx, _su(fx, { ...base, timestamp: dayStart - 100 * DAY })).code).toBe("stale_date");
     // The day before still counts (a round that crosses midnight).
     const prev = toIso(dayStart - DAY).slice(0, 10);
-    expect(_check(fx, _su(fx, { ...base, reason: `clean_record_bonus:${prev}` })).code).not.toBe("stale_date");
+    expect(_check(fx, _su(fx, { ...base, reason: `clean_record_bonus:${prev}`, timestamp: dayStart - 60_000 })).ok).toBe(true);
+    // Too new an identity.
+    fx.dag.saveIdentity({ ...fx.dag.getIdentity(OUTSIDER), registered_at: dayStart - 10 * DAY });
+    expect(_check(fx, _su(fx, { ...base, tipId: OUTSIDER })).code).toBe("bad_target");
+    // A bonus inside the last period already counts.
+    _committed(fx, TX_TYPES.SCORE_UPDATE, { tip_id: DISPUTER, delta: REPUTATION.CLEAN_PERIOD_BONUS, reason: "clean_record_bonus:2026-11-01", ctid: null }, dayStart - 30 * DAY);
+    expect(_check(fx, _su(fx, { ...base, tipId: DISPUTER })).code).toBe("bad_target");
+  });
+
+  test("two clean-record bonuses for one identity in one batch: only the first", () => {
+    const fx = _fx();
+    const date = toIso(CERT).slice(0, 10);
+    const dayStart = fromIso(`${date}T00:00:00Z`);
+    const prev = toIso(dayStart - DAY).slice(0, 10);
+    const chk = createScoreCauseCheck({ dag: fx.dag });
+    const ctx = { certTimestamp: CERT, memo: {}, findCause: () => null };
+    const a = _su(fx, { tipId: AUTHOR, delta: REPUTATION.CLEAN_PERIOD_BONUS, reason: `clean_record_bonus:${date}`, ctid: null });
+    const b = _su(fx, { tipId: AUTHOR, delta: REPUTATION.CLEAN_PERIOD_BONUS, reason: `clean_record_bonus:${prev}`, ctid: null, timestamp: dayStart - 60_000 });
+    expect(chk.check(a, ctx).ok).toBe(true);
+    expect(chk.check(b, ctx).code).toBe("bad_target");
   });
 
   test("reviewer dismissal bonus goes to the reviewer on that record", () => {
@@ -289,18 +306,41 @@ describe("checker", () => {
     expect(_check(fx, _su(fx, { ...base, reason: "review_dismissed:rv2" })).code).toBe("bad_target");
   });
 
-  test("no-show penalties: a summoned juror with no recorded vote, from the verdict or the escalation", () => {
+  test("no-show penalties: summoned, no recorded vote, and the commit matches the kind", () => {
     const fx = _fx();
+    _committed(fx, TX_TYPES.JURY_VOTE_COMMIT, { ctid: CTID, juror_tip_id: JURORS[2], commitment: shake256("c2") });
     const adj = _adj(fx, { juror_votes: [
       { juror_tip_id: JURORS[0], vote: VOTE.MISMATCH }, { juror_tip_id: JURORS[1], vote: VOTE.MISMATCH },
     ] });
     const ns = { tipId: JURORS[2], delta: -JURY.JUROR_NO_REVEAL_PENALTY, reason: `Jury no-reveal on ${CTID}`, related: adj.tx_id };
     expect(_check(fx, _su(fx, ns), [adj]).ok).toBe(true);
     expect(_check(fx, _su(fx, { ...ns, tipId: OUTSIDER }), [adj]).code).toBe("bad_target");
+    // It committed, so it is a no-reveal, never the cheaper no-commit and never twice.
+    const nc = { tipId: JURORS[2], delta: -JURY.JUROR_NO_COMMIT_PENALTY, reason: `Jury no-commit on ${CTID}`, related: adj.tx_id };
+    expect(_check(fx, _su(fx, nc), [adj]).code).toBe("bad_target");
+    // A juror who voted cannot be charged as a no-show.
+    expect(_check(fx, _su(fx, { ...nc, tipId: JURORS[0] }), [adj]).code).toBe("bad_target");
+    // The escalation record is not a cause: it carries no vote list.
     const esc = _committed(fx, TX_TYPES.APPEAL_FILED, { ctid: CTID, appellant_tip_id: "SYSTEM_AUTO_ESCALATION", stake: 0 });
-    const nc = { tipId: JURORS[0], delta: -JURY.JUROR_NO_COMMIT_PENALTY, reason: `Jury no-commit on ${CTID}`, related: esc.tx_id };
-    expect(_check(fx, _su(fx, nc)).ok).toBe(true);
-    expect(_check(fx, _su(fx, { ...nc, delta: -JURY.JUROR_NO_REVEAL_PENALTY })).code).toBe("bad_amount");
+    expect(_check(fx, _su(fx, { ...nc, tipId: JURORS[0], related: esc.tx_id })).code).toBe("bad_cause");
+  });
+
+  test("refunds and juror payouts need the verdict that pays them", () => {
+    const fx = _fx();
+    const dismissed = _adj(fx, { verdict: VERDICT.DISMISSED, author_score_delta: 0 });
+    const refund = { tipId: DISPUTER, delta: DISPUTE.DISPUTER_STAKE, reason: `Dispute refunded (terminal no-quorum) on ${CTID}`, related: dismissed.tx_id };
+    expect(_check(fx, _su(fx, refund), [dismissed]).code).toBe("bad_target");
+    const nq = _adj(fx, { verdict: VERDICT.NO_QUORUM, terminal: true, author_score_delta: 0 });
+    expect(_check(fx, _su(fx, { ...refund, related: nq.tx_id }), [nq]).ok).toBe(true);
+    const maj = { tipId: JURORS[0], delta: JURY.JUROR_MAJORITY_BONUS, reason: `Jury majority vote on ${CTID}`, related: nq.tx_id };
+    expect(_check(fx, _su(fx, maj), [nq]).code).toBe("bad_target");
+
+    _committed(fx, TX_TYPES.APPEAL_FILED, { ctid: CTID, appellant_tip_id: AUTHOR, stake: APPEAL.APPELLANT_STAKE });
+    const lost = _signed(fx, TX_TYPES.APPEAL_RESULT, { ctid: CTID, verdict: VERDICT.UPHELD, overturned: false, author_tip_id: AUTHOR, disputer_tip_id: DISPUTER });
+    const ap = { tipId: AUTHOR, delta: APPEAL.APPELLANT_STAKE, reason: `Appeal stake refunded (no result) on ${CTID}`, related: lost.tx_id };
+    expect(_check(fx, _su(fx, ap), [lost]).code).toBe("bad_target");
+    const def = _signed(fx, TX_TYPES.APPEAL_RESULT, { ctid: CTID, verdict: VERDICT.DISMISSED, overturned: false, defaulted: true, author_tip_id: AUTHOR, disputer_tip_id: DISPUTER });
+    expect(_check(fx, _su(fx, { ...ap, related: def.tx_id }), [def]).ok).toBe(true);
   });
 
   test("experts are checked against the appeal summons, not the jury", () => {
@@ -413,6 +453,23 @@ describe("commit handler", () => {
     const r = fx.handler.commitOrderedTxs([su, adj2], 10, { certTimestamp: CERT });
     expect(r.committed).toBe(0);
     expect(fx.dag.getScore(JURORS[0]).score).toBe(before);
+  });
+
+  test("a change whose cause is not yet confirmed never takes the slot of one whose cause is", () => {
+    const fx = _fx();
+    const adj0 = _committed(fx, TX_TYPES.ADJUDICATION_RESULT, {
+      ctid: CTID, verdict: VERDICT.UPHELD, author_tip_id: AUTHOR, disputer_tip_id: DISPUTER, author_score_delta: -20,
+      juror_votes: [{ juror_tip_id: JURORS[0], vote: VOTE.MISMATCH }, { juror_tip_id: JURORS[1], vote: VOTE.MISMATCH }, { juror_tip_id: JURORS[2], vote: VOTE.MATCH }],
+    });
+    const adj2 = _adj(fx);                       // refused: a verdict exists
+    const reason = `Jury majority vote on ${CTID}`;
+    const suLater = _su(fx, { tipId: JURORS[0], delta: JURY.JUROR_MAJORITY_BONUS, reason, related: adj2.tx_id, nodeIndex: 1 });
+    const suGood = _su(fx, { tipId: JURORS[0], delta: JURY.JUROR_MAJORITY_BONUS, reason, related: adj0.tx_id });
+    const before = fx.dag.getScore(JURORS[0]).score;
+    fx.handler.commitOrderedTxs([suLater, suGood, adj2], 10, { certTimestamp: CERT });
+    expect(fx.dag.getTx(suGood.tx_id)).toBeTruthy();
+    expect(fx.dag.getTx(suLater.tx_id)).toBeFalsy();
+    expect(fx.dag.getScore(JURORS[0]).score).toBe(before + JURY.JUROR_MAJORITY_BONUS);
   });
 
   test("two nodes' verdict batches in one round: the juror is paid once, from the winning verdict", () => {
