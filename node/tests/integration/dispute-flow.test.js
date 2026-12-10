@@ -42,6 +42,7 @@ const { initDAG } = require(path.join(SRC, "dag"));
 const { initScoring } = require(path.join(SRC, "scoring"));
 const { applyScoreEffect, scoreTargetTipId, initialState } = require(path.join(SRC, "score-effects"));
 const { buildAdjudicationBatch, buildAppealBatch } = require(path.join(SRC, "jury"));
+const { createScoreCauseCheck } = require(path.join(SRC, "consensus", "score-cause-check"));
 
 beforeAll(async () => { await initCrypto(); });
 
@@ -251,7 +252,29 @@ function _expertSummons(dag, ctid, experts, ts = 1775347200000) {
   return out;
 }
 
+// Every score change the production builders emit must match the record that
+// caused it, so the commit-time check can never refuse a real verdict batch.
+function _expectScoreCausesMatch(dag, txs) {
+  const byId = new Map(txs.map(t => [t.tx_id, t]));
+  const chk = createScoreCauseCheck({ dag });
+  const bad = [];
+  for (const t of txs) {
+    if (t.tx_type !== TX_TYPES.SCORE_UPDATE) continue;
+    const r = chk.check(t, {
+      certTimestamp: t.timestamp, memo: {},
+      findCause: (id) => {
+        const c = dag.getTx(id);
+        if (c) return { tx: c, state: "committed" };
+        return byId.has(id) ? { tx: byId.get(id), state: "accepted" } : null;
+      },
+    });
+    if (!r.ok) bad.push(`${t.data.reason} -> ${r.code}`);
+  }
+  expect(bad).toEqual([]);
+}
+
 function _commitBatch(dag, txs) {
+  _expectScoreCausesMatch(dag, txs);
   for (const t of txs) _addTx(dag, t);
 }
 

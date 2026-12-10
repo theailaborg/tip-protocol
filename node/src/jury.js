@@ -419,8 +419,8 @@ function buildAdjudicationBatch(ctid, reveals, summons, dag, scoring, config) {
 
     // No-show penalties always apply: the absent jurors are the ones who
     // broke quorum, regardless of whether the case escalates or terminates.
-    // relatedTxId is the appeal (escalating) or the result (terminal).
-    const noShowRelatedTxId = canEscalate ? appealTx.tx_id : noQuorumResultTx.tx_id;
+    // relatedTxId is the result, which lists who voted.
+    const noShowRelatedTxId = noQuorumResultTx.tx_id;
     for (const s of summons) {
       if (!revealedIds.has(s.data.juror_tip_id)) {
         const hasCommit = jurorCommitTxs.some(c => c.data?.juror_tip_id === s.data.juror_tip_id);
@@ -760,6 +760,7 @@ function buildAppealBatch(ctid, reveals, summons, dag, scoring, config) {
         stage2_verdict: stage2Verdict || null,
         pre_dispute_status: preStatus,
         match_count: matchCount, mismatch_count: mismatchCount, abstain_count: abstainCount,
+        expert_votes: filteredReveals.map(r => ({ juror_tip_id: r.data.juror_tip_id, vote: r.data.vote })),
       },
     }, config, dag);
     txs.push(resultTx);

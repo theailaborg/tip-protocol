@@ -410,6 +410,8 @@ function bullsharkSection(s) {
     counter("tip_bullshark_gc_runs_total", "Successful §2 GC runs", bm.gc_runs),
     counter("tip_bullshark_gc_failures_total", "GC attempts that threw (SQLite error, etc.)", bm.gc_failures),
     counter("tip_bullshark_gc_unordered_txs_recorded_total", "Txs in this node's own certificates that GC was about to prune uncommitted, recorded as sealed_never_committed", bm.gc_unordered_txs_recorded),
+    counter("tip_commit_score_cause_mismatches_total", "Score changes in live rounds that did not match the record that caused them", Number(s.commitHandler?.metrics?.score_cause_mismatches || 0)),
+    counter("tip_commit_score_cause_rejected_total", "Score changes refused because they did not match the record that caused them", Number(s.commitHandler?.metrics?.score_cause_rejected || 0)),
     counter("tip_commit_in_anchor_duplicates_skipped_total", "Second copies of one tx_id inside a single anchor, skipped by commit-handler (from the sealed-requeue activation)", Number(s.commitHandler?.metrics?.in_anchor_duplicates_skipped || 0)),
   ].join("\n");
 }
