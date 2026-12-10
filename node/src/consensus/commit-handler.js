@@ -104,6 +104,9 @@ function _postResolutionStatus(preDisputeStatus) {
  * Add a new specific code only when (a) the failure is common AND
  * (b) the remediation differs meaningfully from the generic case.
  */
+// How long a score change may wait for its cause to reach the chain.
+const SCORE_CAUSE_WAIT_MS = 60 * 60 * 1000;
+
 function _mapBusinessRuleReason(error) {
   if (!error) return TX_REJECTION_REASON.REVALIDATION_FAILED;
   if (error.includes("Identity already registered")) return TX_REJECTION_REASON.IDENTITY_ALREADY_REGISTERED;
@@ -230,7 +233,7 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
   // duplicates excluded to match the metric's intent.
   const _metrics = {
     committee_rotation_failures: 0, in_anchor_duplicates_skipped: 0,
-    score_cause_mismatches: 0, score_cause_rejected: 0, score_cause_check_errors: 0,
+    score_cause_mismatches: 0, score_cause_rejected: 0, score_cause_check_errors: 0, score_cause_waiting: 0,
   };
   const _scoreCause = createScoreCauseCheck({ dag });
   let _scoreCauseLogged = 0;
@@ -314,10 +317,14 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         }
         const at = orderIndex.get(id);
         if (at !== undefined && at > scoreCtx.position) return { tx: orderedTxs[at], state: "later" };
+        // Earlier in this batch but not accepted: refused, unless it was held
+        // as an in-batch duplicate that may still commit later.
+        if (at !== undefined && !dupHeld.some(h => h.tx.tx_id === id)) return { tx: orderedTxs[at], state: "refused" };
         return null;
       },
     };
     const scorePending = [];
+    const scoreWaiting = [];
     const scoreEnforce = _scoreCauseActive(certTimestamp);
 
     for (let _i = 0; _i < orderedTxs.length; _i++) {
@@ -385,7 +392,11 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
       // never takes the place of the one that has it.
       if (tx.tx_type === TX_TYPES.SCORE_UPDATE) {
         scoreCtx.position = _i;
-        const sc = _checkScoreCause(tx, scoreCtx, round, scoreEnforce);
+        const sc = _checkScoreCause(tx, scoreCtx, round, scoreEnforce, validated);
+        if (sc.wait) {
+          scoreWaiting.push(tx);
+          continue;
+        }
         if (sc.reject) {
           _persistRejection(tx, TX_REJECTION_REASON.REVALIDATION_FAILED, sc.detail, { round });
           dropped++;
@@ -427,6 +438,12 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
     // A score change whose cause sat later in this batch stands only if that
     // cause was accepted.
     for (const { tx, causeId } of scorePending) {
+      if (!validatedIds.has(causeId) && scoreEnforce && dupHeld.some(h => h.tx.tx_id === causeId)
+        && _scoreMayWait(tx, certTimestamp, validated)) {
+        _metrics.score_cause_waiting++;
+        scoreWaiting.push(tx);
+        continue;
+      }
       if (!validatedIds.has(causeId)) {
         const detail = _noteScoreCause(tx, { code: "no_cause" }, round, certTimestamp, scoreEnforce);
         if (scoreEnforce) {
@@ -474,6 +491,14 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         committed = 0;
         dropped += validated.length;
       }
+    }
+
+    // A score change whose cause is not on chain yet (a later certificate, a
+    // split batch) goes back to the mempool until its wait runs out.
+    for (const tx of scoreWaiting) {
+      if (mempool && typeof mempool.addFront === "function") mempool.addFront(tx);
+      else if (mempool && typeof mempool.add === "function") mempool.add(tx);
+      else dag.saveMempoolTx(tx);
     }
 
     // Held in-batch duplicates: a true duplicate only if its winner COMMITTED
@@ -1537,7 +1562,17 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
     return detail;
   }
 
-  function _checkScoreCause(tx, ctx, round, enforce) {
+  // A young score change whose (tip_id, ctid, reason) is not already taken.
+  function _scoreMayWait(tx, certTimestamp, validated) {
+    const d = tx.data || {};
+    if (typeof d.related_tx_id !== "string" || !d.related_tx_id) return false;
+    if (!Number.isFinite(tx.timestamp) || certTimestamp - tx.timestamp >= SCORE_CAUSE_WAIT_MS) return false;
+    const same = (t) => t.data?.tip_id === d.tip_id && (t.data?.ctid || null) === (d.ctid || null) && t.data?.reason === d.reason;
+    if (validated.some(t => t.tx_type === TX_TYPES.SCORE_UPDATE && same(t))) return false;
+    return !dag.getTxsByType(TX_TYPES.SCORE_UPDATE).some(same);
+  }
+
+  function _checkScoreCause(tx, ctx, round, enforce, validated) {
     let res;
     try {
       res = _scoreCause.check(tx, ctx);
@@ -1548,6 +1583,11 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
       return { reject: false, pendingCauseId: null };
     }
     if (res.ok) return { reject: false, pendingCauseId: res.pendingCauseId || null };
+    // Enforced, cause not seen anywhere yet, and still young: wait for it.
+    if (enforce && res.code === "no_cause" && _scoreMayWait(tx, ctx.certTimestamp, validated)) {
+      _metrics.score_cause_waiting++;
+      return { reject: false, wait: true };
+    }
     const detail = _noteScoreCause(tx, res, round, ctx.certTimestamp, enforce);
     return { reject: enforce, detail };
   }

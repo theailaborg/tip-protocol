@@ -214,6 +214,20 @@ describe("checker", () => {
     expect(_check(fx, _su(fx, { ...base, tipId: OUTSIDER })).code).toBe("bad_target");
   });
 
+  test("verification: the node-filled amount and author are bounded by the content record", () => {
+    const fx = _fx();
+    // A verification record naming someone other than the post's author.
+    const wrongAuthor = _committed(fx, TX_TYPES.CONTENT_VERIFIED, {
+      ctid: CTID, verifier_tip_id: OUTSIDER, verdict: "ORIGIN_CONFIRMED", weighted_delta: 2, author_tip_id: DISPUTER,
+    });
+    expect(_check(fx, _su(fx, { tipId: DISPUTER, delta: 2, reason: `Content verified (${CTID})`, related: wrongAuthor.tx_id })).code).toBe("bad_target");
+    // A verification record with an inflated amount.
+    const inflated = _committed(fx, TX_TYPES.CONTENT_VERIFIED, {
+      ctid: CTID, verifier_tip_id: JURORS[0], verdict: "ORIGIN_CONFIRMED", weighted_delta: 900, author_tip_id: AUTHOR,
+    });
+    expect(_check(fx, _su(fx, { tipId: AUTHOR, delta: 900, reason: `Content verified (${CTID})`, related: inflated.tx_id })).code).toBe("bad_amount");
+  });
+
   test("registration credit goes to the signer, within the base", () => {
     const fx = _fx();
     const reg = _committed(fx, TX_TYPES.REGISTER_CONTENT, { ctid: CTID, signer_tip_id: AUTHOR, origin_code: "OH" });
@@ -498,6 +512,29 @@ describe("commit handler", () => {
     expect(fx.dag.getTx(suGood.tx_id)).toBeTruthy();
     expect(fx.dag.getTx(suLater.tx_id)).toBeFalsy();
     expect(fx.dag.getScore(JURORS[0]).score).toBe(before + JURY.JUROR_MAJORITY_BONUS);
+  });
+
+  test("a score change whose cause has not reached the chain yet waits, then commits with it", () => {
+    const fx = _fx();
+    const requeued = [];
+    const handler = createCommitHandler({ dag: fx.dag, scoring: fx.scoring, config: fx.config, mempool: { addFront: (t) => requeued.push(t) } });
+    const adj = _adj(fx);
+    const su = _su(fx, { tipId: JURORS[0], delta: JURY.JUROR_MAJORITY_BONUS, reason: `Jury majority vote on ${CTID}`, related: adj.tx_id });
+    expect(handler.commitOrderedTxs([su], 10, { certTimestamp: CERT })).toEqual({ committed: 0, dropped: 0 });
+    expect(requeued.map(t => t.tx_id)).toEqual([su.tx_id]);
+    const before = fx.dag.getScore(JURORS[0]).score;
+    expect(handler.commitOrderedTxs([adj], 11, { certTimestamp: CERT + 1000 }).committed).toBe(1);
+    expect(handler.commitOrderedTxs([su], 12, { certTimestamp: CERT + 2000 }).committed).toBe(1);
+    expect(fx.dag.getScore(JURORS[0]).score).toBe(before + JURY.JUROR_MAJORITY_BONUS);
+  });
+
+  test("the wait runs out after an hour, and a taken slot never waits", () => {
+    const fx = _fx();
+    const requeued = [];
+    const handler = createCommitHandler({ dag: fx.dag, scoring: fx.scoring, config: fx.config, mempool: { addFront: (t) => requeued.push(t) } });
+    const su = _su(fx, { tipId: JURORS[0], delta: JURY.JUROR_MAJORITY_BONUS, reason: `Jury majority vote on ${CTID}`, related: shake256("never") });
+    expect(handler.commitOrderedTxs([su], 10, { certTimestamp: su.timestamp + 61 * 60_000 })).toEqual({ committed: 0, dropped: 1 });
+    expect(requeued).toEqual([]);
   });
 
   test("two nodes' verdict batches in one round: the juror is paid once, from the winning verdict", () => {
