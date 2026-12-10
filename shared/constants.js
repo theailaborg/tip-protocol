@@ -1336,6 +1336,12 @@ const KEY_ROTATION_MAX_LEAD_MS = 24 * 60 * 60 * 1000;
 // Score changes must match the record that caused them. Before this instant
 // (judged on the round's certificate time) mismatches are only counted.
 const SCORE_CAUSE_CHECK_ACTIVATION_MS = 1799247600000; // 2027-01-06 15:00:00 UTC mainnet activation
+// One review-escalation per post. From this instant (judged on the round's
+// certificate time) commit refuses a second no-show auto-confirm for a post in
+// the same batch, refuses a review-escalation auto dispute for a post that is
+// already disputed or whose source review already has a dispute, and the
+// escalation closes the slot it names. Before it, behaviour is unchanged.
+const REVIEW_AUTO_DEDUP_ACTIVATION_MS = 1799247600000; // 2027-01-06 15:00:00 UTC mainnet activation
 // An email record's origin is never scanned and nobody else can see the email, so
 // nothing public may hang off it: no links, no verify, no dispute. New reject rules.
 const EMAIL_PRIVATE_ACTIVATION_MS = 1793963700000; // 2026-11-06 11:15:00 UTC mainnet activation
@@ -1418,6 +1424,7 @@ module.exports = {
   KEY_RETIREMENT_GRACE_MS,
   KEY_RETIREMENT_ACTIVATION_MS,
   SCORE_CAUSE_CHECK_ACTIVATION_MS,
+  REVIEW_AUTO_DEDUP_ACTIVATION_MS,
   KEY_ROTATION_MAX_LEAD_MS,
   EMAIL_PRIVATE_ACTIVATION_MS,
   EMAIL_SEALS_REQUIRED_ACTIVATION_MS,
