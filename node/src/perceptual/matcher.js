@@ -19,7 +19,7 @@ const { hammingHex } = require("tip-content-fingerprint/src/image/hamming");
 const { performance } = require("perf_hooks");
 const textIndex = require("./text-index");
 const { log } = require("../logger");
-const { VIDEO_MATCH_PROBE_FRAMES, VIDEO_MATCH_MAX_CANDIDATES, VIDEO_MATCH_SCORE_FRAMES, VIDEO_MATCH_YIELD_ROWS, TEXT_LSH } = require("../../../shared/constants");
+const { VIDEO_MATCH_PROBE_FRAMES, VIDEO_MATCH_MAX_CANDIDATES, VIDEO_MATCH_SCORE_FRAMES, VIDEO_MATCH_YIELD_ROWS, TEXT_LSH, IMAGE_MATCH } = require("../../../shared/constants");
 
 const TEXT_FLAG_THRESHOLD = 0.30; // reviewer-panel "possible copy" cutoff
 const IMAGE_DISTANCE = 31;        // PDQ Hamming match floor (of 256)
@@ -36,7 +36,8 @@ let _shadowInFlight = 0;
 // Find indexed texts that are near-duplicates of queryFp (char-tier MinHash only;
 // micro-tier is exact-match, handled elsewhere). Returns [{ ctid, similarity }]
 // sorted high-to-low, above the threshold. `documents: false` leaves out
-// documents' own text (a document's text is matched to posts only).
+// documents' own text (a document's text is matched to posts only); `skip(ctid)`
+// drops a candidate before its fingerprints load.
 async function matchText(dag, queryFp, opts) {
   opts = opts || {};
   const threshold = opts.threshold != null ? opts.threshold : TEXT_FLAG_THRESHOLD;
@@ -49,8 +50,8 @@ async function matchText(dag, queryFp, opts) {
     textIndex.warnNotReady(dag, scheme);
     return [];
   }
-  const withDocuments = opts.documents !== false;
-  const answer = await _matchTextIn(dag, queryFp, scheme, threshold, opts.excludeCtid, withDocuments);
+  const filter = { excludeCtid: opts.excludeCtid, withDocuments: opts.documents !== false, skip: opts.skip || null };
+  const answer = await _matchTextIn(dag, queryFp, scheme, threshold, filter);
   textIndex.recordLookup(scheme, "answer", answer);
   const shadow = textIndex.shadowScheme();
   if (shadow && textIndex.isReady(dag, shadow) && _shadowInFlight < TEXT_LSH.SHADOW_MAX_IN_FLIGHT) {
@@ -58,7 +59,7 @@ async function matchText(dag, queryFp, opts) {
     // Under load only a sample is measured, so shadow work never queues up.
     _shadowInFlight++;
     setImmediate(() => {
-      _matchTextIn(dag, queryFp, shadow, threshold, opts.excludeCtid, withDocuments)
+      _matchTextIn(dag, queryFp, shadow, threshold, filter)
         .then((r) => {
           textIndex.recordLookup(shadow, "shadow", r);
           textIndex.logShadow(opts.excludeCtid, scheme, answer, shadow, r);
@@ -72,11 +73,11 @@ async function matchText(dag, queryFp, opts) {
 
 // Every text component of a candidate is verified (a caption can follow an image),
 // and a document's own text unless withDocuments is false; the best one counts.
-async function _matchTextIn(dag, queryFp, scheme, threshold, excludeCtid, withDocuments) {
+async function _matchTextIn(dag, queryFp, scheme, threshold, { excludeCtid, withDocuments, skip }) {
   const t0 = performance.now();
   const bandHashes = lshBands(queryFp.minhash, { scheme });
   const found = await dag.findMinhashCandidates(textIndex.bandProfile(queryFp.profile, scheme), bandHashes);
-  const ctids = excludeCtid ? found.filter((c) => c !== excludeCtid) : found;
+  const ctids = excludeCtid || skip ? found.filter((c) => c !== excludeCtid && !(skip && skip(c))) : found;
   const texts = ctids.length ? await dag.getTextFingerprintsByCtids(ctids) : [];
   const docs = withDocuments && ctids.length ? await dag.getDocumentTextsByCtids(ctids) : [];
   const best = new Map();
@@ -96,6 +97,15 @@ async function _matchTextIn(dag, queryFp, scheme, threshold, excludeCtid, withDo
   return { matches, candidates: ctids.length, ms: performance.now() - t0 };
 }
 
+// A crowded chunk finds thousands of unrelated pictures (one stored for a flat background
+// matches most others there) and is left out; null when every chunk is crowded.
+async function _uncrowdedKeys(dag, profile, keys) {
+  if (typeof dag.countPhashChunkRows !== "function") return keys;
+  const counts = await dag.countPhashChunkRows(profile, "image", keys, IMAGE_MATCH.MAX_CHUNK_ROWS);
+  const kept = keys.map((k, i) => (counts[i] > IMAGE_MATCH.MAX_CHUNK_ROWS ? [] : k));
+  return kept.some((k) => k.length) ? kept : null;
+}
+
 // Find indexed images that are near-duplicates of queryFp. MIH candidate-gen on
 // phash_code, then full-Hamming verify (<= distanceThreshold), quality-gated.
 // Returns [{ ctid, distance }] sorted closest-first.
@@ -106,11 +116,14 @@ async function matchImage(dag, queryFp, opts) {
   if (!queryFp || queryFp.kind !== "image" || typeof queryFp.pdq !== "string") return [];
   if (queryFp.quality != null && queryFp.quality < minQuality) return []; // unreliable query
 
-  const candidates = await dag.findPhashCandidates(queryFp.profile, "image", queryKeys(queryFp.pdq));
+  const keys = await _uncrowdedKeys(dag, queryFp.profile, queryKeys(queryFp.pdq));
+  if (!keys) return [];
+  const candidates = await dag.findPhashCandidates(queryFp.profile, "image", keys);
 
   const best = new Map(); // ctid -> smallest distance seen
   for (const c of candidates) {
     if (opts.excludeCtid && c.ctid === opts.excludeCtid) continue;
+    if (opts.skip && opts.skip(c.ctid)) continue;
     if (c.quality != null && c.quality < minQuality) continue;
     const distance = hammingHex(queryFp.pdq, c.pdq);
     if (distance <= maxDistance) {
@@ -208,6 +221,7 @@ async function matchVideo(dag, queryFp, opts) {
   let sinceYield = 0;
   for (const c of candidates) {
     if (opts.excludeCtid && c.ctid === opts.excludeCtid) continue;
+    if (opts.skip && opts.skip(c.ctid)) continue;
     if (c.quality != null && c.quality < F) continue;
     let hits = hitsByCtid.get(c.ctid);
     if (hits && hits.size === probeBytes.length) continue;
@@ -296,6 +310,7 @@ async function matchAudio(dag, queryFp, opts) {
     const clip = await dag.getAudioClip(clipId);
     if (!clip) continue;
     if (opts.excludeCtid && clip.ctid === opts.excludeCtid) continue;
+    if (opts.skip && opts.skip(clip.ctid)) continue;
     const denom = Math.max(1, Math.min(qCount, clip.landmark_count));
     const scoreRatio = agg.bestCount / denom;
     if (agg.bestCount < minScore || scoreRatio < minRatio) continue;

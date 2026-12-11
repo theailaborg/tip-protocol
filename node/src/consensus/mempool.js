@@ -424,7 +424,14 @@ function createMempool(dag, options = {}) {
     return null;
   }
 
-  return { add, addFront, drain, remove, has, getAll, size, clear, stats, onTxAdded, peekRotationTx, tombstone, isTombstoned };
+  // Why add() would refuse new client work right now, or null.
+  function refusal() {
+    if (_pending.size >= maxSize) return "mempool_full";
+    if (dag && typeof dag.isPersistenceOverloaded === "function" && dag.isPersistenceOverloaded()) return "persistence_backpressure";
+    return null;
+  }
+
+  return { add, addFront, drain, remove, has, getAll, size, clear, stats, onTxAdded, peekRotationTx, tombstone, isTombstoned, refusal };
 }
 
 module.exports = { createMempool };

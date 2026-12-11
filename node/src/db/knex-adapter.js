@@ -19,7 +19,7 @@
 // MemoryStore is exported from dag.js. dag.js does NOT require knex-adapter at
 // load time (only inside initDAGAsync), so by the time knex-adapter.js first
 // loads, dag.js is fully cached — no circular-dep hazard.
-const { MemoryStore, _computePrevFor, _computeExpectedOwnerHead, _noteSealedTx } = require("../dag");
+const { MemoryStore, _computePrevFor, _computeExpectedOwnerHead, _noteSealedTx, _sitePageRow, _sitePartRow, _siteIngestRow } = require("../dag");
 const { subjectTipId } = require("../tx-attribution");
 const { nowMs } = require("../../../shared/time");
 const { canonicalJson } = require("../../../shared/crypto");
@@ -369,6 +369,8 @@ class KnexAdapter {
       owner_heads: this.mirror._ownerHeads.size,
       platform_links: this.mirror._platformLinks.size,
       org_members: this.mirror._orgMembers.size,
+      site_snapshots: this.mirror._siteSnapshots.size,
+      domain_attestations: this.mirror._domainAttestations.size,
     };
   }
 
@@ -641,6 +643,17 @@ class KnexAdapter {
     const omRows = await this.knex("org_members").select("*");
     for (const row of omRows) {
       this.mirror._orgMembers.set(row.invite_tx_id, { ...row });
+    }
+
+    // Site snapshots (canonical); the mirror keeps the per-domain index
+    const ssRows = await this.knex("site_snapshots").select("*");
+    for (const row of ssRows) {
+      this.mirror.saveSiteSnapshot(row);
+    }
+
+    // Domain attestations (canonical); the mirror keeps the per-domain index
+    for (const row of await this.knex("domain_attestations").select("*")) {
+      this.mirror.saveDomainAttestation(row);
     }
 
     // Pending domain claims (per-node local)
@@ -1096,6 +1109,12 @@ class KnexAdapter {
     const { ctid, ...rest } = rec;
     this._ff(() => this._dbInsert("perceptual_fingerprint", ["tip_ctid", "component_idx"], { tip_ctid: ctid, ...rest }, "merge"));
   }
+  // Batch insert: a row already present for (ctid, component_idx) is kept.
+  savePerceptualFingerprints(rows) {
+    if (!rows || !rows.length) return;
+    const mapped = rows.map(({ ctid, ...rest }) => ({ tip_ctid: ctid, ...rest }));
+    this._ff(() => this._chunkedInsertIgnore("perceptual_fingerprint", mapped, ["tip_ctid", "component_idx"]));
+  }
   // One statement per chunk: a full perceptual set as a single insert exceeds
   // per-statement limits (Postgres 65535 bind params; SQLite 500 UNION ALL
   // terms), failing the whole write and fail-stopping the node.
@@ -1226,11 +1245,28 @@ class KnexAdapter {
       .distinct("tip_ctid");
     return rows.map((r) => r.tip_ctid);
   }
+  // One round trip; each count stops at cap + 1, so a crowded chunk costs at most that many index entries.
+  async countPhashChunkRows(profile, modality, queryKeys, cap) {
+    const parts = [];
+    const params = [];
+    queryKeys.forEach((keys, i) => {
+      if (!keys.length) return;
+      parts.push(`SELECT ${i} AS i, count(*) AS n FROM (SELECT 1 FROM phash_code
+                   WHERE profile = ? AND modality = ? AND c${i} IN (${keys.map(() => "?").join(",")}) LIMIT ?) t${i}`);
+      params.push(profile, modality, ...keys, cap + 1);
+    });
+    const counts = new Array(queryKeys.length).fill(0);
+    if (!parts.length) return counts;
+    const res = await this.knex.raw(parts.join(" UNION ALL "), params);
+    for (const r of res.rows || res) counts[Number(r.i)] = Number(r.n);
+    return counts;
+  }
   async findPhashCandidates(profile, modality, queryKeys) {
+    if (!queryKeys.some((keys) => keys.length)) return [];
     const rows = await this.knex("phash_code")
       .where({ profile, modality })
       .andWhere(function () {
-        for (let i = 0; i < 16; i++) this.orWhereIn(`c${i}`, queryKeys[i]);
+        for (let i = 0; i < 16; i++) if (queryKeys[i].length) this.orWhereIn(`c${i}`, queryKeys[i]);
       })
       .distinct("tip_ctid", "component_idx", "profile", "modality", "frame", "ts", "quality", "pdq")
       .orderBy([{ column: "tip_ctid" }, { column: "frame" }, { column: "pdq" }]);
@@ -1501,7 +1537,7 @@ class KnexAdapter {
       "identities", "content", "scores", "dedup_registry", "revocations",
       "verification_providers", "nodes",
       "entity_keys", // GH #60 — entity_keys is canonical state too.
-      "platform_links", "org_members", "domain_bindings", "prescan_reviews", "interests_registry",
+      "platform_links", "org_members", "site_snapshots", "domain_attestations", "domain_bindings", "prescan_reviews", "interests_registry",
       "protocol_params", // #39 — canonical state, cleared + rebuilt on install
       "owner_heads",
     ];
@@ -1522,6 +1558,8 @@ class KnexAdapter {
       case "domain_bindings": return { domain: row.domain };
       case "platform_links": return { id: row.id };
       case "org_members": return { invite_tx_id: row.invite_tx_id };
+      case "site_snapshots": return { tx_id: row.tx_id };
+      case "domain_attestations": return { domain: row.domain, node_id: row.node_id };
       case "verification_providers": return { vp_id: row.vp_id };
       case "nodes": return { node_id: row.node_id };
       case "entity_keys": return {
@@ -1652,6 +1690,110 @@ class KnexAdapter {
   getOrgMemberByAddTxId(addTxId) { return this.mirror.getOrgMemberByAddTxId(addTxId); }
   getOrgMembersByOrg(orgTipId) { return this.mirror.getOrgMembersByOrg(orgTipId); }
   getOrgMembersByMember(memberTipId) { return this.mirror.getOrgMembersByMember(memberTipId); }
+
+  // ── Domain attestations and site snapshots (canonical, in state_merkle_root) ──
+  // Attestations: one row per (domain, node), replaced by that node's newer one.
+  // The row is read when the write is queued: a delete before the queue drains must not leave it empty.
+  saveDomainAttestation(rec) {
+    this.mirror.saveDomainAttestation(rec);
+    const row = this.mirror.getDomainAttestation(rec.domain, rec.node_id);
+    this._ff(() => this._dbInsert("domain_attestations", ["domain", "node_id"], row, "merge"));
+  }
+  getDomainAttestation(domain, nodeId) { return this.mirror.getDomainAttestation(domain, nodeId); }
+  listDomainAttestations(domain) { return this.mirror.listDomainAttestations(domain); }
+  listDomainAttestationsSince(atMs) { return this.mirror.listDomainAttestationsSince(atMs); }
+  saveSiteSnapshot(rec) {
+    this.mirror.saveSiteSnapshot(rec);
+    const row = this.mirror.getSiteSnapshot(rec.tx_id);
+    this._ff(() => this._dbInsert("site_snapshots", "tx_id", row, "ignore"));
+  }
+  getSiteSnapshot(txId) { return this.mirror.getSiteSnapshot(txId); }
+  getLatestSiteSnapshot(domain) { return this.mirror.getLatestSiteSnapshot(domain); }
+  listSiteSnapshots(domain, opts) { return this.mirror.listSiteSnapshots(domain, opts); }
+  listSiteSnapshotsAfter(afterTxId, limit) { return this.mirror.listSiteSnapshotsAfter(afterTxId, limit); }
+
+  // ── Site pages and ingest state (node-local, off-DAG, not mirrored) ───────
+  saveSitePages(rows) {
+    if (!rows || !rows.length) return;
+    this._ff(() => this._chunkedInsertIgnore("site_page", rows.map(_sitePageRow), ["page_key"]));
+  }
+  async getSitePage(pageKey) {
+    const r = await this.knex("site_page").where({ page_key: pageKey }).first();
+    return r || null;
+  }
+  async listSitePages(snapshotTx) {
+    return this.knex("site_page").where({ snapshot_tx: snapshotTx }).orderBy("page_key").select("*");
+  }
+  // Paged in the database's own string order: the cursor compares with the same collation as
+  // the sort, so paging holds on every client.
+  async listSitePagesPaged(snapshotTx, { label = null, q = null, cursor = null, limit }) {
+    const query = this.knex("site_page").where({ snapshot_tx: snapshotTx });
+    if (label === "none") query.whereNull("origin_code");
+    else if (label !== null) query.where({ origin_code: label });
+    // "!" escapes LIKE wildcards: a backslash literal means different things on MySQL and Postgres.
+    if (q) query.whereRaw("LOWER(url) LIKE ? ESCAPE '!'", [`%${q.toLowerCase().replace(/[!%_]/g, (c) => `!${c}`)}%`]);
+    if (cursor !== null) query.where("url", ">", cursor);
+    return query.orderBy("url").limit(limit).select("*");
+  }
+  deleteSitePages(pageKeys) {
+    if (!pageKeys || !pageKeys.length) return;
+    this._ff(async () => {
+      for (let i = 0; i < pageKeys.length; i += BULK_INSERT_CHUNK_ROWS) {
+        await this.knex("site_page").whereIn("page_key", pageKeys.slice(i, i + BULK_INSERT_CHUNK_ROWS)).del();
+      }
+    });
+  }
+  deleteSiteIndexRows(ctids) {
+    if (!ctids || !ctids.length) return;
+    this._ff(async () => {
+      for (let i = 0; i < ctids.length; i += BULK_INSERT_CHUNK_ROWS) {
+        const chunk = ctids.slice(i, i + BULK_INSERT_CHUNK_ROWS);
+        for (const table of ["perceptual_fingerprint", "minhash_band", "phash_code", "document_passage"]) {
+          await this.knex(table).whereIn("tip_ctid", chunk).del();
+        }
+      }
+    });
+  }
+  saveSitePageParts(rows) {
+    if (!rows || !rows.length) return;
+    this._ff(() => this._chunkedInsertIgnore("site_page_part", rows.map(_sitePartRow), ["page_key", "store_key"]));
+  }
+  async listSitePageParts(snapshotTx) {
+    return this.knex("site_page_part").where({ snapshot_tx: snapshotTx }).orderBy([{ column: "page_key" }, { column: "store_key" }]).select("*");
+  }
+  async getSitePageParts(pageKey) {
+    return this.knex("site_page_part").where({ page_key: pageKey }).orderBy("store_key").select("*");
+  }
+  async getSitePartHolder(storeKey) {
+    const r = await this.knex("site_page_part").where({ store_key: storeKey }).orderBy("seq", "desc").first();
+    return r || null;
+  }
+  async getSitePartLastSeq(storeKey) {
+    const r = await this.getSitePartHolder(storeKey);
+    return r ? Number(r.seq) : null;
+  }
+  deleteSitePageParts(rows) {
+    if (!rows || !rows.length) return;
+    this._ff(async () => {
+      for (let i = 0; i < rows.length; i += BULK_INSERT_CHUNK_ROWS) {
+        const chunk = rows.slice(i, i + BULK_INSERT_CHUNK_ROWS);
+        await this.knex("site_page_part").where((q) => {
+          for (const r of chunk) q.orWhere({ page_key: r.page_key, store_key: r.store_key });
+        }).del();
+      }
+    });
+  }
+  saveSiteIngest(row) {
+    this._ff(() => this._dbInsert("site_ingest", "snapshot_tx", _siteIngestRow(row), "merge"));
+  }
+  async getSiteIngest(snapshotTx) {
+    const r = await this.knex("site_ingest").where({ snapshot_tx: snapshotTx }).first();
+    return r || null;
+  }
+  async listSiteIngestsDue(atMs) {
+    return this.knex("site_ingest").whereNot({ state: "done" }).andWhere("next_attempt_at", "<=", atMs)
+      .orderBy([{ column: "domain" }, { column: "seq" }]).select("*");
+  }
 
   savePendingDomainClaim(rec) {
     this.mirror.savePendingDomainClaim(rec);

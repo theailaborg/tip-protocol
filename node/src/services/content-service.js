@@ -5,21 +5,25 @@ const {
   generateCTID, verifyBodySignature, verifyTxId,
 } = require("../../../shared/crypto");
 const { nowMs, toIso, utcMonth } = require("../../../shared/time");
-const { TX_TYPES, TIP_ID_TYPES, ORIGIN, ORIGIN_LABELS, ORIGIN_BASIS, HTTP_HEADERS, CONTENT_STATUS, PRESCAN_NOTES, REGISTER_CREDIT, PARENT_URL_LOOKUP } = require("../../../shared/constants");
+const { TX_TYPES, TIP_ID_TYPES, ORIGIN, ORIGIN_LABELS, ORIGIN_BASIS, HTTP_HEADERS, CONTENT_STATUS, PRESCAN_NOTES, REGISTER_CREDIT, PARENT_URL_LOOKUP, CONTENT_BY_URLS } = require("../../../shared/constants");
 const { VERIFY_CAPS, SCORE_EVENTS, PRESCAN_WORKER } = require("../../../shared/protocol-constants");
 const { regCreditSums, regCreditRemaining } = require("../reg-credit");
 const contentRegisterSchema = require("../schemas/content-register");
 const contentListSchema = require("../schemas/content-list");
+const contentByUrlsSchema = require("../schemas/content-by-urls");
 const roster = require("../schemas/_org-members");
 const { ingestFingerprint } = require("../perceptual/ingest");
 const { maxDocumentPages } = require("../perceptual/document-pages");
-const { findSimilarCtids, matchFingerprintItems } = require("../perceptual/similar");
+const { findSimilarCtids, findSimilar: findSimilarWithSites, matchFingerprintItemsWithSites } = require("../perceptual/similar");
 const { schemaError } = require("../schemas/_common");
 const { validateTransaction } = require("../validators/tx-validator");
 const rules = require("../validators/business-rules");
 const { createUrlTakeovers } = require("./url-takeovers");
 const { subjectTipIds } = require("../tx-attribution");
 const { createRegisteredAgain, isNeverACopy } = require("./registered-again");
+const { createSitePageLookup } = require("./site-page-lookup");
+const { createIndexLane } = require("../perceptual/index-lane");
+const { pageKeyOfPart } = require("../perceptual/site-ingest");
 const { withTxId, buildPrescanDescriptor, orgIdBasisOf } = require("./helpers");
 const contentType = require("./content-type");
 // Imported via the module reference (not destructured) so tests can
@@ -35,9 +39,11 @@ function _clip(s, n) {
   return s.length <= n ? s : Array.from(s).slice(0, n).join("");
 }
 
-function createContentService({ dag, scoring, config, submitTx, prescanJobs, mediaService, websitePages = null, mediaQuota = null }) {
+function createContentService({ dag, scoring, config, submitTx, assertAdmission = null, prescanJobs, mediaService, websitePages = null, mediaQuota = null }) {
   const urlTakeovers = createUrlTakeovers({ dag });
   const registeredAgain = createRegisteredAgain({ dag });
+  const sitePages = createSitePageLookup({ dag });
+  const indexLane = createIndexLane({ dag, log });
 
   // Pages of the signer's own protected website count against the site
   // owner's plan. One reservation per site; a refusal names the limit and
@@ -190,8 +196,9 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
   // Email registrations are private: the job carries no text and an
   // `email` flag, and the worker completes it with the skipped verdict
   // without calling the AI origin classifier. The queue row is the one
-  // place a registration's text would otherwise be kept.
-  function _enqueuePrescanJob({ ctid, content, origin_code, signer_tip_id, ctypeResolution, media, email = false }) {
+  // place a registration's text would otherwise be kept. A page signed on
+  // the signer's own protected site (`sitePage`) is skipped the same way.
+  function _enqueuePrescanJob({ ctid, content, origin_code, signer_tip_id, ctypeResolution, media, email = false, sitePage = false }) {
     if (!prescanJobs) return;
     try {
       const verifiedOhCount = dag.getContentByAuthor(signer_tip_id)
@@ -200,8 +207,9 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
       prescanJobs.enqueue({
         ctid,
         payload: {
-          text: email ? "" : (content || ""),
+          text: email || sitePage ? "" : (content || ""),
           ...(email ? { email: true } : {}),
+          ...(sitePage ? { site_page: true } : {}),
           origin_code,
           content_type: ctypeResolution.contentType,
           content_type_meta: {
@@ -221,14 +229,32 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     }
   }
 
+  // A page the signer, or a member of the owning organization, signs on its own
+  // protected site: the origin is the owner's statement, and a site can have
+  // thousands of pages, so it is not sent to the AI classifier.
+  function _isOwnSitePage(fingerprints, signerTipId, atMs) {
+    if (fingerprints == null) return false;
+    let items;
+    try {
+      items = contentRegisterSchema.parseFingerprintItems(fingerprints);
+    } catch {
+      return false;
+    }
+    return items.some((it) => {
+      if (it?.perceptual?.kind !== "web-page") return false;
+      const owner = rules.siteOwnerOf(dag, it.perceptual.url, atMs);
+      return !!owner && rules.mayPublishOn(dag, owner, signerTipId);
+    });
+  }
+
   // An email's text never enters the text indexes. Clients send no text
   // fingerprint for email; one that arrives anyway (a text item, or a
-  // document item, which carries text and passages) is dropped here. Its slot
+  // document or web-page item, which carry text and passages) is dropped here. Its slot
   // becomes null so the remaining items keep their component index.
   function _withoutTextItems(items) {
     return items.map(it => {
       const kind = it && it.perceptual && it.perceptual.kind;
-      return kind === "text" || kind === "document" ? null : it;
+      return kind === "text" || kind === "document" || kind === "web-page" ? null : it;
     });
   }
 
@@ -260,7 +286,7 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
       return;
     }
     if (email) items = _withoutTextItems(items);
-    const mediaFps = items.filter(it => it?.perceptual && it.perceptual.kind !== "text").length;
+    const mediaFps = items.filter(it => it?.perceptual && it.perceptual.kind !== "text" && it.perceptual.kind !== "web-page").length;
     if (mediaCount > mediaFps) {
       log.warn(`perceptual: ${ctid} has ${mediaCount} media but only ${mediaFps} media fingerprint(s) — ${mediaCount - mediaFps} dropped`);
     }
@@ -270,18 +296,16 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     // every derived store write is idempotent (perceptual_fingerprint/audio_clip
     // upsert, minhash_band/audio_landmark/phash_code ignore-on-conflict by their
     // natural key), so a re-ingest that slips past this check (e.g. an all-reject
-    // component 0) cannot duplicate rows. Runs in the background;
+    // component 0) cannot duplicate rows. Runs in the background, in the index lane;
     // getPerceptualFingerprint may be sync (SQLite/Memory) or async (Knex).
-    Promise.resolve(dag.getPerceptualFingerprint(ctid, 0))
-      .then(async (existing) => {
-        if (existing) return; // already indexed — keep older
-        for (let i = 0; i < items.length; i++) {
-          const fp = items[i] && items[i].perceptual;
-          if (!fp) continue;
-          await ingestFingerprint(dag, fp, { ctid, componentIdx: i, createdAt, owner });
-        }
-      })
-      .catch((err) => log.warn(`perceptual ingest failed for ${ctid}: ${err.message}`));
+    indexLane.enqueue(ctid, async () => {
+      if (await dag.getPerceptualFingerprint(ctid, 0)) return; // already indexed — keep older
+      for (let i = 0; i < items.length; i++) {
+        const fp = items[i] && items[i].perceptual;
+        if (!fp) continue;
+        await ingestFingerprint(dag, fp, { ctid, componentIdx: i, createdAt, owner });
+      }
+    });
   }
 
   // One warning card, same shape as _similarCard so the FE reuses one component;
@@ -313,8 +337,34 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
   // Advisory two-layer near-dup lookup: step 0 exact content_hash (committed +
   // mempool-pending), step 1 perceptual via the request's fingerprint envelope.
   // Never blocks: every failure degrades to "no warning".
+  // One card per archived site page: its newest matching version, named by the
+  // snapshot that first archived that version (`seq`) and the last snapshot still
+  // holding it (`last_seen_seq`). Off-site pages never show.
+  async function _siteCards(hits, limit) {
+    const byPage = new Map();
+    for (const h of hits) {
+      const page = await dag.getSitePage(pageKeyOfPart(h.ctid));
+      if (!page || Number(page.offsite)) continue;
+      const snap = dag.getSiteSnapshot(page.snapshot_tx);
+      if (!snap) continue;
+      const k = `${page.domain} ${page.url}`;
+      const prev = byPage.get(k);
+      if (prev && prev.seq >= snap.seq) continue;
+      const last = await dag.getSitePartLastSeq(h.ctid);
+      byPage.set(k, {
+        domain: page.domain, url: page.url, seq: snap.seq, last_seen_seq: Math.max(snap.seq, Number(last) || 0),
+        snapshot_tx: snap.tx_id, captured_at: snap.captured_at, signer_tip_id: snap.signer_tip_id,
+        similarity: { ...h.metric, score: Math.round(h.score * 1000) / 1000, modality: h.modality },
+      });
+    }
+    return [...byPage.values()]
+      .sort((a, b) => (b.similarity.score - a.similarity.score) || (a.url < b.url ? -1 : a.url > b.url ? 1 : 0))
+      .slice(0, limit);
+  }
+
   async function _findNearDuplicates({ ctid, contentHash, fingerprints, owner, email = false }) {
     const out = [];
+    let sites = [];
     const seen = new Set([ctid]); // never report the registration itself
     // step 0a , committed exact matches (indexed content_hash lookup;
     // Promise.resolve because the store may be sync (SQLite/Memory) or async).
@@ -363,8 +413,9 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
       try {
         const parsed = contentRegisterSchema.parseFingerprintItems(fingerprints);
         const items = email ? _withoutTextItems(parsed) : parsed;
-        const hits = await matchFingerprintItems(dag, items, { excludeCtid: ctid, owner });
-        for (const hit of hits) {
+        const found = await matchFingerprintItemsWithSites(dag, items, { excludeCtid: ctid, owner });
+        sites = await _siteCards(found.sites, 5);
+        for (const hit of found.content) {
           // An exact hit is the stronger signal , don't double-report.
           if (seen.has(hit.ctid)) continue;
           seen.add(hit.ctid);
@@ -375,7 +426,7 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
         log.warn(`near-dup perceptual check failed for ${ctid}: ${err.message || err}`);
       }
     }
-    return out;
+    return { cards: out, sites };
   }
 
   // True if this signer already has a REGISTER_CONTENT for this exact ctid in
@@ -544,6 +595,8 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
 
     // Last gate before the tx exists: every check that can refuse for free
     // has passed, so a counted page is one that is about to register.
+    // A page refused for a busy node must not stay counted against the owner's plan.
+    if (assertAdmission) assertAdmission();
     await _reserveWebsitePages(canonicalPayload.registered_urls, signer_tip_id, registeredAt, ctid);
 
     const assignedNodeId = config.nodeRegisteredId || config.nodeId || null;
@@ -631,7 +684,7 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     // registration's own ingest, so only pre-existing content can surface.
     // The record's owner as commit-handler will store it (primary byline, else signer).
     const owner = (canonicalPayload.authors[0] && canonicalPayload.authors[0].tip_id) || signer_tip_id;
-    const nearDuplicates = await _findNearDuplicates({
+    const { cards: nearDuplicates, sites: nearDuplicateSites } = await _findNearDuplicates({
       ctid, contentHash: contentHashFull, fingerprints: body.fingerprints, owner, email,
     });
     if (nearDuplicates.length > 0) {
@@ -648,6 +701,7 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     _enqueuePrescanJob({
       ctid, content, origin_code, signer_tip_id, ctypeResolution,
       media: resolvedMedia, email,
+      sitePage: !email && _isOwnSitePage(body.fingerprints, signer_tip_id, registeredAt),
     });
 
     const status = CONTENT_STATUS.PENDING_PRESCAN;
@@ -670,6 +724,8 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
       // Advisory near-duplicate cards; empty = no matches. Never blocks the
       // registration and never affects the matched content's ctid.
       near_duplicates: nearDuplicates,
+      // Archived site pages this content resembles (latest snapshot per page).
+      near_duplicate_sites: nearDuplicateSites,
       author_name: identity?.creator_name || null,
       registered_urls: canonicalPayload.registered_urls,
       parent_url: canonicalPayload.parent_url || null,
@@ -1321,6 +1377,33 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     return out;
   }
 
+  // GET /v1/content: with ?url=, also the page as its site's newest indexed snapshot holds it.
+  async function listWithSitePage(query) {
+    const out = list(query);
+    if (query && query.url != null && query.url !== "") {
+      const url = String(query.url);
+      out.site_page = (await sitePages.pagesFor([url])).get(url);
+    }
+    return out;
+  }
+
+  // POST /v1/content/by-urls: each URL's records, rows and order as GET /v1/content?url=
+  // gives them, from one store pass instead of one request per URL, and its snapshot page.
+  async function listByUrls(body) {
+    const { urls } = contentByUrlsSchema.validateRequest(body);
+    const rows = dag.listContent({ urls, limit: CONTENT_BY_URLS.MAX_ROWS });
+    if (rows.length > CONTENT_BY_URLS.MAX_ROWS) {
+      throw schemaError(422, `These URLs have more than ${CONTENT_BY_URLS.MAX_ROWS} records; send fewer URLs`, "too_many_records");
+    }
+    const byUrl = new Map(urls.map((u) => [u, []]));
+    for (const c of rows) {
+      const row = _listRow(c);
+      for (const u of new Set(c.registered_urls)) if (byUrl.has(u)) byUrl.get(u).push(row);
+    }
+    const pages = await sitePages.pagesFor(urls);
+    return { results: urls.map((url) => ({ url, items: byUrl.get(url), site_page: pages.get(url) })) };
+  }
+
   // Compact card for a perceptually-similar content item: just enough for the
   // FE to render a small content card (origin badge, byline, title, one media
   // ref for a thumbnail, registered date) plus the match score/modality.
@@ -1356,9 +1439,10 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     if (!dag.getContent(ctid)) throw schemaError(404, "Content not found", "content_not_found");
     const requested = Number(opts.limit);
     const limit = Number.isFinite(requested) && requested > 0 ? Math.min(requested, 20) : 5;
-    const matches = await findSimilarCtids(dag, ctid, { limit });
-    const similar = matches.map(_similarCard).filter(Boolean);
-    return { ctid, count: similar.length, similar };
+    const matches = await findSimilarWithSites(dag, ctid, { limit });
+    const similar = matches.content.map(_similarCard).filter(Boolean);
+    const sites = await _siteCards(matches.sites, limit);
+    return { ctid, count: similar.length, similar, sites };
   }
 
   // The record's publisher (signer, else author), for the lookup meter. One read.
@@ -1367,7 +1451,7 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     return rec ? (rec.signer_tip_id || rec.author_tip_id || null) : null;
   }
 
-  return { register, resolve, resolveForOg, list, verify, updateOrigin, updateRegisteredUrls, retract, getPrescanStatus, findSimilar, matchesByHash, ownerOf };
+  return { register, resolve, resolveForOg, list, listWithSitePage, listByUrls, verify, updateOrigin, updateRegisteredUrls, retract, getPrescanStatus, findSimilar, matchesByHash, ownerOf };
 }
 
 module.exports = { createContentService };
