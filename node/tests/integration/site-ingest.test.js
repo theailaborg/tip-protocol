@@ -250,6 +250,9 @@ describe("pack checks and indexing", () => {
     const st = await fx.dag.getSiteIngest(tx.tx_id);
     expect(st).toEqual(expect.objectContaining({ state: "failed", attempts: 1, next_attempt_at: clock.t + SITE_INGEST.RETRY_BASE_MS }));
     expect(st.last_error).toMatch(/^pack_unavailable/);
+    expect((await fx.siteService.getSnapshot(tx.tx_id)).ingest).toEqual(expect.objectContaining({
+      state: "pending", attempts: 1, last_error: expect.stringMatching(/^pack_unavailable/),
+    }));
 
     await fx.siteIngest.retryDue();
     await fx.siteIngest.idle();

@@ -298,7 +298,7 @@ upgrades before it; `TIP_SITE_SNAPSHOT_ACTIVATION_MS` overrides it outside produ
   it only if its SHAKE-256, header (domain, seq), page count and Merkle root match the
   record (`web.packRoot` over every page line, so a URL twice is refused too); off-site
   pages stay in the root but are never indexed; an unreachable pack retries with backoff
-  (`failed`), a pack that does not match is refused for good (`mismatch`, shown as not
+  (stored as `failed`, shown by the API as `pending` with `attempts` and `last_error`), a pack that does not match is refused for good (`mismatch`, shown as not
   verified); downloads stop at 64 MiB and unpacking at 256 MiB; tables `site_page` and `site_ingest`
   (migration `018_site_pages`, node-local).
 - `GET /v1/site/:domain/page?url=&at=`: one page of the snapshot covering `at`, with a

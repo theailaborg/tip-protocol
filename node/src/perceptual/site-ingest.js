@@ -604,7 +604,9 @@ function createSiteIngest({ dag, sources = [], fetchImpl = globalThis.fetch, log
         next_attempt_at: err.permanent ? Number.MAX_SAFE_INTEGER : now() + delay,
       };
       dag.saveSiteIngest(row);
-      log.warn?.(`site ingest: ${record.domain} seq ${record.seq} failed (${row.last_error})${err.permanent ? ", not retried" : ""}`);
+      log.warn?.(err.permanent
+        ? `site ingest: ${record.domain} seq ${record.seq} does not match its record (${row.last_error}), not retried`
+        : `site ingest: ${record.domain} seq ${record.seq} try ${base.attempts} did not index (${row.last_error}), retry in ${Math.round(delay / 1000)} s`);
       return row;
     }
   }

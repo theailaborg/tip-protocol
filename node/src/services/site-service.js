@@ -41,9 +41,11 @@ function _labelsView(row) {
 
 // While indexing, `pages` is the count indexed so far and `total` the snapshot's page count.
 function _ingestView(row, total) {
-  if (!row) return { state: SITE_INGEST.STATES.PENDING, pages: null, offsite: null, attempts: 0, last_error: null, labels: null, site_label: null };
+  const { PENDING, FAILED } = SITE_INGEST.STATES;
+  if (!row) return { state: PENDING, pages: null, offsite: null, attempts: 0, last_error: null, labels: null, site_label: null };
   return {
-    state: row.state, pages: row.pages == null ? null : Number(row.pages), offsite: row.offsite == null ? null : Number(row.offsite),
+    // A failed try is retried with backoff, so clients see it as pending; last_error says why.
+    state: row.state === FAILED ? PENDING : row.state, pages: row.pages == null ? null : Number(row.pages), offsite: row.offsite == null ? null : Number(row.offsite),
     attempts: Number(row.attempts), last_error: row.last_error || null,
     ...(row.state === SITE_INGEST.STATES.INDEXING ? { total: Number(total) } : {}),
     ..._labelsView(row),
