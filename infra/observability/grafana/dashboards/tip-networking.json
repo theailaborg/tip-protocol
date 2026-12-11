@@ -1723,6 +1723,663 @@
         "x": 12,
         "y": 153
       }
+    },
+    {
+      "id": 535,
+      "type": "row",
+      "title": "Handshake, relay and network keys (node 2.9.21)",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 164,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 536,
+      "type": "stat",
+      "title": "Older-handshake logins (last 1h)",
+      "gridPos": {
+        "x": 0,
+        "y": 165,
+        "w": 6,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tip"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(tip_network_handshakes_v1_completed_total[1h])) or vector(0)"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          }
+        }
+      },
+      "description": "Peer logins that used the older handshake in the last hour, across all nodes.\n\nNormal after every node runs 2.9.21: 0.\nAct: when this stays 0, set TIP_HANDSHAKE_REQUIRE_V2=true on every node. Above 0 means a node still runs an older release."
+    },
+    {
+      "id": 537,
+      "type": "stat",
+      "title": "Nodes on a secret network key",
+      "gridPos": {
+        "x": 6,
+        "y": 165,
+        "w": 6,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tip"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(tip_network_p2p_key_secret) or vector(0)"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        }
+      },
+      "description": "How many nodes report TIP_P2P_KEY_MODE=secret. Rises by one with each node moved during the rollout."
+    },
+    {
+      "id": 538,
+      "type": "stat",
+      "title": "Fewest network identities known by any node",
+      "gridPos": {
+        "x": 12,
+        "y": 165,
+        "w": 6,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tip"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "min(tip_network_p2p_bindings_known)"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        }
+      },
+      "description": "The lowest number of signed node network identities any running node knows.\n\nNormal: equal to the number of running nodes.\nAct if: lower on one node after a key move, that node has not heard the announcement yet (it should catch up within seconds)."
+    },
+    {
+      "id": 539,
+      "type": "stat",
+      "title": "Gossip safeguards active (all nodes)",
+      "gridPos": {
+        "x": 18,
+        "y": 165,
+        "w": 6,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tip"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "min(tip_network_gossipsub_internals_ok * on(node) tip_network_gossip_stream_gate)"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          }
+        }
+      },
+      "description": "1 when every 2.9.21 node reports both gossip safeguards working. 0 means a node's gossip library does not match what the node expects: check that node's version and logs. No data means no node runs 2.9.21 yet."
+    },
+    {
+      "id": 540,
+      "type": "timeseries",
+      "title": "Handshakes by version (/min)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tip"
+      },
+      "description": "Peer logins per node by handshake version.\n\nNormal: only new (v2) once every node runs 2.9.21. Spikes happen on restarts.\nolder refused: a peer tried the older handshake where it is no longer allowed.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(tip_network_handshakes_v2_completed_total{node=~\"$node\"}[5m]) * 60 * on(node) group_left(name) (group by (node, name) (tip_node_registry_info))",
+          "legendFormat": "{{name}} new (v2)"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(tip_network_handshakes_v1_completed_total{node=~\"$node\"}[5m]) * 60 * on(node) group_left(name) (group by (node, name) (tip_node_registry_info))",
+          "legendFormat": "{{name}} older (v1)"
+        },
+        {
+          "refId": "C",
+          "expr": "rate(tip_network_handshakes_v1_refused_total{node=~\"$node\"}[5m]) * 60 * on(node) group_left(name) (group by (node, name) (tip_node_registry_info))",
+          "legendFormat": "{{name}} older refused"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        }
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 169,
+        "w": 12,
+        "h": 11
+      }
+    },
+    {
+      "id": 541,
+      "type": "timeseries",
+      "title": "Messages relayed across missing links (/min)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tip"
+      },
+      "description": "Consensus messages a node accepted from a neighbor that is not their author. Some is normal in any mesh; a sharp rise on one node means it lost a direct link and is being reached through others.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(tip_network_gossip_relayed_total{node=~\"$node\"}[5m]) * 60 * on(node) group_left(name) (group by (node, name) (tip_node_registry_info))",
+          "legendFormat": "{{name}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        }
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 169,
+        "w": 12,
+        "h": 11
+      }
+    },
+    {
+      "id": 542,
+      "type": "timeseries",
+      "title": "Ignored gossip (/min)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tip"
+      },
+      "description": "Gossip a node dropped. Normal: 0.\nAct if: sustained above 0, someone is sending messages without having logged in as a registered node.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(tip_network_gossip_unauthorized_source_ignored_total{node=~\"$node\"}[5m]) * 60 * on(node) group_left(name) (group by (node, name) (tip_node_registry_info))",
+          "legendFormat": "{{name}} from an unverified connection"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(tip_network_gossip_unregistered_author_ignored_total{node=~\"$node\"}[5m]) * 60 * on(node) group_left(name) (group by (node, name) (tip_node_registry_info))",
+          "legendFormat": "{{name}} unregistered author"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        }
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 180,
+        "w": 12,
+        "h": 11
+      }
+    },
+    {
+      "id": 543,
+      "type": "timeseries",
+      "title": "Network identities known per node",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tip"
+      },
+      "description": "known: signed node network identities this node holds; should equal the number of running nodes.\non secret key: 1 once this node uses TIP_P2P_KEY_MODE=secret.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "tip_network_p2p_bindings_known{node=~\"$node\"} * on(node) group_left(name) (group by (node, name) (tip_node_registry_info))",
+          "legendFormat": "{{name}} known"
+        },
+        {
+          "refId": "B",
+          "expr": "tip_network_p2p_key_secret{node=~\"$node\"} * on(node) group_left(name) (group by (node, name) (tip_node_registry_info))",
+          "legendFormat": "{{name}} on secret key (1)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        }
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 180,
+        "w": 12,
+        "h": 11
+      }
+    },
+    {
+      "id": 544,
+      "type": "timeseries",
+      "title": "Connection guards (/min)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tip"
+      },
+      "description": "Connections and streams a node turned away. Short bursts on restarts are normal (both sides dial at once).\nAct if: sustained, check which peer or address is retrying.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(tip_network_handshake_busy_replies_total{node=~\"$node\"}[5m]) * 60 * on(node) group_left(name) (group by (node, name) (tip_node_registry_info))",
+          "legendFormat": "{{name}} handshake busy"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(tip_network_duplicate_connections_denied_total{node=~\"$node\"}[5m]) * 60 * on(node) group_left(name) (group by (node, name) (tip_node_registry_info))",
+          "legendFormat": "{{name}} second connection refused"
+        },
+        {
+          "refId": "C",
+          "expr": "rate(tip_network_stray_connections_closed_total{node=~\"$node\"}[5m]) * 60 * on(node) group_left(name) (group by (node, name) (tip_node_registry_info))",
+          "legendFormat": "{{name}} extra connection closed"
+        },
+        {
+          "refId": "D",
+          "expr": "rate(tip_network_gossip_streams_refused_total{node=~\"$node\"}[5m]) * 60 * on(node) group_left(name) (group by (node, name) (tip_node_registry_info))",
+          "legendFormat": "{{name}} gossip stream refused"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        }
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 191,
+        "w": 12,
+        "h": 11
+      }
+    },
+    {
+      "id": 545,
+      "type": "timeseries",
+      "title": "Gossip repairs and identity announcements (/min)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tip"
+      },
+      "description": "gossip stream repaired: a peer's message channel was rebuilt on its verified connection.\nidentity announced: about once per 10 minutes per node, plus once after each new peer login.\nannouncement rejected: should stay 0.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(tip_network_gossip_streams_healed_total{node=~\"$node\"}[5m]) * 60 * on(node) group_left(name) (group by (node, name) (tip_node_registry_info))",
+          "legendFormat": "{{name}} gossip stream repaired"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(tip_network_p2p_bindings_published_total{node=~\"$node\"}[5m]) * 60 * on(node) group_left(name) (group by (node, name) (tip_node_registry_info))",
+          "legendFormat": "{{name}} identity announced"
+        },
+        {
+          "refId": "C",
+          "expr": "rate(tip_network_p2p_bindings_rejected_total{node=~\"$node\"}[5m]) * 60 * on(node) group_left(name) (group by (node, name) (tip_node_registry_info))",
+          "legendFormat": "{{name}} announcement rejected"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        }
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 191,
+        "w": 12,
+        "h": 11
+      }
     }
   ],
   "links": [

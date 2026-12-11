@@ -279,6 +279,63 @@ message HandshakeAck {
   repeated KnownPeer known_peers = 8;
 }
 
+// ─── Handshake v2 (/tip/handshake/2.0.0) ────────────────────────────────────
+// Challenge-response over one length-prefixed stream. Each signature covers
+// both node ids, both libp2p peer ids, both nonces and the signer's role, so a
+// captured exchange cannot be replayed to another node.
+
+message HandshakeV2Hello {
+  string node_id = 1;
+  string chain_id = 2;
+  bytes genesis_hash = 3;
+  uint64 latest_round = 4;
+  bytes nonce = 5;              // 32 random bytes from the initiator
+  string protocol_version = 6;
+  // The initiator's own signed node-id -> peer-id binding, so a responder can
+  // tell a registered node on a new key from an unknown peer before it spends
+  // a signature (handshake lanes).
+  P2pBinding binding = 7;
+}
+
+message HandshakeV2Challenge {
+  string node_id = 1;
+  uint64 latest_round = 2;
+  bytes genesis_hash = 3;
+  bytes nonce = 4;              // 32 random bytes from the responder
+  bytes signature = 5;          // responder's ML-DSA-65 signature over the transcript
+  string error = 6;             // non-empty = responder refused the Hello
+}
+
+message HandshakeV2Proof {
+  bytes signature = 1;          // initiator's ML-DSA-65 signature over the transcript
+}
+
+message HandshakeV2Done {
+  bool ok = 1;
+  string error = 2;
+  uint64 latest_round = 3;
+  bytes merkle_root = 4;
+  bool sync_needed = 5;
+  repeated KnownPeer known_peers = 6;
+}
+
+// ─── Node id -> libp2p peer id binding (tip/p2p-bindings) ───────────────────
+// Announced by a node on a secret network key, signed with its ML-DSA node
+// key over "tip-p2p-binding\n" + JSON([chain_id, genesis_hash, node_id,
+// peer_id, issued_at]). Newest issued_at per node wins.
+message P2pBinding {
+  string node_id = 1;
+  string peer_id = 2;
+  uint64 issued_at = 3;
+  bytes signature = 4;
+}
+
+// All bindings a node knows, pushed once to a newly trusted peer over
+// /tip/p2p-bindings/1.0.0 so it learns of moved keys without waiting.
+message P2pBindingList {
+  repeated P2pBinding bindings = 1;
+}
+
 // ─── Sync-status Protocol (§28 anti-entropy) ─────────────────────────────────
 //
 // Protocol: /tip/sync-status/1.0.0

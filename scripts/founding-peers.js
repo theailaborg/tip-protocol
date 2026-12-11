@@ -10,9 +10,18 @@
 
 "use strict";
 
+/**
+ * An address without its /p2p/<peer id> part. The handshake proves which node
+ * answers, so the entry stays valid when that node changes its network key
+ * (TIP_P2P_KEY_MODE=secret).
+ */
+function addressOnly(addr) {
+  return String(addr || "").replace(/\/p2p\/[^/]+$/, "");
+}
+
 function bootstrapAddrOf(health) {
   const h = health && health.data ? health.data : health;
-  return (h && h.p2p && h.p2p.bootstrap_addr) || "";
+  return addressOnly((h && h.p2p && h.p2p.bootstrap_addr) || "");
 }
 
 function sameOrigin(a, b) {
@@ -54,4 +63,4 @@ async function collectFoundingPeers({ nodeUrl, targetHealth, get }) {
   return { peers, founding, missing, listed: true };
 }
 
-module.exports = { collectFoundingPeers, bootstrapAddrOf };
+module.exports = { collectFoundingPeers, bootstrapAddrOf, addressOnly };

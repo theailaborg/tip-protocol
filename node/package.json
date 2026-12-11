@@ -1,6 +1,6 @@
 {
   "name": "@tip-protocol/node",
-  "version": "2.9.20",
+  "version": "2.9.21",
   "description": "TIP Protocol full node \u2014 federated DAG, REST API, trust scoring engine",
   "main": "src/index.js",
   "author": "Dinesh Mendhe <chairman@theailab.org>",
@@ -16,13 +16,16 @@
     "test": "node --experimental-vm-modules ../node_modules/.bin/jest --runInBand --forceExit",
     "test:watch": "../node_modules/.bin/jest --watch",
     "test:coverage": "../node_modules/.bin/jest --coverage --forceExit",
-    "lint": "eslint src/ tests/ --ext .js"
+    "lint": "eslint src/ tests/ --ext .js",
+    "sim:relay": "node tests/sim/relay-libp2p-sim.js",
+    "sim:relay-scale": "node tests/sim/relay-scale-sim.js",
+    "sim:relay-mixed": "node tests/sim/relay-mixed-version-sim.js"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1061.0",
     "@aws-sdk/lib-storage": "^3.1066.0",
     "@aws-sdk/s3-request-presigner": "^3.1061.0",
-    "@chainsafe/libp2p-gossipsub": "^14.1.2",
+    "@chainsafe/libp2p-gossipsub": "14.1.2",
     "@chainsafe/libp2p-noise": "^16.1.0",
     "@chainsafe/libp2p-yamux": "^7.0.4",
     "@libp2p/bootstrap": "^11.0.18",
