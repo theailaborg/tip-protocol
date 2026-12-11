@@ -8,6 +8,7 @@ const { verifyDedupProof } = require("../../../shared/zk");
 const { TX_TYPES, TX_TYPE_SET, SIGNED_BY_KIND, TIP_ID_TYPES, TIP_ID_TYPE_VALUES, ORG_MEMBERS } = require("../../../shared/constants");
 const { SCORE, SOCIAL_LINK } = require("../../../shared/protocol-constants");
 const registerIdentitySchema = require("../schemas/register-identity");
+const orgRegistryAttachedSchema = require("../schemas/org-registry-attached");
 const linkPlatformSchema = require("../schemas/link-platform");
 const unlinkPlatformSchema = require("../schemas/unlink-platform");
 const roster = require("../schemas/_org-members");
@@ -15,7 +16,7 @@ const bioFetcher = require("./bio-fetcher");
 const { schemaError, verifyPayload, sortCosignatures } = require("../schemas/_common");
 const { validateTransaction } = require("../validators/tx-validator");
 const rules = require("../validators/business-rules");
-const { withTxId } = require("./helpers");
+const { withTxId, orgIdBasisOf } = require("./helpers");
 const { validate } = require("../middleware/validate");
 const { log } = require("../logger");
 
@@ -125,7 +126,9 @@ function createIdentityService({ dag, scoring, config, submitTx, seatAllowance }
     // Single envelope gate — schemas/register-identity owns shape + DAG
     // presence (VP must exist and be active). Spec: §1 of the
     // register-identity schema module.
-    registerIdentitySchema.validateRequest(normalisedBody, { dag });
+    registerIdentitySchema.validateRequest(normalisedBody, {
+      dag, now: nowMs(), labIssuedOrgsActivationMs: config ? config.labIssuedOrgsActivationMs : undefined,
+    });
 
     const {
       public_key, dedup_hash, zk_proof, vp_id, vp_signature,
@@ -189,6 +192,7 @@ function createIdentityService({ dag, scoring, config, submitTx, seatAllowance }
         // Organization-only, absent on persons. buildSignedPayload strips it
         // when unset, so identities without it hash exactly as before.
         ...(canonicalPayload.org_type ? { org_type: canonicalPayload.org_type } : {}),
+        ...(canonicalPayload.org_id_basis ? { org_id_basis: canonicalPayload.org_id_basis } : {}),
       },
       // GH #51 — VP signature lives at tx.signature (unified storage).
       signature: vp_signature,
@@ -287,6 +291,7 @@ function createIdentityService({ dag, scoring, config, submitTx, seatAllowance }
       creator_name: rec.creator_name || null,
       tip_id_type: rec.tip_id_type || TIP_ID_TYPES.PERSONAL,
       org_type: rec.org_type || null,
+      org_id_basis: orgIdBasisOf(rec),
       ..._rosterSummary(rec),
       verification: { tx_exists: !!tx, tx_id_valid: txValid, on_dag: true },
     };
@@ -632,7 +637,37 @@ function createIdentityService({ dag, scoring, config, submitTx, seatAllowance }
     };
   }
 
-  return { register, resolve, search, verifyOwnership, getScore, getHistory, getActivity, findByDedupHash, linkPlatform, unlinkPlatform, getPlatformLinks };
+  // A lab_issued org's real registry number: VP-signed, org-cosigned, same TIP-ID.
+  async function attachRegistry(tipId, body) {
+    orgRegistryAttachedSchema.validateRequest(body, {
+      dag, urlTipId: tipId, now: nowMs(),
+      labIssuedOrgsActivationMs: config ? config.labIssuedOrgsActivationMs : undefined,
+    });
+    const payload = orgRegistryAttachedSchema.buildSigningPayload(body);
+    if (!(await verifyDedupProof(payload.dedup_hash, payload.zk_proof))) {
+      throw schemaError(400, "ZK proof verification failed", "zk_proof_invalid");
+    }
+
+    const tx = withTxId({
+      tx_type: TX_TYPES.ORG_REGISTRY_ATTACHED,
+      timestamp: nowMs(),
+      data: {
+        ...payload,
+        cosignatures: sortCosignatures([
+          { signer_kind: SIGNED_BY_KIND.SUBJECT, signer_ref: tipId, signature: body.org_signature },
+        ]),
+      },
+      signature: body.vp_signature,
+    }, dag);
+    const validation = validateTransaction(tx, dag, {});
+    if (!validation.valid) throw schemaError(400, validation.errors, "tx_validation_failed");
+
+    submitTx(tx);
+    log.info(`Registry number proposed for lab_issued org ${tipId} (vp: ${payload.vp_id})`);
+    return { tip_id: tipId, tx_id: tx.tx_id, confirmation: "proposed" };
+  }
+
+  return { register, resolve, search, verifyOwnership, getScore, getHistory, getActivity, findByDedupHash, linkPlatform, unlinkPlatform, getPlatformLinks, attachRegistry };
 }
 
 module.exports = { createIdentityService };

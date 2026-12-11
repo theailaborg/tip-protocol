@@ -46,6 +46,13 @@ async function loadTypes() {
     "tip.consensus.Handshake",
     "tip.consensus.HandshakeAck",
     "tip.consensus.KnownPeer",
+    // handshake v2 (challenge-response)
+    "tip.consensus.HandshakeV2Hello",
+    "tip.consensus.HandshakeV2Challenge",
+    "tip.consensus.HandshakeV2Proof",
+    "tip.consensus.HandshakeV2Done",
+    "tip.consensus.P2pBinding",
+    "tip.consensus.P2pBindingList",
     // §28 anti-entropy
     "tip.consensus.SyncStatusRequest",
     "tip.consensus.SyncStatusResponse",

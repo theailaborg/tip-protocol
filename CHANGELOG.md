@@ -9,7 +9,71 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+**Node 2.9.21: consensus messages cross missing links, handshake v2, optional secret network key**
+(network change, no commit-rule change, no activation date; every node should
+run it before the rollout steps below)
+- A node accepts consensus messages that an authenticated neighbor forwards,
+  so a node with a missing direct link to another node still reaches quorum.
+  Forwarding happens only where a direct link is missing and adds no traffic.
+  Counted in `tip_network_gossip_relayed_total`.
+- Peers authenticate with a challenge-response handshake (v2,
+  `/tip/handshake/2.0.0`), and every reconnect runs the full handshake. Trust
+  belongs to the connection that completed it. Nodes still speak the older
+  handshake to nodes that have not upgraded until `TIP_HANDSHAKE_REQUIRE_V2=true`.
+- Optional secret network key per node, `TIP_P2P_KEY_MODE=secret` (default
+  `derived`, as before; key file `<data dir>/p2p-ed25519.key`, override
+  `TIP_P2P_KEY_FILE`). Nodes announce their network identity in a signed
+  message, so peers recognize it across the network. `TIP_BOOTSTRAP_PEERS`
+  entries may be addresses without a `/p2p/` part.
+- Rollout order: (1) every node on 2.9.21; (2) once
+  `tip_network_handshakes_v1_completed_total` stays 0, `TIP_HANDSHAKE_REQUIRE_V2=true`
+  on every node; (3) address-only `TIP_BOOTSTRAP_PEERS`; (4) secret keys one
+  node at a time. A secret-key node uses handshake v2 only. To undo step 4,
+  set `derived` again on 2.9.21; do not go back to an earlier release.
+- New metrics: `tip_network_handshakes_v2_completed_total`,
+  `tip_network_handshakes_v1_completed_total`, `tip_network_handshakes_v1_refused_total`,
+  `tip_network_handshake_busy_replies_total`, `tip_network_p2p_key_secret`,
+  `tip_network_p2p_bindings_known`, `tip_network_gossipsub_internals_ok`,
+  `tip_network_gossip_stream_gate` and others in `/metrics`.
+- `register-node.js` writes `TIP_BOOTSTRAP_PEERS` entries as addresses without
+  the `/p2p/` part, so they stay valid when a node changes its network key.
+- Grafana TIP Networking dashboard: new section for handshake versions,
+  relayed messages, ignored gossip, connection guards and network keys, to
+  follow the rollout.
+- `@chainsafe/libp2p-gossipsub` is pinned to 14.1.2.
+- `/v1/debug/committee` no longer fails with a server error.
+
+**Node 2.9.20: Score changes are checked against the record that caused them**
+(commit-rule change, activation `SCORE_CAUSE_CHECK_ACTIVATION_MS` = 2027-01-06
+15:00 UTC on the round's certificate time, env `TIP_SCORE_CAUSE_CHECK_ACTIVATION_MS`;
+every node must run the release before the activation)
+- From the activation a `SCORE_UPDATE` commits only when it matches the record
+  that caused it. Before the activation nothing is refused: a mismatch is
+  logged and counted in `tip_commit_score_cause_mismatches_total`, so operators
+  can see it ahead of time. Refusals after the activation are counted in
+  `tip_commit_score_cause_rejected_total`. History replays unchanged.
+- The clean-record bonus measures its window from the start of the UTC day.
+
+**register-node.js writes every founding node into `TIP_BOOTSTRAP_PEERS`**
+(registration script only, no node change)
+- The generated env used to list only the node named by `--node-url`, so a new
+  node depended on that one peer to join and staff added the others by hand.
+  It now lists every active founding node: the target first, then the rest
+  from `/v1/nodes`, each address read from that node's `/health`. A founding
+  node that does not answer within 15 s is named in the output for the
+  operator to add; if `/v1/nodes` cannot be read, the target alone is written,
+  as before.
+
 ### Fixed
+
+**Test bundles carry the test genesis** (bundle script only, no node change)
+- `make-secure-bundle.sh` dropped a `genesis.json` placed in a
+  `generated/<partner>/` folder, so a test partner's deploy stopped at the
+  genesis check. It now ships it when present; mainnet folders hold none, so
+  mainnet bundles are unchanged. The partner README no longer says
+  "production" in a test bundle and names the files as they appear in the zip.
 
 **Node 2.9.18: Oversight no longer counts an escalated review as waiting on
 the creator** (oversight view only, no consensus change, mixed versions are
@@ -21,6 +85,34 @@ safe)
   `CONTENT_DISPUTED`, the same check the escalation trigger makes.
 
 ### Added
+
+**Node 2.9.19: Lab-issued organizations** (commit-rule change, activation
+`LAB_ISSUED_ORGS.ACTIVATION_MS` = 2026-12-09 17:00 UTC, env `TIP_LAB_ISSUED_ORGS_ACTIVATION_MS`;
+migration 027; every node must run the release before a Lab-issued registration is sent)
+- An organization with no registry number yet registers with a Lab-issued ID
+  (`TIPORG-<CC>-<12>-<2>`). `register-org.js --lab-issued --vp-url …`
+  generates it, reserves it in the VP's ledger (signed with the VP key; an
+  unreachable or refusing VP stops the run), registers, waits for the identity to
+  commit, and only then confirms the TIP-ID to the VP. Only the dedup hash reaches
+  the chain, and the identity carries the signed, optional
+  `org_id_basis: "lab_issued"`. `scripts/lab-org-id.js` checks an ID, re-sends a
+  confirmation once the identity is on chain, or voids a reservation that never
+  reached the chain (the void carries `founded_on`, so the VP can refuse a typed
+  date that differs from the reservation). Reference: `docs/ORGANIZATION_IDS.md`.
+- `ORG_REGISTRY_ATTACHED` adds the real registry number's dedup hash to the
+  same TIP-ID once the organization has one, and sets `org_id_basis` to
+  `registry`. Signed by the VP that registered the org, cosigned by the org
+  (`POST /v1/identity/:tipId/registry`, `scripts/attach-org-registry.js`).
+- `GET /v1/identity/:tipId` returns `org_id_basis` for organizations, and
+  `GET /v1/content/:ctid` carries it on `publisher` and each `authors_resolved`
+  entry. Key recovery takes an optional, canonical `dedup_hash` so an attached org
+  can prove either hash.
+- Migration 027 adds the nullable `identities.org_id_basis`, hashed only when
+  set, so existing identities keep their state-root leaf and signed bytes.
+- The US state-number scheme now requires a real state code (`US-AI-…` no longer passes).
+- From the same activation a dedup hash must be canonical (no leading zero, below
+  the BN254 field order). A padded copy of a registered hash passed its proof and
+  missed the dedup check, so it could have minted a second identity.
 
 **Node 2.9.17: oversight view for the operator** (read only, no consensus change and no
 activation; mixed versions are safe)

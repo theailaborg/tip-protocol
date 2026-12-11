@@ -257,6 +257,23 @@ describe.each(STORES)("store contract: %s", (storeName, makeDag, caps) => {
     expect(active).toEqual(expect.objectContaining({ public_key: `pk-${tipId}`, algorithm: "ml-dsa-65" }));
   });
 
+  // SQLite re-saves with INSERT OR REPLACE and an explicit column list, so a
+  // column missing there is silently reset by the next sparse update.
+  test("org_id_basis round-trips and survives a later re-save of the row", async () => {
+    const dag = await makeDag();
+    const tipId = uniq("US-id-lab");
+    dag.saveIdentity(identityRec(tipId, { tip_id_type: "organization", org_id_basis: "lab_issued" }));
+    expect(dag.getIdentity(tipId).org_id_basis).toBe("lab_issued");
+
+    const { public_key, algorithm, ...attrs } = dag.getIdentity(tipId);
+    dag.saveIdentity({ ...attrs, creator_name: "Renamed in a profile update" });
+    expect(dag.getIdentity(tipId).org_id_basis).toBe("lab_issued");
+
+    const plain = uniq("US-id-reg");
+    dag.saveIdentity(identityRec(plain, { tip_id_type: "organization" }));
+    expect(dag.getIdentity(plain).org_id_basis ?? null).toBe(null);
+  });
+
   test("identity saved without biometric_commit round-trips as nullish (both stores)", async () => {
     const dag = await makeDag();
     const tipId = uniq("US-id-nobc");

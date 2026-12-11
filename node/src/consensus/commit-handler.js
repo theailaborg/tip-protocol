@@ -20,9 +20,10 @@
 
 const { nowMs } = require("../../../shared/time");
 
-const { TX_TYPES, CONTENT_STATUS, VERDICT, TX_REJECTION_REASON, DOMAIN_HEALTHY_EXPIRY_MS, DOMAIN_QUORUM, PRESCAN_REVIEW_STATES, REGISTER_CREDIT, ORG_MEMBER_STATUS, KEY_RETIREMENT_GRACE_MS, KEY_RETIREMENT_ACTIVATION_MS, PRESCAN_REVIEW_CAP } = require("../../../shared/constants");
+const { TX_TYPES, CONTENT_STATUS, VERDICT, TX_REJECTION_REASON, DOMAIN_HEALTHY_EXPIRY_MS, DOMAIN_QUORUM, PRESCAN_REVIEW_STATES, REGISTER_CREDIT, ORG_MEMBER_STATUS, KEY_RETIREMENT_GRACE_MS, KEY_RETIREMENT_ACTIVATION_MS, SCORE_CAUSE_CHECK_ACTIVATION_MS, PRESCAN_REVIEW_CAP, ORG_ID_BASIS } = require("../../../shared/constants");
 const { regCreditSums, regCreditRemaining } = require("../reg-credit");
 const { inAnchorDedupActive } = require("./sealed-requeue-gate");
+const { createScoreCauseCheck } = require("./score-cause-check");
 const { validateTransaction } = require("../validators/tx-validator");
 const rules = require("../validators/business-rules");
 const { noteTakeovers } = require("../services/url-takeovers");
@@ -53,6 +54,7 @@ const orgMemberInvitedSchema = require("../schemas/org-member-invited");
 const orgMemberInviteCancelledSchema = require("../schemas/org-member-invite-cancelled");
 const orgMemberAddedSchema = require("../schemas/org-member-added");
 const orgMemberRemovedSchema = require("../schemas/org-member-removed");
+const orgRegistryAttachedSchema = require("../schemas/org-registry-attached");
 const orgRoster = require("../schemas/_org-members");
 const { verifyTxSignature: unifiedVerifyTxSignature, verifyCosignatures, checkSignerKeysCurrent } = require("../schemas/_common");
 const { TX_SIGNATURE_REGISTRY } = require("../schemas/_registry");
@@ -104,6 +106,9 @@ function _postResolutionStatus(preDisputeStatus) {
  * Add a new specific code only when (a) the failure is common AND
  * (b) the remediation differs meaningfully from the generic case.
  */
+// How long a score change may wait for its cause to reach the chain.
+const SCORE_CAUSE_WAIT_MS = 60 * 60 * 1000;
+
 function _mapBusinessRuleReason(error) {
   if (!error) return TX_REJECTION_REASON.REVALIDATION_FAILED;
   if (error.includes("Identity already registered")) return TX_REJECTION_REASON.IDENTITY_ALREADY_REGISTERED;
@@ -158,6 +163,11 @@ const CONTENT_STATUS_MUTATORS = Object.freeze([
   TX_TYPES.PRESCAN_REVIEW_CLAIMED,
 ]);
 
+function _claimsDedupHash(tx, hash) {
+  return (tx.tx_type === TX_TYPES.REGISTER_IDENTITY || tx.tx_type === TX_TYPES.ORG_REGISTRY_ATTACHED)
+    && tx.data?.dedup_hash === hash;
+}
+
 /**
  * Extract the acting identity's tip_id from a tx — the tip_id that
  * `isRevoked` is checked against in that tx's business-rule or schema guard.
@@ -174,6 +184,7 @@ function _actorTipId(tx) {
     case TX_TYPES.LINK_PLATFORM:
     case TX_TYPES.UNLINK_PLATFORM:
     case TX_TYPES.UPDATE_PROFILE:
+    case TX_TYPES.ORG_REGISTRY_ATTACHED:
       return d.tip_id ?? null;
     // Org roster: the signing party.
     case TX_TYPES.ORG_MEMBER_INVITED:
@@ -225,7 +236,12 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
 
   // O(1) counter for /metrics (was a per-scrape 10k-row scan); benign re-broadcast
   // duplicates excluded to match the metric's intent.
-  const _metrics = { committee_rotation_failures: 0, in_anchor_duplicates_skipped: 0 };
+  const _metrics = {
+    committee_rotation_failures: 0, in_anchor_duplicates_skipped: 0,
+    score_cause_mismatches: 0, score_cause_rejected: 0, score_cause_check_errors: 0, score_cause_waiting: 0,
+  };
+  const _scoreCause = createScoreCauseCheck({ dag });
+  let _scoreCauseLogged = 0;
 
   // Dead ids must be tombstoned or gossip resurrects them into endless
   // drain->stale->drop churn. Local mirror covers the no-mempool path;
@@ -287,7 +303,37 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
     // dedup below, so for them only node-local rejection rows change.
     const seenInAnchor = inAnchorDedupActive(certTimestamp) ? new Set() : null;
 
-    for (const tx of orderedTxs) {
+    // Score-change cause lookups for this batch: accepted siblings, and the
+    // first position of every tx so a cause ordered later can be resolved
+    // once phase 1 is done.
+    const validatedIds = new Set();
+    let orderIndex = null;
+    const scoreCtx = {
+      certTimestamp,
+      memo: {},
+      position: -1,
+      findCause: (id) => {
+        const committed = dag.getTx(id);
+        if (committed) return { tx: committed, state: "committed" };
+        if (validatedIds.has(id)) return { tx: validated.find(t => t.tx_id === id), state: "accepted" };
+        if (!orderIndex) {
+          orderIndex = new Map();
+          orderedTxs.forEach((t, i) => { if (t && t.tx_id && !orderIndex.has(t.tx_id)) orderIndex.set(t.tx_id, i); });
+        }
+        const at = orderIndex.get(id);
+        if (at !== undefined && at > scoreCtx.position) return { tx: orderedTxs[at], state: "later" };
+        // Earlier in this batch but not accepted: refused, unless it was held
+        // as an in-batch duplicate that may still commit later.
+        if (at !== undefined && !dupHeld.some(h => h.tx.tx_id === id)) return { tx: orderedTxs[at], state: "refused" };
+        return null;
+      },
+    };
+    const scorePending = [];
+    const scoreWaiting = [];
+    const scoreEnforce = _scoreCauseActive(certTimestamp);
+
+    for (let _i = 0; _i < orderedTxs.length; _i++) {
+      const tx = orderedTxs[_i];
       if (!tx || !tx.tx_id || !tx.tx_type) {
         dropped++;
         continue;
@@ -347,6 +393,28 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         }
       }
 
+      // Runs before the dedup below so a score change with no valid cause
+      // never takes the place of the one that has it.
+      if (tx.tx_type === TX_TYPES.SCORE_UPDATE) {
+        scoreCtx.position = _i;
+        const sc = _checkScoreCause(tx, scoreCtx, round, scoreEnforce, validated);
+        if (sc.wait) {
+          scoreWaiting.push(tx);
+          continue;
+        }
+        if (sc.reject) {
+          _persistRejection(tx, TX_REJECTION_REASON.REVALIDATION_FAILED, sc.detail, { round });
+          dropped++;
+          continue;
+        }
+        if (sc.pendingCauseId) {
+          scorePending.push({ tx, causeId: sc.pendingCauseId });
+          // Enforced: decided after phase 1, so an unconfirmed cause never
+          // holds the dedup slot of a change whose cause is confirmed.
+          if (scoreEnforce) continue;
+        }
+      }
+
       // Business-rule guard — first-wins dedup for verdict txs and
       // reveal-window enforcement for jury reveals. Closes #15 (and the
       // multi-submitter race in #13: when N nodes' schedulers each
@@ -369,6 +437,35 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
       }
 
       validated.push(tx);
+      validatedIds.add(tx.tx_id);
+    }
+
+    // A score change whose cause sat later in this batch stands only if that
+    // cause was accepted.
+    for (const { tx, causeId } of scorePending) {
+      if (!validatedIds.has(causeId) && scoreEnforce && dupHeld.some(h => h.tx.tx_id === causeId)
+        && _scoreMayWait(tx, certTimestamp, validated)) {
+        _metrics.score_cause_waiting++;
+        scoreWaiting.push(tx);
+        continue;
+      }
+      if (!validatedIds.has(causeId)) {
+        const detail = _noteScoreCause(tx, { code: "no_cause" }, round, certTimestamp, scoreEnforce);
+        if (scoreEnforce) {
+          _persistRejection(tx, TX_REJECTION_REASON.REVALIDATION_FAILED, detail, { round });
+          dropped++;
+        }
+        continue;
+      }
+      if (!scoreEnforce) continue;
+      const business = _validateBusinessRules(tx, validated, certTimestamp, round);
+      if (!business.valid) {
+        _persistRejection(tx, _mapBusinessRuleReason(business.error), business.error, { round });
+        dropped++;
+        continue;
+      }
+      validated.push(tx);
+      validatedIds.add(tx.tx_id);
     }
 
     // Phase 2: write all validated txs in one atomic transaction, in the
@@ -399,6 +496,14 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         committed = 0;
         dropped += validated.length;
       }
+    }
+
+    // A score change whose cause is not on chain yet (a later certificate, a
+    // split batch) goes back to the mempool until its wait runs out.
+    for (const tx of scoreWaiting) {
+      if (mempool && typeof mempool.addFront === "function") mempool.addFront(tx);
+      else if (mempool && typeof mempool.add === "function") mempool.add(tx);
+      else dag.saveMempoolTx(tx);
     }
 
     // Held in-batch duplicates: a true duplicate only if its winner COMMITTED
@@ -747,10 +852,19 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         );
         if (inBatchByTipId) return { valid: false, error: `REGISTER_IDENTITY already in this batch for ${d.tip_id}` };
         if (d.dedup_hash) {
-          const inBatchByDedup = validated.find(t =>
-            t.tx_type === TX_TYPES.REGISTER_IDENTITY && t.data?.dedup_hash === d.dedup_hash
-          );
+          const inBatchByDedup = validated.find(t => _claimsDedupHash(t, d.dedup_hash));
           if (inBatchByDedup) return { valid: false, error: `REGISTER_IDENTITY in-batch dedup_hash collision for ${d.tip_id}` };
+        }
+        return { valid: true };
+      }
+
+      // One attach per organization per batch, and a hash claimed once across
+      // both claiming tx types, whichever comes first in canonical order.
+      case TX_TYPES.ORG_REGISTRY_ATTACHED: {
+        const sameOrg = validated.find(t => t.tx_type === TX_TYPES.ORG_REGISTRY_ATTACHED && t.data?.tip_id === d.tip_id);
+        if (sameOrg) return { valid: false, error: `ORG_REGISTRY_ATTACHED already in this batch for ${d.tip_id}` };
+        if (d.dedup_hash && validated.find(t => _claimsDedupHash(t, d.dedup_hash))) {
+          return { valid: false, error: `ORG_REGISTRY_ATTACHED in-batch dedup_hash collision for ${d.tip_id}` };
         }
         return { valid: true };
       }
@@ -1159,7 +1273,16 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
 
       case TX_TYPES.REGISTER_IDENTITY: {
         const r = rules.canRegisterIdentity(dag, { tip_id: d.tip_id, dedup_hash: d.dedup_hash, vp_id: d.vp_id });
-        return r.valid ? { valid: true } : { valid: false, error: r.error.message };
+        if (!r.valid) return { valid: false, error: r.error.message };
+        try {
+          registerIdentitySchema.checkActivationRules(d, certTimestamp > 0 ? certTimestamp : now, {
+            labIssuedOrgsActivationMs: config ? config.labIssuedOrgsActivationMs : undefined,
+          });
+        } catch (err) {
+          if (err && err.status) return { valid: false, error: err.error };
+          throw err;
+        }
+        return { valid: true };
       }
 
       case TX_TYPES.VP_REGISTERED: {
@@ -1420,6 +1543,14 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         return r.ok ? { valid: true } : { valid: false, error: r.error };
       }
 
+      case TX_TYPES.ORG_REGISTRY_ATTACHED: {
+        const r = orgRegistryAttachedSchema.verifyTx(tx, dag, {
+          atMs: certTimestamp > 0 ? certTimestamp : now,
+          labIssuedOrgsActivationMs: config ? config.labIssuedOrgsActivationMs : undefined,
+        });
+        return r.ok ? { valid: true } : { valid: false, error: r.error };
+      }
+
       default:
         return { valid: true };
     }
@@ -1434,6 +1565,56 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         ? TX_SIGNATURE_REGISTRY[tt]
         : null);
     return source ? (source.getCosignatureContract(tx) || []) : [];
+  }
+
+  function _scoreCauseActive(certTimestamp) {
+    const gate = config && Number.isFinite(config.scoreCauseCheckActivationMs)
+      ? config.scoreCauseCheckActivationMs : SCORE_CAUSE_CHECK_ACTIVATION_MS;
+    return certTimestamp > 0 && certTimestamp >= gate;
+  }
+
+  // Counts and logs a mismatch; returns the rejection detail.
+  function _noteScoreCause(tx, res, round, certTimestamp, enforce) {
+    const detail = `score change does not match its record (${res.code}${res.family ? `, ${res.family}` : ""})`;
+    // Only rounds near the wall clock count toward the metric, so a fresh
+    // node replaying history does not report old records as live.
+    if (certTimestamp > 0 && Math.abs(nowMs() - certTimestamp) < 15 * 60_000) _metrics.score_cause_mismatches++;
+    if (enforce) _metrics.score_cause_rejected++;
+    _scoreCauseLogged++;
+    if (_scoreCauseLogged <= 50 || _scoreCauseLogged % 500 === 0) {
+      log.warn(`Round ${round}: ${enforce ? "rejected" : "noted"} SCORE_UPDATE ${tx.tx_id.slice(0, 16)} for ${tx.data?.tip_id}: ${detail}`);
+    }
+    return detail;
+  }
+
+  // A young score change whose (tip_id, ctid, reason) is not already taken.
+  function _scoreMayWait(tx, certTimestamp, validated) {
+    const d = tx.data || {};
+    if (typeof d.related_tx_id !== "string" || !d.related_tx_id) return false;
+    if (!Number.isFinite(tx.timestamp) || certTimestamp - tx.timestamp >= SCORE_CAUSE_WAIT_MS) return false;
+    const same = (t) => t.data?.tip_id === d.tip_id && (t.data?.ctid || null) === (d.ctid || null) && t.data?.reason === d.reason;
+    if (validated.some(t => t.tx_type === TX_TYPES.SCORE_UPDATE && same(t))) return false;
+    return !dag.getTxsByType(TX_TYPES.SCORE_UPDATE).some(same);
+  }
+
+  function _checkScoreCause(tx, ctx, round, enforce, validated) {
+    let res;
+    try {
+      res = _scoreCause.check(tx, ctx);
+    } catch (err) {
+      // A fault in the check itself never refuses a tx on one node alone.
+      _metrics.score_cause_check_errors++;
+      log.warn(`Round ${round}: score cause check failed for ${tx.tx_id.slice(0, 16)}: ${err.message}`);
+      return { reject: false, pendingCauseId: null };
+    }
+    if (res.ok) return { reject: false, pendingCauseId: res.pendingCauseId || null };
+    // Enforced, cause not seen anywhere yet, and still young: wait for it.
+    if (enforce && res.code === "no_cause" && _scoreMayWait(tx, ctx.certTimestamp, validated)) {
+      _metrics.score_cause_waiting++;
+      return { reject: false, wait: true };
+    }
+    const detail = _noteScoreCause(tx, res, round, ctx.certTimestamp, enforce);
+    return { reject: enforce, detail };
   }
 
   function _keyRetirementActive(certTimestamp) {
@@ -1529,6 +1710,7 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
             creator_name: d.creator_name || null,
             org_type: d.org_type || null,
             biometric_commit: d.biometric_commit || null,
+            org_id_basis: d.org_id_basis || null,
           });
         }
         // Score effect (initial score for new identity) is applied in
@@ -2025,6 +2207,20 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
             ...row, status: ORG_MEMBER_STATUS.REMOVED,
             removed_at: tx.timestamp, remove_tx_id: tx.tx_id, removed_by: d.signer_tip_id,
           });
+        }
+        break;
+      }
+
+      case TX_TYPES.ORG_REGISTRY_ATTACHED: {
+        if (d.dedup_hash && !dag.hasDedupHash(d.dedup_hash)) {
+          dag.addDedupHash(d.dedup_hash, Math.floor(tx.timestamp / 1000), d.tip_id);
+        }
+        const org = dag.getIdentity(d.tip_id);
+        if (org) {
+          // tx_id stays the REGISTER_IDENTITY id (hashed, and key recovery finds the
+          // first hash through it). Keys are dropped so entity_keys is not rewritten.
+          const { public_key, algorithm, ...attrs } = org;
+          dag.saveIdentity({ ...attrs, org_id_basis: ORG_ID_BASIS.REGISTRY });
         }
         break;
       }

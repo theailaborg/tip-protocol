@@ -113,7 +113,8 @@ function createRouter({ dag, config, consensus, network, statsService }) {
       node_id: config.nodeRegisteredId || config.nodeId,
       query: { round },
       rotation_model: {
-        interval_commits: intervalCommits,
+        epoch_duration_ms: CONSENSUS.EPOCH_DURATION_MS,
+        participation_buckets: totalBuckets,
         min_participation_pct: minPct,
         threshold,
       },

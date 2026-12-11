@@ -89,6 +89,7 @@ const {
 const { renderEnvFromExample, productionEnvDefaults } = require("./node-env-template");
 const { loadVpBackup } = require("./genesis-backups");
 const { writePartnerReadme } = require("./partner-readme");
+const { collectFoundingPeers } = require("./founding-peers");
 
 // ─── Terminal colors ──────────────────────────────────────────────────────────
 const T = {
@@ -200,18 +201,23 @@ function post(url, body, extraHeaders = {}) {
   });
 }
 
+const GET_TIMEOUT_MS = 15000;
+
 function get(url) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(url);
     const lib = parsed.protocol === "https:" ? https : http;
-    lib.get(url, (res) => {
+    const req = lib.get(url, (res) => {
       let data = "";
       res.on("data", c => data += c);
       res.on("end", () => {
         try { resolve(JSON.parse(data)); }
         catch { reject(new Error(`Non-JSON response: ${data.slice(0, 200)}`)); }
       });
-    }).on("error", reject);
+    });
+    req.on("error", reject);
+    // A silent founding node must not hang the run while collecting peers.
+    req.setTimeout(GET_TIMEOUT_MS, () => req.destroy(new Error(`no answer in ${GET_TIMEOUT_MS / 1000}s: ${url}`)));
   });
 }
 
@@ -374,16 +380,15 @@ async function main() {
   // so the generated .env never inlines the secret.
   const tipFileRel = path.relative(process.cwd(), path.join(outDir, tipFileName));
 
-  // Pull the target node's bootstrap multiaddr so the new node can dial it
-  // immediately on startup. Falls back to a placeholder if /health didn't
-  // include one (e.g. node started without TIP_PUBLIC_IP set on a pre-#48
-  // build) — operator has to fill it in by hand in that case.
-  const bootstrapAddr =
-    (health && health.data && health.data.p2p && health.data.p2p.bootstrap_addr) ||
-    (health && health.p2p && health.p2p.bootstrap_addr) ||
-    "";
-  if (bootstrapAddr) ok(`Bootstrap multiaddr: ${bootstrapAddr}`);
-  else fail(`Could not read bootstrap_addr from ${nodeUrl}/health, set TIP_BOOTSTRAP_PEERS manually after generation`);
+  // Every active founding node's p2p address, so the new node does not depend
+  // on one peer to join. Gaps are reported for the operator to fill by hand.
+  const { peers: bootstrapPeers, founding, missing, listed } =
+    await collectFoundingPeers({ nodeUrl, targetHealth: health, get });
+  if (!listed) info(`Could not read ${nodeUrl}/v1/nodes: TIP_BOOTSTRAP_PEERS holds only the target node`);
+  for (const p of bootstrapPeers) ok(`Bootstrap peer: ${p}`);
+  for (const m of missing) fail(`No bootstrap_addr from founding node ${m}: add its address to TIP_BOOTSTRAP_PEERS by hand`);
+  if (!bootstrapPeers.length) fail(`No bootstrap peer found: set TIP_BOOTSTRAP_PEERS manually after generation`);
+  const bootstrapAddr = bootstrapPeers.join(",");
 
   // Per-node data dir lives inside the generated node directory so each
   // generated node keeps its DB + keystore self-contained. The path is
@@ -456,7 +461,9 @@ async function main() {
   label("Name", name);
   label("API port", apiPort);
   label("P2P port", p2pPort);
-  label("Bootstrap", bootstrapAddr || "(none: fill in TIP_BOOTSTRAP_PEERS manually)");
+  label("Bootstrap", bootstrapPeers.length
+    ? `${bootstrapPeers.length} peer(s)` + (founding.length ? ` for ${founding.length} founding node(s)` : "")
+    : "(none: fill in TIP_BOOTSTRAP_PEERS manually)");
   label("Output dir", outDir);
   console.log();
 }
