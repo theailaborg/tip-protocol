@@ -11,6 +11,40 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+**Node 2.9.21: consensus messages cross missing links, handshake v2, optional secret network key**
+(network change, no commit-rule change, no activation date; every node should
+run it before the rollout steps below)
+- A node accepts consensus messages that an authenticated neighbor forwards,
+  so a node with a missing direct link to another node still reaches quorum.
+  Forwarding happens only where a direct link is missing and adds no traffic.
+  Counted in `tip_network_gossip_relayed_total`.
+- Peers authenticate with a challenge-response handshake (v2,
+  `/tip/handshake/2.0.0`), and every reconnect runs the full handshake. Trust
+  belongs to the connection that completed it. Nodes still speak the older
+  handshake to nodes that have not upgraded until `TIP_HANDSHAKE_REQUIRE_V2=true`.
+- Optional secret network key per node, `TIP_P2P_KEY_MODE=secret` (default
+  `derived`, as before; key file `<data dir>/p2p-ed25519.key`, override
+  `TIP_P2P_KEY_FILE`). Nodes announce their network identity in a signed
+  message, so peers recognize it across the network. `TIP_BOOTSTRAP_PEERS`
+  entries may be addresses without a `/p2p/` part.
+- Rollout order: (1) every node on 2.9.21; (2) once
+  `tip_network_handshakes_v1_completed_total` stays 0, `TIP_HANDSHAKE_REQUIRE_V2=true`
+  on every node; (3) address-only `TIP_BOOTSTRAP_PEERS`; (4) secret keys one
+  node at a time. A secret-key node uses handshake v2 only. To undo step 4,
+  set `derived` again on 2.9.21; do not go back to an earlier release.
+- New metrics: `tip_network_handshakes_v2_completed_total`,
+  `tip_network_handshakes_v1_completed_total`, `tip_network_handshakes_v1_refused_total`,
+  `tip_network_handshake_busy_replies_total`, `tip_network_p2p_key_secret`,
+  `tip_network_p2p_bindings_known`, `tip_network_gossipsub_internals_ok`,
+  `tip_network_gossip_stream_gate` and others in `/metrics`.
+- `register-node.js` writes `TIP_BOOTSTRAP_PEERS` entries as addresses without
+  the `/p2p/` part, so they stay valid when a node changes its network key.
+- Grafana TIP Networking dashboard: new section for handshake versions,
+  relayed messages, ignored gossip, connection guards and network keys, to
+  follow the rollout.
+- `@chainsafe/libp2p-gossipsub` is pinned to 14.1.2.
+- `/v1/debug/committee` no longer fails with a server error.
+
 **Node 2.9.20: Score changes are checked against the record that caused them**
 (commit-rule change, activation `SCORE_CAUSE_CHECK_ACTIVATION_MS` = 2027-01-06
 15:00 UTC on the round's certificate time, env `TIP_SCORE_CAUSE_CHECK_ACTIVATION_MS`;

@@ -66,6 +66,9 @@ async function initNetworkAndConsensus({ dag, scoring, config }) {
       nodeId: config.nodeRegisteredId || config.nodeId,
       nodePrivateKey: config.nodePrivateKey,
       getNodeKey: (nodeId) => getNodeKey(dag, nodeId),
+      // Gossip authors must be registered, active nodes (see network/gossip-trust.js).
+      getRegisteredNodeIds: () => dag.getAllNodes().filter((n) => n.status === "active").map((n) => n.node_id),
+      dataDir: config.dataDir,
       getLatestRound: () => dag.getLatestRound(),
       getMerkleRoot: () => "",
     });

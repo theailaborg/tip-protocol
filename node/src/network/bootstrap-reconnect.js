@@ -48,6 +48,10 @@ function createBootstrapReconnect({ node, bootstrapPeers, authorizedPeers, log, 
   // A dial in progress has no pending timer, so without this the backstop
   // below would see "nothing scheduled" and start a second parallel dial.
   const _dialing = new Set();
+  // Address-only entries (no /p2p/<id>) learn their peer id from the dial, so
+  // a peer may change its network key without every peer list changing.
+  const _resolved = new Map();   // multiaddr -> peerId it last answered as
+  const _peerOf = (addr) => peerIdFromAddr(addr) || _resolved.get(addr) || null;
 
   function _schedule(addr, delayMs) {
     const existing = _retries.get(addr);
@@ -59,11 +63,12 @@ function createBootstrapReconnect({ node, bootstrapPeers, authorizedPeers, log, 
       try {
         // If the peer authorized via some other path (incoming dial,
         // peer-discovery, peer-announce), the chain's job is done.
-        const expectedPeerId = peerIdFromAddr(addr);
+        const expectedPeerId = _peerOf(addr);
         if (expectedPeerId && authorizedPeers.has(expectedPeerId)) return;
 
         try {
-          await node.dial(await toMultiaddr(addr));
+          const conn = await node.dial(await toMultiaddr(addr));
+          if (conn && conn.remotePeer && !peerIdFromAddr(addr)) _resolved.set(addr, conn.remotePeer.toString());
           log.info(`Bootstrap connected: ${addr}`);
           // Success , don't reschedule. peer:disconnect will restart.
         } catch (err) {
@@ -100,7 +105,7 @@ function createBootstrapReconnect({ node, bootstrapPeers, authorizedPeers, log, 
    */
   function onPeerDisconnect(peerId) {
     for (const addr of bootstrapPeers) {
-      if (peerIdFromAddr(addr) === peerId) {
+      if (_peerOf(addr) === peerId) {
         log.debug(`Bootstrap peer ${peerId.slice(0, 12)} dropped , scheduling reconnect`);
         _schedule(addr, intervalMs);
         break;

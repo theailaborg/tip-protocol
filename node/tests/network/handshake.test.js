@@ -14,7 +14,7 @@ const path = require("path");
 const SHARED = path.resolve(__dirname, "../../../shared");
 const SRC = path.resolve(__dirname, "../../src");
 const { initCrypto, generateMLDSAKeypair } = require(path.join(SHARED, "crypto"));
-const { createPayload, verify, unauthorizedPeers, canFastReauth } = require(path.join(SRC, "network", "handshake"));
+const { createPayload, verify, unauthorizedPeers } = require(path.join(SRC, "network", "handshake"));
 
 const CHAIN_ID = "tip-test-chain";
 const GENESIS_HASH = "a".repeat(64);
@@ -111,26 +111,25 @@ describe("unauthorizedPeers (re-handshake selection)", () => {
   });
 });
 
-// De-auth grace: a quick reconnect skips the ML-DSA handshake; a stale binding does not.
-describe("canFastReauth (de-auth grace)", () => {
-  const GRACE = 15000;
-
-  test("reconnect within grace + not currently authorized → fast re-auth", () => {
-    const recent = { tipNodeId: "tip://node/A", at: 1000 };
-    expect(canFastReauth(recent, false, 1000 + 5000, GRACE)).toBe(true);
-  });
-
-  test("after grace passes → NOT fast re-auth (must full-handshake again)", () => {
-    const recent = { tipNodeId: "tip://node/A", at: 1000 };
-    expect(canFastReauth(recent, false, 1000 + GRACE + 1, GRACE)).toBe(false);
-  });
-
-  test("already authorized → NOT fast re-auth (no redundant restore)", () => {
-    const recent = { tipNodeId: "tip://node/A", at: 1000 };
-    expect(canFastReauth(recent, true, 1000 + 100, GRACE)).toBe(false);
-  });
-
-  test("no remembered binding → NOT fast re-auth (full handshake)", () => {
-    expect(canFastReauth(undefined, false, 5000, GRACE)).toBe(false);
+describe("initiate — one handshake in flight per peer", () => {
+  test("concurrent calls for the same peer open one handshake stream", async () => {
+    const { initiate } = require(path.join(SRC, "network", "handshake"));
+    let dials = 0;
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const emptyStream = { sink: async () => { }, source: (async function* () { })(), close: async () => { } };
+    const ctx = {
+      authorizedPeers: new Map(), nodeId: "tip://node/me", nodePrivateKey: "not-a-key",
+      peerIdFromString: (s) => s, handshakeProtocol: "/tip/handshake/1.0.0", handshakeTimeoutMs: 1000,
+      chainId: "c", genesisHash: "g", getLatestRound: () => 1, getMerkleRoot: () => "",
+      node: { peerId: { toString: () => "peerMe" }, dialProtocol: async () => { dials++; await gate; return emptyStream; }, hangUp: async () => { } },
+    };
+    const a = initiate("peerX", ctx); const b = initiate("peerX", ctx); const c = initiate("peerX", ctx);
+    release();
+    await Promise.all([a, b, c]);
+    expect(dials).toBe(1);
+    // After it settles, a new call may start a fresh attempt.
+    await initiate("peerX", ctx);
+    expect(dials).toBe(2);
   });
 });

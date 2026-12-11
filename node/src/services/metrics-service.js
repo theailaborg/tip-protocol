@@ -255,7 +255,27 @@ function networkSection(network, dag) {
   out.push(counter("tip_network_connection_closes_total", "libp2p connection:close events (incl. pre-auth), the rawest flap signal", cm.conn_closes));
   out.push(counter("tip_network_handshakes_initiated_total", "Full ML-DSA handshakes this node initiated (no-op skips excluded)", cm.handshakes_initiated));
   out.push(counter("tip_network_rehandshakes_total", "Re-handshakes of connected-but-unauthorized peers", cm.rehandshakes));
-  out.push(counter("tip_network_fast_reauths_total", "Reconnects authorized within the grace window without a full handshake", cm.fast_reauths));
+  out.push(counter("tip_network_fast_reauths_total", "Retired, always 0: every reconnect runs the full handshake", cm.fast_reauths));
+  out.push(counter("tip_network_gossip_relayed_total", "Gossip accepted from an authorized neighbor that is not its author (a missing direct link)", cm.gossip_relayed || 0));
+  out.push(counter("tip_network_gossip_unauthorized_source_ignored_total", "Gossip refused because the delivering connection never completed the handshake", cm.gossip_unauthorized_source_ignored || 0));
+  out.push(counter("tip_network_gossip_unregistered_author_ignored_total", "Gossip refused because its author is not a registered node", cm.gossip_unregistered_author_ignored || 0));
+  out.push(counter("tip_network_handshake_fallback_initiations_total", "Handshakes started by the higher-id side because the lower-id side had not", cm.handshake_fallback_initiations || 0));
+  out.push(counter("tip_network_gossip_forget_failures_total", "Ignored gossip whose seen mark could not be cleared", cm.gossip_forget_failures || 0));
+  out.push(gauge("tip_network_gossipsub_internals_ok", "1 when the gossipsub internals gossip trust relies on are present", cm.gossipsub_internals_ok == null ? 1 : cm.gossipsub_internals_ok));
+  out.push(counter("tip_network_handshakes_v2_completed_total", "Peer handshakes completed with the v2 challenge-response", cm.handshakes_v2_completed || 0));
+  out.push(counter("tip_network_handshakes_v1_completed_total", "Peer handshakes completed with the older v1 (peers on an older release)", cm.handshakes_v1_completed || 0));
+  out.push(counter("tip_network_handshakes_v1_refused_total", "v1 handshakes refused (v2 required, or the peer already proved v2)", cm.handshakes_v1_refused || 0));
+  out.push(counter("tip_network_duplicate_connections_denied_total", "Second connections refused for a peer id already authorized on a live connection", cm.duplicate_connections_denied || 0));
+  out.push(counter("tip_network_stale_connections_replaced_total", "Trusted connections found dead and closed so a newcomer could handshake", cm.stale_connections_replaced || 0));
+  out.push(gauge("tip_network_p2p_key_secret", "1 when this node uses a secret network key (TIP_P2P_KEY_MODE=secret)", cm.p2p_key_secret || 0));
+  out.push(gauge("tip_network_p2p_bindings_known", "Registered nodes whose signed network identity this node knows", cm.p2p_bindings_known || 0));
+  out.push(counter("tip_network_p2p_bindings_published_total", "Signed network identity announcements this node published", cm.p2p_bindings_published || 0));
+  out.push(counter("tip_network_p2p_bindings_rejected_total", "Network identity announcements refused (bad signature or malformed)", cm.p2p_bindings_rejected || 0));
+  out.push(counter("tip_network_handshake_busy_replies_total", "Handshakes answered busy at capacity (the peer retries)", cm.handshake_busy_replies || 0));
+  out.push(counter("tip_network_stray_connections_closed_total", "Extra connections of an authorized peer closed after the handshake", cm.stray_connections_closed || 0));
+  out.push(counter("tip_network_gossip_streams_healed_total", "Gossip streams recreated on a peer's trusted connection", cm.gossip_streams_healed || 0));
+  out.push(counter("tip_network_gossip_streams_refused_total", "Inbound gossip streams refused (not on the trusted connection, or over a limit)", cm.gossip_streams_refused || 0));
+  out.push(gauge("tip_network_gossip_stream_gate", "1 when inbound gossip streams are gated to trusted connections", cm.gossip_stream_gate == null ? 1 : cm.gossip_stream_gate));
   out.push(counter("tip_network_backlog_disconnects_total", "Peers redialed because their queued, unread gossip stayed over the cap", cm.backlog_disconnects || 0));
   const backlog = cm.outbound_backlog_by_peer || {};
   if (Object.keys(backlog).length) {
