@@ -98,6 +98,13 @@ describe("productionEnvDefaults", () => {
 
   // 1 serves heuristic verdicts when the classifier is unreachable; the fleet
   // turned that off after the breaker handed them out under load.
+  test("site snapshot packs come from the federation VP", () => {
+    expect(prod.TIP_SITE_ARCHIVE_URLS).toBe("https://vp.theailab.org");
+    const text = renderEnvFromExample(productionEnvDefaults());
+    expect(text).toMatch(/^TIP_SITE_ARCHIVE_URLS=https:\/\/vp\.theailab\.org$/m);
+    expect(renderEnvFromExample({})).not.toMatch(/^TIP_SITE_ARCHIVE_URLS=/m);
+  });
+
   test("classifier fallback is strict, never the example's permissive 1", () => {
     expect(prod.TIP_CLASSIFIER_FALLBACK).toBe("0");
   });

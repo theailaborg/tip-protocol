@@ -301,6 +301,9 @@ upgrades before it; `TIP_SITE_SNAPSHOT_ACTIVATION_MS` overrides it outside produ
   (stored as `failed`, shown by the API as `pending` with `attempts` and `last_error`), a pack that does not match is refused for good (`mismatch`, shown as not
   verified); downloads stop at 64 MiB and unpacking at 256 MiB; tables `site_page` and `site_ingest`
   (migration `018_site_pages`, node-local).
+- Pack source: `register-node.js --production` writes `TIP_SITE_ARCHIVE_URLS=https://vp.theailab.org`.
+  Nodes registered before 2.10.0 add that line to `.env` when they upgrade; without it a node
+  records snapshots but never indexes their pages.
 - `GET /v1/site/:domain/page?url=&at=`: one page of the snapshot covering `at`, with a
   Merkle proof the node checks with `web.verifyPage`, and `changed` / `kept` against the
   previous snapshot. Snapshots that arrive by state sync are indexed per site in seq order,
