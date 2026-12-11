@@ -20,7 +20,7 @@
 
 const { nowMs } = require("../../../shared/time");
 
-const { TX_TYPES, CONTENT_STATUS, VERDICT, TX_REJECTION_REASON, DOMAIN_HEALTHY_EXPIRY_MS, PRESCAN_REVIEW_STATES, REGISTER_CREDIT, ORG_MEMBER_STATUS, KEY_RETIREMENT_GRACE_MS, KEY_RETIREMENT_ACTIVATION_MS, SCORE_CAUSE_CHECK_ACTIVATION_MS, PRESCAN_REVIEW_CAP, ORG_ID_BASIS } = require("../../../shared/constants");
+const { TX_TYPES, CONTENT_STATUS, VERDICT, TX_REJECTION_REASON, DOMAIN_HEALTHY_EXPIRY_MS, PRESCAN_REVIEW_STATES, REGISTER_CREDIT, ORG_MEMBER_STATUS, KEY_RETIREMENT_GRACE_MS, KEY_RETIREMENT_ACTIVATION_MS, SCORE_CAUSE_CHECK_ACTIVATION_MS, REVIEW_AUTO_DEDUP_ACTIVATION_MS, PRESCAN_REVIEW_CAP, ORG_ID_BASIS } = require("../../../shared/constants");
 const { regCreditSums, regCreditRemaining } = require("../reg-credit");
 const { inAnchorDedupActive } = require("./sealed-requeue-gate");
 const { createScoreCauseCheck } = require("./score-cause-check");
@@ -1025,6 +1025,15 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
           const sibling = validated.find(t =>
             CONTENT_STATUS_MUTATORS.includes(t.tx_type) && t.data?.ctid === d.ctid);
           if (sibling) return { valid: false, error: `content-status conflict in batch: ${sibling.tx_type} already accepted for ${d.ctid}` };
+          // Each node derives the auto-confirm's review_id from its own
+          // proposal round, so copies from different nodes carry different
+          // review_ids and pass the per-review_id check above. One auto-confirm
+          // per post per batch; later batches are covered by review_open.
+          if (_reviewAutoDedupActive(certTimestamp)) {
+            const twin = validated.find(t =>
+              t.tx_type === TX_TYPES.PRESCAN_REVIEW_CONFIRMED && t.data?.auto && t.data?.ctid === d.ctid);
+            if (twin) return { valid: false, error: `duplicate auto review confirm in batch for ${d.ctid}` };
+          }
         }
         return { valid: true };
       }
@@ -1343,7 +1352,22 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         // itself, not a TIP-ID with a score. They still pass through dedup.
         if (d.auto) {
           const a = rules.canAutoDispute(dag, { ctid: d.ctid }, { at_ms: _siteAt(now, certTimestamp) });
-          return a.valid ? { valid: true } : { valid: false, error: a.error.message };
+          if (!a.valid) return { valid: false, error: a.error.message };
+          // A review escalation is proposed by every node that sees the
+          // creator window close; copies still in flight land in later
+          // batches. Only the first is a dispute.
+          if (d.source_review_id && _reviewAutoDedupActive(certTimestamp)) {
+            const content = dag.getContent(d.ctid);
+            if (content && content.status === CONTENT_STATUS.DISPUTED) {
+              return { valid: false, error: `review escalation for ${d.ctid}: content is already disputed` };
+            }
+            const earlier = (dag.getTxsByTypeAndCtid(TX_TYPES.CONTENT_DISPUTED, d.ctid) || [])
+              .find(t => t.data?.source_review_id === d.source_review_id);
+            if (earlier) {
+              return { valid: false, error: `review escalation for ${d.ctid}: review ${d.source_review_id} already has a dispute` };
+            }
+          }
+          return { valid: true };
         }
         const r = rules.canDispute(dag, scoring, { ctid: d.ctid, disputer_tip_id: d.disputer_tip_id }, { now, gateAt: _siteAt(now, certTimestamp) });
         return r.valid ? { valid: true } : { valid: false, error: r.error.message };
@@ -1594,6 +1618,12 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
 
   function _keyRetirementActive(certTimestamp) {
     const gate = config && Number.isFinite(config.keyRetirementActivationMs) ? config.keyRetirementActivationMs : KEY_RETIREMENT_ACTIVATION_MS;
+    return certTimestamp > 0 && certTimestamp >= gate;
+  }
+
+  function _reviewAutoDedupActive(certTimestamp) {
+    const gate = config && Number.isFinite(config.reviewAutoDedupActivationMs)
+      ? config.reviewAutoDedupActivationMs : REVIEW_AUTO_DEDUP_ACTIVATION_MS;
     return certTimestamp > 0 && certTimestamp >= gate;
   }
 
@@ -2154,7 +2184,13 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
           // so the trigger module won't re-escalate next round.
           // Applies to both auto-cascade (h=R+24 system) and
           // user-initiated disputes that arrive during the window.
-          const openReview = dag.getOpenPrescanReviewByCtid(d.ctid);
+          let openReview = dag.getOpenPrescanReviewByCtid(d.ctid);
+          // A review escalation closes the slot it names, not whichever
+          // confirmed slot the open-review lookup returns first.
+          if (d.source_review_id && _reviewAutoDedupActive(_committedCertTimestamp)) {
+            const source = dag.getPrescanReview(d.source_review_id);
+            if (source && source.ctid === d.ctid && source.state === PRESCAN_REVIEW_STATES.CONFIRMED) openReview = source;
+          }
           if (openReview && openReview.state === PRESCAN_REVIEW_STATES.CONFIRMED) {
             dag.savePrescanReview({
               ...openReview,
