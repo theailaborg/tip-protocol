@@ -4237,8 +4237,16 @@ class SQLiteStore {
     this.db.transaction(() => {
       const prev = this._stmts.getActiveEntityKey.get(entity_type, entity_id);
       if (prev) {
-        if (prev.public_key === public_key && prev.algorithm === algorithm && prev.valid_from_ts === valid_from_ts) {
-          return;  // idempotent re-write (snapshot install replay)
+        // Skip if the active key is already this key, regardless of
+        // valid_from_ts, as MemoryStore does. saveIdentity passes
+        // valid_from_ts = registered_at, but after a KEY_ROTATED or
+        // KEY_RECOVERY the active row starts at the rotation time. Requiring
+        // valid_from_ts to match made an UPDATE_PROFILE re-save close that
+        // row at registered_at and overwrite the original one, so this
+        // store's state root parted from the other stores'. Also covers the
+        // idempotent re-write of a snapshot install replay.
+        if (prev.public_key === public_key && prev.algorithm === algorithm) {
+          return;
         }
         this._stmts.closeActiveEntityKey.run(valid_from_ts, entity_type, entity_id);
       }
