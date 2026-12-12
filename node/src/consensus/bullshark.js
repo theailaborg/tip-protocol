@@ -152,6 +152,8 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
   // queue. The cursor (last applied wave and its anchor) is persisted in
   // consensus_meta so a restart resumes from it.
   const _detQueue = [];                      // [{ wave, round, anchor, leader, direct }]
+  const _detApplied = [];                    // recent applied anchors, for audit and tests
+  const DET_APPLIED_KEPT = 4096;
   let _detPrevIndex = 0;
   let _detDecider = null;
   let _detLastAppliedWave = -1;
@@ -203,6 +205,8 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       if (r !== "applied") return;
       _detQueue.shift();
       _detLastAppliedWave = a.wave;
+      _detApplied.push({ wave: a.wave, anchor: a.anchor, index: _consensusIndex, time: _lastAnchorTimestamp });
+      if (_detApplied.length > DET_APPLIED_KEPT) _detApplied.shift();
       _metrics.det_anchors_applied++;
       if (dag.setConsensusMeta) {
         try {
@@ -1561,6 +1565,9 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
         decider: _detDecider ? _detDecider.stats() : null,
       } : null,
     }),
+
+    /** Recent anchors applied under the deterministic rule (oldest first). */
+    detAppliedAnchors: () => _detApplied.map(a => ({ ...a })),
 
     /** Fingerprint of the shadow rule's decisions over [fromWave, toWave]. */
     shadowDigest: (fromWave, toWave) => (_shadow ? _shadow.digest(fromWave, toWave) : null),
