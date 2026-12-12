@@ -35,7 +35,7 @@ const { requeueActive } = require("./sealed-requeue-gate");
 const {
   createBatch, verifyBatch,
   createBatchAck, verifyBatchAck,
-  createCertificate, verifyCertificate,
+  createCertificate,
   computeQuorum, bftHaltThreshold,
 } = require("./certificate");
 const {
@@ -43,6 +43,7 @@ const {
   serializeCertificate, deserializeCertificate,
 } = require("./certificate-codec");
 const { encode, decode, bytesToHex, hexToBytes } = require("../network/proto");
+const { createCertGate } = require("./cert-gate");
 const { getLogger } = require("../logger");
 
 const log = getLogger("tip.narwhal");
@@ -87,8 +88,10 @@ const SEALED_REQUEUE_MAX_ATTEMPTS = 3;
  * @param {Function} options.onCommit     (certificates, round) => called when round commits
  * @returns {Object} Narwhal instance
  */
-function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount, getCommittee, onCommit, onCertSaved, isPeerDivergent, peerJoinState, divergentPeers, cryptoPool, preVerifyTxs }) {
+function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount, getCommittee, onCommit, onCertSaved, isPeerDivergent, peerJoinState, divergentPeers, cryptoPool, preVerifyTxs, certGate }) {
   const _getCommittee = typeof getCommittee === "function" ? getCommittee : () => [];
+  // One certificate check for gossip, sync and snapshot (cert-gate.js).
+  const _certGate = certGate || createCertGate({ getCommittee: _getCommittee, getNodeKey, cryptoPool });
   const _onCertSaved = typeof onCertSaved === "function" ? onCertSaved : () => { };
   let _currentRound;
   try { _currentRound = dag.getLatestRound() + 1; } catch { _currentRound = 1; }
@@ -581,6 +584,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       log.warn(`Round ${_currentRound}: rejected invalid batch from ${batch.author_node_id}: ${result.error}`);
       return;
     }
+    _certGate.noteVerifiedBatch(batch);
 
     // During sync — ignore batches, our round is stale and will be resynced.
     if (_joinState === "syncing") {
@@ -1115,17 +1119,11 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // Committee is wave-stable, so cert.round maps to the cert's wave's
     // committee. Every node computes the same value from the same DAG, so
     // ack-count validation matches what the author used when signing.
-    const committeeAtCertRound = _getCommittee(cert.round);
-    const quorum = computeQuorum(committeeAtCertRound.length);
-    // Resolve author + acker pubkeys here (the worker has no DAG), then verify on
-    // the pool so a catch-up burst can't block the loop.
-    const pubkeyMap = {};
-    const _addPk = (id) => { if (id && !(id in pubkeyMap)) pubkeyMap[id] = getNodeKey(id); };
-    _addPk(cert.author_node_id);
-    for (const ack of (cert.acknowledgments || [])) _addPk(ack.acker_node_id);
-    const result = cryptoPool
-      ? await cryptoPool.verifyCert(cert, pubkeyMap, quorum)
-      : verifyCertificate(cert, getNodeKey, quorum);
+    // The gate resolves author and acker keys here (the worker has no DAG) and
+    // verifies on the pool so a catch-up burst can't block the loop.
+    const result = await _certGate.verify(cert);
+    const committeeAtCertRound = result.committee;
+    const quorum = result.quorum;
     // A concurrent handler may have persisted this cert while we awaited verify.
     if (dag.getCertificate(cert.hash)) return;
     if (!result.valid) {
