@@ -981,6 +981,9 @@ async function createNetworkNode(options = {}) {
       return armed;
     },
 
+    /** Configured bootstrap peers not connected right now. */
+    missingBootstrapPeers: () => Number(bootstrapReconnect.missingCount ? bootstrapReconnect.missingCount() : 0) || 0,
+
     /** Total bootstrap chains re-armed by the isolation backstop since start. */
     bootstrapRearms: () => _bootstrapRearms,
 

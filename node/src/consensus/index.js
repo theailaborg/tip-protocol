@@ -23,6 +23,7 @@ const { createBullshark } = require("./bullshark");
 const { createRotationCoordinator } = require("./rotation-coordinator");
 const { createCommitHandler } = require("./commit-handler");
 const { createSyncHandler } = require("../sync/sync-handler");
+const { createCertGate } = require("./cert-gate");
 const { createCryptoPool } = require("../lib/crypto-pool");
 const { collectTxSignatureInputs } = require("../schemas/_common");
 const { SCHEMA_FOR_TX_TYPE } = require("../schemas/_schema-map");
@@ -203,6 +204,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
     onCertsImported: (round) => { if (_driveCommitAfterSync) _driveCommitAfterSync(round); },
     preVerifyTxs: (txs) => _preVerifyIncomingTxs(txs),
     onCertSyncRequest: (peerId, fromRound) => { if (snapshotHandlerForRetention) snapshotHandlerForRetention.advanceCertPin(peerId, fromRound); },
+    verifyCert: (cert) => certGate.verify(cert),
   });
 
   // ── Create snapshot handler (§14 state-snapshot fast-sync) ─────────────────
@@ -307,6 +309,14 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
   const _poolSize = process.env.TIP_CRYPTO_POOL_SIZE;
   const cryptoPool = createCryptoPool({ size: (_poolSize != null && _poolSize !== "") ? Number(_poolSize) : undefined });
 
+  // One certificate check for every path that stores a certificate: gossip
+  // (narwhal), catch-up sync and the snapshot tail (cert-gate.js).
+  const certGate = createCertGate({
+    getCommittee,
+    getNodeKey: (nId) => getNodeKey(dag, nId),
+    cryptoPool,
+  });
+
   // Pre-verify gossip-batch txs on the pool at arrival (a round before commit),
   // feeding the API path's consume-once registry. Sync verify was 98% of per-tx
   // commit cost (2026-07-12); unresolvable inputs stay on the sync path.
@@ -329,7 +339,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
   if (mempool.size() > 0) _preVerifyIncomingTxs(mempool.getAll());
 
   const narwhal = createNarwhal({
-    dag, mempool, network, config, cryptoPool,
+    dag, mempool, network, config, cryptoPool, certGate,
     preVerifyTxs: (txs) => { _preVerifyIncomingTxs(txs); },
     getNodeKey: (nId) => getNodeKey(dag, nId),
     getNodeCount: () => getNodeCount(dag),
@@ -375,6 +385,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
   // doesn't false-positive a "behind" gap and loop.
   const snapshotHandler = createSnapshotHandler({
     dag, network, isAuthorizedPeer, bullshark, narwhal,
+    verifyCert: (cert) => certGate.verify(cert),
     // Called synchronously inside snapshot-handler, right after narwhal.markSnapshotInstalled,
     // so alignToSnapshot + resetBftTimeFloor fire before any anti-entropy tick can
     // re-detect a stale deferred commit or BFT-time violation (SI-2 / CI-1). The boundary is
@@ -692,6 +703,12 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
 
     /** §28 anti-entropy cluster sync view — for GET /v1/sync-status */
     getSyncStatus: () => antiEntropy.getStatus(),
+
+    /** Fingerprint of the read-only shadow rule's decisions over a wave range. */
+    shadowDigest: (fromWave, toWave) => (typeof bullshark.shadowDigest === "function" ? bullshark.shadowDigest(fromWave, toWave) : null),
+
+    /** Join state: "syncing", "catching_up" or "ready". */
+    joinState: () => (typeof narwhal.joinState === "function" ? narwhal.joinState() : "ready"),
 
     /** Stats for monitoring / health endpoint */
     stats() {

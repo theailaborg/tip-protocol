@@ -41,7 +41,7 @@ function createBootstrapReconnect({ node, bootstrapPeers, authorizedPeers, log, 
   if (!Array.isArray(bootstrapPeers) || bootstrapPeers.length === 0) {
     // No bootstrap peers configured (e.g. founding node) — return no-op shim
     // so callers don't need null checks.
-    return { start: () => { }, stop: () => { }, onPeerDisconnect: () => { }, ensureRunning: () => { } };
+    return { start: () => { }, stop: () => { }, onPeerDisconnect: () => { }, ensureRunning: () => 0, missingCount: () => 0 };
   }
 
   const _retries = new Map();   // multiaddr → pending Timeout
@@ -114,19 +114,35 @@ function createBootstrapReconnect({ node, bootstrapPeers, authorizedPeers, log, 
   }
 
   // Safety net for the event-driven chains. A peer:disconnect that never fires
-  // (half-open transport, authorized map cleared without an event) leaves the
-  // node isolated with no timers pending and nothing to restart them. Caller
-  // polls this when peer count is zero.
+  // (half-open transport, authorized map cleared without an event, a peer that
+  // came back under a new peer id) leaves a bootstrap peer missing with no
+  // timer pending. Caller polls this on every peer-health tick while fewer
+  // peers are connected than are configured, not only when none are: a node
+  // holding some peers must still win back the missing ones.
   function ensureRunning() {
     let armed = 0;
     for (const addr of bootstrapPeers) {
-      if (!_retries.has(addr) && !_dialing.has(addr)) { _schedule(addr, 0); armed++; }
+      if (_retries.has(addr) || _dialing.has(addr)) continue;
+      const pid = _peerOf(addr);
+      if (pid && authorizedPeers.has(pid)) continue;
+      _schedule(addr, 0);
+      armed++;
     }
     if (armed > 0) log.warn(`Bootstrap reconnect re-armed for ${armed}/${bootstrapPeers.length} peers after finding no pending retry`);
     return armed;
   }
 
-  return { start, stop, onPeerDisconnect, ensureRunning };
+  /** Bootstrap entries whose peer is not connected and authorized right now. */
+  function missingCount() {
+    let n = 0;
+    for (const addr of bootstrapPeers) {
+      const pid = _peerOf(addr);
+      if (!pid || !authorizedPeers.has(pid)) n++;
+    }
+    return n;
+  }
+
+  return { start, stop, onPeerDisconnect, ensureRunning, missingCount };
 }
 
 module.exports = { createBootstrapReconnect };

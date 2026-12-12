@@ -1333,6 +1333,10 @@ const KEY_RETIREMENT_ACTIVATION_MS = 1791504000000; // 2026-10-09 00:00:00 UTC m
 // the current key could otherwise keep its window open past the owner's
 // recovery. API-enforced always; commit-enforced from the activation above.
 const KEY_ROTATION_MAX_LEAD_MS = 24 * 60 * 60 * 1000;
+// A node with TIP_API_ENDPOINT announces it on chain once it is ready, retrying
+// until the chain shows it: first after a minute, doubling up to every 10 minutes.
+const ENDPOINT_ANNOUNCE_RETRY_FIRST_MS = 60 * 1000;
+const ENDPOINT_ANNOUNCE_RETRY_MAX_MS = 10 * 60 * 1000;
 // Score changes must match the record that caused them. Before this instant
 // (judged on the round's certificate time) mismatches are only counted.
 const SCORE_CAUSE_CHECK_ACTIVATION_MS = 1797433200000; // 2026-12-16 15:00:00 UTC mainnet activation (was 2027-01-06, moved in 2.9.22)
@@ -1418,6 +1422,8 @@ module.exports = {
   KEY_RETIREMENT_GRACE_MS,
   KEY_RETIREMENT_ACTIVATION_MS,
   SCORE_CAUSE_CHECK_ACTIVATION_MS,
+  ENDPOINT_ANNOUNCE_RETRY_FIRST_MS,
+  ENDPOINT_ANNOUNCE_RETRY_MAX_MS,
   KEY_ROTATION_MAX_LEAD_MS,
   EMAIL_PRIVATE_ACTIVATION_MS,
   EMAIL_SEALS_REQUIRED_ACTIVATION_MS,

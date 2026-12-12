@@ -55,6 +55,7 @@ describe("createBootstrapReconnect", () => {
     expect(typeof r.ensureRunning).toBe("function");
     // calling them must not throw
     r.start(); r.stop(); r.onPeerDisconnect("anything"); r.ensureRunning();
+    expect(r.missingCount()).toBe(0);
   });
 
   test("start() dials every bootstrap peer immediately", async () => {
@@ -271,6 +272,42 @@ describe("createBootstrapReconnect", () => {
     release();
     await delay(20);
     expect(r.ensureRunning()).toBe(1);        // once settled and idle, it re-arms
+    r.stop();
+  });
+  // Mainnet, 2026-12-12: a node held 2 of its 5 peers for 7 hours. The
+  // backstop ran only at zero peers, so the missing three were never redialed.
+  test("ensureRunning() skips connected peers and re-arms only the missing ones", async () => {
+    const A = "/ip4/1.1.1.1/tcp/4001/p2p/peer-A";
+    const B = "/ip4/2.2.2.2/tcp/4001/p2p/peer-B";
+    const C = "/ip4/3.3.3.3/tcp/4001/p2p/peer-C";
+    const node = fakeNode();
+    const authorized = new Map([["peer-A", "tip://node/a"], ["peer-B", "tip://node/b"]]);
+    const r = createBootstrapReconnect({
+      node, bootstrapPeers: [A, B, C], authorizedPeers: authorized, log: silentLog(), intervalMs: 5000,
+    });
+    expect(r.missingCount()).toBe(1);
+    expect(r.ensureRunning()).toBe(1);        // only C, the missing one
+    await delay(20);
+    expect(node._dialCalls).toEqual([C]);
+    authorized.set("peer-C", "tip://node/c");
+    expect(r.missingCount()).toBe(0);
+    expect(r.ensureRunning()).toBe(0);        // everyone connected: nothing to do
+    r.stop();
+  });
+
+  test("an address-only entry counts as missing until its dial resolves a connected peer", async () => {
+    const A = "/ip4/1.1.1.1/tcp/4001";
+    const node = fakeNode({ [A]: () => ({ remotePeer: { toString: () => "peer-A2" } }) });
+    const authorized = new Map();
+    const r = createBootstrapReconnect({
+      node, bootstrapPeers: [A], authorizedPeers: authorized, log: silentLog(), intervalMs: 5000,
+    });
+    expect(r.missingCount()).toBe(1);
+    r.start();
+    await delay(20);
+    authorized.set("peer-A2", "tip://node/a");
+    expect(r.missingCount()).toBe(0);
+    expect(r.ensureRunning()).toBe(0);
     r.stop();
   });
 });

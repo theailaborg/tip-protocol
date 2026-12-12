@@ -35,6 +35,7 @@ const { computeNextRotationCommittee, epochIndexOfTime } = require("./participan
 const { getLogger } = require("../logger");
 const { TX_REJECTION_REASON } = require("../../../shared/constants");
 const { createRejectionSink } = require("./tx-rejection-sink");
+const { createShadowDecider, waveOfRound } = require("./shadow-decide");
 
 const log = getLogger("tip.bullshark");
 
@@ -83,6 +84,64 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
   // (never part of the state root), so nodes may differ here without diverging.
   const _persistRejection = createRejectionSink({ dag, nodeId: proposer && proposer.nodeId });
   let _lastSweptCutoff = 0;
+
+  // Read-only shadow of the next commit rule (shadow-decide.js). Records the
+  // anchor it would commit per wave and compares with what this rule commits;
+  // it never orders, writes or sends. TIP_SHADOW_DECIDE=0 turns it off.
+  const _shadowOn = process.env.TIP_SHADOW_DECIDE !== "0";
+  let _shadow = null;
+  const _newShadow = () => (_shadowOn ? createShadowDecider({
+    getCertificate: (h) => dag.getCertificate(h),
+    getCertificateByAuthorRound: (a, r) => dag.getCertificateByAuthorRound(a, r),
+    getCertificatesByRound: (r) => dag.getCertificatesByRound(r),
+    committeeAt: (r) => getNodeIds(r),
+  }) : null);
+  _shadow = _newShadow();
+  const _liveByWave = new Map();          // wave -> anchor hash this rule committed
+  let _shadowReconciledWave = -1;
+  let _liveLastWave = -1;
+  const _shadowCmp = { agree: 0, anchor_mismatch: 0, shadow_only: 0, live_only: 0 };
+
+  function _noteLiveAnchor(proposeRound, anchorHash) {
+    if (!_shadow) return;
+    const w = waveOfRound(proposeRound);
+    _liveByWave.set(w, anchorHash);
+    if (w > _liveLastWave) _liveLastWave = w;
+    while (_liveByWave.size > 4096) _liveByWave.delete(_liveByWave.keys().next().value);
+  }
+
+  // Compare every wave both rules have settled: the shadow has committed past
+  // it and this rule has committed past it.
+  // A snapshot install replaces the history the shadow read: start it afresh.
+  function _resetShadow() {
+    if (!_shadowOn) return;
+    _shadow = _newShadow();
+    _liveByWave.clear();
+    _shadowReconciledWave = -1;
+    _liveLastWave = -1;
+  }
+
+  function _shadowStep(voteRound) {
+    if (!_shadow || _orderingPaused) return;
+    try {
+      _shadow.advance(voteRound);
+      const st = _shadow.stats();
+      const upto = Math.min(st.shadow_last_committed_wave, _liveLastWave);
+      const from = Math.max(_shadowReconciledWave + 1, st.shadow_floor_wave == null ? Infinity : st.shadow_floor_wave);
+      for (let w = from; w <= upto; w++) {
+        const sd = _shadow.decisionAt(w);
+        if (sd === undefined) continue;
+        const live = _liveByWave.get(w) || null;
+        if (sd.anchor === live) _shadowCmp.agree++;
+        else if (sd.anchor && live) { _shadowCmp.anchor_mismatch++; log.warn(`Shadow rule: wave ${w} anchor differs (shadow ${sd.anchor.slice(0, 12)}, live ${live.slice(0, 12)})`); }
+        else if (sd.anchor) _shadowCmp.shadow_only++;
+        else _shadowCmp.live_only++;
+      }
+      if (upto > _shadowReconciledWave) _shadowReconciledWave = upto;
+    } catch (err) {
+      log.debug(`Shadow rule step failed at round ${voteRound}: ${err.message}`);
+    }
+  }
 
   // Bullshark counters — cumulative over process lifetime.
   const _metrics = {
@@ -196,6 +255,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     } catch (err) {
       log.error(`Anchor check failed at round ${round}: ${err.message}`);
     }
+    _shadowStep(round);
   }
 
   // Catch up the committed frontier from certs already in the DAG: cert-sync
@@ -210,6 +270,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       try { _checkAnchorCommit(vr); }
       catch (err) { log.warn(`driveCommit: anchor check failed at round ${vr}: ${err.message}`); }
       if (_lastCommittedRound > before) advanced++;
+      _shadowStep(vr);
     }
     if (advanced > 0) log.debug(`Bullshark: driveCommit committed ${advanced} anchor(s) up to round ${_lastCommittedRound}`);
     return _lastCommittedRound;
@@ -398,6 +459,8 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       clearTimeout(_pendingAnchorCommit.timer);
       _pendingAnchorCommit = null;
     }
+
+    _noteLiveAnchor(proposeRound, leaderCert.hash);
 
     // Mark collected certs as ordered now (complete walk or forced commit).
     for (const cert of anchoredCerts) {
@@ -1259,6 +1322,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
      * txs, pruned with the stale history, never apply.
      */
     alignToSnapshot(boundaryRound, consensusIndex) {
+      _resetShadow();
       if (_pendingAnchorCommit) {
         clearTimeout(_pendingAnchorCommit.timer);
         _pendingAnchorCommit = null;
@@ -1289,7 +1353,11 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       nodeCount: getNodeIds().length,
       consensusIndex: _consensusIndex,
       metrics: { ..._metrics },
+      shadow: _shadow ? { ..._shadow.stats(), compare: { ..._shadowCmp }, reconciled_wave: _shadowReconciledWave } : null,
     }),
+
+    /** Fingerprint of the shadow rule's decisions over [fromWave, toWave]. */
+    shadowDigest: (fromWave, toWave) => (_shadow ? _shadow.digest(fromWave, toWave) : null),
   };
 }
 
