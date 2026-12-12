@@ -31,6 +31,10 @@
 
 "use strict";
 
+// Lazy: consensus modules load after the validators in some entry points.
+function _detActiveAtRound(r) { return require("../consensus/deterministic-commit").activeAtRound(r); }
+function _rotationLead() { return require("../../../shared/protocol-constants").CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS; }
+
 const {
   TX_TYPES, ORIGIN, CONTENT_STATUS, DISPUTE_REASON, PRESCAN_TIERS, PRESCAN_REVIEW_STATES,
   TIP_ID_TYPES, ADJUDICATION_PERSONAL_ONLY_ACTIVATION_MS, EMAIL_PRIVATE_ACTIVATION_MS, EMAIL_SEALS_REQUIRED_ACTIVATION_MS,
@@ -864,6 +868,14 @@ function canCommitteeRotation(dag, { rotation_number, effective_round, new_commi
   // fresh activation; a committee can never flip retroactively.
   if (typeof commitRound === "number" && commitRound > 0 && effective_round <= commitRound) {
     return fail(409, `effective_round ${effective_round} not beyond commit round ${commitRound}`);
+  }
+  // From the deterministic-commit activation a rotation must take effect at
+  // least ROTATION_ACTIVATION_LEAD_ROUNDS after the anchor that commits it, so
+  // a node deciding a wave has always applied the rotation in force there
+  // (the decider waits until it has applied anchors that far back).
+  if (typeof commitRound === "number" && commitRound > 0 && _detActiveAtRound(commitRound)
+    && effective_round < commitRound + _rotationLead()) {
+    return fail(409, `effective_round ${effective_round} is less than ${_rotationLead()} rounds after commit round ${commitRound}`);
   }
 
   // Cryptographic — ≥ 2f+1 sigs from PREVIOUS committee endorsing the

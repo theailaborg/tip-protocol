@@ -44,6 +44,8 @@ const {
 } = require("./certificate-codec");
 const { encode, decode, bytesToHex, hexToBytes } = require("../network/proto");
 const { createCertGate } = require("./cert-gate");
+const { activeAtRound } = require("./deterministic-commit");
+const { quorumSize } = require("../../../shared/quorum");
 const { getLogger } = require("../logger");
 
 const log = getLogger("tip.narwhal");
@@ -192,6 +194,9 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // them is exactly what keeps it out of the committee.
     my_batches_uncertified: 0,
     my_batches_superseded: 0,
+    // Seals held because fewer than a quorum of previous-round committee
+    // parents were stored (from the deterministic-commit activation).
+    seals_waiting_parents: 0,
     // Own uncommitted certificates found again at start (restart recovery).
     sealed_rehydrated: 0,
 
@@ -541,6 +546,24 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     _myCertificateCreated = false;
     if (_retryTimer) { clearTimeout(_retryTimer); _retryTimer = null; }
     _retryCount = 0;
+    _reloadRoundCertificates();
+  }
+
+  // From the activation the round's certificate set is exactly the stored
+  // certificates of the current round: leftovers of the previous round are
+  // dropped and certificates that landed before we reached this round count.
+  function _reloadRoundCertificates() {
+    if (!activeAtRound(_currentRound)) return;
+    for (const [author, c] of _roundCertificates) {
+      if (!c || c.round !== _currentRound) _roundCertificates.delete(author);
+    }
+    try {
+      for (const c of dag.getCertificatesByRound(_currentRound)) {
+        if (!_roundCertificates.has(c.author_node_id)) _roundCertificates.set(c.author_node_id, c);
+      }
+    } catch (err) {
+      log.warn(`Round ${_currentRound}: could not load this round's certificates: ${err.message}`);
+    }
   }
 
   // ── Batch handling ──────────────────────────────────────────────────────
@@ -976,9 +999,21 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     }
 
     // Parent certificate hashes from previous round
-    const parentHashes = _currentRound > 1
-      ? dag.getCertificatesByRound(_currentRound - 1).map(c => c.hash)
-      : [];
+    const parentCerts = _currentRound > 1 ? dag.getCertificatesByRound(_currentRound - 1) : [];
+    // From the deterministic-commit activation a certificate is sealed only on
+    // a quorum of distinct committee parents from the previous round (#370):
+    // the commit rule's safety rests on every honest certificate having them.
+    // No timeout fallback: a certificate without them would be useless to the
+    // rule. The seal is retried as acks and parent certificates arrive.
+    if (_currentRound > 1 && activeAtRound(_currentRound)) {
+      const parentCommittee = new Set(_getCommittee(_currentRound - 1));
+      const backers = new Set(parentCerts.filter(c => parentCommittee.has(c.author_node_id)).map(c => c.author_node_id));
+      if (backers.size < quorumSize(parentCommittee.size)) {
+        _metrics.seals_waiting_parents++;
+        return;
+      }
+    }
+    const parentHashes = parentCerts.map(c => c.hash);
 
     const cert = createCertificate(
       _currentRound, nodeId, _myBatch, acks, parentHashes, privateKey
@@ -1253,6 +1288,10 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // Track if current round — peer is in sync and actively participating.
     // Committee membership is now a pure function of DAG state (saveCertificate
     // above is enough), so no local mutation here.
+    // A parent arrived: a seal held for a parent quorum may now go ahead.
+    if (cert.round === _currentRound - 1 && activeAtRound(_currentRound) && _myBatch && !_myCertificateCreated) {
+      _tryCreateCertificate();
+    }
     if (cert.round === _currentRound) {
       _roundCertificates.set(cert.author_node_id, cert);
       _tryAdvanceRound();
@@ -1370,7 +1409,16 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     if (_byzantineForkHalt) return;
 
     const quorum = _getQuorum();
-    if (_roundCertificates.size < quorum) return;
+    if (activeAtRound(_currentRound)) {
+      // From the activation only this round's certificates from committee
+      // members count (#369 leftovers of the previous round, #378 outsiders).
+      const committee = new Set(_getCommittee(_currentRound));
+      let counted = 0;
+      for (const [author, c] of _roundCertificates) {
+        if (c && c.round === _currentRound && committee.has(author)) counted++;
+      }
+      if (counted < quorum) return;
+    } else if (_roundCertificates.size < quorum) return;
 
     _metrics.rounds_advanced++;
     _lastRoundAdvanceAt = nowMs();
@@ -1392,6 +1440,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
 
     // Advance
     _currentRound++;
+    _reloadRoundCertificates();
 
     // Requeue txs from our own certificates that no committed anchor reached.
     try {
