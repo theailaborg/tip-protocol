@@ -1432,6 +1432,11 @@ const KEY_RETIREMENT_ACTIVATION_MS = 1791504000000; // 2026-10-09 00:00:00 UTC m
 // the current key could otherwise keep its window open past the owner's
 // recovery. API-enforced always; commit-enforced from the activation above.
 const KEY_ROTATION_MAX_LEAD_MS = 24 * 60 * 60 * 1000;
+// Restart back-fill: a certificate parked for a missing parent longer than
+// BACKFILL_AFTER_MS makes the node pull certificates from a peer from just
+// below the gap (the catch-up sync request), checked every BACKFILL_INTERVAL_MS.
+const BACKFILL_AFTER_MS = 3000;
+const BACKFILL_INTERVAL_MS = 5000;
 // A node with TIP_API_ENDPOINT announces it on chain once it is ready, retrying
 // until the chain shows it: first after a minute, doubling up to every 10 minutes.
 const ENDPOINT_ANNOUNCE_RETRY_FIRST_MS = 60 * 1000;
@@ -1543,6 +1548,8 @@ module.exports = {
   KEY_RETIREMENT_GRACE_MS,
   KEY_RETIREMENT_ACTIVATION_MS,
   SCORE_CAUSE_CHECK_ACTIVATION_MS,
+  BACKFILL_AFTER_MS,
+  BACKFILL_INTERVAL_MS,
   ENDPOINT_ANNOUNCE_RETRY_FIRST_MS,
   ENDPOINT_ANNOUNCE_RETRY_MAX_MS,
   KEY_ROTATION_MAX_LEAD_MS,

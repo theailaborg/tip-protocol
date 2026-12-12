@@ -24,6 +24,7 @@ const { createRotationCoordinator } = require("./rotation-coordinator");
 const { createCommitHandler } = require("./commit-handler");
 const { createSyncHandler } = require("../sync/sync-handler");
 const { createCertGate } = require("./cert-gate");
+const { createBackfill } = require("./backfill");
 const { createCryptoPool } = require("../lib/crypto-pool");
 const { collectTxSignatureInputs } = require("../schemas/_common");
 const { SCHEMA_FOR_TX_TYPE } = require("../schemas/_schema-map");
@@ -446,6 +447,16 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
   // signal (log + metric, no auto-resolve). Pairs with cert GC (§2)
   // which otherwise leaves briefly-offline nodes unable to recover
   // via GossipSub retention alone.
+  // Restart back-fill (backfill.js): fetch certificates missed while this
+  // node was down, so parked certificates and a parked anchor can resume.
+  const backfill = createBackfill({
+    narwhal,
+    bullshark,
+    syncFromPeer: (peerId, opts) => syncHandler.syncFromPeer(peerId, opts),
+    peers: () => (network && typeof network.peers === "function" ? network.peers() : []),
+    log,
+  });
+
   const antiEntropy = createAntiEntropy({
     network, syncHandler,
     // #46: snapshot fallback when peer's GC horizon prunes the round we
@@ -649,6 +660,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
       heartbeat.start();
       if (awaitPeers || interruptedInstall) narwhal.enterSyncMode();
       narwhal.start();
+      backfill.start();
       summary.start();
       log.notice(`Consensus started${awaitPeers ? " — awaiting peer sync" : ""}`);
     },
@@ -663,6 +675,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
       siteIngest.stop();
       coAttest.stop();
       antiEntropy.stop();
+      backfill.stop();
       summary.stop();
       narwhal.stop();
       const coord = bullshark.rotationCoordinator?.();
@@ -724,6 +737,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
     /** Stats for monitoring / health endpoint */
     stats() {
       return {
+        backfill: backfill.stats(),
         narwhal: narwhal.stats(),
         bullshark: bullshark.stats(),
         commitHandler: { metrics: commitHandler.metrics() },

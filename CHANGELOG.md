@@ -11,6 +11,19 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+**Node 2.9.24: a restarted node fetches the certificates it missed**
+(no commit-rule change, no activation date, no new message type; nodes may
+upgrade one at a time and mix 2.9.23 and 2.9.24)
+- A node that was down for a few seconds missed the certificates made
+  meanwhile; later certificates naming them were parked and an anchor reaching
+  them waited, then was skipped on that node only. Nothing fetched them.
+- Now, every 5 seconds, a certificate parked for a missing parent for more than
+  3 seconds, or an anchor waiting for missing certificates, makes the node pull
+  certificates from just below the gap from one peer (rotating), through the
+  ordinary catch-up sync request and the shared certificate check. Parked
+  certificates and the parked anchor then resume. Counted under `backfill` in
+  the consensus stats.
+
 **Node 2.9.23: shared certificate checks, no lost records on restart, peer redial, history audit**
 (no commit-rule change, no activation date, no change to messages between
 nodes; nodes may upgrade one at a time and mix 2.9.22 and 2.9.23)
