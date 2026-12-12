@@ -129,8 +129,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
 
   // Own certificates that carried txs and are not yet committed. Checked on
   // every round advance; txs still uncommitted after _requeueAfterRounds() go
-  // back to the front of the mempool (see the constants above). Memory only:
-  // after a restart the cert GC sweep still records any tx that never commits.
+  // back to the front of the mempool (see the constants above). Rebuilt from
+  // the stored certificates at start, so a restart does not forget them.
   const _sealedAwaiting = new Map();                // certHash → { round, txs }
   const _requeueAttempts = new Map();               // txId → requeues so far
 
@@ -192,6 +192,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // them is exactly what keeps it out of the committee.
     my_batches_uncertified: 0,
     my_batches_superseded: 0,
+    // Own uncommitted certificates found again at start (restart recovery).
+    sealed_rehydrated: 0,
 
     // Rounds where we did seal our own certificate. With rounds_advanced this
     // gives the seal rate, the single number that says whether a registered
@@ -259,6 +261,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     _lastRoundAdvanceAt = nowMs();
 
     log.notice(`Narwhal started at round ${_currentRound} (committee: ${_getCommittee().length}, registered: ${getNodeCount()}, quorum: ${_getQuorum()})`);
+    _rehydrateSealedAwaiting();
 
     if (_joinState === "ready") _scheduleNextRound(0);
   }
@@ -1028,6 +1031,36 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     if (txs.length > 0 && !_sealedAwaiting.has(cert.hash)) {
       _sealedAwaiting.set(cert.hash, { round: cert.round, txs });
     }
+  }
+
+  // Rounds looked back at start: every requeue attempt fits in the window;
+  // anything older is left to the cert GC sweep, which records it.
+  function _rehydrateWindowRounds() { return _requeueAfterRounds() * (SEALED_REQUEUE_MAX_ATTEMPTS + 1); }
+
+  /**
+   * At start, find this node's own stored certificates from recent rounds whose
+   * txs are not settled and track them again. One indexed lookup per round.
+   */
+  function _rehydrateSealedAwaiting() {
+    if (!nodeId || typeof dag.getCertificateByAuthorRound !== "function") return;
+    const from = Math.max(1, _currentRound - _rehydrateWindowRounds());
+    let found = 0;
+    try {
+      for (let r = from; r < _currentRound; r++) {
+        const cert = dag.getCertificateByAuthorRound(nodeId, r);
+        if (!cert || _sealedAwaiting.has(cert.hash)) continue;
+        const txs = (cert.batch && cert.batch.txs) || [];
+        if (txs.some(t => t && t.tx_id && !_txSettled(t.tx_id))) {
+          _sealedAwaiting.set(cert.hash, { round: cert.round, txs });
+          found++;
+        }
+      }
+    } catch (err) {
+      log.warn(`Sealed recovery: could not read own certificates at start: ${err.message}`);
+      return;
+    }
+    _metrics.sealed_rehydrated += found;
+    if (found > 0) log.info(`Sealed recovery: tracking ${found} own certificate(s) from rounds ${from}..${_currentRound - 1} with uncommitted txs`);
   }
 
   /** A tx is settled once it is committed or explicitly rejected. */

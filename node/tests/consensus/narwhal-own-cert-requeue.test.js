@@ -34,18 +34,20 @@ const B = "tip://node/peerB";
 const C = "tip://node/peerC";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function build() {
-  const kp = { [SELF]: generateMLDSAKeypair(), [B]: generateMLDSAKeypair(), [C]: generateMLDSAKeypair() };
-  const dag = initDAG({ inMemory: true });
+function build(shared = null) {
+  const kp = shared ? shared.kp : { [SELF]: generateMLDSAKeypair(), [B]: generateMLDSAKeypair(), [C]: generateMLDSAKeypair() };
+  const dag = shared ? shared.dag : initDAG({ inMemory: true });
   const published = [];
-  for (const id of [SELF, B, C]) {
-    dag.saveNode({ node_id: id, name: id, public_key: kp[id].publicKey, status: "active", registered_at: 1767225600000 });
+  if (!shared) {
+    for (const id of [SELF, B, C]) {
+      dag.saveNode({ node_id: id, name: id, public_key: kp[id].publicKey, status: "active", registered_at: 1767225600000 });
+    }
+    dag.saveCommitteeRotation({
+      rotation_number: 1, effective_round: 1,
+      committee: [SELF, B, C].map((id) => ({ node_id: id, public_key: kp[id].publicKey })),
+      prev_rotation: 0, signer_node_ids: [], signatures: [], payload_hash: "test-own-cert-requeue", committed_at: 1767225600000,
+    });
   }
-  dag.saveCommitteeRotation({
-    rotation_number: 1, effective_round: 1,
-    committee: [SELF, B, C].map((id) => ({ node_id: id, public_key: kp[id].publicKey })),
-    prev_rotation: 0, signer_node_ids: [], signatures: [], payload_hash: "test-own-cert-requeue", committed_at: 1767225600000,
-  });
   const network = {
     TOPICS: { MEMPOOL: "tip/mempool", CERTIFICATES: "tip/certificates", CONSENSUS: "tip/consensus" },
     publish: (topic, buf) => { published.push({ topic, buf }); },
@@ -112,4 +114,30 @@ describe("narwhal: adopting an existing own cert never drops the new batch's txs
     expect(fx.mempool.has(tx.tx_id)).toBe(false);
     fx.narwhal.stop();
   }, 10000);
+});
+
+describe("narwhal: own uncommitted certificates survive a restart", () => {
+  function ownCert(fx, round, txs) {
+    const batch = createBatch(round, SELF, txs, fx.kp[SELF].privateKey);
+    const acks = [SELF, B].map((id) => createBatchAck(batch.hash, id, nowMs(), fx.kp[id].privateKey));
+    return createCertificate(round, SELF, batch, acks, [], fx.kp[SELF].privateKey);
+  }
+
+  test("a restarted node tracks its own sealed certificates whose txs never committed", () => {
+    const fx = build();
+    const open = testTx(10);
+    const done = testTx(11);
+    fx.dag.saveCertificate(ownCert(fx, 3, [open]));
+    fx.dag.saveCertificate(ownCert(fx, 4, [done]));
+    fx.dag.saveCertificate(ownCert(fx, 5, []));
+    fx.dag.addTx(done);                 // committed: nothing to recover
+    // A peer certificate with an open tx is not ours to requeue.
+    const pb = createBatch(6, B, [testTx(12)], fx.kp[B].privateKey);
+    fx.dag.saveCertificate(createCertificate(6, B, pb, [B, C].map((id) => createBatchAck(pb.hash, id, nowMs(), fx.kp[id].privateKey)), [], fx.kp[B].privateKey));
+
+    const restarted = build({ kp: fx.kp, dag: fx.dag });
+    restarted.narwhal.start();
+    expect(restarted.narwhal.stats().sealedAwaitingCommit).toBe(1);
+    restarted.narwhal.stop();
+  });
 });
