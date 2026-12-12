@@ -52,7 +52,13 @@ const SYNC_PROTOCOL = "/tip/sync/1.0.0";
  * @param {Object} options.network     libp2p network node
  * @param {Function} options.isAuthorizedPeer  (peerId) => boolean
  */
-function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCertsImported = null, preVerifyTxs = null, onCertSyncRequest = null }) {
+function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCertsImported = null, preVerifyTxs = null, onCertSyncRequest = null, verifyCert = null }) {
+  // Pulled certificates pass the same check as gossip (cert-gate.js). The
+  // node always wires it; only bare test harnesses run without it.
+  if (typeof verifyCert !== "function") {
+    log.warn("Sync: no certificate check wired; pulled certificates are stored unchecked (test harness only)");
+  }
+  const _syncMetrics = { certs_rejected: 0 };
   // Build Merkle tree from existing certificates
   let _merkle = _buildMerkleFromDAG();
 
@@ -451,14 +457,33 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
       }
 
       let imported = 0;
+      let rejected = 0;
       let maxRound = fromRound;
       const importedHashes = [];
       const importedTxs = [];
+      // Decode, then check every new certificate (in parallel on the crypto
+      // pool) before any is stored; store in the peer's order.
+      const decoded = [];
       for (const certFrame of certFrames) {
         try {
-          const msg = decode("Certificate", certFrame);
-          const cert = deserializeCertificate(msg);
-          if (!cert || !cert.hash) continue;
+          const cert = deserializeCertificate(decode("Certificate", certFrame));
+          if (cert && cert.hash && !dag.getCertificate(cert.hash)) decoded.push(cert);
+        } catch (err) {
+          log.warn(`Sync: failed to decode certificate: ${err.message}`);
+        }
+      }
+      const verdicts = typeof verifyCert === "function"
+        ? await Promise.all(decoded.map(c => verifyCert(c).catch(err => ({ valid: false, error: err.message }))))
+        : decoded.map(() => ({ valid: true }));
+      for (let i = 0; i < decoded.length; i++) {
+        const cert = decoded[i];
+        if (!verdicts[i] || !verdicts[i].valid) {
+          rejected++;
+          _syncMetrics.certs_rejected++;
+          log.warn(`Sync: refused certificate ${cert.hash.slice(0, 16)} (round ${cert.round}, author ${String(cert.author_node_id || "").slice(-8)}) from ${peerId.slice(0, 12)}: ${(verdicts[i] && verdicts[i].error) || "check failed"}`);
+          continue;
+        }
+        try {
           if (!dag.getCertificate(cert.hash)) {
             dag.saveCertificate(cert);
             imported++;
@@ -475,7 +500,7 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
       // dirty); the recompute defers to the next root() read.
       if (importedHashes.length > 0) _merkle.addBatch(importedHashes);
 
-      log.info(`Sync: imported ${imported}/${certFrames.length} certificates (up to round ${maxRound}, peer latest: ${peerLatestRound})`);
+      log.info(`Sync: imported ${imported}/${certFrames.length} certificates${rejected ? `, refused ${rejected}` : ""} (up to round ${maxRound}, peer latest: ${peerLatestRound})`);
       // Pool-verify the imported txs BEFORE driving commit: catch-up replay
       // never passes batch arrival, and an unmarked backlog would pay full
       // sync verify inside the commit task (the restart/catch-up stall case).
@@ -509,6 +534,7 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
     onCertsPruned,
     merkleRoot,
     merkleTree: () => _merkle,
+    stats: () => ({ ..._syncMetrics }),
     SYNC_PROTOCOL,
     // Exposed for tests and for ops replay: run the server-side handler
     // against an arbitrary stream pair. Production paths always reach it

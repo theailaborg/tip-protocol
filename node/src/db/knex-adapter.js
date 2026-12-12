@@ -1969,6 +1969,7 @@ class KnexAdapter {
   getCommit(round) { return this.mirror.getCommit(round); }
   getLatestCommit() { return this.mirror.getLatestCommit(); }
   getCommitsFromRound(from) { return this.mirror.getCommitsFromRound(from); }
+  getCommitsInRoundRange(from, to, limit) { return this.mirror.getCommitsInRoundRange(from, to, limit); }
   getLatestConsensusIndex() { return this.mirror.getLatestConsensusIndex(); }
 
   setConsensusMeta(key, value) {

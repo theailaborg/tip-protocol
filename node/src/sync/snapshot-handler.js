@@ -95,7 +95,13 @@ const SNAPSHOT_PROTOCOL = NETWORK.SNAPSHOT_PROTOCOL;
  * @param {Function} options.isAuthorizedPeer  (peerIdString) => boolean
  * @returns {Object}
  */
-function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, bullshark = null, narwhal = null, onSnapshotInstalled = null }) {
+function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, bullshark = null, narwhal = null, onSnapshotInstalled = null, verifyCert = null }) {
+  // Snapshot tail certificates pass the same check as gossip (cert-gate.js).
+  // Their phase root comes from the serving peer itself, so it proves the
+  // stream arrived whole, not that the certificates are genuine.
+  if (typeof verifyCert !== "function") {
+    log.warn("Snapshot: no certificate check wired; tail certificates are stored unchecked (test harness only)");
+  }
   // §4 + #34: counters surfaced via stats() for /metrics.
   // chain_walk_failures increments every time _verifyRotationChain throws —
   // either rotations_full_root mismatch or any of the chain-of-trust
@@ -104,6 +110,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
   // snapshots, or a peer running an incompatible chain.
   const _metrics = {
     chain_walk_failures: 0,
+    certs_rejected: 0,
   };
 
   // ── Install-once guard ───────────────────────────────────────────────────
@@ -914,8 +921,16 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
           }
           case K.CERT: {
             const c = _decodeFullRow(proto, "SnapshotCertRow", certsRoot, "cert");
-            enqueue(() => dag.saveCertificate(c));
             seen.cert++;
+            const check = typeof verifyCert === "function"
+              ? await verifyCert(c).catch(err => ({ valid: false, error: err.message }))
+              : { valid: true };
+            if (!check || !check.valid) {
+              _metrics.certs_rejected++;
+              log.warn(`Snapshot: refused tail certificate ${String(c && c.hash || "").slice(0, 16)} (round ${c && c.round}): ${(check && check.error) || "check failed"}`);
+              break;
+            }
+            enqueue(() => dag.saveCertificate(c));
             await maybeFlush();
             break;
           }

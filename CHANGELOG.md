@@ -11,6 +11,42 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+**Node 2.9.23: shared certificate checks, no lost records on restart, peer redial, history audit**
+(no commit-rule change, no activation date, no change to messages between
+nodes; nodes may upgrade one at a time and mix 2.9.22 and 2.9.23)
+- Every path that stores a certificate (gossip, catch-up sync, snapshot
+  install) now applies the same certificate checks. Refusals are logged and
+  counted (`certs_rejected` in sync and snapshot stats). A batch a node already
+  checked on arrival is not signature-checked again inside its certificate.
+- When a node re-adopts its own certificate for a round, transactions of the
+  batch it had cut for that round go back to the mempool instead of being
+  dropped (#371).
+- A restarted node finds its own recent certificates whose transactions never
+  committed and keeps requeueing them (#363).
+- A node redials every configured peer it is not connected to, on every
+  peer-health tick, not only when it has no peers at all.
+- A node with `TIP_API_ENDPOINT` announces it once it is ready and retries
+  (1 minute, doubling to 10 minutes) until the chain shows it (#350).
+- `GET /v1/debug/history-digest?from=&to=` fingerprints a node's committed
+  history over a round range; `node/scripts/compare-history.js` compares
+  several nodes and finds the first round where they differ.
+- A read-only shadow of the next commit rule runs beside the current one and
+  never orders, writes or sends anything. Its decisions and their agreement
+  with the current rule are under `bullshark.shadow` in the stats, and
+  `GET /v1/debug/shadow-digest?from_wave=&to_wave=` fingerprints them for
+  comparing nodes. `TIP_SHADOW_DECIDE=0` turns it off.
+
+**Node 2.9.22: the score change check starts on 2026-12-16**
+(commit-rule change, activation `SCORE_CAUSE_CHECK_ACTIVATION_MS` = 2026-12-16
+15:00 UTC on the round's certificate time, moved from 2027-01-06; every node
+must run 2.9.22 before 2026-12-16 15:00 UTC)
+- Only the start date of the 2.9.20 check changes. Every mainnet node has run
+  the check in count-only mode since 2.9.20, and it counted no mismatches, so it
+  starts three weeks earlier.
+- Do not run any node on 2.9.20 or 2.9.21 between 2026-12-16 15:00 UTC and
+  2027-01-06 15:00 UTC: those releases would judge score changes in that window
+  by the old start date.
+
 **Node 2.9.21: consensus messages cross missing links, handshake v2, optional secret network key**
 (network change, no commit-rule change, no activation date; every node should
 run it before the rollout steps below)

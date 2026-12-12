@@ -89,12 +89,14 @@ function createScheduler(network, config) {
   register("peer-health", config.peerHealthInterval, () => {
     if (network && typeof network.checkOutboundBacklog === "function") network.checkOutboundBacklog();
     const pc = network ? network.peerCount() : 0;
-    if (pc === 0 && config.bootstrapPeers.length > 0) {
-      log.warn("No active peers (bootstrap configured). DAG sync paused.");
-      // Reconnect chains are event-driven: a peer:disconnect that never fires
-      // leaves zero timers pending and the node isolated indefinitely.
-      if (network && typeof network.rearmBootstrap === "function") network.rearmBootstrap();
-    }
+    if (config.bootstrapPeers.length === 0 || !network) return;
+    if (pc === 0) log.warn("No active peers (bootstrap configured). DAG sync paused.");
+    // Reconnect chains are event-driven: a peer:disconnect that never fires
+    // leaves no timer pending. Re-arm whenever a configured peer is missing,
+    // not only when every peer is gone (a node kept 2 of 5 peers for 7 hours
+    // on mainnet, 2026-12-12, because this ran only at zero).
+    const missing = typeof network.missingBootstrapPeers === "function" ? network.missingBootstrapPeers() : (pc === 0 ? 1 : 0);
+    if (missing > 0 && typeof network.rearmBootstrap === "function") network.rearmBootstrap();
   });
 
   log.info(`Scheduler started: ${_tasks.size} tasks registered`);
