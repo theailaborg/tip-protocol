@@ -1337,7 +1337,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
    */
   function _parkPendingCert(cert, missingParents) {
     const missingSet = new Set(missingParents);
-    _pendingCerts.set(cert.hash, { cert, missing: missingSet });
+    _pendingCerts.set(cert.hash, { cert, missing: missingSet, parkedAt: nowMs() });
     for (const parentHash of missingSet) {
       if (!_pendingByParent.has(parentHash)) _pendingByParent.set(parentHash, new Set());
       _pendingByParent.get(parentHash).add(cert.hash);
@@ -1396,6 +1396,32 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
         _processVerifiedCertificate(entry.cert);
       }
     }
+  }
+
+  /**
+   * Parents can land without passing through this module (catch-up sync and
+   * the restart back-fill store certificates directly). Flush every waiter
+   * whose missing parent is now stored. Returns how many were unblocked.
+   */
+  function recheckPendingCerts() {
+    if (_pendingByParent.size === 0) return 0;
+    const before = _metrics.certs_unblocked;
+    for (const parentHash of [..._pendingByParent.keys()]) {
+      let present = false;
+      try { present = !!dag.getCertificate(parentHash); } catch { present = false; }
+      if (present) _flushPendingForParent(parentHash);
+    }
+    return _metrics.certs_unblocked - before;
+  }
+
+  /** Oldest parked certificate: { round, ageMs } of the lowest round, or null. */
+  function oldestPendingCert() {
+    let best = null;
+    const now = nowMs();
+    for (const { cert, parkedAt } of _pendingCerts.values()) {
+      if (!best || cert.round < best.round) best = { round: cert.round, ageMs: now - (parkedAt || now) };
+    }
+    return best;
   }
 
   // ── Round advancement ────────────────────────────────────────────────────
@@ -1731,6 +1757,10 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
 
     /** Count of currently-parked cert waiters (ops diagnostic). */
     pendingCertCount: () => _pendingCerts.size,
+
+    /** Restart back-fill hooks: re-check parked certificates, oldest parked one. */
+    recheckPendingCerts,
+    oldestPendingCert,
 
     /** Test hooks: drive the sealed-but-never-committed recovery directly. */
     _noteOwnCertSealed: (cert) => _noteOwnCertSealed(cert),

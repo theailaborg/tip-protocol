@@ -536,7 +536,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     // lookup), never to a rotation derived from local _consensusIndex. Records
     // commit LEAD rounds before activating and walks are commit-ordered, so
     // every node maps the same cert to the same rotation (bit-identical RP).
-    const { certs: anchoredCerts, missingHashes } = _walkAnchoredCertChain(leaderCert);
+    const { certs: anchoredCerts, missingHashes, missingMinRound } = _walkAnchoredCertChain(leaderCert);
 
     // Option A — DAG completeness gate. If any parent certs are missing, park
     // this anchor commit instead of producing a truncated causal history.
@@ -607,7 +607,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
           }
         }
       }, DEFER_MS);
-      _pendingAnchorCommit = { voteRound, anchorCert: leaderCert, missingHashes, timer };
+      _pendingAnchorCommit = { voteRound, anchorCert: leaderCert, missingHashes, timer, missingMinRound, parkedAt: nowMs() };
       return;
     }
 
@@ -1230,6 +1230,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     const visited = new Set();
     const collectedCerts = [];
     const missingHashes = new Set();
+    let missingMinRound = Infinity;   // lowest round a missing parent can be at
 
     while (toVisit.length > 0) {
       const cert = toVisit.shift();
@@ -1253,6 +1254,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
             // Parent not locally available — record as missing.
             // Don't silently truncate; the caller decides whether to defer.
             missingHashes.add(parentHash);
+            if (cert.round - 1 < missingMinRound) missingMinRound = cert.round - 1;
           }
         } catch (err) {
           log.warn(`Failed to read parent cert ${parentHash.slice(0, 16)}: ${err.message}`);
@@ -1273,7 +1275,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       return a.author_node_id.localeCompare(b.author_node_id);
     });
 
-    return { certs: collectedCerts, missingHashes };
+    return { certs: collectedCerts, missingHashes, missingMinRound };
   }
 
   /**
@@ -1347,6 +1349,36 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
    * If there is a parked anchor commit waiting on this cert hash, remove
    * it from the missing set and immediately retry the commit if complete.
    */
+  /**
+   * Missing parents can land through catch-up sync or the restart back-fill,
+   * which do not call onCertSaved. Drop every missing hash that is now stored
+   * and resume the parked anchor when none is left. Returns true if resumed.
+   */
+  function recheckParkedAnchor() {
+    if (!_pendingAnchorCommit) return false;
+    for (const h of [..._pendingAnchorCommit.missingHashes]) {
+      let present = false;
+      try { present = !!dag.getCertificate(h); } catch { present = false; }
+      if (present) _pendingAnchorCommit.missingHashes.delete(h);
+    }
+    if (_pendingAnchorCommit.missingHashes.size > 0) return false;
+    const { voteRound, timer } = _pendingAnchorCommit;
+    clearTimeout(timer);
+    _pendingAnchorCommit = null;
+    _metrics.anchors_unblocked_by_cert++;
+    log.info(`Round ${voteRound}: missing parent certs back-filled, retrying anchor commit`);
+    try { _checkAnchorCommit(voteRound); } catch (err) {
+      log.error(`Round ${voteRound}: retry after back-fill failed: ${err.message}`);
+    }
+    return true;
+  }
+
+  /** The parked anchor's gap: { round, ageMs } (lowest round a missing parent can be at), or null. */
+  function parkedAnchorGap() {
+    if (!_pendingAnchorCommit || !Number.isFinite(_pendingAnchorCommit.missingMinRound)) return null;
+    return { round: _pendingAnchorCommit.missingMinRound, ageMs: nowMs() - (_pendingAnchorCommit.parkedAt || nowMs()) };
+  }
+
   function onCertSaved(certHash) {
     if (!_pendingAnchorCommit) return;
     if (!_pendingAnchorCommit.missingHashes.has(certHash)) return;
@@ -1367,6 +1399,8 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     onRoundComplete,
     driveCommit,
     onCertSaved,
+    recheckParkedAnchor,
+    parkedAnchorGap,
     tryRotationProposal,
 
     /** #68 — multi-sig rotation coordinator (null in legacy/test mode) */
