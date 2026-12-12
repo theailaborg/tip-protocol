@@ -549,6 +549,34 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     _reloadRoundCertificates();
   }
 
+  // True when the DAG holds a quorum of distinct committee certificates at r - 1.
+  function _hasParentQuorum(r) {
+    if (r <= 1) return true;
+    const committee = new Set(_getCommittee(r - 1));
+    const authors = new Set();
+    for (const c of dag.getCertificatesByRound(r - 1)) if (committee.has(c.author_node_id)) authors.add(c.author_node_id);
+    return authors.size >= quorumSize(committee.size);
+  }
+
+  /**
+   * From the deterministic-commit activation a node joins a later round only
+   * as far as it can seal: one past the newest round whose committee holds a
+   * quorum of stored certificates. Jumping further strands the round below
+   * short of certificates for good, because every node then waits for parents
+   * that nobody will make (seen in the local trial: all three nodes jumped to
+   * the activation round and stalled). Missing certificates arrive by gossip
+   * or the back-fill, and the node moves on through the normal round advance.
+   * Based on PR 374 (0c489076, Tushar Bhendarkar).
+   */
+  function _joinRound(proposed) {
+    if (!activeAtRound(proposed)) return proposed;
+    const floor = Math.max(2, proposed - CONSENSUS.VOTES_RETENTION_ROUNDS);
+    for (let r = proposed; r >= floor; r--) {
+      if (_hasParentQuorum(r)) return r;
+    }
+    return proposed;
+  }
+
   // From the activation the round's certificate set is exactly the stored
   // certificates of the current round: leftovers of the previous round are
   // dropped and certificates that landed before we reached this round count.
@@ -633,10 +661,11 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // front-loads its txs back into the mempool so they drain ahead of
     // newer arrivals at the next round. Don't duplicate the requeue
     // here.
-    if (batch.round > _currentRound) {
+    const ffTarget = batch.round > _currentRound ? _joinRound(batch.round) : 0;
+    if (ffTarget > _currentRound) {
       _metrics.fast_forwards++;
-      log.info(`Round ${_currentRound}: peer ${batch.author_node_id} is at round ${batch.round} — fast-forwarding`);
-      _currentRound = batch.round;
+      log.info(`Round ${_currentRound}: peer ${batch.author_node_id} is at round ${batch.round} — fast-forwarding to ${ffTarget}`);
+      _currentRound = ffTarget;
       // Following the committee is progress: a node whose own batches land late
       // fast-forwards every round and otherwise reported sub_quorum (AZ, 2026-09-30).
       _lastRoundAdvanceAt = nowMs();
@@ -1546,7 +1575,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       log.debug(`markSnapshotInstalled ignored — joinState=${_joinState}`);
       return;
     }
-    const target = Math.max(round, dag.getLatestRound()) + 1;
+    const target = _joinRound(Math.max(round, dag.getLatestRound()) + 1);
     if (target > _currentRound) {
       const oldRound = _currentRound;
       _currentRound = target;
@@ -1595,7 +1624,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       return false;
     }
     const fromDag = dag.getLatestRound();
-    const target = Math.max(peerLatestRound, fromDag) + 1;
+    const target = _joinRound(Math.max(peerLatestRound, fromDag) + 1);
     if (target > _currentRound) {
       const oldRound = _currentRound;
       _currentRound = target;
