@@ -462,8 +462,8 @@ describe("commit handler", () => {
     expect(fx.handler.metrics().score_cause_rejected).toBe(0);
   });
 
-  test("the mainnet start time is 2027-01-06 15:00 UTC", () => {
-    expect(SCORE_CAUSE_CHECK_ACTIVATION_MS).toBe(fromIso("2027-01-06T15:00:00Z"));
+  test("the mainnet start time is 2026-12-16 15:00 UTC", () => {
+    expect(SCORE_CAUSE_CHECK_ACTIVATION_MS).toBe(fromIso("2026-12-16T15:00:00Z"));
   });
 
   test("a verdict and its score changes in one batch commit together", () => {
