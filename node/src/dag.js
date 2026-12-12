@@ -1685,6 +1685,12 @@ class MemoryStore {
       .filter(c => c.round >= fromRound)
       .sort((a, b) => a.round - b.round);
   }
+  getCommitsInRoundRange(fromRound, toRound, limit) {
+    return [...this._commits.values()]
+      .filter(c => c.round >= fromRound && c.round <= toRound)
+      .sort((a, b) => a.round - b.round)
+      .slice(0, limit);
+  }
   getLatestConsensusIndex() {
     let max = 0;
     for (const c of this._commits.values()) { if (c.consensus_index > max) max = c.consensus_index; }
@@ -3315,6 +3321,9 @@ class SQLiteStore {
       getCommitsFromRound: this.db.prepare(
         "SELECT * FROM commits WHERE round>=? ORDER BY round ASC"
       ),
+      getCommitsInRoundRange: this.db.prepare(
+        "SELECT * FROM commits WHERE round>=? AND round<=? ORDER BY round ASC LIMIT ?"
+      ),
       getLatestCommit: this.db.prepare(
         "SELECT * FROM commits ORDER BY round DESC LIMIT 1"
       ),
@@ -4383,6 +4392,9 @@ class SQLiteStore {
   }
   getCommitsFromRound(fromRound) {
     return this._stmts.getCommitsFromRound.all(fromRound).map(r => this._parseCommit(r));
+  }
+  getCommitsInRoundRange(fromRound, toRound, limit) {
+    return this._stmts.getCommitsInRoundRange.all(fromRound, toRound, limit).map(r => this._parseCommit(r));
   }
   getLatestConsensusIndex() {
     return this._stmts.getLatestConsensusIndex.get().idx || 0;
@@ -5502,6 +5514,7 @@ function _buildDagHandle(store, config) {
     getCommit: (round) => store.getCommit(round),
     getLatestCommit: () => store.getLatestCommit(),
     getCommitsFromRound: (fromRound) => store.getCommitsFromRound(fromRound),
+    getCommitsInRoundRange: (fromRound, toRound, limit) => store.getCommitsInRoundRange(fromRound, toRound, limit),
     getLatestConsensusIndex: () => store.getLatestConsensusIndex(),
     // #44 — consensus_meta singleton kv. setConsensusMeta replaces (not
     // appends) the row for `key`. getConsensusMeta returns null when the
