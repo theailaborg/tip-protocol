@@ -76,6 +76,27 @@ function createRouter({ dag, config, consensus, network, statsService }) {
     });
   }));
 
+  // Diagnostic: fingerprint of the read-only shadow commit rule's decisions
+  // over a wave range, for comparing nodes. Every node that holds the same
+  // certificates must return the same digest for a range all have decided.
+  router.get("/debug/shadow-digest", asyncHandler((req, res) => {
+    const cons = consensus?.current;
+    if (!cons || typeof cons.shadowDigest !== "function") throw { status: 503, error: "Consensus not running" };
+    const from = Number(req.query.from_wave);
+    const to = Number(req.query.to_wave);
+    if (!Number.isSafeInteger(from) || from < 0 || !Number.isSafeInteger(to) || to < from) {
+      throw { status: 400, error: "Query parameters 'from_wave' and 'to_wave' must be integers with 0 <= from_wave <= to_wave" };
+    }
+    const d = cons.shadowDigest(from, to);
+    if (!d) throw { status: 503, error: "Shadow rule is switched off on this node" };
+    const st = cons.stats();
+    res.json({
+      node_id: config.nodeRegisteredId || config.nodeId,
+      shadow: st && st.bullshark ? st.bullshark.shadow : null,
+      ...d,
+    });
+  }));
+
   // Diagnostic: full committee derivation reasoning at any round.
   // Surfaces inputs (registered set, producers in window with their
   // per-author earliest+last-in-window) and the derivation result. Two

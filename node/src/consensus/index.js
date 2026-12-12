@@ -704,6 +704,9 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
     /** §28 anti-entropy cluster sync view — for GET /v1/sync-status */
     getSyncStatus: () => antiEntropy.getStatus(),
 
+    /** Fingerprint of the read-only shadow rule's decisions over a wave range. */
+    shadowDigest: (fromWave, toWave) => (typeof bullshark.shadowDigest === "function" ? bullshark.shadowDigest(fromWave, toWave) : null),
+
     /** Join state: "syncing", "catching_up" or "ready". */
     joinState: () => (typeof narwhal.joinState === "function" ? narwhal.joinState() : "ready"),
 

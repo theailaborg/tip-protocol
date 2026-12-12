@@ -1,0 +1,246 @@
+/**
+ * @file @tip-protocol/node/src/consensus/shadow-decide.js
+ * @description Read-only shadow of the next commit rule. It never orders,
+ * writes or sends anything; it records which anchor it would commit for each
+ * wave so operators can (1) compare its decisions across nodes, which must be
+ * identical, and (2) see how often today's rule decides differently.
+ *
+ * Rule (Bullshark with general thresholds):
+ *   - wave w: propose round r = 2w + 1, vote round r + 1; leader is
+ *     committee(r)[w mod n]; the anchor is the leader's certificate at r.
+ *   - Q = smallest q with 2q - n > f, f = floor((n - 1) / 3); V = n - Q + 1.
+ *     (n = 6: Q = 4, V = 3. n = 7: Q = 5, V = 3.)
+ *   - Direct commit: at least V distinct committee members' vote-round
+ *     certificates name the anchor as a parent.
+ *   - When an anchor commits directly, walk back over the waves since the last
+ *     committed one, newest first: an earlier anchor commits when the anchor
+ *     chosen above it has a path to it; otherwise that wave is skipped. The
+ *     committed anchors are emitted oldest first.
+ *   - A wave is decided only from a complete view: if a certificate needed for
+ *     a path check is missing, the decision waits (UNDECIDED), nothing times
+ *     out into a decision.
+ *
+ * Decisions above the oldest wave a node ever evaluated depend only on the
+ * certificates, never on arrival order, so every node that holds the same
+ * certificates reports the same decisions.
+ *
+ * © 2026 The AI Lab Intelligence Unobscured, Inc.
+ * License: TIPCL-1.0
+ */
+
+"use strict";
+
+const { shake256 } = require("../../../shared/crypto");
+
+const SHADOW_DECISIONS_KEPT = 4096;        // waves remembered for comparison
+const SHADOW_WALK_MAX_CERTS = 20000;       // bound on one path search
+const SHADOW_MAX_WALK_WAVES = 500;         // furthest walk back after a stall
+
+/** f, Q and V for a committee of n. */
+function thresholds(n) {
+  const f = Math.floor((n - 1) / 3);
+  let q = 1;
+  while (2 * q - n <= f) q++;
+  return { n, f, Q: q, V: n - q + 1 };
+}
+
+const waveOfRound = (r) => Math.floor((r - 1) / 2);
+const proposeRoundOf = (w) => 2 * w + 1;
+
+/**
+ * @param {Object}   opts
+ * @param {Function} opts.getCertificate          (hash) => cert | null
+ * @param {Function} opts.getCertificateByAuthorRound (author, round) => cert | null
+ * @param {Function} opts.getCertificatesByRound  (round) => cert[]
+ * @param {Function} opts.committeeAt             (round) => sorted node ids
+ * @param {number}   [opts.decisionsKept]
+ */
+function createShadowDecider({ getCertificate, getCertificateByAuthorRound, getCertificatesByRound, committeeAt, decisionsKept = SHADOW_DECISIONS_KEPT }) {
+  // wave -> { anchor: hash | null, leader, direct: boolean }
+  const _decisions = new Map();
+  let _lastCommittedWave = -1;   // newest wave whose anchor the shadow committed
+  let _floorWave = null;         // oldest wave this instance evaluates
+  const _metrics = {
+    shadow_direct_commits: 0,
+    shadow_linked_commits: 0,
+    shadow_skipped_waves: 0,
+    shadow_undecided_waits: 0,
+    shadow_errors: 0,
+    shadow_floor_resets: 0,
+  };
+
+  function _leaderOf(w) {
+    const r = proposeRoundOf(w);
+    const committee = committeeAt(r) || [];
+    if (committee.length === 0) return { leader: null, committee };
+    return { leader: committee[w % committee.length], committee };
+  }
+
+  function _anchorOf(w) {
+    const { leader, committee } = _leaderOf(w);
+    if (!leader) return { leader: null, anchor: null, committee };
+    return { leader, anchor: getCertificateByAuthorRound(leader, proposeRoundOf(w)) || null, committee };
+  }
+
+  /** Distinct committee authors at the vote round naming `anchor` as a parent. */
+  function _votes(anchor, w, committee) {
+    const members = new Set(committee);
+    const voters = new Set();
+    for (const c of getCertificatesByRound(proposeRoundOf(w) + 1) || []) {
+      if (members.has(c.author_node_id) && (c.parent_hashes || []).includes(anchor.hash)) voters.add(c.author_node_id);
+    }
+    return voters.size;
+  }
+
+  /**
+   * Is there a parent path from `from` down to `target`? Returns true, false,
+   * or null when a certificate on the way is missing (view incomplete).
+   */
+  function _hasPath(from, target) {
+    if (from.hash === target.hash) return true;
+    const seen = new Set();
+    const stack = [from];
+    let missing = false;
+    while (stack.length > 0) {
+      const c = stack.pop();
+      if (seen.has(c.hash)) continue;
+      seen.add(c.hash);
+      if (seen.size > SHADOW_WALK_MAX_CERTS) return null;
+      // Parents sit below c.round: none can lead to target once c.round - 1 < target.round.
+      if (c.round - 1 < target.round) continue;
+      for (const h of c.parent_hashes || []) {
+        if (h === target.hash) return true;
+        if (seen.has(h)) continue;
+        const p = getCertificate(h);
+        if (!p) { missing = true; continue; }
+        if (p.round > target.round) stack.push(p);
+      }
+    }
+    return missing ? null : false;
+  }
+
+  /**
+   * A leader with no stored certificate at round `r` is skipped only when the
+   * full history of `head` down to `r` is present and holds no certificate by
+   * that leader at `r`. Returns the found certificate, false (truly absent) or
+   * null (history incomplete, wait).
+   */
+  function _findInHistory(head, leader, r) {
+    const seen = new Set();
+    const stack = [head];
+    let missing = false;
+    while (stack.length > 0) {
+      const c = stack.pop();
+      if (seen.has(c.hash)) continue;
+      seen.add(c.hash);
+      if (seen.size > SHADOW_WALK_MAX_CERTS) return null;
+      if (c.round === r && c.author_node_id === leader) return c;
+      if (c.round - 1 < r) continue;
+      for (const h of c.parent_hashes || []) {
+        if (seen.has(h)) continue;
+        const p = getCertificate(h);
+        if (!p) { missing = true; continue; }
+        if (p.round >= r) stack.push(p);
+      }
+    }
+    return missing ? null : false;
+  }
+
+  /**
+   * Evaluate every wave whose vote round is at most `uptoVoteRound`.
+   * Returns the anchors newly committed, oldest first.
+   */
+  function advance(uptoVoteRound) {
+    const out = [];
+    try {
+      const lastWave = waveOfRound(Number(uptoVoteRound) - 1);
+      if (!Number.isFinite(lastWave) || lastWave < 0) return out;
+      if (_floorWave === null) _floorWave = lastWave;   // start from the present
+      // After a long stall the oldest certificates may be pruned; never walk
+      // further back than SHADOW_MAX_WALK_WAVES (counted, so it is visible).
+      if (lastWave - Math.max(_lastCommittedWave + 1, _floorWave) > SHADOW_MAX_WALK_WAVES) {
+        _floorWave = lastWave - SHADOW_MAX_WALK_WAVES;
+        _metrics.shadow_floor_resets++;
+      }
+      const startWave = Math.max(_lastCommittedWave + 1, _floorWave);
+      // Newest directly committable anchor at or below lastWave.
+      for (let w = lastWave; w >= startWave; w--) {
+        const { leader, anchor, committee } = _anchorOf(w);
+        if (!anchor) continue;
+        const { V } = thresholds(committee.length);
+        if (_votes(anchor, w, committee) < V) continue;
+        // Walk back from w to startWave.
+        const chain = [{ w, leader, anchor, direct: true }];
+        let head = anchor;
+        const skipped = [];
+        let undecided = false;
+        for (let k = w - 1; k >= startWave; k--) {
+          const prev = _anchorOf(k);
+          if (!prev.anchor && prev.leader) {
+            const found = _findInHistory(head, prev.leader, proposeRoundOf(k));
+            if (found === null) { undecided = true; break; }
+            if (found) prev.anchor = found;
+          }
+          if (!prev.anchor) { skipped.push({ w: k, leader: prev.leader }); continue; }
+          const p = _hasPath(head, prev.anchor);
+          if (p === null) { undecided = true; break; }
+          if (p) { chain.push({ w: k, leader: prev.leader, anchor: prev.anchor, direct: false }); head = prev.anchor; }
+          else skipped.push({ w: k, leader: prev.leader });
+        }
+        if (undecided) { _metrics.shadow_undecided_waits++; return out; }
+        for (const s of skipped) _record(s.w, { anchor: null, leader: s.leader, direct: false });
+        for (const c of chain.reverse()) {
+          _record(c.w, { anchor: c.anchor.hash, leader: c.leader, direct: c.direct });
+          if (c.direct) _metrics.shadow_direct_commits++; else _metrics.shadow_linked_commits++;
+          out.push({ wave: c.w, round: proposeRoundOf(c.w), anchor: c.anchor.hash, leader: c.leader, direct: c.direct });
+        }
+        _metrics.shadow_skipped_waves += skipped.length;
+        _lastCommittedWave = w;
+        break;
+      }
+    } catch (err) {
+      _metrics.shadow_errors++;
+    }
+    return out;
+  }
+
+  function _record(w, d) {
+    _decisions.set(w, d);
+    while (_decisions.size > decisionsKept) _decisions.delete(_decisions.keys().next().value);
+  }
+
+  /** Decision for a wave: { anchor, leader, direct } or undefined if not decided. */
+  function decisionAt(w) { return _decisions.get(w); }
+
+  /**
+   * Fingerprint of decided waves in [fromWave, toWave] (only waves this node
+   * decided). Nodes compare it over a range they have all decided.
+   */
+  function digest(fromWave, toWave) {
+    let d = shake256("tip-shadow-decisions-v1");
+    let count = 0;
+    let lo = null, hi = null;
+    const waves = [..._decisions.keys()].filter(w => w >= fromWave && w <= toWave).sort((a, b) => a - b);
+    for (const w of waves) {
+      const x = _decisions.get(w);
+      d = shake256(`${d}|${w}|${x.anchor || "-"}`);
+      count++;
+      if (lo === null) lo = w;
+      hi = w;
+    }
+    return { from_wave: fromWave, to_wave: toWave, count, first_wave: lo, last_wave: hi, digest: d };
+  }
+
+  function stats() {
+    return {
+      ..._metrics,
+      shadow_last_committed_wave: _lastCommittedWave,
+      shadow_floor_wave: _floorWave,
+      shadow_decisions_kept: _decisions.size,
+    };
+  }
+
+  return { advance, decisionAt, digest, stats };
+}
+
+module.exports = { createShadowDecider, thresholds, waveOfRound, proposeRoundOf, SHADOW_DECISIONS_KEPT };
