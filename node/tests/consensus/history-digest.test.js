@@ -108,6 +108,12 @@ describe("scripts/compare-history.js", () => {
 
   function serve(dag) {
     const a = express();
+    // Wrap answers as the node does: { ok, status, data }.
+    a.use((req, res, next) => {
+      const json = res.json.bind(res);
+      res.json = (body) => json({ ok: res.statusCode < 400, status: res.statusCode, data: body });
+      next();
+    });
     a.use("/v1", statsRoutes.createRouter({
       dag, config: { nodeId: "n", nodeRegisteredId: "n" }, consensus: { current: null }, network: { current: null },
     }));
@@ -129,9 +135,15 @@ describe("scripts/compare-history.js", () => {
     const c = await serve(dagWith(rounds, { 8: { state_merkle_root: "forked" } }));
     const same = await run([a, b]);
     expect(same.code).toBe(0);
-    expect(same.out).toMatch(/SAME: all 2 nodes hold the same 6 commit rows/);
+    expect(same.out).toMatch(/SAME: all 2 nodes applied the same 6 commits/);
     const diff = await run([a, b, c]);
     expect(diff.code).toBe(3);
-    expect(diff.out).toMatch(/first differing commit at round 8/);
+    expect(diff.out).toMatch(/applied history differs is at round 8/);
+    // Same applied history, different anchor counters: told apart, exit 4.
+    const d = await serve(dagWith(rounds, { 10: { consensus_index: 999 }, 12: { consensus_index: 1000 } }));
+    const drift = await run([a, d]);
+    expect(drift.code).toBe(4);
+    expect(drift.out).toMatch(/SAME: all 2 nodes applied the same 6 commits/);
+    expect(drift.out).toMatch(/consensus_index\) differ between nodes from round 10/);
   }, 20000);
 });
