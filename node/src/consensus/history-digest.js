@@ -11,7 +11,9 @@
  *                  + anchor_cert_hash + "|" + leader_node_id + "|"
  *                  + state_merkle_root + "|" + txs_merkle_root)
  * Two nodes with the same rows in the range return the same digest; the
- * first differing row is found by halving the range.
+ * first differing row is found by halving the range. state_digest chains the
+ * same lines without consensus_index, so a node whose anchor counter drifted
+ * but whose applied history is identical is told apart from a real split.
  *
  * © 2026 The AI Lab Intelligence Unobscured, Inc.
  * License: TIPCL-1.0
@@ -35,14 +37,25 @@ function _line(c) {
  * @param {Array<Object>} rows  commit rows in ascending round order
  * @returns {{ count:number, digest:string, first:Object|null, last:Object|null }}
  */
+// Same chain without consensus_index: what each commit applied. Nodes may
+// count anchors differently (the index is a local counter today) while
+// holding identical state; this digest separates the two.
+function _stateLine(c) {
+  return [
+    Number(c.round || 0), c.anchor_cert_hash || "", c.leader_node_id || "",
+    c.state_merkle_root || "", c.txs_merkle_root || "",
+  ].join("|");
+}
+
 function digestCommitRows(rows) {
   let d = shake256("tip-history-digest-v1");
-  for (const c of rows) d = shake256(`${d}|${_line(c)}`);
+  let sd = shake256("tip-history-state-digest-v1");
+  for (const c of rows) { d = shake256(`${d}|${_line(c)}`); sd = shake256(`${sd}|${_stateLine(c)}`); }
   const brief = (c) => (c ? {
     round: Number(c.round), consensus_index: Number(c.consensus_index || 0),
     anchor_cert_hash: c.anchor_cert_hash || null, state_merkle_root: c.state_merkle_root || null,
   } : null);
-  return { count: rows.length, digest: d, first: brief(rows[0]), last: brief(rows[rows.length - 1]) };
+  return { count: rows.length, digest: d, state_digest: sd, first: brief(rows[0]), last: brief(rows[rows.length - 1]) };
 }
 
 /**
