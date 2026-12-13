@@ -11,6 +11,27 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+**Organization key files: 12 recovery words and a VP handover** (scripts only; no
+consensus, schema or validation change, nodes never read these files)
+- `register-org.js` locks the organization key file with 12 random BIP39 words
+  (`tip-key-export-v3`, the same PBKDF2-SHA256 200k and AES-256-GCM as v2, only the
+  password differs) instead of the date of incorporation or founding. The file never
+  carries that date: no `incorporated` field, and a guard in `scripts/org-key-file.js`
+  refuses a date field, a value equal to the date, or a warning that names it. The
+  date is still used for the dedup proof and the Lab ledger.
+- By default the script hands the written file and its 12 words to the VP
+  (`scripts/vp-recovery-handover.js`, `POST <vp-url>/api/recovery/handover`, signed
+  with the approving VP key like the Lab ledger calls), prints the handover link and
+  its expiry for the organization's registered approver, deletes the local key file
+  and does not print the words. `--vp-url` is required unless `--no-handover`, which
+  keeps the file and prints the words once. If the handover fails, the file stays and
+  the words are printed once.
+- `readKeyFile` opens v3 files with the words and still opens v2 files with the date.
+  `register-node.js --operator-key-phrase`, `generate-link-claim.js --key-phrase` and
+  `attach-org-registry.js --org-key-phrase` take the words; the date options remain
+  for older files. `lab-org-id.js --confirm` also accepts `--lab-id`, `--tip-id` and
+  `--dedup-hash`, so a lost confirmation can be re-sent after the key file is gone.
+
 **Node 2.9.25: several roster roles for one team member** (commit rule, gated on
 `ORG_MEMBER_EXTRA_ROLES.ACTIVATION_MS` = 2026-12-13 20:00 UTC; every node, partners
 included, on 2.9.25 before it)
