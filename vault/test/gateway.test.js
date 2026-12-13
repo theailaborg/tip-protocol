@@ -87,6 +87,8 @@ test("share, open, adopt, then remove access", async () => {
   const mt = await ben.client.meta(P, up.object_id);
   assert.ok(!mt.header.stanzas.some((s) => s.t === "xwing"));
   assert.ok(equal((await ben.client.download({ place: P, id: up.object_id, identity: ben.session.owner })).data, data));
+  // a viewer holding both identities opens whichever lock the current header has
+  assert.ok(equal((await ben.client.download({ place: P, id: up.object_id, identity: [ben.session.owner, ben.session.shareIdentity] })).data, data));
   // Ben cannot remove Ana's own lock
   const ctx = await F.openHeader(mt.header, ben.session.owner);
   const evil = await F.rewriteStanzas(ctx, { removeKids: [ana.session.owner.kid] });

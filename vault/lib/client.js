@@ -51,9 +51,12 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   async function meta(place, id) { return call(place, "GET", `/v1/vault/objects/${id}`); }
 
   // Download and open from one place. Works from any single place on its own.
+  // identity may be one identity or a list (owner lock first, then share lock); the one
+  // whose lock is in the current header is used, so a lock swapped meanwhile still opens.
+  const pick = (h, identity) => { const list = Array.isArray(identity) ? identity : [identity]; return list.find((x) => h.stanzas.some((s) => s.kid === x.kid)) ?? list[0]; };
   async function download({ place, id, identity, onProgress }) {
     const mt = await meta(place, id);
-    const ctx = await F.openHeader(mt.header, identity);
+    const ctx = await F.openHeader(mt.header, pick(mt.header, identity));
     try {
       const unseal = await F.placeSealer(await F.placeKeyRaw(ctx, mt.slot));
       const parts = [];
@@ -71,7 +74,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   }
 
   async function record(place, id, identity) {
-    const mt = await meta(place, id); const ctx = await F.openHeader(mt.header, identity);
+    const mt = await meta(place, id); const ctx = await F.openHeader(mt.header, pick(mt.header, identity));
     try { return { record: await F.openRecord(ctx, mt.record), meta: mt }; } finally { F.wipeContext(ctx); }
   }
 
