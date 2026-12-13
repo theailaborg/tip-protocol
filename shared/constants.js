@@ -1432,6 +1432,14 @@ const KEY_RETIREMENT_ACTIVATION_MS = 1791504000000; // 2026-10-09 00:00:00 UTC m
 // the current key could otherwise keep its window open past the owner's
 // recovery. API-enforced always; commit-enforced from the activation above.
 const KEY_ROTATION_MAX_LEAD_MS = 24 * 60 * 60 * 1000;
+// Deterministic commit (Phase 1): from this DAG round (a propose round) every
+// node commits anchors by the same rule from the certificates alone (direct
+// commit at V votes, earlier anchors through paths, oldest first), seals only
+// on a quorum of previous-round parents, uses the committed rotation as the
+// committee, and numbers anchors by wave. A round, not a time: rounds are
+// carried in certificates, so every node crosses it at the same point. Set at
+// release to a round reached after every node runs the release; never means off.
+const DETERMINISTIC_COMMIT_ACTIVATION_ROUND = Number.MAX_SAFE_INTEGER;
 // Restart back-fill: a certificate parked for a missing parent longer than
 // BACKFILL_AFTER_MS makes the node pull certificates from a peer from just
 // below the gap (the catch-up sync request), checked every BACKFILL_INTERVAL_MS.
@@ -1548,6 +1556,7 @@ module.exports = {
   KEY_RETIREMENT_GRACE_MS,
   KEY_RETIREMENT_ACTIVATION_MS,
   SCORE_CAUSE_CHECK_ACTIVATION_MS,
+  DETERMINISTIC_COMMIT_ACTIVATION_ROUND,
   BACKFILL_AFTER_MS,
   BACKFILL_INTERVAL_MS,
   ENDPOINT_ANNOUNCE_RETRY_FIRST_MS,

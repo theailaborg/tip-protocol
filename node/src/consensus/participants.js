@@ -43,6 +43,7 @@
 
 const { CONSENSUS } = require("../../../shared/protocol-constants");
 const { getGenesisCommittee } = require("../genesis");
+const { activeAtRound } = require("./deterministic-commit");
 
 /**
  * Active committee at the given round.
@@ -76,6 +77,11 @@ function getActiveCommittee(dag, round, _K) {
   }
 
   if (rotationCommittee && rotationCommittee.length > 0) {
+    // From the deterministic-commit activation the committee is exactly the
+    // committed rotation: the registry filter below reads today's registry,
+    // so two nodes looking at the same round at different times could
+    // disagree. A suspended member leaves at the next rotation instead.
+    if (activeAtRound(round)) return [...rotationCommittee].sort();
     // Filter against current registry: a rotation might list a node that
     // has subsequently been suspended/revoked. The chain-of-trust walker
     // verifies the rotation chain cryptographically; runtime quorum

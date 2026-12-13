@@ -36,13 +36,7 @@ const SHADOW_DECISIONS_KEPT = 4096;        // waves remembered for comparison
 const SHADOW_WALK_MAX_CERTS = 20000;       // bound on one path search
 const SHADOW_MAX_WALK_WAVES = 500;         // furthest walk back after a stall
 
-/** f, Q and V for a committee of n. */
-function thresholds(n) {
-  const f = Math.floor((n - 1) / 3);
-  let q = 1;
-  while (2 * q - n <= f) q++;
-  return { n, f, Q: q, V: n - q + 1 };
-}
+const { thresholds } = require("../../../shared/quorum");
 
 const waveOfRound = (r) => Math.floor((r - 1) / 2);
 const proposeRoundOf = (w) => 2 * w + 1;
@@ -55,11 +49,21 @@ const proposeRoundOf = (w) => 2 * w + 1;
  * @param {Function} opts.committeeAt             (round) => sorted node ids
  * @param {number}   [opts.decisionsKept]
  */
-function createShadowDecider({ getCertificate, getCertificateByAuthorRound, getCertificatesByRound, committeeAt, decisionsKept = SHADOW_DECISIONS_KEPT }) {
+function createShadowDecider({
+  getCertificate, getCertificateByAuthorRound, getCertificatesByRound, committeeAt,
+  decisionsKept = SHADOW_DECISIONS_KEPT,
+  // Live use (deterministic commit) sets these; the shadow leaves them unset.
+  floorWave = null,              // never decide below this wave (W*)
+  lastCommittedWave = -1,        // resume point (persisted cursor)
+  canDecide = null,              // (wave) => false while the node cannot know wave's committee yet
+  requireParentQuorum = false,   // an anchor needs >= Q committee parents from round r - 1
+  maxWalkWaves = null,           // null: the shadow's stall bound; live use passes Infinity
+}) {
   // wave -> { anchor: hash | null, leader, direct: boolean }
   const _decisions = new Map();
-  let _lastCommittedWave = -1;   // newest wave whose anchor the shadow committed
-  let _floorWave = null;         // oldest wave this instance evaluates
+  let _lastCommittedWave = Number.isSafeInteger(lastCommittedWave) ? lastCommittedWave : -1;
+  let _floorWave = floorWave;    // oldest wave this instance evaluates
+  const _maxWalk = maxWalkWaves == null ? SHADOW_MAX_WALK_WAVES : maxWalkWaves;
   const _metrics = {
     shadow_direct_commits: 0,
     shadow_linked_commits: 0,
@@ -67,6 +71,7 @@ function createShadowDecider({ getCertificate, getCertificateByAuthorRound, getC
     shadow_undecided_waits: 0,
     shadow_errors: 0,
     shadow_floor_resets: 0,
+    shadow_committee_waits: 0,
   };
 
   function _leaderOf(w) {
@@ -80,6 +85,23 @@ function createShadowDecider({ getCertificate, getCertificateByAuthorRound, getC
     const { leader, committee } = _leaderOf(w);
     if (!leader) return { leader: null, anchor: null, committee };
     return { leader, anchor: getCertificateByAuthorRound(leader, proposeRoundOf(w)) || null, committee };
+  }
+
+  /**
+   * "valid", "invalid" or "wait": with requireParentQuorum an anchor needs at
+   * least Q distinct committee parents from exactly round r - 1; a parent not
+   * stored yet means wait. Without it every anchor is valid.
+   */
+  function _anchorStatus(anchor) {
+    if (!requireParentQuorum || anchor.round <= 1) return "valid";
+    const prevCommittee = new Set(committeeAt(anchor.round - 1) || []);
+    const backers = new Set();
+    for (const h of anchor.parent_hashes || []) {
+      const p = getCertificate(h);
+      if (!p) return "wait";
+      if (p.round === anchor.round - 1 && prevCommittee.has(p.author_node_id)) backers.add(p.author_node_id);
+    }
+    return backers.size >= thresholds(prevCommittee.size).Q ? "valid" : "invalid";
   }
 
   /** Distinct committee authors at the vote round naming `anchor` as a parent. */
@@ -157,18 +179,27 @@ function createShadowDecider({ getCertificate, getCertificateByAuthorRound, getC
       if (!Number.isFinite(lastWave) || lastWave < 0) return out;
       if (_floorWave === null) _floorWave = lastWave;   // start from the present
       // After a long stall the oldest certificates may be pruned; never walk
-      // further back than SHADOW_MAX_WALK_WAVES (counted, so it is visible).
-      if (lastWave - Math.max(_lastCommittedWave + 1, _floorWave) > SHADOW_MAX_WALK_WAVES) {
-        _floorWave = lastWave - SHADOW_MAX_WALK_WAVES;
+      // further back than the bound (counted, so it is visible).
+      if (lastWave - Math.max(_lastCommittedWave + 1, _floorWave) > _maxWalk) {
+        _floorWave = lastWave - _maxWalk;
         _metrics.shadow_floor_resets++;
       }
       const startWave = Math.max(_lastCommittedWave + 1, _floorWave);
-      // Newest directly committable anchor at or below lastWave.
-      for (let w = lastWave; w >= startWave; w--) {
+      // Never decide past a wave whose committee the node cannot know yet.
+      let topWave = lastWave;
+      if (typeof canDecide === "function") {
+        while (topWave >= startWave && !canDecide(topWave)) topWave--;
+        if (topWave < lastWave) _metrics.shadow_committee_waits++;
+      }
+      // Newest directly committable anchor at or below topWave.
+      for (let w = topWave; w >= startWave; w--) {
         const { leader, anchor, committee } = _anchorOf(w);
         if (!anchor) continue;
         const { V } = thresholds(committee.length);
         if (_votes(anchor, w, committee) < V) continue;
+        const st = _anchorStatus(anchor);
+        if (st === "wait") { _metrics.shadow_undecided_waits++; return out; }
+        if (st === "invalid") continue;
         // Walk back from w to startWave.
         const chain = [{ w, leader, anchor, direct: true }];
         let head = anchor;
@@ -182,6 +213,9 @@ function createShadowDecider({ getCertificate, getCertificateByAuthorRound, getC
             if (found) prev.anchor = found;
           }
           if (!prev.anchor) { skipped.push({ w: k, leader: prev.leader }); continue; }
+          const pst = _anchorStatus(prev.anchor);
+          if (pst === "wait") { undecided = true; break; }
+          if (pst === "invalid") { skipped.push({ w: k, leader: prev.leader }); continue; }
           const p = _hasPath(head, prev.anchor);
           if (p === null) { undecided = true; break; }
           if (p) { chain.push({ w: k, leader: prev.leader, anchor: prev.anchor, direct: false }); head = prev.anchor; }
