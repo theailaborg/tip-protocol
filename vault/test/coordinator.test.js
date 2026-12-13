@@ -1,0 +1,140 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, rm, readdir, readFile, writeFile, cp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { identityBook, startPlaces, person } from "./helpers.js";
+import { createCoordinator } from "../coordinator/coordinator.js";
+import { wrapSealKeysForAudit } from "../lib/client.js";
+import { kem, sig } from "../lib/pq.js";
+import { randomBytes, equal } from "../lib/util.js";
+import { tombstone as TOMB, placeRoot as PLACE } from "../lib/signed.js";
+
+const book = identityBook();
+const auditSig = sig.keygen(), auditKem = kem.keygen();
+// Five places: The AI Lab on two clouds in three regions, plus two partner organizations.
+const LAYOUT = [
+  { region: "us-e", domain: "lab-cloud-a", org: "the-ai-lab" },
+  { region: "us-w", domain: "lab-cloud-b", org: "the-ai-lab" },
+  { region: "in", domain: "lab-cloud-a", org: "the-ai-lab" },
+  { region: "eu", domain: "partner-eu", org: "partner-eu" },
+  { region: "za", domain: "partner-za", org: "partner-za" },
+];
+const net = await startPlaces(5, book, { cfg: (i) => ({ auditPub: auditSig.publicKey, region: LAYOUT[i].region, domain: LAYOUT[i].domain }) });
+const coordDir = await mkdtemp(join(tmpdir(), "tip-vault-coord-"));
+const placesCfg = net.places.map((p, i) => ({ id: p.id, url: p.url, ...LAYOUT[i] }));
+const coord = await createCoordinator({ dataDir: coordDir, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true });
+const C = { url: `http://127.0.0.1:${coord.port}` };
+test.after(async () => { await coord.close(); await net.stop(); await rm(coordDir, { recursive: true, force: true }); });
+
+const ana = await person(book, "tip://id/US-a100000000000001");
+const ben = await person(book, "tip://id/US-b100000000000002");
+const rd = (buf) => (a, b) => buf.subarray(a, b);
+const segDir = (placeIdx, id) => join(net.places[placeIdx].gw.store ? "" : "", "");
+
+async function storeAndRegister(data, { residency = null, primary = 0, want = 3 } = {}) {
+  const P = net.places[primary];
+  const up = await ana.client.upload({ place: P, slot: 0, length: data.length, readData: rd(data), recipients: [ana.session.owner], meta: { name: "x.bin" } });
+  const r = await ana.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: P.id, slot: 0 }, residency, want, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey) });
+  return { up, r };
+}
+
+test("register: three copies on three regions over two clouds, each restorable on its own, roots signed by the audit service", async () => {
+  const data = randomBytes(2_600_000);
+  const { up, r } = await storeAndRegister(data);
+  assert.equal(r.copies.length, 3);
+  assert.equal(new Set(r.copies.map((c) => c.region)).size, 3);
+  assert.ok(new Set(r.copies.map((c) => c.domain)).size >= 2);
+  assert.ok(r.copies.every((c) => PLACE.verify(c.signed_root, auditSig.publicKey)));
+  for (const c of r.copies) {
+    const P = net.places.find((p) => p.id === c.place_id);
+    const got = await ana.client.download({ place: P, id: up.object_id, identity: ana.session.owner });
+    assert.ok(equal(got.data, data), `restore from ${c.place_id} alone`);
+  }
+  assert.ok(["protected", "kept-3-places"].includes(r.protected));
+});
+
+test("audit: every copy passes when honest", async () => {
+  const rep = await coord.auditAll();
+  assert.ok(rep.length >= 3); assert.ok(rep.every((x) => x.state === "healthy"), JSON.stringify(rep));
+});
+
+test("a corrupted copy goes late, suspect, lost, then is rebuilt elsewhere", async () => {
+  const data = randomBytes(3_100_000);
+  const { up, r } = await storeAndRegister(data);
+  const victim = r.copies.find((c) => c.place_id !== "place-0");
+  const P = net.places.find((p) => p.id === victim.place_id);
+  // Corrupt every segment of that copy (bit rot across the whole file).
+  for (let i = 0; i < up.n; i++) { const s = await P.gw.store.getSegment(up.object_id, i); s[100] ^= 1; s[s.length - 50] ^= 1; await P.gw.store.putSegment(up.object_id, i, s); }
+  const states = [];
+  for (let k = 0; k < 3; k++) { await coord.auditAll(); states.push((await coord.load(up.object_id)).copies.find((c) => c.place_id === victim.place_id).state); }
+  assert.deepEqual(states, ["late", "suspect", "lost"]);
+  const o = await coord.load(up.object_id);
+  const live = o.copies.filter((c) => c.state !== "lost");
+  assert.equal(live.length, 3, "repaired back to three copies");
+  const fresh = live.find((c) => !r.copies.some((x) => x.place_id === c.place_id));
+  assert.ok(fresh, "a new place holds the rebuilt copy");
+  const got = await ana.client.download({ place: net.places.find((p) => p.id === fresh.place_id), id: up.object_id, identity: ana.session.owner });
+  assert.ok(equal(got.data, data));
+});
+
+test("a place that answers with another place's bytes fails the audit", async () => {
+  const data = randomBytes(1_400_000);
+  const { up, r } = await storeAndRegister(data);
+  const [a, b] = r.copies;
+  const PA = net.places.find((p) => p.id === a.place_id), PB = net.places.find((p) => p.id === b.place_id);
+  // Place B throws its own copy away and serves place A's sealed bytes instead.
+  for (let i = 0; i < up.n; i++) await PB.gw.store.putSegment(up.object_id, i, await PA.gw.store.getSegment(up.object_id, i));
+  await PB.gw.store.putLeaves(up.object_id, await PA.gw.store.getLeaves(up.object_id));
+  const o = await coord.load(up.object_id);
+  const res = await coord.auditOne(o, o.copies.find((c) => c.place_id === b.place_id), "forward-test");
+  assert.equal(res.ok, false);
+});
+
+test("a place that loses the file is replaced; residency limits where repairs go", async () => {
+  const data = randomBytes(800_000);
+  const { up, r } = await storeAndRegister(data, { residency: ["us-e", "us-w", "eu"] });
+  assert.ok(r.copies.every((c) => ["us-e", "us-w", "eu"].includes(c.region)));
+  const victim = r.copies.find((c) => c.place_id !== "place-0");
+  await net.places.find((p) => p.id === victim.place_id).gw.store.deleteObjectData(up.object_id);
+  await coord.auditAll();
+  const o = await coord.load(up.object_id);
+  assert.equal(o.copies.find((c) => c.place_id === victim.place_id).state, "lost");
+  const live = o.copies.filter((c) => c.state !== "lost");
+  assert.ok(live.every((c) => ["us-e", "us-w", "eu"].includes(placesCfg.find((p) => p.id === c.place_id).region)), "repair stayed inside the chosen regions");
+  assert.ok(o.events.some((e) => /no healthy copy|copied|failed/.test(e.what)));
+});
+
+test("a deletion beats repair: copies are deleted everywhere and never rebuilt", async () => {
+  const data = randomBytes(600_000);
+  const { up, r } = await storeAndRegister(data);
+  const t = TOMB.sign({ t: "tip-vault-tombstone", v: 1, object_id: up.object_id, owner: ana.tipId, at: Date.now() }, ana.dev.secretKey);
+  const res = await ana.client.call(C, "POST", `/v1/coord/objects/${up.object_id}/delete`, { tombstone: t });
+  assert.ok(res.results.every((x) => x.ok));
+  // A place loses its (deleted) data; the audit must not bring it back.
+  await net.places.find((p) => p.id === r.copies[1].place_id).gw.store.deleteObjectData(up.object_id);
+  await coord.auditAll();
+  const o = await coord.load(up.object_id);
+  assert.equal(o.tombstoned, true);
+  assert.equal(o.copies.length, 3, "no new copies after deletion");
+  for (const c of r.copies) { const m = await net.places.find((p) => p.id === c.place_id).gw.store.getMeta(up.object_id); assert.ok(!m || m.state === "deleted"); }
+});
+
+test("a share made at one place reaches every copy through reconcile", async () => {
+  const data = randomBytes(300_000);
+  const { up, r } = await storeAndRegister(data);
+  const P0 = net.places.find((p) => p.id === r.copies[0].place_id);
+  await ana.client.share({ places: [P0], id: up.object_id, owner: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
+  await coord.reconcile(up.object_id);
+  const far = net.places.find((p) => p.id === r.copies[2].place_id);
+  const got = await ben.client.download({ place: far, id: up.object_id, identity: ben.session.shareIdentity });
+  assert.ok(equal(got.data, data));
+});
+
+test("the owner sees copy states; another person cannot", async () => {
+  const lib = (await ana.client.library(net.places[0])).objects;
+  const id = lib.find((o) => !o.deleted).object_id;
+  const s = await ana.client.call(C, "GET", `/v1/coord/objects/${id}`);
+  assert.ok(s.copies.length >= 1);
+  await assert.rejects(ben.client.call(C, "GET", `/v1/coord/objects/${id}`), /Unknown file/);
+});
