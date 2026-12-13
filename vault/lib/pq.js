@@ -1,0 +1,38 @@
+// Post-quantum primitives through one small interface, so the implementation can switch to
+// native WebCrypto ML-KEM and ML-DSA when every browser ships them (spec section 9).
+import { XWing } from "@noble/post-quantum/hybrid.js";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+
+export const kem = {
+  name: "X-Wing (ML-KEM-768 + X25519)",
+  keygen: () => { const k = XWing.keygen(); return { publicKey: k.publicKey, secretKey: k.secretKey }; },
+  encapsulate: (pub) => { const r = XWing.encapsulate(pub); return { ct: r.cipherText, ss: r.sharedSecret }; },
+  decapsulate: (ct, sk) => XWing.decapsulate(ct, sk),
+};
+
+// Every vault signature carries its own context string (FIPS 204 ctx), so no vault
+// signature can ever verify as a TIP transaction, which uses the empty context.
+export const CTX = Object.freeze({
+  deviceCert: "tip-vault-device-cert-v1",
+  vaultKey: "tip-vault-key-v1",
+  request: "tip-vault-request-v1",
+  receipt: "tip-vault-receipt-v1",
+  grant: "tip-vault-grant-v1",
+  header: "tip-vault-header-v1",
+  library: "tip-vault-library-v1",
+  tombstone: "tip-vault-tombstone-v1",
+  place: "tip-vault-place-v1",
+  checkpoint: "tip-vault-checkpoint-v1",
+  witness: "tip-vault-witness-v1",
+});
+
+const enc = new TextEncoder();
+export const sig = {
+  name: "ML-DSA-65",
+  keygen: (seed) => ml_dsa65.keygen(seed),
+  sign: (msg, sk, ctx) => ml_dsa65.sign(msg, sk, { context: enc.encode(ctx) }),
+  verify: (s, msg, pub, ctx) => { try { return ml_dsa65.verify(s, msg, pub, { context: enc.encode(ctx) }); } catch { return false; } },
+  // Plain FIPS 204 verify with the empty context, as TIP nodes do. Used only in tests that
+  // prove a vault signature never passes as a TIP signature.
+  verifyPlain: (s, msg, pub) => { try { return ml_dsa65.verify(s, msg, pub); } catch { return false; } },
+};
