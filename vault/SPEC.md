@@ -88,7 +88,7 @@ kek  = HKDF(ss, salt, "tip-vault wrap v1|" || kid || "|" || b64(SHA-256(ct)))
 wk   = AES-GCM(kek, iv, fk, kid)
 ```
 
-Only the owner changes the shared header (stanza list and MAC); every header change is an owner-signed header update with a counter. On first open a recipient makes its own symmetric stanza and stores it beside its grant as a recipient-signed "own lock" statement; it never touches the shared header. Openers look for their own lock first, then the header. Every opener recomputes `kc` and the header MAC before using the key. The stanza MAC only proves the writer knew `fk`; who may open a file is decided by owner-signed grants (section 8).
+The shared header (stanza list and MAC) changes only through the file's history (section 13). On first open a co-owner or reader makes its own symmetric stanza and stores it beside the file as a signed "own lock" statement; it never touches the shared header. Openers look for their own lock first, then the header. Every opener recomputes `kc` and the header MAC before using the key. The stanza MAC only proves the writer knew `fk`; who may open a file is decided by its history.
 
 ## 6. Per-place outer seal
 
@@ -123,17 +123,17 @@ All signatures are ML-DSA-65 with a FIPS 204 context string. TIP transactions us
 | vault key entry | TIP-ID identity key | `tip-vault-key-v1` |
 | request | device key | `tip-vault-request-v1` |
 | receipt | device key | `tip-vault-receipt-v1` |
-| grant | device key | `tip-vault-grant-v1` |
-| header update | device key | `tip-vault-header-v1` |
+| change (one step of a file's history) | an owner's device key | `tip-vault-change-v1` |
+| order (puts a change in the history) | audit service | `tip-vault-seq-v1` |
 | library state | device key | `tip-vault-library-v1` |
 | tombstone | device key | `tip-vault-tombstone-v1` |
-| own lock (recipient) | recipient's device key | `tip-vault-self-lock-v1` |
+| own lock (co-owner or reader) | that person's device key | `tip-vault-self-lock-v1` |
 | account record | account key (from the AMK) | `tip-vault-account-v1` |
 | place root | audit service | `tip-vault-place-v1` |
 | checkpoint | key log | `tip-vault-checkpoint-v1` |
 | witness cosignature | outside witness | `tip-vault-witness-v1` |
 
-The receipt binds the object id, `core_hash`, sizes, the record hash, the hash of the first header and the root of the unsealed segments. A grant with `perms: "none"` is a signed removal; per recipient the statement with the newest `issued_at` wins everywhere. The owner's TIP-ID is part of the header core, so the object id depends on the owner, and a place accepts a direct upload only from the owner the header names. A receipt sent with a direct upload must be dated now. Statements the audit service relays (header changes, grants, own locks, tombstones) must be dated after the owner's receipt and not in the future. Copies made by the audit service carry the owner's receipt, header update and grants, and the receiving place verifies each against the owner's TIP-ID key that was valid at the statement's own time, so a later key change does not break repair and a bad source place cannot pass on a forged header or grant.
+The receipt binds the object id, `core_hash`, sizes, the record hash, the hash of the first header and the root of the unsealed segments. The creator's TIP-ID is part of the header core, so the object id depends on the creator, and a place accepts a direct upload only from the creator the header names. A receipt sent with a direct upload must be dated now. Statements the audit service relays (own locks, tombstones) must be dated after the creator's receipt and not in the future. Copies made by the audit service carry the creator's receipt, the first header and the whole history, and the receiving place checks every signature against the TIP-ID key that was valid at each statement's own time and replays every change, so a later key change does not break repair and a bad source place cannot pass on a forged header, owner or share.
 
 The device certificate is built by the identity side (TIP plugin or app) from a fixed template; it accepts only a device public key from the vault page, lasts at most 12 hours, and binds SHA-256 of the full identity public key.
 
@@ -156,14 +156,45 @@ An append-only log (RFC 6962 hashing, RFC 9162 proofs) holds vault key entries, 
 
 ## 12. Deletion
 
-A delete is an owner-signed tombstone. A place accepts one only for a file it holds and only from that file's owner. Places stop serving at once, purge a full delay (default 7 days) after they receive the tombstone, never from a date the signer chose, and keep tombstones forever. The audit service keeps a list of places that missed a tombstone and retries them on every pass until each confirms. Places answer audits for a deleted file with the tombstone; the audit service verifies it, stops repair for good and sends it to every other copy, so a deletion that reached any one place reaches all of them. A tombstone always beats a pending repair. A legal hold blocks the purge and overrides the tombstone until released.
+A delete is either a change in the file's history (section 13: the creator alone, or a request by one owner approved by a second owner) or, when the audit service is unreachable, the creator's own signed tombstone sent straight to each place. A place accepts a direct tombstone only for a file it holds, only from its creator, and only while the creator is still an owner. Places stop serving at once, purge a full delay (default 7 days) after they receive the tombstone, never from a date the signer chose, and keep tombstones forever. The audit service keeps a list of places that missed a tombstone and retries them on every pass until each confirms. Places answer audits for a deleted file with the tombstone; the audit service verifies it, stops repair for good and sends it to every other copy, so a deletion that reached any one place reaches all of them. A tombstone always beats a pending repair. A legal hold blocks the purge and overrides the tombstone until released.
 
-## 13. Known limits (alpha)
+## 13. File history: owners, sharing, deletion and CTID links
+
+Each file has one ordered history. A change is signed by one owner's device key:
+
+```
+change = { t: "tip-vault-change", v: 1, object_id, seq, prev, by, at, ops: [op, ...] }   (1 to 8 ops)
+prev   = seq 1: b64(SHA-256("tip-vault change start v1|" || object_id)); else b64(SHA-256("tip-vault change v1|" || canon(previous signed change)))
+order  = { t: "tip-vault-seq", v: 1, object_id, seq, change_hash, at }  signed by the audit service
+```
+
+Owners send changes to the audit service, which accepts one only if it is signed by the device of the TIP-ID it names (the sender), dated within 5 minutes of now, next in order (`seq` and `prev`), and allowed by the rules below. It countersigns it, keeps it, and sends every copy the changes it is missing, in order, retrying unreachable copies on every pass. Places accept changes only from the audit service and only in order, and check again: the owner's signature at the change's own time, the audit service's order, the rules, that the change is not dated before the file was stored, and that it was put in order within 5 minutes of being made. One change at a time per file, so two owners cannot both take the next place; the second is asked to retry.
+
+Operations and rules (lib/state.js, the same code in places, the audit service and clients):
+
+- `share {to, kid}` and `unshare {to}`: give or end open-only access for a TIP-ID.
+- `add-owner {to, kind, kid}` (`kind` is `person` or `org`) and `remove-owner {to}`. Owners open, share, add or remove owners, and ask to delete. The last owner cannot be removed. Only the creator can remove the creator. An owner's waiting deletion request ends when that owner is removed.
+- `header {header_hash}` with the new header: the core cannot change; a lock may be added only for a person the same change names; the header may hold only locks of current owners and readers; no current owner's or reader's lock may be removed.
+- `delete-request`: from the creator it deletes at once. From any other owner it waits. `delete-approve {request_seq}`: a second owner approves; the approver must not be the asker, and must not have brought the asker in or been brought in by them, directly or through someone they added, unless the approver is the creator. So one taken-over account cannot add a helper and delete. `delete-cancel`: any owner ends a waiting request.
+- `ctid {ctid, media_id}`: link a CTID made for this file; `media_id` is SHAKE-256 (32 bytes) of the file, the fingerprint the CTID's public record holds. Clients show a link as matching only after checking the record holds the file's own fingerprint.
+
+An organization owner is an organization's TIP-ID; whoever holds that TIP-ID (the people who manage its Team page) opens the file with the organization's own vault. Clients that do not hold every header check the history with `{ headers: false }`: every signature, every order and every people rule, so a place cannot label a file it made itself as coming from someone else.
+
+The audit service keeps notices per TIP-ID for the VP Inbox: owners hear when an owner is added or removed and when a deletion is asked for, approved or cancelled; a person hears when a file is shared with them. VP reads them with its own relay token, only for a person signed in to VP.
+
+## 14. Where copies live
+
+A file asks for 1 to 3 copies. One copy is allowed only where that place keeps a separate backup that meets every rule in lib/places.js: another region, another account, deletion locked for at least 7 days, and a restore tested within 92 days. Otherwise the audit service keeps two. Such a file is labelled "1 place, backed up", never "Protected", which needs three copies with three organizations in three regions.
+
+## 15. Known limits (alpha)
 
 - The browser vault page receives the TIP-ID identity secret key from the existing key helper to sign the device certificate, as a hex string that cannot be wiped. The spec's target is that the identity side (plugin or app) signs the certificate from the fixed template and the vault page never sees the identity key.
 - The vault passkey's relying party is the VP host during the alpha, not a dedicated vault host.
 - The master key is held as raw bytes in the page, not as a non-extractable WebCrypto key.
-- After the owner changes their TIP-ID key, recipients see older shared files as "sender not verified" until key history is served to the page.
+- After an owner or the creator changes their TIP-ID key, other people see older files as "not verified" until key history is served to the page.
+- People a file is shared with, and its co-owners, can see the whole history of that file, including who else can open it.
+- Changes need the audit service. While it is down, files still open from any place, and the creator can still delete directly, but nobody can share, add or remove owners, or approve a deletion.
+- Removing someone stops access from then on. A copy they already saved cannot be taken back, and a removed owner keeps the file key they already had.
 - A TIP-ID key that leaked before it was rotated out can still sign statements dated inside its own validity window for files stored before the rotation.
 - The key log's answer for one TIP-ID has no completeness proof, so a dishonest log could leave out a newer vault key when a sender looks it up; owners see their own entries at every unlock. Running at least two outside witnesses is recommended.
 - The library is the union of what every place lists; signed library states with counters are logged but not yet enforced by the page.
