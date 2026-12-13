@@ -117,6 +117,8 @@ test("a deletion beats repair: copies are deleted everywhere and never rebuilt",
   const o = await coord.load(up.object_id);
   assert.equal(o.tombstoned, true);
   assert.equal(o.copies.length, 3, "no new copies after deletion");
+  const after = o.events.slice(o.events.findIndex((e) => e.what === "tombstone received") + 1);
+  assert.deepEqual(after, [], "the audit service never even tries to audit or repair a deleted file");
   for (const c of r.copies) { const m = await net.places.find((p) => p.id === c.place_id).gw.store.getMeta(up.object_id); assert.ok(!m || m.state === "deleted"); }
 });
 

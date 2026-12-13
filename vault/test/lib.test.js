@@ -74,10 +74,14 @@ test("segments of another file cannot be spliced in", async () => {
 test("key commitment: a valid-looking stanza around another file key is refused", async () => {
   const o = await F.sealBytes(randomBytes(5000), [owner, friendR]);
   const ctx = await F.openHeader(o.header, owner);
-  // Crafted by a malicious sharer who knows the salt: same kid, different file key.
-  const fake = await F.createFile(10, [friendR]);
-  const bad = structuredClone(o.header); bad.stanzas[1] = fake.header.stanzas[0];
-  await assert.rejects(F.openBytes({ header: bad, segments: o.segments }, friend), /commitment|authentication|altered/);
+  // A malicious sharer keeps the fixed core (and its commitment) but locks a different
+  // file key for the friend and re-seals the header with that key, so the header seal
+  // passes. Only the key commitment can catch this, at header open, before any segment.
+  const otherKey = randomBytes(32);
+  const fakeCtx = { header: { ...structuredClone(o.header), stanzas: [] }, fk: otherKey, salt: unb64(o.header.salt) };
+  const bad = await F.rewriteStanzas(fakeCtx, { add: [friendR] });
+  assert.equal(F.coreCanon(bad), F.coreCanon(o.header));
+  await assert.rejects(F.openHeader(bad, friend), /key commitment mismatch/);
   F.wipeContext(ctx);
 });
 
