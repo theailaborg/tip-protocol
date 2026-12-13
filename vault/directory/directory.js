@@ -176,7 +176,7 @@ export function createWitness({ sk, logPub }) {
 if (import.meta.url === `file://${process.argv[1]}`) {
   const { readFileSync } = await import("node:fs");
   const { createIdentityResolver } = await import("../server/identity.js");
-  const { remoteWitness } = await import("./witness-server.js");
+  const { remoteWitness } = await import("./remote-witness.js");
   const env = process.env; const k = JSON.parse(readFileSync(env.VAULT_LOG_KEY_FILE, "utf8"));
   const d = await createDirectory({ dataDir: env.VAULT_DATA_DIR ?? "./keylog", logSk: unb64(k.sig_sk), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), witnesses: (env.VAULT_WITNESS_URLS ?? "").split(",").filter(Boolean).map((u) => remoteWitness(u)), port: Number(env.VAULT_PORT ?? 7680), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN });
   console.log(`[vault key log] listening on ${d.port}`);
