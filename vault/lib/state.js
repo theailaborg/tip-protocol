@@ -12,6 +12,15 @@ import { headerHash } from "./signed.js";
 export const TIP_ID_RE = /^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/;
 export const CTID_RE = /^tip:\/\/c\/[A-Za-z0-9][A-Za-z0-9-]{4,90}$/;
 export const MAX_LOG = 1024;      // changes kept per file
+// Past MAX_LOG, a file keeps taking changes that only remove someone or let the creator delete,
+// up to this many more, so a full history can never freeze a file or keep a bad owner in.
+export const LOG_RESERVE = 256;
+// The history of one file may hold this much (its JSON, headers included), plus the same kind of
+// reserve for changes that only remove people.
+export const MAX_LOG_BYTES = 8 << 20;
+export const LOG_RESERVE_BYTES = 2 << 20;
+// A change that only removes people, links, or lets the creator delete.
+export const isRemovalOnly = (st, b) => Array.isArray(b?.ops) && b.ops.length > 0 && b.ops.every((o) => ["remove-owner", "unshare", "team-unlock", "header", "ctid-unlink"].includes(o?.op) || (o?.op === "delete-request" && (b.as ?? b.by) === st.creator));
 export const MAX_PEOPLE = 256;    // owners plus people a file is shared with
 export const MAX_OPS = 8;         // operations in one change
 const KINDS = new Set(["person", "org"]);
@@ -29,7 +38,7 @@ export async function changeHash(change) { return b64(await sha256("tip-vault ch
 export async function initialState({ objectId, creator, header, at = 0 }) {
   if (!TIP_ID_RE.test(creator ?? "")) bad("bad creator");
   const kids = {}; for (const s of header.stanzas) kids[s.kid] = creator;
-  return { object_id: objectId, creator, seq: 0, head: await startHash(objectId), header_hash: await headerHash(header), owners: { [creator]: { added_by: null, kid: null, kind: "person", at } }, readers: {}, editors: {}, kids, deletion: null, deleted: false, ctids: [] };
+  return { object_id: objectId, creator, seq: 0, head: await startHash(objectId), header_hash: await headerHash(header), owners: { [creator]: { added_by: null, kid: null, kind: "person", at } }, readers: {}, editors: {}, introduced: {}, kids, deletion: null, deleted: false, ctids: [] };
 }
 
 export const isOwner = (st, tip) => !!tip && Object.hasOwn(st.owners, tip);
@@ -40,10 +49,12 @@ export const teamLock = (st, tip) => { const e = tip && st.editors && Object.has
 export const canOpen = (st, tip) => !st.deleted && (isOwner(st, tip) || isReader(st, tip) || !!teamLock(st, tip));
 export const people = (st) => [...Object.keys(st.owners), ...Object.keys(st.readers), ...Object.keys(st.editors ?? {})];
 
-// Who brought a person in, then who brought that person in, back to the creator.
+// Everyone who ever brought a person in as an owner, then everyone who brought those in, and so
+// on. Kept forever (st.introduced): removing someone in the middle never cuts the chain
+// (security review round 3, finding 1).
 function lineage(st, tip) {
-  const seen = new Set(); let cur = st.owners[tip]?.added_by ?? null;
-  while (cur && !seen.has(cur)) { seen.add(cur); cur = st.owners[cur]?.added_by ?? null; }
+  const intro = st.introduced ?? {}, seen = new Set(), todo = [...(intro[tip] ?? []), st.owners[tip]?.added_by].filter(Boolean);
+  while (todo.length) { const t = todo.pop(); if (seen.has(t)) continue; seen.add(t); for (const x of intro[t] ?? []) todo.push(x); const a = st.owners[t]?.added_by; if (a) todo.push(a); }
   return seen;
 }
 // Two owners approve a deletion together only if neither brought the other in, directly or
@@ -63,8 +74,10 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
   if (st.deleted) bad("this file was deleted");
   if (b.object_id !== st.object_id) bad("change is for another file");
   if (b.seq !== st.seq + 1 || b.prev !== st.head) bad("change is out of order");
-  if (st.seq + 1 > MAX_LOG) bad("this file has too many changes");
   if (!Array.isArray(b.ops) || !b.ops.length || b.ops.length > MAX_OPS) bad("bad operation list");
+  // A full history still takes changes that only remove people (or the creator's deletion).
+  const removalOnly = isRemovalOnly(st, b);
+  if (st.seq + 1 > MAX_LOG && !(removalOnly && st.seq + 1 <= MAX_LOG + LOG_RESERVE)) bad("this file has too many changes");
   if (!Number.isSafeInteger(b.at)) bad("bad time");
   const editorOf = async (org, tip) => { if (!isEditor) bad("the organization's team cannot be checked here"); return !!(await isEditor(org, tip, b.at)); };
   let actor = b.by;
@@ -74,7 +87,9 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
     actor = b.as;
   } else if (!isOwner(st, b.by)) bad("only an owner, or an editor of an organization that owns it, can change this file");
   const via = b.as != null ? { via: b.by } : {};
-  const s = structuredClone(st); s.editors = s.editors ?? {};
+  const s = structuredClone(st); s.editors = s.editors ?? {}; s.introduced = s.introduced ?? {};
+  // An approval cannot ride with changes to who the owners are (review round 3, finding 1).
+  if (b.ops.some((o) => o?.op === "delete-approve") && b.ops.some((o) => ["add-owner", "remove-owner"].includes(o?.op))) bad("approve a deletion on its own, not together with owner changes");
   const named = new Map(); // kid -> TIP-ID, locks this change adds
   let headerOp = null;
   for (const op of b.ops) {
@@ -92,7 +107,9 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
         if (!TIP_ID_RE.test(op.to ?? "") || isOwner(s, op.to) || !KINDS.has(op.kind)) bad("cannot add that owner");
         if (typeof op.kid !== "string" || !op.kid.startsWith("xw:") || op.kid.length > 64) bad("bad lock id");
         delete s.readers[op.to]; delete s.editors[op.to];
-        s.owners[op.to] = { added_by: actor, ...via, kid: op.kid, kind: op.kind, at: b.at }; named.set(op.kid, op.to); break;
+        s.owners[op.to] = { added_by: actor, ...via, kid: op.kid, kind: op.kind, at: b.at }; named.set(op.kid, op.to);
+        if (!(s.introduced[op.to] ?? []).includes(actor)) s.introduced[op.to] = [...(s.introduced[op.to] ?? []), actor].slice(-64);
+        break;
       }
       case "remove-owner": {
         if (!isOwner(s, op.to)) bad("that TIP-ID is not an owner");
@@ -119,6 +136,8 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
         if (op.request_seq !== d.seq) bad("that is not the waiting deletion");
         if (actor === d.requested_by) bad("a second owner must approve");
         if (actor !== s.creator && !independent(s, actor, d.requested_by)) bad("an owner who brought the other in, or was brought in by them, cannot approve");
+        // Only someone who was already an owner when the deletion was asked for can approve it.
+        if (actor !== s.creator && !(s.owners[actor]?.at < d.at)) bad("an owner added after the request cannot approve it");
         if (!isOwner(s, d.requested_by)) bad("the owner who asked is no longer an owner");
         s.deleted = true; d.approved_by = actor; if (b.as != null) d.approved_via = b.by; d.approved_seq = b.seq; break;
       }
@@ -131,6 +150,10 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
         if (s.ctids.some((c) => c.ctid === op.ctid)) bad("that CTID is already linked");
         if (s.ctids.length >= 8) bad("too many CTIDs");
         s.ctids.push({ ctid: op.ctid, media_id: op.media_id, by: actor, ...via, at: b.at }); break;
+      }
+      case "ctid-unlink": {
+        if (!s.ctids.some((c) => c.ctid === op.ctid)) bad("that CTID is not linked");
+        s.ctids = s.ctids.filter((c) => c.ctid !== op.ctid); break;
       }
       case "team-lock": {
         // A lock of their own for a current editor of an organization that owns the file.
@@ -147,7 +170,9 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
     }
   }
   if (people(s).length > MAX_PEOPLE) bad("too many people on this file");
-  if (!headers) { s.seq = b.seq; s.head = await changeHash(change); return { state: s, header: prevHeader }; }
+  // Without the headers, still track which header the history says is current, so a client
+  // can check the header a place serves is that one (security review round 3, finding 4).
+  if (!headers) { if (headerOp) s.header_hash = headerOp.header_hash; s.seq = b.seq; s.head = await changeHash(change); return { state: s, header: prevHeader }; }
   let header = prevHeader;
   if (headerOp) {
     if (!newHeader) bad("missing header");
@@ -155,6 +180,11 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
     if (coreCanon(newHeader) !== coreCanon(prevHeader)) bad("the fixed part of the header cannot change");
     if (headerOp.header_hash !== await headerHash(newHeader)) bad("header hash mismatch");
     const before = new Set(prevHeader.stanzas.map((x) => x.kid)), after = new Set(newHeader.stanzas.map((x) => x.kid));
+    // A lock that stays must stay exactly as it was: nobody can swap someone's lock for one they
+    // cannot open under the same id (security review round 3, finding 2).
+    const prevBy = new Map(prevHeader.stanzas.map((x) => [x.kid, canon(x)]));
+    for (const x of newHeader.stanzas) if (prevBy.has(x.kid) && prevBy.get(x.kid) !== canon(x)) bad("a lock cannot be changed, only added or removed");
+    if (st.seq + 1 > MAX_LOG && [...after].some((k) => !before.has(k))) bad("a full history only takes changes that remove people");
     for (const kid of after) if (!before.has(kid)) { if (!named.has(kid)) bad("a lock was added for nobody this change names"); s.kids[kid] = named.get(kid); }
     for (const kid of before) if (!after.has(kid)) delete s.kids[kid];
     header = newHeader; s.header_hash = headerOp.header_hash;

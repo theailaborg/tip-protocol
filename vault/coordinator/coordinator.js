@@ -10,7 +10,7 @@ import { createClient, unwrapSealKeysForAudit } from "../lib/client.js";
 import { placeSealer } from "../lib/format.js";
 import { createLeafBuilder, levelsFromLeaves, rootOf, challenge, verify as verifyBlock } from "../lib/merkle.js";
 import { placeRoot as PLACE, tombstone as TOMB, receipt as RECEIPT, change as CHANGE, selfLock as SELF, headerHash } from "../lib/signed.js";
-import { initialState, apply as applyChange, replay, isOwner, canOpen, summary as stateSummary, StateError } from "../lib/state.js";
+import { initialState, apply as applyChange, replay, isOwner, canOpen, summary as stateSummary, StateError, MAX_LOG_BYTES, LOG_RESERVE_BYTES, isRemovalOnly } from "../lib/state.js";
 import { makeEntryVerifier, sequence } from "../lib/history.js";
 import { backupQualifies, copiesWanted } from "../lib/places.js";
 import { createMembershipResolver } from "../server/membership.js";
@@ -32,6 +32,17 @@ export async function createCoordinator(cfg) {
   const maxWant = cfg.maxWant ?? 3;
   const identityAt = cfg.identity.at ?? ((t) => cfg.identity(t));
   const keyAt = async (tipId, at) => identityAt(tipId, at);
+  // History goes to places in pages that stay well under a place's request size limit
+  // (security review round 3, finding 3).
+  const PAGE_BYTES = 1_400_000, PAGE_MAX = 64;
+  function pages(entries) {
+    const out = []; let cur = [], size = 0;
+    for (const e of entries) { const n = JSON.stringify(e).length; if (cur.length && (size + n > PAGE_BYTES || cur.length >= PAGE_MAX)) { out.push(cur); cur = []; size = 0; } cur.push(e); size += n; }
+    if (cur.length) out.push(cur); return out;
+  }
+  const headerAfter = (o, k) => { let h = o.first_header; for (const e of o.log.slice(0, k)) if (e.header) h = e.header; return h; };
+  // Changes one signer may make to one file in a day; changes that only remove people are exempt.
+  const MAX_CHANGES_PER_DAY = cfg.maxChangesPerDay ?? 200;
   const verifyEntry = makeEntryVerifier({ identityAt, auditPub: cfg.sigPub });
   const membership = cfg.membership ?? (cfg.identityUrl ? createMembershipResolver({ baseUrl: cfg.identityUrl }) : null);
   const isEditor = membership ? (org, tip, at) => membership.isEditor(org, tip, at) : null;
@@ -95,7 +106,11 @@ export async function createCoordinator(cfg) {
     // The history comes from this service's own copy, the one it put in order. Own locks come
     // from the source place. The destination checks every signature and replays every change.
     const hist = await svc.call(src, "GET", `/v1/vault/objects/${o.object_id}/history`).catch(() => ({ self_locks: {} }));
-    await svc.call(dst, "POST", "/v1/vault/objects", { object_id: o.object_id, header: o.header, first_header: o.first_header, log: o.log, self_locks: hist.self_locks ?? {}, receipt: mt.receipt, owner_cert: mt.owner_cert, record: mt.record, slot, n: mt.n, stored_len: mt.stored_len, places: mt.places }).catch(async (e) => { if (e.status === 410) await learnDeletion(o, dst); throw e; });
+    // The first page of the history goes with the new copy, the rest follows page by page.
+    const pg = pages(o.log), first = pg[0] ?? [];
+    await svc.call(dst, "POST", "/v1/vault/objects", { object_id: o.object_id, header: headerAfter(o, first.length), first_header: o.first_header, log: first, self_locks: pg.length > 1 ? {} : hist.self_locks ?? {}, receipt: mt.receipt, owner_cert: mt.owner_cert, record: mt.record, slot, n: mt.n, stored_len: mt.stored_len, places: mt.places }).catch(async (e) => { if (e.status === 410) await learnDeletion(o, dst); throw e; });
+    for (const p of pg.slice(1)) await svc.call(dst, "POST", `/v1/vault/objects/${o.object_id}/changes`, { entries: p });
+    if (pg.length > 1) for (const [tip, sl] of Object.entries(hist.self_locks ?? {})) await svc.call(dst, "POST", `/v1/vault/objects/${o.object_id}/self-lock`, { lock: sl.lock, cert: sl.cert }).catch(() => {});
     const lb = createLeafBuilder(), unsealed = createLeafBuilder();
     for (let i = 0; i < mt.n; i++) {
       const stored = await svc.call(src, "GET", `/v1/vault/objects/${o.object_id}/segments/${i}`, null, { raw: true });
@@ -256,6 +271,9 @@ export async function createCoordinator(cfg) {
         report.push({ object_id: id, place_id: c.place_id, state: c.state, why: r.why });
       }
       await save(o);
+      // The one-place rule is checked on every pass: if the place's backup stops qualifying, the
+      // file gets a second copy (security review round 3, finding 7).
+      if (!o.tombstoned) { const prim = places.get(o.copies[0]?.place_id); const w = copiesWanted(o.want_asked ?? o.want, prim, maxWant, now()); if (w !== o.want) { o.events.push({ at: now(), what: `copies wanted now ${w}` }); o.want = w; await save(o); } }
       if (!o.tombstoned && o.copies.filter((c) => c.state !== "lost").length < o.want) await fill(o);
     }
     return report;
@@ -279,9 +297,17 @@ export async function createCoordinator(cfg) {
       if (!Number.isSafeInteger(b.at) || Math.abs(now() - b.at) > MAX_SKEW_MS) throw HTTPError(400, "A change must be dated now.");
       if (b.seq !== o.state.seq + 1 || b.prev !== o.state.head) throw HTTPError(409, "This file changed meanwhile. Reload and try again.");
       const before = o.state;
+      // Limits that keep one owner from freezing a file: a daily count per signer and a size cap
+      // on the history. Changes that only remove people are exempt, up to a reserve.
+      const removal = isRemovalOnly(o.state, b);
+      const bytes = (o.log_bytes ?? JSON.stringify(o.log).length) + JSON.stringify({ change: ch, header }).length;
+      if (bytes > MAX_LOG_BYTES + (removal ? LOG_RESERVE_BYTES : 0)) throw HTTPError(413, "This file's history is full. Only changes that remove someone can still be made.");
+      const day = now() - 86400e3; o.recent = o.recent ?? {}; const mine = (o.recent[b.by] ?? []).filter((t) => t > day);
+      if (!removal && mine.length >= MAX_CHANGES_PER_DAY) throw HTTPError(429, "Too many changes to this file today. Try again tomorrow.");
       let r; try { r = await applyChange(o.state, { change: ch, header }, o.header, { isEditor }); } catch (e) { if (e instanceof StateError) throw HTTPError(403, "Change refused: " + e.message + "."); throw e; }
       const entry = { change: ch, cert, seq: await sequence(ch, cfg.sigSk, now()), ...(header ? { header } : {}) };
-      o.log.push(entry); o.state = r.state; o.header = r.header;
+      o.log.push(entry); o.state = r.state; o.header = r.header; o.log_bytes = bytes;
+      o.recent[b.by] = [...mine, now()].slice(-MAX_CHANGES_PER_DAY); for (const k of Object.keys(o.recent)) if (!o.recent[k].some((t) => t > day)) delete o.recent[k];
       if (o.state.deleted && !o.tombstoned) { o.tombstoned = true; o.tombstone = { history_seq: b.seq }; o.events.push({ at: now(), what: "deleted by its owners" }); }
       o.events.push({ at: now(), what: `change ${b.seq} by ${b.by}: ${b.ops.map((x) => x.op).join(", ")}` }); if (o.events.length > 500) o.events = o.events.slice(-500);
       await save(o);
@@ -295,8 +321,7 @@ export async function createCoordinator(cfg) {
   async function pushChanges(o) {
     for (const c of o.copies.filter((x) => x.state !== "lost" && (x.seq ?? 0) < o.state.seq)) {
       try {
-        const r = await svc.call(places.get(c.place_id), "POST", `/v1/vault/objects/${o.object_id}/changes`, { entries: o.log.slice(c.seq ?? 0) });
-        c.seq = r.seq;
+        for (const p of pages(o.log.slice(c.seq ?? 0))) { const r = await svc.call(places.get(c.place_id), "POST", `/v1/vault/objects/${o.object_id}/changes`, { entries: p }); c.seq = r.seq; }
       } catch (e) { if (e.status === 404) c.seq = c.seq ?? 0; }
     }
     await save(o);
@@ -317,9 +342,15 @@ export async function createCoordinator(cfg) {
   // ---------- notices for the VP Inbox: owners hear when an owner is added or removed and when
   // a deletion is asked for, approved or cancelled; a person hears when a file is shared with them.
   const noticeFile = (tip) => join(dir, "notices", createHash("sha256").update(tip).digest("hex") + ".json");
+  // One notice per (file, sender, kind of share) is kept and moved to the top when repeated; a
+  // sender keeps at most 20 notices with one person; files are written only for TIP-IDs that exist
+  // (security review round 3, finding 6).
   async function addNotice(tip, n) {
+    try { await cfg.identity(tip); } catch { return; }
     let list = []; try { list = JSON.parse(await readFile(noticeFile(tip), "utf8")); } catch {}
-    if (list.some((x) => x.id === n.id)) return;
+    list = list.filter((x) => x.id !== n.id);
+    const fromSender = list.filter((x) => x.by === n.by);
+    if (fromSender.length >= 20) { const drop = new Set(fromSender.slice(19).map((x) => x.id)); list = list.filter((x) => !drop.has(x.id)); }
     list.unshift(n); list = list.slice(0, 200);
     const f = noticeFile(tip); await writeFile(f + ".tmp", JSON.stringify(list)); await rename(f + ".tmp", f);
   }
@@ -328,11 +359,12 @@ export async function createCoordinator(cfg) {
     const b = entry.change.body; const after = o.state;
     // Owners, and editors holding a team lock for an owning organization, hear about owners and deletions.
     const owners = new Set([...Object.keys(before.owners), ...Object.keys(after.owners), ...Object.keys(before.editors ?? {}), ...Object.keys(after.editors ?? {})]);
-    const base = { object_id: o.object_id, by: b.by, at: b.at, seq: b.seq };
+    const actor = b.as ?? b.by;
+    const base = { object_id: o.object_id, by: actor, ...(b.as ? { via: b.by } : {}), at: b.at, seq: b.seq };
     for (const op of b.ops) {
       const kind = { "add-owner": "owner_added", "remove-owner": "owner_removed", "delete-request": after.deleted ? "deleted" : "delete_requested", "delete-approve": "deleted", "delete-cancel": "delete_cancelled" }[op.op];
       if (kind) for (const tip of owners) await addNotice(tip, { id: `vault:${o.object_id}:${b.seq}:${kind}`, kind, about: op.to ?? null, ...base });
-      if (op.op === "share") await addNotice(op.to, { id: `vault:${o.object_id}:${b.seq}:shared`, kind: "shared_with_you", about: op.to, ...base });
+      if (op.op === "share") await addNotice(op.to, { id: `vault:${o.object_id}:shared:${actor}`, kind: "shared_with_you", about: op.to, ...base });
     }
   }
 
@@ -363,7 +395,8 @@ export async function createCoordinator(cfg) {
         const want = cfg.relayTokenSha256 ? Buffer.from(cfg.relayTokenSha256, "hex") : null;
         const got = createHash("sha256").update(String(req.headers["x-tip-vault-relay"])).digest();
         if (!want || want.length !== got.length || !timingSafeEqual(want, got)) throw HTTPError(401, "Not authorized.");
-        const tip = decodeURIComponent(seg[3]); if (!TIP_ID_RE.test(tip)) throw HTTPError(400, "Bad TIP-ID.");
+        let tip; try { tip = decodeURIComponent(seg[3]); } catch { throw HTTPError(400, "Bad TIP-ID."); }
+        if (seg.length !== 4 || !TIP_ID_RE.test(tip)) throw HTTPError(400, "Bad TIP-ID.");
         return send(200, { notices: await notices(tip) });
       }
       const body = req.method === "GET" ? new Uint8Array(0) : await readBody(req);

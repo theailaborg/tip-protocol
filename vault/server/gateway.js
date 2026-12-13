@@ -10,7 +10,7 @@ import { objectId, coreHash, coreCanon, checkHeaderShape, TAG, SEG_SMALL, SEG_LA
 import { verifyDeviceCert, verifyAccountRecord } from "../lib/keys.js";
 import { parseCertHeader, verifyRequestSig, precheck, MAX_SKEW_MS } from "../lib/request.js";
 import { receipt as RECEIPT, library as LIB, tombstone as TOMB, selfLock as SELF, headerHash } from "../lib/signed.js";
-import { initialState, apply as applyChange, replay, canOpen, isOwner as ownerIn, isReader, teamLock, summary as stateSummary, StateError } from "../lib/state.js";
+import { initialState, apply as applyChange, replay, canOpen, isOwner as ownerIn, isReader, teamLock, summary as stateSummary, StateError, MAX_LOG_BYTES, LOG_RESERVE_BYTES } from "../lib/state.js";
 import { createMembershipResolver } from "./membership.js";
 import { readFile as readFileFs, writeFile as writeFileFs, rename as renameFs } from "node:fs/promises";
 import { join as joinPath } from "node:path";
@@ -338,8 +338,9 @@ export async function createGateway(cfg) {
         // service's countersignature, and every rule in lib/state.js.
         if (!a.service) throw HTTPError(403, "Changes go through the audit service, which puts them in order.");
         const mt = await loadMeta(id); const b = parseJson(body);
-        if (mt.state === "uploading") throw HTTPError(409, "This file is not stored yet.");
+        // A new copy may still be uploading while the rest of its history arrives in pages.
         const entries = Array.isArray(b.entries) ? b.entries.slice(0, 64) : [];
+        if (JSON.stringify(mt.log ?? []).length + body.length > MAX_LOG_BYTES + LOG_RESERVE_BYTES) throw HTTPError(413, "This file's history is full.");
         let st = mt.file_state, header = mt.header, changed = false;
         for (const e of entries) {
           const sq = e?.change?.body?.seq;

@@ -16,7 +16,8 @@ const acctFile = (tipId) => createHash("sha256").update(tipId).digest("hex") + "
 // Space a file takes beyond its sealed bytes (record, header, thumbnail, leaves, meta), so a
 // flood of tiny files still counts against the allowance (security review round 2, M4).
 export const OBJECT_OVERHEAD = 96 * 1024;
-export const chargeOf = (m) => (m.stored_len || 0) + (m.record?.ct?.length || 0) + OBJECT_OVERHEAD;
+// The file's history counts too (security review round 3, finding 3).
+export const chargeOf = (m) => (m.stored_len || 0) + (m.record?.ct?.length || 0) + (m.log?.length ? JSON.stringify(m.log).length : 0) + OBJECT_OVERHEAD;
 
 export function createFsStore(dataDir) {
   const p = (...a) => join(dataDir, ...a);

@@ -62,13 +62,21 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     const list = Array.isArray(identity) ? identity : [identity]; const extra = ownLocks(mt);
     return list.find((x) => extra.some((s) => s.kid === x.kid)) ?? list.find((x) => mt.header.stanzas.some((s) => s.kid === x.kid)) ?? list[0];
   };
-  const openMeta = (mt, identity) => F.openHeader(mt.header, pick(mt, identity), { extra: ownLocks(mt) });
+  // A place must serve the file it was asked for: the header must give this object id, and the
+  // header and record must be the ones in the creator's signed receipt. Otherwise a place could
+  // serve a file it made itself under someone else's id (security review round 3, finding 4).
+  async function checkMeta(mt, id) {
+    if (!mt || mt.object_id !== id || (await F.objectId(mt.header)) !== id) throw new Error("This copy is not the file it claims to be.");
+    const rc = mt.receipt?.body;
+    if (!rc || rc.object_id !== id || rc.core_hash !== b64(await F.coreHash(mt.header)) || rc.record_hash !== b64(await sha256(canon(mt.record)))) throw new Error("This copy does not match its creator's receipt.");
+  }
+  const openMeta = async (mt, identity, id) => { await checkMeta(mt, id); return F.openHeader(mt.header, pick(mt, identity), { extra: ownLocks(mt) }); };
 
   // sink(bytes) receives the file in order, so a large file can go straight to disk. Without
   // a sink the file is gathered into one buffer of its exact length.
   async function download({ place, id, identity, onProgress, sink }) {
     const mt = await meta(place, id);
-    const ctx = await openMeta(mt, identity);
+    const ctx = await openMeta(mt, identity, id);
     try {
       const unseal = await F.placeSealer(await F.placeKeyRaw(ctx, mt.slot));
       let L = -1, out = null, written = 0, first = null, last = null;
@@ -92,12 +100,12 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   async function thumb(place, id, identity) {
     const mt = await meta(place, id); if (!mt.has_thumb) return null;
     const blob = await call(place, "GET", `/v1/vault/objects/${id}/thumb`, null, { raw: true });
-    const ctx = await openMeta(mt, identity);
+    const ctx = await openMeta(mt, identity, id);
     try { return await F.openThumb(ctx, blob); } finally { F.wipeContext(ctx); }
   }
 
   async function record(place, id, identity) {
-    const mt = await meta(place, id); const ctx = await openMeta(mt, identity);
+    const mt = await meta(place, id); const ctx = await openMeta(mt, identity, id);
     try { return { record: await F.openRecord(ctx, mt.record), meta: mt }; } finally { F.wipeContext(ctx); }
   }
 
@@ -115,7 +123,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   }
   // A header change made with the file key, which this person opens with their own lock.
   async function withKey(place, id, identity, fn) {
-    const mt = await meta(place, id); const ctx = await openMeta(mt, identity);
+    const mt = await meta(place, id); const ctx = await openMeta(mt, identity, id);
     try { return await fn(ctx, mt); } finally { F.wipeContext(ctx); }
   }
   const lockOf = (st, tip) => Object.entries(st.file?.kids ?? {}).filter(([, t]) => t === tip).map(([k]) => k);
@@ -172,11 +180,12 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   const cancelDelete = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "delete-cancel" }], retries: 0 });
   // Link a CTID made for this file on the TIP network (media_id is SHAKE-256 of the file).
   const linkCtid = ({ coord, id, ctid, mediaId, as = null }) => propose({ coord, id, as, ops: [{ op: "ctid", ctid, media_id: mediaId }] });
+  const unlinkCtid = ({ coord, id, ctid, as = null }) => propose({ coord, id, as, ops: [{ op: "ctid-unlink", ctid }], retries: 0 });
 
   // A co-owner or reader, on first open: their own symmetric lock beside the file, so it stays
   // open after they change their sharing key. The shared header is not touched.
   async function adoptShare({ places, id, shareIdentity, ownKey }) {
-    const mt = await meta(places[0], id);
+    const mt = await meta(places[0], id); await checkMeta(mt, id);
     if (ownLocks(mt).length) return { changed: false };
     const ctx = await F.openHeader(mt.header, shareIdentity);
     try {
@@ -207,7 +216,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
 
   async function putAccount(place, record) { return call(place, "PUT", "/v1/vault/account", { record }); }
 
-  return { call, upload, download, record, thumb, meta, status, propose, share, unshare, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, linkCtid, adoptShare, remove, library, signLibrary, putAccount };
+  return { call, upload, download, record, thumb, meta, status, propose, share, unshare, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount };
 }
 
 // The encrypted account record is readable without sign-in (recovery with the code alone).
@@ -239,9 +248,12 @@ export async function unwrapSealKeysForAudit(w, auditKemSk) {
 export async function checkSharedFile(mt, keyOf, myTipId, auditPub, { isEditor = null } = {}) {
   try {
     const rc = mt.receipt; const at = rc?.body?.created_at;
+    // The served header, record and id must be the creator's (security review round 3, finding 4).
+    if ((await F.objectId(mt.header)) !== mt.object_id || rc?.body?.core_hash !== b64(await F.coreHash(mt.header)) || rc?.body?.record_hash !== b64(await sha256(canon(mt.record)))) return false;
     const cv = await verifyDeviceCert(mt.owner_cert, await keyOf(mt.owner), at);
     if (!cv.ok || cv.tipId !== mt.owner || !RECEIPT.verify(rc, cv.devicePub) || rc.body.owner !== mt.owner || rc.body.object_id !== mt.object_id) return false;
     let st = await initialState({ objectId: mt.object_id, creator: mt.owner, header: { stanzas: [] } });
+    st.header_hash = rc.body.header_hash;
     for (const e of mt.log ?? []) {
       const b = e.change?.body; const v = await verifyDeviceCert(e.cert, await keyOf(b.by), b.at);
       if (!v.ok || v.tipId !== b.by || !CHANGE.verify(e.change, v.devicePub)) return false;
@@ -251,6 +263,7 @@ export async function checkSharedFile(mt, keyOf, myTipId, auditPub, { isEditor =
     // The person is an owner or reader, a current editor of an owning organization, or an editor
     // of an owning organization who has no team lock yet.
     const asEditor = async () => { if (!isEditor) return false; for (const [org, o] of Object.entries(st.owners)) if (o.kind === "org" && (await isEditor(org, myTipId, Date.now()))) return true; return false; };
-    return st.seq === mt.seq && (canOpen(st, myTipId) || (await asEditor()));
+    if (st.seq !== mt.seq || (await headerHash(mt.header)) !== st.header_hash) return false;
+    return canOpen(st, myTipId) || (await asEditor());
   } catch { return false; }
 }
