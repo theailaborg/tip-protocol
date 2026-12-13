@@ -22,20 +22,22 @@ export const LAYOUT = [
   { id: "partner-za", label: "A nonprofit node (example)", region: "za", country: "South Africa", domain: "partner-za", org: "partner-za", partner: true, account: "p-za" },
 ];
 
-export async function startStack({ identity, basePort = 0, host = "127.0.0.1", quiet = true, auditEveryMs = 0, relayToken = null, features = { sharing: true, owners: true, ctid: true } } = {}) {
+// membership: an organization roster resolver (server/membership.js). access: per place id,
+// { allow: [{ tip_id, kind }] } makes that place keep files only for approved TIP-IDs.
+export async function startStack({ identity, basePort = 0, host = "127.0.0.1", quiet = true, auditEveryMs = 0, relayToken = null, features = { sharing: true, owners: true, ctid: true }, membership = null, access = {} } = {}) {
   const root = await mkdtemp(join(tmpdir(), "tip-vault-stack-"));
   const auditSig = sig.keygen(), auditKem = kem.keygen(), logKey = sig.keygen(), witKey = sig.keygen();
   const port = (i) => (basePort ? basePort + i : 0);
   const gws = [];
-  for (let i = 0; i < LAYOUT.length; i++) gws.push(await createGateway({ dataDir: join(root, LAYOUT[i].id), placeId: LAYOUT[i].id, region: LAYOUT[i].region, domain: LAYOUT[i].domain, identity, auditPub: auditSig.publicKey, port: port(i), host, quiet, sweepMs: 3600e3 }));
+  for (let i = 0; i < LAYOUT.length; i++) gws.push(await createGateway({ dataDir: join(root, LAYOUT[i].id), placeId: LAYOUT[i].id, region: LAYOUT[i].region, domain: LAYOUT[i].domain, identity, membership, auditPub: auditSig.publicKey, port: port(i), host, quiet, sweepMs: 3600e3, ...(access[LAYOUT[i].id] ? { accessMode: "approved", allow: access[LAYOUT[i].id].allow } : {}) }));
   const tested = new Date().toISOString();
-  const places = LAYOUT.map((p, i) => ({ ...p, ...(p.backup ? { backup: { ...p.backup, restore_tested: tested } } : {}), url: `http://${host}:${gws[i].port}` }));
-  const coord = await createCoordinator({ dataDir: join(root, "audit"), places, relayTokenSha256: relayToken ? createHash("sha256").update(relayToken).digest("hex") : undefined, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity, port: port(10), host, quiet, auditEveryMs });
+  const places = LAYOUT.map((p, i) => ({ ...p, ...(p.backup ? { backup: { ...p.backup, restore_tested: tested } } : {}), ...(access[p.id] ? { restricted: true } : {}), url: `http://${host}:${gws[i].port}` }));
+  const coord = await createCoordinator({ dataDir: join(root, "audit"), places, membership, relayTokenSha256: relayToken ? createHash("sha256").update(relayToken).digest("hex") : undefined, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity, port: port(10), host, quiet, auditEveryMs });
   const witness = createWitness({ sk: witKey.secretKey, logPub: logKey.publicKey });
   const dir = await createDirectory({ dataDir: join(root, "keylog"), logSk: logKey.secretKey, identity, witnesses: [witness], port: port(11), host, quiet });
   const config = {
     enabled: true, version: 1,
-    places: places.map(({ id, label, region, country, domain, org, partner, url, account, backup }) => ({ id, label, region, country, domain, org, partner: !!partner, url, account, ...(backup ? { backup } : {}) })),
+    places: places.map(({ id, label, region, country, domain, org, partner, url, account, backup, restricted }) => ({ id, label, region, country, domain, org, partner: !!partner, url, account, ...(backup ? { backup } : {}), ...(restricted ? { restricted: true } : {}) })),
     default_places: ["lab-us-east", "lab-us-west", "lab-india"],
     coordinator: { url: `http://${host}:${coord.port}`, kem_pub: b64(auditKem.publicKey), sig_pub: b64(auditSig.publicKey) },
     directory: { url: `http://${host}:${dir.port}`, log_pub: b64(logKey.publicKey), witness_pubs: [b64(witKey.publicKey)] },

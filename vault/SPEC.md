@@ -178,13 +178,18 @@ Operations and rules (lib/state.js, the same code in places, the audit service a
 - `delete-request`: from the creator it deletes at once. From any other owner it waits. `delete-approve {request_seq}`: a second owner approves; the approver must not be the asker, and must not have brought the asker in or been brought in by them, directly or through someone they added, unless the approver is the creator. So one taken-over account cannot add a helper and delete. `delete-cancel`: any owner ends a waiting request.
 - `ctid {ctid, media_id}`: link a CTID made for this file; `media_id` is SHAKE-256 (32 bytes) of the file, the fingerprint the CTID's public record holds. Clients show a link as matching only after checking the record holds the file's own fingerprint.
 
-An organization owner is an organization's TIP-ID; whoever holds that TIP-ID (the people who manage its Team page) opens the file with the organization's own vault. Clients that do not hold every header check the history with `{ headers: false }`: every signature, every order and every people rule, so a place cannot label a file it made itself as coming from someone else.
+An organization owner is an organization's TIP-ID; whoever holds that TIP-ID opens the file with the organization's own vault. An editor on that organization's Team roster (the TIP roster role `editor`) also manages the file for it: the editor signs the change (`by`) and names the organization (`as`), and every place, the audit service and clients check the roster at the change's own time (accepted and removed times), so a past change by someone who later left still checks out. The organization is the owner that acts: it is recorded as `added_by`, `requested_by` and so on, with the editor as `via`, and however many editors it has it counts as one owner when a deletion needs two. Editors open the file with a team lock of their own:
+
+- `team-lock {org, to, kid}`: any owner gives a lock to a current editor of an owning organization. `team-unlock {to}`: any owner takes it back. An organization removed as owner takes its editors' team locks with it, and their locks leave the header in the same change.
+- Places serve a file to a team-lock holder only while the roster says they are still an editor, so leaving the team ends access at once; the stale lock is cleared with `team-unlock`. Clients that do not hold every header check the history with `{ headers: false }`: every signature, every order and every people rule, so a place cannot label a file it made itself as coming from someone else.
 
 The audit service keeps notices per TIP-ID for the VP Inbox: owners hear when an owner is added or removed and when a deletion is asked for, approved or cancelled; a person hears when a file is shared with them. VP reads them with its own relay token, only for a person signed in to VP.
 
 ## 14. Where copies live
 
 A file asks for 1 to 3 copies. One copy is allowed only where that place keeps a separate backup that meets every rule in lib/places.js: another region, another account, deletion locked for at least 7 days, and a restore tested within 92 days. Otherwise the audit service keeps two. Such a file is labelled "1 place, backed up", never "Protected", which needs three copies with three organizations in three regions.
+
+A place can be approved-only. It then keeps vaults and files only for TIP-IDs its operator approved, or for members of an organization it approved (from that organization's roster). It refuses everyone else's uploads and account records, and refuses copies the audit service relays for a creator it has not approved. The audit service asks such a place before placing a copy there and never copies to it for a creator it has not approved, even when no other place is left in the chosen regions. Operators approve and remove TIP-IDs with the place's admin token (`POST /v1/vault/admin/access`), and the list is kept on the place's disk. The page asks each approved-only place whether it keeps files for the signed-in TIP-ID and shows the others as needing approval.
 
 ## 15. Known limits (alpha)
 
@@ -193,6 +198,7 @@ A file asks for 1 to 3 copies. One copy is allowed only where that place keeps a
 - The master key is held as raw bytes in the page, not as a non-extractable WebCrypto key.
 - After an owner or the creator changes their TIP-ID key, other people see older files as "not verified" until key history is served to the page.
 - People a file is shared with, and its co-owners, can see the whole history of that file, including who else can open it.
+- An editor's rights come from the organization's roster on the TIP network. Places and the audit service read it from a read replica and cache it for a minute, so a removal from the team takes up to a minute to end access.
 - Changes need the audit service. While it is down, files still open from any place, and the creator can still delete directly, but nobody can share, add or remove owners, or approve a deletion.
 - Removing someone stops access from then on. A copy they already saved cannot be taken back, and a removed owner keeps the file key they already had.
 - A TIP-ID key that leaked before it was rotated out can still sign statements dated inside its own validity window for files stored before the rotation.

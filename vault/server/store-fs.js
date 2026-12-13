@@ -29,7 +29,7 @@ export function createFsStore(dataDir) {
   function index(id, m) {
     unindex(id); if (!m) return;
     // Everyone who can open the file or manage it: co-owners and the people it is shared with.
-    const fs = m.file_state; const grantees = fs ? [...new Set([...Object.keys(fs.owners ?? {}), ...Object.keys(fs.readers ?? {})])].filter((x) => x !== m.owner) : [];
+    const fs = m.file_state; const grantees = fs ? [...new Set([...Object.keys(fs.owners ?? {}), ...Object.keys(fs.readers ?? {}), ...Object.keys(fs.editors ?? {})])].filter((x) => x !== m.owner) : [];
     const e = { owner: m.owner, bytes: chargeOf(m), state: m.state, expires_at: m.expires_at ?? 0, grantees };
     entry.set(id, e);
     if (!byOwner.has(m.owner)) byOwner.set(m.owner, new Map()); byOwner.get(m.owner).set(id, e);

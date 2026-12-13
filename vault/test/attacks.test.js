@@ -81,7 +81,7 @@ test("H2: a person a file is shared with cannot lock the owner out", async () =>
   // and the place refuses anything that does not come from the audit service.
   const evil = await F.rewriteStanzas(ctx, { removeKids: [ana.session.owner.kid] });
   const ch = CHANGE.sign({ t: "tip-vault-change", v: 1, object_id: up.object_id, seq: mt.seq + 1, prev: mt.head, by: ben.tipId, at: Date.now(), ops: [{ op: "header", header_hash: await headerHash(evil) }] }, ben.dev.secretKey);
-  await assert.rejects(ben.client.call(C, "POST", `/v1/coord/objects/${up.object_id}/changes`, { change: ch, header: evil }), /only an owner/);
+  await assert.rejects(ben.client.call(C, "POST", `/v1/coord/objects/${up.object_id}/changes`, { change: ch, header: evil }), /Unknown file|only an owner/);
   await assert.rejects(ben.client.call(P, "POST", `/v1/vault/objects/${up.object_id}/changes`, { entries: [{ change: ch, cert: ben.cert, header: evil }] }), /audit service/);
   // Even ordered by a key that is not the audit service's, the place refuses it.
   const fake = sig.keygen();

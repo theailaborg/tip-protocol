@@ -104,10 +104,11 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   // ---------- the file's history. An owner signs one change; the audit service (coord) puts it
   // in order and sends it to every copy. Rules are in state.js.
   async function status(coord, id) { return call(coord, "GET", `/v1/coord/objects/${id}`); }
-  async function propose({ coord, id, ops, header, retries = 1 }) {
+  // `as`: an organization that owns the file, when this person acts as an editor of its team.
+  async function propose({ coord, id, ops, header, retries = 1, as = null }) {
     for (let attempt = 0; ; attempt++) {
       const st = await status(coord, id);
-      const change = CHANGE.sign({ t: "tip-vault-change", v: 1, object_id: id, seq: st.seq + 1, prev: st.head, by: tipId, at: Date.now(), ops: typeof ops === "function" ? await ops(st) : ops }, deviceSk);
+      const change = CHANGE.sign({ t: "tip-vault-change", v: 1, object_id: id, seq: st.seq + 1, prev: st.head, by: tipId, ...(as ? { as } : {}), at: Date.now(), ops: typeof ops === "function" ? await ops(st) : ops }, deviceSk);
       try { return await call(coord, "POST", `/v1/coord/objects/${id}/changes`, { change, ...(header ? { header: typeof header === "function" ? await header(st) : header } : {}) }); }
       catch (e) { if (e.status !== 409 || attempt >= retries) throw e; }
     }
@@ -120,46 +121,57 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   const lockOf = (st, tip) => Object.entries(st.file?.kids ?? {}).filter(([, t]) => t === tip).map(([k]) => k);
 
   // Share with another TIP-ID: one new lock in the header plus a "share" change, together.
-  async function share({ coord, places, id, identity, recipientTipId, recipientKemPub }) {
+  async function share({ coord, places, id, identity, recipientTipId, recipientKemPub, as = null }) {
     return withKey(places[0], id, identity, async (ctx) => {
       const r = await F.kemRecipient(recipientKemPub);
       const h = await F.rewriteStanzas(ctx, { add: [r] });
-      return propose({ coord, id, ops: [{ op: "share", to: recipientTipId, kid: r.kid }, { op: "header", header_hash: await headerHash(h) }], header: h, retries: 0 });
+      return propose({ coord, id, as, ops: [{ op: "share", to: recipientTipId, kid: r.kid }, { op: "header", header_hash: await headerHash(h) }], header: h, retries: 0 });
     });
   }
+  // A lock of their own for a current editor of an organization that owns the file.
+  async function teamLock({ coord, places, id, identity, org, editorTipId, editorKemPub, as = null }) {
+    return withKey(places[0], id, identity, async (ctx) => {
+      const r = await F.kemRecipient(editorKemPub);
+      const h = await F.rewriteStanzas(ctx, { add: [r] });
+      return propose({ coord, id, as, ops: [{ op: "team-lock", org, to: editorTipId, kid: r.kid }, { op: "header", header_hash: await headerHash(h) }], header: h, retries: 0 });
+    });
+  }
+  async function teamUnlock({ coord, places, id, identity, editorTipId, as = null }) { return removePerson({ coord, places, id, identity, tip: editorTipId, op: "team-unlock", as }); }
   // Add an owner (a person's or an organization's TIP-ID). They open with their own vault.
-  async function addOwner({ coord, places, id, identity, ownerTipId, kind = "person", ownerKemPub }) {
+  async function addOwner({ coord, places, id, identity, ownerTipId, kind = "person", ownerKemPub, as = null }) {
     return withKey(places[0], id, identity, async (ctx) => {
       const r = await F.kemRecipient(ownerKemPub);
       const h = await F.rewriteStanzas(ctx, { add: [r] });
       const ops = [{ op: "add-owner", to: ownerTipId, kind, kid: r.kid }];
       if (h.stanzas.length !== ctx.header.stanzas.length) ops.push({ op: "header", header_hash: await headerHash(h) });
-      return propose({ coord, id, ops, header: ops.length > 1 ? h : undefined, retries: 0 });
+      return propose({ coord, id, as, ops, header: ops.length > 1 ? h : undefined, retries: 0 });
     });
   }
   // Remove a reader or an owner: the change, and their locks out of the header, together.
   // Copies they already saved stay theirs.
-  async function unshare({ coord, places, id, identity, recipientTipId }) { return removePerson({ coord, places, id, identity, tip: recipientTipId, op: "unshare" }); }
-  async function removeOwner({ coord, places, id, identity, ownerTipId }) { return removePerson({ coord, places, id, identity, tip: ownerTipId, op: "remove-owner" }); }
-  async function removePerson({ coord, places, id, identity, tip, op }) {
+  async function unshare({ coord, places, id, identity, recipientTipId, as = null }) { return removePerson({ coord, places, id, identity, tip: recipientTipId, op: "unshare", as }); }
+  async function removeOwner({ coord, places, id, identity, ownerTipId, as = null }) { return removePerson({ coord, places, id, identity, tip: ownerTipId, op: "remove-owner", as }); }
+  async function removePerson({ coord, places, id, identity, tip, op, as = null }) {
     const st = await status(coord, id);
-    const kids = lockOf(st, tip);
+    // An organization that leaves takes its editors' team locks with it.
+    const gone_people = [tip, ...(op === "remove-owner" ? (st.file?.editors ?? []).filter((e) => e.org === tip).map((e) => e.tip_id) : [])];
+    const kids = gone_people.flatMap((t) => lockOf(st, t));
     return withKey(places[0], id, identity, async (ctx) => {
       const gone = kids.filter((k) => ctx.header.stanzas.some((s) => s.kid === k));
       const ops = [{ op, to: tip }];
-      if (!gone.length) return propose({ coord, id, ops, retries: 0 });
+      if (!gone.length) return propose({ coord, id, as, ops, retries: 0 });
       const h = await F.rewriteStanzas(ctx, { removeKids: gone });
       ops.push({ op: "header", header_hash: await headerHash(h) });
-      return propose({ coord, id, ops, header: h, retries: 0 });
+      return propose({ coord, id, as, ops, header: h, retries: 0 });
     });
   }
   // Deletion. The creator alone may delete; any other owner asks, and a second owner who did
   // not bring them in (and was not brought in by them) approves. Any owner may cancel.
-  const requestDelete = ({ coord, id }) => propose({ coord, id, ops: [{ op: "delete-request" }] });
-  const approveDelete = ({ coord, id, requestSeq }) => propose({ coord, id, ops: [{ op: "delete-approve", request_seq: requestSeq }], retries: 0 });
-  const cancelDelete = ({ coord, id }) => propose({ coord, id, ops: [{ op: "delete-cancel" }], retries: 0 });
+  const requestDelete = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "delete-request" }] });
+  const approveDelete = ({ coord, id, requestSeq, as = null }) => propose({ coord, id, as, ops: [{ op: "delete-approve", request_seq: requestSeq }], retries: 0 });
+  const cancelDelete = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "delete-cancel" }], retries: 0 });
   // Link a CTID made for this file on the TIP network (media_id is SHAKE-256 of the file).
-  const linkCtid = ({ coord, id, ctid, mediaId }) => propose({ coord, id, ops: [{ op: "ctid", ctid, media_id: mediaId }] });
+  const linkCtid = ({ coord, id, ctid, mediaId, as = null }) => propose({ coord, id, as, ops: [{ op: "ctid", ctid, media_id: mediaId }] });
 
   // A co-owner or reader, on first open: their own symmetric lock beside the file, so it stays
   // open after they change their sharing key. The shared header is not touched.
@@ -195,7 +207,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
 
   async function putAccount(place, record) { return call(place, "PUT", "/v1/vault/account", { record }); }
 
-  return { call, upload, download, record, thumb, meta, status, propose, share, unshare, addOwner, removeOwner, requestDelete, approveDelete, cancelDelete, linkCtid, adoptShare, remove, library, signLibrary, putAccount };
+  return { call, upload, download, record, thumb, meta, status, propose, share, unshare, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, linkCtid, adoptShare, remove, library, signLibrary, putAccount };
 }
 
 // The encrypted account record is readable without sign-in (recovery with the code alone).
@@ -223,7 +235,8 @@ export async function unwrapSealKeysForAudit(w, auditKemSk) {
 // gave this TIP-ID access signed by a real owner and put in order by the audit service? keyOf
 // returns a TIP-ID's current public key; auditPub is the audit service's signing key. A place
 // cannot label a file it made itself as coming from someone else (security review M10).
-export async function checkSharedFile(mt, keyOf, myTipId, auditPub) {
+// isEditor(org, tip, at) reads an organization's roster, for changes an editor made for it.
+export async function checkSharedFile(mt, keyOf, myTipId, auditPub, { isEditor = null } = {}) {
   try {
     const rc = mt.receipt; const at = rc?.body?.created_at;
     const cv = await verifyDeviceCert(mt.owner_cert, await keyOf(mt.owner), at);
@@ -233,8 +246,11 @@ export async function checkSharedFile(mt, keyOf, myTipId, auditPub) {
       const b = e.change?.body; const v = await verifyDeviceCert(e.cert, await keyOf(b.by), b.at);
       if (!v.ok || v.tipId !== b.by || !CHANGE.verify(e.change, v.devicePub)) return false;
       if (!SEQ.verify(e.seq, auditPub) || e.seq.body.seq !== b.seq || e.seq.body.change_hash !== await changeHash(e.change) || e.seq.body.object_id !== mt.object_id) return false;
-      ({ state: st } = await applyChange(st, e, null, { headers: false }));
+      ({ state: st } = await applyChange(st, e, null, { headers: false, isEditor }));
     }
-    return st.seq === mt.seq && canOpen(st, myTipId);
+    // The person is an owner or reader, a current editor of an owning organization, or an editor
+    // of an owning organization who has no team lock yet.
+    const asEditor = async () => { if (!isEditor) return false; for (const [org, o] of Object.entries(st.owners)) if (o.kind === "org" && (await isEditor(org, myTipId, Date.now()))) return true; return false; };
+    return st.seq === mt.seq && (canOpen(st, myTipId) || (await asEditor()));
   } catch { return false; }
 }

@@ -29,7 +29,7 @@ export async function startPlaces(n, book, extra = {}) {
     const brake = extra.brake ?? { state: () => ({ engaged: brakeState.engaged }), allowRepair: () => true, get engaged() { return brakeState.engaged; }, stop() {}, _s: brakeState };
     gws.push(await createGateway({ dataDir: dir, placeId: `place-${i}`, region: ["us-e", "us-w", "in", "eu"][i % 4], domain: i === 1 ? "cloud-b" : "cloud-a", identity: book.resolver, quiet: true, sweepMs: 3600e3, brake, ...extra.cfg?.(i) }));
   }
-  const places = gws.map((g, i) => ({ id: `place-${i}`, url: `http://127.0.0.1:${g.port}`, slot: i, gw: g }));
+  const places = gws.map((g, i) => ({ id: `place-${i}`, url: `http://127.0.0.1:${g.port}`, slot: i, gw: g, dir: dirs[i] }));
   return { places, async stop() { for (const g of gws) await g.close(); for (const d of dirs) await rm(d, { recursive: true, force: true }); } };
 }
 

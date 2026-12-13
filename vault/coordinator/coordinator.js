@@ -13,6 +13,7 @@ import { placeRoot as PLACE, tombstone as TOMB, receipt as RECEIPT, change as CH
 import { initialState, apply as applyChange, replay, isOwner, canOpen, summary as stateSummary, StateError } from "../lib/state.js";
 import { makeEntryVerifier, sequence } from "../lib/history.js";
 import { backupQualifies, copiesWanted } from "../lib/places.js";
+import { createMembershipResolver } from "../server/membership.js";
 import { verifyDeviceCert } from "../lib/keys.js";
 import { parseCertHeader, verifyRequestSig, MAX_SKEW_MS } from "../lib/request.js";
 import { b64, unb64, randomBytes, concat } from "../lib/util.js";
@@ -32,6 +33,27 @@ export async function createCoordinator(cfg) {
   const identityAt = cfg.identity.at ?? ((t) => cfg.identity(t));
   const keyAt = async (tipId, at) => identityAt(tipId, at);
   const verifyEntry = makeEntryVerifier({ identityAt, auditPub: cfg.sigPub });
+  const membership = cfg.membership ?? (cfg.identityUrl ? createMembershipResolver({ baseUrl: cfg.identityUrl }) : null);
+  const isEditor = membership ? (org, tip, at) => membership.isEditor(org, tip, at) : null;
+  // Owners, and editors of an organization that owns the file (checked now, against its roster).
+  async function canManage(o, tip) {
+    if (!o?.state || !tip) return false;
+    if (isOwner(o.state, tip)) return true;
+    if (!membership) return false;
+    for (const [org, w] of Object.entries(o.state.owners)) if (w.kind === "org") { try { if (await membership.isEditor(org, tip, now())) return true; } catch {} }
+    return false;
+  }
+  // An approved-only place keeps files only for the creators its operator approved. Asked of the
+  // place itself, remembered for ten minutes.
+  const approvals = new Map();
+  async function placeTakes(p, owner) {
+    if (!p.restricted) return true;
+    const k = p.id + "|" + owner, hit = approvals.get(k);
+    if (hit && hit.until > now()) return hit.ok;
+    let ok = false; try { ok = !!(await svc.call(p, "GET", `/v1/vault/access/${encodeURIComponent(owner)}`)).approved; } catch {}
+    approvals.set(k, { ok, until: now() + 600e3 }); if (approvals.size > 20000) approvals.clear();
+    return ok;
+  }
   // One change at a time per file, so two owners cannot both take the next place in its history.
   const fileLocks = new Map();
   async function lockFile(id) {
@@ -125,7 +147,7 @@ export async function createCoordinator(cfg) {
     const w = copiesWanted(want, pl, maxWant, now());
     const hist = await svc.call(pl, "GET", `/v1/vault/objects/${object_id}/history`);
     if (!hist.first_header || rc.body.header_hash !== await headerHash(hist.first_header)) throw HTTPError(400, "The first header is not the one the owner stored.");
-    const r = await replay({ objectId: object_id, creator: owner, firstHeader: hist.first_header, log: hist.log ?? [], verifyEntry, notBefore: rc.body.created_at }).catch((e) => { throw HTTPError(400, "The file's history does not check out: " + e.message); });
+    const r = await replay({ objectId: object_id, creator: owner, firstHeader: hist.first_header, log: hist.log ?? [], verifyEntry, notBefore: rc.body.created_at, isEditor }).catch((e) => { throw HTTPError(400, "The file's history does not check out: " + e.message); });
     const o = { object_id, owner, residency: residency ?? null, want: w, want_asked: Number.isSafeInteger(want) ? want : 3, sealKeys, unsealed_root: rc.body.unsealed_root, stored_at: rc.body.created_at, copies: [], tombstoned: false, created_at: now(), events: [], first_header: hist.first_header, header: r.header, state: r.state, log: hist.log ?? [] };
     const first = { place_id: primary.place_id, slot: primary.slot, state: "healthy", misses: 0, seq: r.state.seq };
     Object.assign(first, await measure(o, first)); first.signed = signRoot(o, first); first.last_ok = now();
@@ -141,7 +163,10 @@ export async function createCoordinator(cfg) {
     const need = o.want - live.length; if (need <= 0) return o;
     const source = live.find((c) => c.state === "healthy") ?? live[0];
     if (!source) { o.events.push({ at: now(), what: "no healthy copy left to repair from" }); await save(o); return o; }
-    for (const dst of choosePlaces(o, need)) {
+    // Candidates in order of preference; places that have not approved this file's creator are skipped.
+    const picked = [];
+    for (const p of choosePlaces(o, places.size)) { if (picked.length >= need) break; if (await placeTakes(p, o.owner)) picked.push(p); }
+    for (const dst of picked) {
       let slot;
       try { slot = nextSlot(o); } catch { o.events.push({ at: now(), what: "every copy slot is used; no more repairs for this file" }); break; }
       try {
@@ -250,10 +275,11 @@ export async function createCoordinator(cfg) {
       const o = await load(object_id); if (!o) throw HTTPError(404, "Unknown file.");
       const b = ch?.body;
       if (!b || b.by !== tipId || !CHANGE.verify(ch, devicePub)) throw HTTPError(403, "A change must be signed by the owner who sends it.");
+      if (!(await canManage(o, tipId))) throw HTTPError(404, "Unknown file.");
       if (!Number.isSafeInteger(b.at) || Math.abs(now() - b.at) > MAX_SKEW_MS) throw HTTPError(400, "A change must be dated now.");
       if (b.seq !== o.state.seq + 1 || b.prev !== o.state.head) throw HTTPError(409, "This file changed meanwhile. Reload and try again.");
       const before = o.state;
-      let r; try { r = await applyChange(o.state, { change: ch, header }, o.header); } catch (e) { if (e instanceof StateError) throw HTTPError(403, "Change refused: " + e.message + "."); throw e; }
+      let r; try { r = await applyChange(o.state, { change: ch, header }, o.header, { isEditor }); } catch (e) { if (e instanceof StateError) throw HTTPError(403, "Change refused: " + e.message + "."); throw e; }
       const entry = { change: ch, cert, seq: await sequence(ch, cfg.sigSk, now()), ...(header ? { header } : {}) };
       o.log.push(entry); o.state = r.state; o.header = r.header;
       if (o.state.deleted && !o.tombstoned) { o.tombstoned = true; o.tombstone = { history_seq: b.seq }; o.events.push({ at: now(), what: "deleted by its owners" }); }
@@ -300,7 +326,8 @@ export async function createCoordinator(cfg) {
   async function notices(tip) { try { return JSON.parse(await readFile(noticeFile(tip), "utf8")); } catch { return []; } }
   async function noticesFor(o, before, entry) {
     const b = entry.change.body; const after = o.state;
-    const owners = new Set([...Object.keys(before.owners), ...Object.keys(after.owners)]);
+    // Owners, and editors holding a team lock for an owning organization, hear about owners and deletions.
+    const owners = new Set([...Object.keys(before.owners), ...Object.keys(after.owners), ...Object.keys(before.editors ?? {}), ...Object.keys(after.editors ?? {})]);
     const base = { object_id: o.object_id, by: b.by, at: b.at, seq: b.seq };
     for (const op of b.ops) {
       const kind = { "add-owner": "owner_added", "remove-owner": "owner_removed", "delete-request": after.deleted ? "deleted" : "delete_requested", "delete-approve": "deleted", "delete-cancel": "delete_cancelled" }[op.op];
@@ -347,7 +374,7 @@ export async function createCoordinator(cfg) {
         return send(200, summary(o));
       }
       if (req.method === "GET" && seg[1] === "coord" && seg[2] === "objects" && seg[3]) {
-        const o = await load(seg[3]); if (!o || !(o.owner === v.tipId || (o.state && isOwner(o.state, v.tipId)))) throw HTTPError(404, "Unknown file.");
+        const o = await load(seg[3]); if (!o || !(o.owner === v.tipId || (await canManage(o, v.tipId)))) throw HTTPError(404, "Unknown file.");
         return send(200, summary(o));
       }
       if (req.method === "POST" && seg[2] === "objects" && seg[3] && seg[4] === "changes") {
@@ -385,6 +412,6 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const { createIdentityResolver } = await import("../server/identity.js");
   const env = process.env; const k = JSON.parse(readFileSync(env.VAULT_AUDIT_KEY_FILE, "utf8"));
   const places = JSON.parse(readFileSync(env.VAULT_PLACES_FILE, "utf8"));
-  const c = await createCoordinator({ dataDir: env.VAULT_DATA_DIR ?? "./audit", places, sigSk: unb64(k.sig_sk), sigPub: unb64(k.sig_pub), kemSk: unb64(k.kem_sk), kemPub: unb64(k.kem_pub), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), relayTokenSha256: env.VAULT_RELAY_TOKEN_SHA256, port: Number(env.VAULT_PORT ?? 7670), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN, auditEveryMs: Number(env.VAULT_AUDIT_EVERY_MS ?? 24 * 3600 * 1000), auditBlocks: Number(env.VAULT_AUDIT_BLOCKS ?? 32), log: (...a) => console.log("[vault audit]", ...a) });
+  const c = await createCoordinator({ dataDir: env.VAULT_DATA_DIR ?? "./audit", places, sigSk: unb64(k.sig_sk), sigPub: unb64(k.sig_pub), kemSk: unb64(k.kem_sk), kemPub: unb64(k.kem_pub), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), relayTokenSha256: env.VAULT_RELAY_TOKEN_SHA256, identityUrl: env.VAULT_IDENTITY_URL, port: Number(env.VAULT_PORT ?? 7670), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN, auditEveryMs: Number(env.VAULT_AUDIT_EVERY_MS ?? 24 * 3600 * 1000), auditBlocks: Number(env.VAULT_AUDIT_BLOCKS ?? 32), log: (...a) => console.log("[vault audit]", ...a) });
   console.log(`[vault audit] listening on ${c.port}, ${places.length} places`);
 }

@@ -10,11 +10,14 @@ import { objectId, coreHash, coreCanon, checkHeaderShape, TAG, SEG_SMALL, SEG_LA
 import { verifyDeviceCert, verifyAccountRecord } from "../lib/keys.js";
 import { parseCertHeader, verifyRequestSig, precheck, MAX_SKEW_MS } from "../lib/request.js";
 import { receipt as RECEIPT, library as LIB, tombstone as TOMB, selfLock as SELF, headerHash } from "../lib/signed.js";
-import { initialState, apply as applyChange, replay, canOpen, isOwner as ownerIn, summary as stateSummary, StateError } from "../lib/state.js";
+import { initialState, apply as applyChange, replay, canOpen, isOwner as ownerIn, isReader, teamLock, summary as stateSummary, StateError } from "../lib/state.js";
+import { createMembershipResolver } from "./membership.js";
+import { readFile as readFileFs, writeFile as writeFileFs, rename as renameFs } from "node:fs/promises";
+import { join as joinPath } from "node:path";
 import { makeEntryVerifier } from "../lib/history.js";
 import { AUDIT_BLOCK, createLeafBuilder, levelsFromLeaves, rootOf, prove } from "../lib/merkle.js";
 
-export const VERSION = "0.3.0";
+export const VERSION = "0.4.0";
 const HTTPError = (status, message) => Object.assign(new Error(message), { status });
 const isStr = (x, max = 4096) => typeof x === "string" && x.length <= max;
 export const TIP_ID_RE = /^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/;
@@ -38,6 +41,26 @@ export async function createGateway(cfg) {
   const ipHits = new Map(), inflight = new Map(); let inflightAll = 0;
   const levelCache = new Map();
   const verifyEntry = makeEntryVerifier({ identityAt, auditPub });
+  // Team rosters from the TIP read replica: editors act for an organization owner, and a place
+  // approved for an organization keeps files for its members.
+  const membership = cfg.membership ?? (cfg.identityUrl ? createMembershipResolver({ baseUrl: cfg.identityUrl }) : null);
+  const isEditor = membership ? (org, tip, at) => membership.isEditor(org, tip, at) : null;
+  // Who this place keeps files for. "open": any TIP-ID. "approved": only TIP-IDs its operator
+  // approved, or members of an organization it approved. Set by config and the admin route.
+  const accessFile = joinPath(cfg.dataDir ?? ".", "access.json");
+  let access = { mode: cfg.accessMode === "approved" ? "approved" : "open", allow: [...(cfg.allow ?? [])] };
+  try { const f = JSON.parse(await readFileFs(accessFile, "utf8")); if (f && Array.isArray(f.allow)) access = { mode: f.mode === "approved" ? "approved" : access.mode, allow: f.allow }; } catch {}
+  async function saveAccess() { await writeFileFs(accessFile + ".tmp", JSON.stringify(access)); await renameFs(accessFile + ".tmp", accessFile); }
+  async function approvedFor(tip) {
+    if (access.mode !== "approved") return true;
+    if (access.allow.some((e) => e.tip_id === tip)) return true;
+    for (const e of access.allow) if (e.kind === "org") {
+      if (!membership) continue;
+      try { if (await membership.isMember(e.tip_id, tip)) return true; } catch { throw HTTPError(503, "This place could not check its approvals right now. Try again in a minute."); }
+    }
+    return false;
+  }
+  async function mustBeApproved(tip) { if (!(await approvedFor(tip))) throw HTTPError(403, "This place keeps files only for TIP-IDs its operator approved."); }
   const ownerLocks = new Map();
   async function lockOwner(owner) {
     const prev = ownerLocks.get(owner) ?? Promise.resolve(); let release;
@@ -101,7 +124,15 @@ export async function createGateway(cfg) {
   // comes from its history (m.file_state): owners and the people it is shared with.
   const isCreator = (a, m) => !!a.tipId && m.owner === a.tipId;
   const isOwner = (a, m) => !!a.tipId && !!m.file_state && ownerIn(m.file_state, a.tipId);
-  function mustRead(a, m) { if (!(a.service || (m.file_state && canOpen(m.file_state, a.tipId)) || (m.state === "deleted" && isOwner(a, m)))) throw HTTPError(404, "No such file."); }
+  // Owners and readers from the file's history; an editor's team lock counts only while the
+  // roster says they are still an editor of that organization.
+  async function opens(st, tip) {
+    if (!st || !tip || !canOpen(st, tip)) return false;
+    if (ownerIn(st, tip) || isReader(st, tip)) return true;
+    const t = teamLock(st, tip); if (!t || !membership) return false;
+    try { return await membership.isEditor(t.org, tip, now()); } catch { throw HTTPError(503, "The organization's team could not be checked right now."); }
+  }
+  async function mustRead(a, m) { if (!(a.service || (await opens(m.file_state, a.tipId)) || (m.state === "deleted" && isOwner(a, m)))) throw HTTPError(404, "No such file."); }
   const asState = (e) => { if (e instanceof StateError) throw HTTPError(400, "Change refused: " + e.message + "."); throw e; };
   async function loadMeta(id) { const m = await store.getMeta(id); if (!m || m.state === "purged") throw HTTPError(404, "No such file."); return m; }
   const segSize = (m) => m.header.seg;
@@ -133,7 +164,7 @@ export async function createGateway(cfg) {
     // Every request counts against its address before any lookup or signature check.
     rateLimit("ip|" + ip, cfg.ipPerMinute ?? 2400);
 
-    if (m === "GET" && seg[2] === "health" && seg.length === 3) return json(res, 200, { ok: true, version: VERSION, place_id: placeId, region: cfg.region, domain: cfg.domain, brake: brake.state() });
+    if (m === "GET" && seg[2] === "health" && seg.length === 3) return json(res, 200, { ok: true, version: VERSION, place_id: placeId, region: cfg.region, domain: cfg.domain, access: access.mode, brake: brake.state() });
 
     // Encrypted account record: readable without sign-in, so recovery needs only the code
     // and a signed-in TIP-ID. It contains only wrapped keys; library state is not shown.
@@ -159,6 +190,7 @@ export async function createGateway(cfg) {
       const { record } = parseJson(body);
       if (!record || !isStr(record.tip_id, 128) || !Array.isArray(record.wraps) || record.wraps.length > 32) throw HTTPError(400, "Bad account record.");
       if (a.service || record.tip_id !== a.tipId) throw HTTPError(403, "You can only store your own account record.");
+      await mustBeApproved(a.tipId);
       if (!verifyAccountRecord(record)) throw HTTPError(400, "The account record is not signed by its own account key.");
       const prev = await store.getAccount(record.tip_id);
       if (prev) {
@@ -198,7 +230,7 @@ export async function createGateway(cfg) {
         try { checkHeaderShape(firstHeader); } catch { throw HTTPError(400, "Bad first header."); }
         if (coreCanon(firstHeader) !== coreCanon(header) || rb.header_hash !== await headerHash(firstHeader)) throw HTTPError(400, "The first header is not the one the owner stored.");
         log = Array.isArray(b.log) ? b.log : [];
-        const r = await replay({ objectId: id, creator: owner, firstHeader, log, verifyEntry, notBefore: rb.created_at }).catch(asState);
+        const r = await replay({ objectId: id, creator: owner, firstHeader, log, verifyEntry, notBefore: rb.created_at, isEditor }).catch(asState);
         if (r.state.deleted) throw HTTPError(410, "This file was deleted.");
         if (await headerHash(r.header) !== await headerHash(header)) throw HTTPError(400, "The header does not match the file's history.");
         fileState = r.state;
@@ -211,6 +243,8 @@ export async function createGateway(cfg) {
         fileState = await initialState({ objectId: id, creator: a.tipId, header, at: now() }).catch(asState);
       }
       if (!isStr(owner, 128)) throw HTTPError(400, "Missing owner.");
+      // An approved-only place keeps files only for the creators it approved, whoever sends them.
+      await mustBeApproved(owner);
       const existing = await store.getMeta(id);
       if (existing && existing.owner !== owner) throw HTTPError(409, "This object id is taken.");
       if (existing && existing.state === "stored") return json(res, 200, { ok: true, state: "stored" });
@@ -271,7 +305,7 @@ export async function createGateway(cfg) {
         return json(res, 200, { ok: true, state: "stored" });
       }
       if (m === "GET" && seg.length === 4) {
-        const mt = await loadMeta(id); mustRead(a, mt);
+        const mt = await loadMeta(id); await mustRead(a, mt);
         if (mt.state === "deleted" && !a.service) throw HTTPError(410, "This file was deleted.");
         // Owners, the people a file is shared with and the audit service see the whole history,
         // so each of them can check every change themselves. Headers inside it are left out here
@@ -281,14 +315,14 @@ export async function createGateway(cfg) {
         return json(res, 200, { object_id: id, owner: mt.owner, header: mt.header, header_hash: mt.header_hash, receipt: mt.receipt, owner_cert: mt.owner_cert, record: mt.record, slot: mt.slot, n: mt.n, stored_len: mt.stored_len, place_root: mt.place_root, places: mt.places, file: stateSummary(mt.file_state), seq: mt.file_state.seq, head: mt.file_state.head, log, self_lock: mySelfLock, ...(a.service ? { self_locks: mt.self_locks ?? {} } : {}), state: mt.state, created_at: mt.created_at, has_thumb: !!(await store.getThumb(id)), legal_hold: !!mt.legal_hold, purge_after: mt.purge_after ?? null });
       }
       if (m === "GET" && seg[4] === "segments" && seg.length === 6) {
-        const mt = await loadMeta(id); mustRead(a, mt);
+        const mt = await loadMeta(id); await mustRead(a, mt);
         if (mt.state === "deleted" && !a.service) throw HTTPError(410, "This file was deleted.");
         if (mt.state !== "stored" && !a.service) throw HTTPError(409, "This file is not ready yet.");
         const s = await store.getSegment(id, Number(seg[5])); if (!s) throw HTTPError(404, "No such segment.");
         return bytes(res, s);
       }
       if (m === "GET" && seg[4] === "thumb") {
-        const mt = await loadMeta(id); mustRead(a, mt);
+        const mt = await loadMeta(id); await mustRead(a, mt);
         if (mt.state === "deleted" && !a.service) throw HTTPError(410, "This file was deleted.");
         const t = await store.getThumb(id); if (!t) throw HTTPError(404, "No thumbnail."); return bytes(res, t);
       }
@@ -314,7 +348,7 @@ export async function createGateway(cfg) {
             continue;
           }
           await verifyEntry(e, st, { notBefore: mt.receipt?.body?.created_at ?? mt.created_at }).catch(asState);
-          ({ state: st, header } = await applyChange(st, e, header).catch(asState));
+          ({ state: st, header } = await applyChange(st, e, header, { isEditor }).catch(asState));
           mt.log.push(e.header ? e : { change: e.change, cert: e.cert, seq: e.seq }); changed = true;
         }
         if (changed) {
@@ -336,7 +370,7 @@ export async function createGateway(cfg) {
         if (a.service) inWindow(mt, b.lock?.body?.at);
         const v = await checkSigned("self", b.lock, cert, a.service ? b.lock?.body?.at : now());
         const L = b.lock.body;
-        if (!canOpen(mt.file_state, v.tipId) || L.object_id !== id || L.to_tip_id !== v.tipId || v.tipId === mt.owner) throw HTTPError(403, "You do not have access to this file.");
+        if (!(await opens(mt.file_state, v.tipId)) || L.object_id !== id || L.to_tip_id !== v.tipId || v.tipId === mt.owner) throw HTTPError(403, "You do not have access to this file.");
         if (L.stanza?.t !== "sym" || !isStr(L.stanza.kid, 64) || !L.stanza.kid.startsWith("sym:") || !isStr(L.stanza.iv, 32) || !isStr(L.stanza.wk, 128)) throw HTTPError(400, "Bad lock.");
         mt.self_locks = mt.self_locks ?? {}; mt.self_locks[v.tipId] = { lock: b.lock, cert };
         await store.putMeta(id, mt);
@@ -368,7 +402,8 @@ export async function createGateway(cfg) {
         const mt = await store.getMeta(x); if (!mt || mt.state === "purged" || !mt.file_state) continue;
         const row = { object_id: x, owner: mt.owner, header_hash: mt.header_hash, state: mt.state, stored_len: mt.stored_len, created_at: mt.created_at, record: mt.record, slot: mt.slot, places: mt.places, deleted: mt.state === "deleted", seq: mt.file_state.seq, deletion_waiting: !!mt.file_state.deletion && !mt.file_state.deleted };
         if (ownerIn(mt.file_state, a.tipId) || (mt.owner === a.tipId && mt.state !== "stored")) out.push({ ...row, role: mt.owner === a.tipId ? "creator" : "owner" });
-        else if (mt.state === "stored" && canOpen(mt.file_state, a.tipId)) shared.push({ ...row, role: "reader" });
+        else if (mt.state === "stored" && teamLock(mt.file_state, a.tipId) && (await opens(mt.file_state, a.tipId).catch(() => false))) out.push({ ...row, role: "editor", org: teamLock(mt.file_state, a.tipId).org });
+        else if (mt.state === "stored" && isReader(mt.file_state, a.tipId)) shared.push({ ...row, role: "reader" });
       }
       const acct = await store.getAccount(a.tipId);
       return json(res, 200, { objects: out, shared_with_me: shared, library_state: acct?.library_state ?? null });
@@ -384,6 +419,14 @@ export async function createGateway(cfg) {
       return json(res, 200, { ok: true });
     }
 
+    // Whether this place keeps files for the signed-in TIP-ID (or, for the audit service, for a
+    // named TIP-ID before it places a copy here).
+    if (m === "GET" && seg[2] === "access" && seg.length === 3 && a.tipId) return json(res, 200, { mode: access.mode, approved: await approvedFor(a.tipId) });
+    if (m === "GET" && seg[2] === "access" && seg.length === 4 && a.service) {
+      let tip; try { tip = decodeURIComponent(seg[3]); } catch { throw HTTPError(400, "Bad TIP-ID."); }
+      if (!TIP_ID_RE.test(tip)) throw HTTPError(400, "Bad TIP-ID.");
+      return json(res, 200, { mode: access.mode, approved: await approvedFor(tip) });
+    }
     if (m === "GET" && seg[2] === "audit" && isStr(seg[3], 64)) {
       if (!a.service) throw HTTPError(403, "Audit service only.");
       const id = seg[3]; const mt = await store.getMeta(id);
@@ -418,6 +461,18 @@ export async function createGateway(cfg) {
     const got = createHash("sha256").update(String(tok)).digest();
     if (!want || want.length !== got.length || !timingSafeEqual(want, got)) throw HTTPError(401, "Not authorized.");
     const b = parseJson(await readBody(req, 4096));
+    if (req.url.split("?")[0] === "/v1/vault/admin/access") {
+      // The operator approves or removes a TIP-ID (a person, or an organization whose team
+      // members are then approved), or switches between open and approved-only.
+      if (b.mode != null) { if (!["open", "approved"].includes(b.mode)) throw HTTPError(400, "Bad mode."); access.mode = b.mode; }
+      if (b.tip_id != null) {
+        if (!TIP_ID_RE.test(b.tip_id) || !["person", "org"].includes(b.kind ?? "person")) throw HTTPError(400, "Bad TIP-ID.");
+        access.allow = access.allow.filter((e) => e.tip_id !== b.tip_id);
+        if (b.allow !== false) { if (access.allow.length >= 10000) throw HTTPError(413, "Too many approvals."); access.allow.push({ tip_id: b.tip_id, kind: b.kind ?? "person", at: now() }); }
+      }
+      await saveAccess();
+      return json(res, 200, { ok: true, mode: access.mode, count: access.allow.length });
+    }
     const mt = await store.getMeta(b.object_id); if (!mt) throw HTTPError(404, "No such file.");
     mt.legal_hold = !!b.hold; mt.legal_hold_note = String(b.note ?? "").slice(0, 200); await store.putMeta(b.object_id, mt);
     return json(res, 200, { ok: true, legal_hold: mt.legal_hold });
@@ -463,6 +518,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     port: Number(env.VAULT_PORT ?? 7600), host: env.VAULT_HOST ?? "0.0.0.0", dataDir: env.VAULT_DATA_DIR ?? "./data",
     placeId: env.VAULT_PLACE_ID ?? "local", region: env.VAULT_REGION ?? "local", domain: env.VAULT_DOMAIN ?? "local",
     identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL ?? "http://localhost:4000", staticMap }),
+    identityUrl: env.VAULT_IDENTITY_URL ?? "http://localhost:4000",
+    accessMode: env.VAULT_ACCESS === "approved" ? "approved" : "open",
+    allow: (env.VAULT_ALLOW ?? "").split(",").map((x) => x.trim()).filter(Boolean).map((x) => { const [tip_id, kind = "person"] = x.split("|"); return { tip_id, kind }; }),
     auditPub: env.VAULT_AUDIT_PUB ? unb64(env.VAULT_AUDIT_PUB) : null,
     adminTokenSha256: env.VAULT_ADMIN_TOKEN_SHA256, quotaBytes: env.VAULT_QUOTA_BYTES ? Number(env.VAULT_QUOTA_BYTES) : undefined,
     purgeDelayMs: env.VAULT_PURGE_DELAY_MS ? Number(env.VAULT_PURGE_DELAY_MS) : undefined, corsOrigin: env.VAULT_CORS_ORIGIN,
