@@ -206,6 +206,9 @@ test("M9b: a forged change in a relayed history is refused", async () => {
   const svc = createClient({ tipId: "service", deviceSk: auditSig.secretKey, cert: null, service: true });
   const dst = net.places.find((p) => p.id !== src.id);
   await assert.rejects(svc.call(dst, "POST", "/v1/vault/objects", { object_id: up.object_id, header: mt.header, first_header: hist.first_header, log: [{ change: ch, cert: ana.cert, seq: await sequence(ch, auditSig.secretKey, Date.now()) }], receipt: mt.receipt, owner_cert: mt.owner_cert, record: mt.record, slot: 1, n: mt.n, stored_len: mt.stored_len }), /change signature does not verify/);
+  // A real change from Ana, sent by the real audit service, but put in order by another key.
+  const real = CHANGE.sign({ t: "tip-vault-change", v: 1, object_id: up.object_id, seq: 1, prev: await startHash(up.object_id), by: ana.tipId, at: Date.now(), ops: [{ op: "delete-cancel" }] }, ana.dev.secretKey);
+  await assert.rejects(svc.call(src, "POST", `/v1/vault/objects/${up.object_id}/changes`, { entries: [{ change: real, cert: ana.cert, seq: await sequence(real, mallory.secretKey, Date.now()) }] }), /not put in order by the audit service/);
 });
 
 test("L18: a request signed for one place cannot be replayed at another", async () => {
