@@ -6,6 +6,7 @@ import { signRequest } from "./request.js";
 import { receipt as RECEIPT, grant as GRANT, headerUpdate as HDR, library as LIB, tombstone as TOMB, selfLock as SELF, headerHash, libraryRoot } from "./signed.js";
 import { te, b64, unb64, sha256, canon, readU64be } from "./util.js";
 import { kem } from "./pq.js";
+import { verifyDeviceCert } from "./keys.js";
 
 export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fetch.bind(globalThis), service = false }) {
   async function call(place, method, path, body, { raw = false, okStatuses = [200, 201] } = {}) {
@@ -87,6 +88,13 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     } finally { F.wipeContext(ctx); }
   }
 
+  async function thumb(place, id, identity) {
+    const mt = await meta(place, id); if (!mt.has_thumb) return null;
+    const blob = await call(place, "GET", `/v1/vault/objects/${id}/thumb`, null, { raw: true });
+    const ctx = await openMeta(mt, identity);
+    try { return await F.openThumb(ctx, blob); } finally { F.wipeContext(ctx); }
+  }
+
   async function record(place, id, identity) {
     const mt = await meta(place, id); const ctx = await openMeta(mt, identity);
     try { return { record: await F.openRecord(ctx, mt.record), meta: mt }; } finally { F.wipeContext(ctx); }
@@ -162,7 +170,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
 
   async function putAccount(place, record) { return call(place, "PUT", "/v1/vault/account", { record }); }
 
-  return { call, upload, download, record, meta, share, unshare, adoptShare, remove, library, signLibrary, putAccount, pushHeader };
+  return { call, upload, download, record, thumb, meta, share, unshare, adoptShare, remove, library, signLibrary, putAccount, pushHeader };
 }
 
 // The encrypted account record is readable without sign-in (recovery with the code alone).
@@ -184,4 +192,19 @@ export async function unwrapSealKeysForAudit(w, auditKemSk) {
   const ss = kem.decapsulate(unb64(w.kem), auditKemSk);
   const k = await hkdf(ss, new Uint8Array(32), "tip-vault audit seal keys v1");
   return JSON.parse(new TextDecoder().decode(await gcmOpen(k, unb64(w.iv), unb64(w.ct), te.encode("audit"))));
+}
+
+// For a file shared with me: did the person named as owner really store it and really share it
+// with me? Checks the owner's receipt and the grant against the owner's TIP-ID key, so a place
+// cannot label a file it made itself as coming from someone else (security review M10).
+export async function checkSharedFile(mt, ownerPub, myTipId) {
+  try {
+    const rc = mt.receipt; const at = rc?.body?.created_at;
+    const cv = await verifyDeviceCert(mt.owner_cert, ownerPub, at);
+    if (!cv.ok || cv.tipId !== mt.owner || !RECEIPT.verify(rc, cv.devicePub) || rc.body.owner !== mt.owner || rc.body.object_id !== mt.object_id) return false;
+    const g = (mt.grants ?? []).find((x) => x.grant?.body?.to_tip_id === myTipId && x.grant.body.perms === "read");
+    if (!g) return false;
+    const gv = await verifyDeviceCert(g.cert, ownerPub, g.grant.body.issued_at);
+    return gv.ok && gv.tipId === mt.owner && GRANT.verify(g.grant, gv.devicePub) && g.grant.body.owner === mt.owner && g.grant.body.object_id === mt.object_id;
+  } catch { return false; }
 }

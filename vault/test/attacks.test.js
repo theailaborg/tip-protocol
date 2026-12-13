@@ -9,7 +9,7 @@ import { identityBook, startPlaces, person, signInAgain } from "./helpers.js";
 import { createCoordinator } from "../coordinator/coordinator.js";
 import { createWitness } from "../directory/directory.js";
 import { createDirectoryClient } from "../lib/directory-client.js";
-import { wrapSealKeysForAudit, createClient } from "../lib/client.js";
+import { wrapSealKeysForAudit, createClient, checkSharedFile } from "../lib/client.js";
 import * as K from "../lib/keys.js";
 import * as F from "../lib/format.js";
 import { kem, sig } from "../lib/pq.js";
@@ -211,4 +211,20 @@ test("L21: non-zero padding in an earlier segment of a large file is refused", (
   F.checkPadding(1, new Uint8Array(16), L, seg);
   const bad = new Uint8Array(16); bad[3] = 1;
   assert.throws(() => F.checkPadding(1, bad, L, seg), /bad padding/);
+});
+
+test("M10: a file a place made itself cannot pass as shared by someone else", async () => {
+  const data = randomBytes(30_000);
+  const P = net.places[0];
+  const up = await ana.client.upload({ place: P, length: data.length, readData: rd(data), recipients: [ana.session.owner] });
+  await ana.client.share({ places: [P], id: up.object_id, owner: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
+  const real = await ben.client.meta(P, up.object_id);
+  assert.equal(await checkSharedFile(real, ana.id.publicKey, ben.tipId), true);
+  assert.ok(equal(await ben.client.thumb(P, up.object_id, ben.session.shareIdentity) ?? new Uint8Array(0), new Uint8Array(0)));
+  // A place relabels a file Mallory stored as coming from Ana.
+  const mallory = await person(book, "tip://id/US-d900000000000005");
+  const fake = await mallory.client.upload({ place: P, length: data.length, readData: rd(data), recipients: [mallory.session.owner] });
+  await mallory.client.share({ places: [P], id: fake.object_id, owner: mallory.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
+  const forged = { ...(await ben.client.meta(P, fake.object_id)), owner: ana.tipId };
+  assert.equal(await checkSharedFile(forged, ana.id.publicKey, ben.tipId), false);
 });
