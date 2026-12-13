@@ -232,6 +232,11 @@ test("a change must come from the owner who signed it, dated now", async () => {
   // Ben sends a change Ana signed: refused, the sender must be the signer.
   const anas = CHANGE.sign({ t: "tip-vault-change", v: 1, object_id: up.object_id, seq: st.seq + 1, prev: st.head, by: ana.tipId, at: Date.now(), ops: [{ op: "delete-request" }] }, ana.dev.secretKey);
   await assert.rejects(ben.client.call(C, "POST", `/v1/coord/objects/${up.object_id}/changes`, { change: anas }), /signed by the owner who sends it/);
+  // Ben signs a change himself but names Ana as its author: refused here, so a change that a
+  // place would never accept can never enter the history.
+  const posing = CHANGE.sign({ t: "tip-vault-change", v: 1, object_id: up.object_id, seq: st.seq + 1, prev: st.head, by: ana.tipId, at: Date.now(), ops: [{ op: "delete-request" }] }, ben.dev.secretKey);
+  await assert.rejects(ben.client.call(C, "POST", `/v1/coord/objects/${up.object_id}/changes`, { change: posing }), /signed by the owner who sends it/);
+  assert.equal((await status(ana, up.object_id)).seq, st.seq, "nothing entered the history");
   const late = CHANGE.sign({ t: "tip-vault-change", v: 1, object_id: up.object_id, seq: st.seq + 1, prev: st.head, by: ben.tipId, at: Date.now() - 3600e3, ops: [{ op: "delete-cancel" }] }, ben.dev.secretKey);
   await assert.rejects(ben.client.call(C, "POST", `/v1/coord/objects/${up.object_id}/changes`, { change: late }), /dated now/);
   const svc = createClient({ tipId: "service", deviceSk: auditSig.secretKey, cert: null, service: true });
