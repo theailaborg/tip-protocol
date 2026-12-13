@@ -101,3 +101,26 @@ test("a vault key entry signed by the session's device key (one fingerprint) is 
   const bad = { ...e, cert: ben.cert };
   assert.ok(!(await K.verifyVaultKeyEntry(bad, carl.id.publicKey)));
 });
+
+test("a remote witness server cosigns over HTTP, survives a restart, and refuses a rewritten log", async () => {
+  const { createWitnessServer, remoteWitness } = await import("../directory/witness-server.js");
+  const { mkdtemp } = await import("node:fs/promises");
+  const wk = sig.keygen(); const dir2 = await mkdtemp(join(tmpdir(), "tip-vault-wit-")); const state = join(dir2, "state.json");
+  const logK = sig.keygen(); const ddir = await mkdtemp(join(tmpdir(), "tip-vault-dir2-"));
+  let ws = await createWitnessServer({ sk: wk.secretKey, logPub: logK.publicKey, logUrl: "http://127.0.0.1:1", stateFile: state });
+  const wurl = () => `http://127.0.0.1:${ws.port}`;
+  const D2 = await createDirectory({ dataDir: ddir, logSk: logK.secretKey, identity: book.resolver, witnesses: [{ cosign: (x) => remoteWitness(wurl()).cosign(x) }], quiet: true });
+  // point the witness at the real log URL now that it is known
+  await ws.close(); ws = await createWitnessServer({ sk: wk.secretKey, logPub: logK.publicKey, logUrl: `http://127.0.0.1:${D2.port}`, stateFile: state });
+  const p = await person(book, "tip://id/US-d200000000000004");
+  const e = await K.vaultKeyEntry({ tipId: p.tipId, identityPub: p.id.publicKey, identitySk: p.id.secretKey, kemPub: p.session.shareIdentity.pub, version: 1, now: Date.now() });
+  const r1 = await D2.append({ kind: "vault-key", entry: e });
+  assert.equal(r1.cosigs.length, 1);
+  await ws.close(); ws = await createWitnessServer({ sk: wk.secretKey, logPub: logK.publicKey, logUrl: `http://127.0.0.1:${D2.port}`, stateFile: state });
+  const r2 = await D2.append({ kind: "vault-key", entry: { ...e, body: { ...e.body, version: 2 } } });
+  assert.equal(r2.cosigs.length, 1, "after a restart the witness checks consistency from its saved checkpoint");
+  // a checkpoint at a smaller size is refused (restored state remembers the size)
+  const old = CKPT.sign({ t: "tip-vault-checkpoint", v: 1, size: 1, root: r1.checkpoint.body.root, at: 1 }, logK.secretKey);
+  await assert.rejects(remoteWitness(wurl()).cosign({ checkpoint: old }), /backwards/);
+  await ws.close(); await D2.close();
+});

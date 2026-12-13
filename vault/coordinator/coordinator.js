@@ -221,3 +221,12 @@ export async function createCoordinator(cfg) {
   if (cfg.auditEveryMs) { timer = setInterval(() => auditAll().catch((e) => log("audit error", e)), cfg.auditEveryMs); timer.unref?.(); }
   return { server, port: server.address().port, register, fill, auditAll, auditOne, deleteObject, reconcile, load, save, summary, choosePlaces, async close() { clearInterval(timer); await new Promise((r) => server.close(r)); } };
 }
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const { readFileSync } = await import("node:fs");
+  const { createIdentityResolver } = await import("../server/identity.js");
+  const env = process.env; const k = JSON.parse(readFileSync(env.VAULT_AUDIT_KEY_FILE, "utf8"));
+  const places = JSON.parse(readFileSync(env.VAULT_PLACES_FILE, "utf8"));
+  const c = await createCoordinator({ dataDir: env.VAULT_DATA_DIR ?? "./audit", places, sigSk: unb64(k.sig_sk), sigPub: unb64(k.sig_pub), kemSk: unb64(k.kem_sk), kemPub: unb64(k.kem_pub), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), port: Number(env.VAULT_PORT ?? 7670), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN, auditEveryMs: Number(env.VAULT_AUDIT_EVERY_MS ?? 24 * 3600 * 1000), auditBlocks: Number(env.VAULT_AUDIT_BLOCKS ?? 32), log: (...a) => console.log("[vault audit]", ...a) });
+  console.log(`[vault audit] listening on ${c.port}, ${places.length} places`);
+}

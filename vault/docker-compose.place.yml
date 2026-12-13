@@ -1,0 +1,26 @@
+# One TIP Vault storage place. Run on its own machine (not a validator host), with its own
+# disk and its own admin keys. Put HTTPS (Cloudflare or a reverse proxy) in front.
+services:
+  vault-gateway:
+    build: .
+    image: tip-vault:0.1.0
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp"]
+    security_opt: ["no-new-privileges:true"]
+    cpus: "${VAULT_CPUS:-2}"
+    mem_limit: "${VAULT_MEM:-2g}"
+    ports: ["127.0.0.1:7600:7600"]
+    volumes: ["vault-data:/data"]
+    environment:
+      VAULT_PORT: "7600"
+      VAULT_PLACE_ID: "${VAULT_PLACE_ID:?set VAULT_PLACE_ID}"
+      VAULT_REGION: "${VAULT_REGION:?set VAULT_REGION}"
+      VAULT_DOMAIN: "${VAULT_DOMAIN:?set VAULT_DOMAIN}"
+      VAULT_IDENTITY_URL: "${VAULT_IDENTITY_URL:?read replica URL, never a validator}"
+      VAULT_AUDIT_PUB: "${VAULT_AUDIT_PUB:?audit service public key}"
+      VAULT_ADMIN_TOKEN_SHA256: "${VAULT_ADMIN_TOKEN_SHA256:-}"
+      VAULT_CORS_ORIGIN: "${VAULT_CORS_ORIGIN:-https://vault.theailab.org}"
+      VAULT_QUOTA_BYTES: "${VAULT_QUOTA_BYTES:-10737418240}"
+volumes:
+  vault-data: {}
