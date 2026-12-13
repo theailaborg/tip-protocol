@@ -9,6 +9,9 @@
  * Usage:
  *   node scripts/lab-org-id.js --check TIPORG-US-… --region US
  *   node scripts/lab-org-id.js --confirm --key-file <org .tip.json> --vp-file <VP_KEY_FILE> --vp-url <VP URL> [--node-url <node URL>]
+ *   node scripts/lab-org-id.js --confirm --lab-id TIPORG-US-… --tip-id tip://id/… --dedup-hash <hash> \
+ *     --vp-file <VP_KEY_FILE> --vp-url <VP URL> --node-url <node URL>
+ *     (the same, without the key file: register-org.js hands that file to the VP and deletes it)
  *   node --experimental-vm-modules scripts/lab-org-id.js --void TIPORG-US-… --founded YYYY-MM-DD \
  *     --vp-file <VP_KEY_FILE> --vp-url <VP URL> --node-url <node URL>
  *
@@ -39,11 +42,20 @@ async function confirmFromKeyFile() {
   const keyFile = getArg("--key-file");
   const vpFile = getArg("--vp-file");
   const vpUrl = getArg("--vp-url");
-  if (!keyFile || !vpFile || !vpUrl) throw new Error("--confirm needs --key-file, --vp-file and --vp-url");
+  const explicit = getArg("--lab-id") && getArg("--tip-id") && getArg("--dedup-hash");
+  if ((!keyFile && !explicit) || !vpFile || !vpUrl) {
+    throw new Error("--confirm needs --vp-file, --vp-url and either --key-file or all of --lab-id, --tip-id and --dedup-hash");
+  }
 
   // Only the unencrypted metadata is read; the org's private key stays locked.
-  const org = JSON.parse(fs.readFileSync(path.resolve(keyFile), "utf8"));
-  if (!org.lab_org_id) throw new Error(`${keyFile} is not a Lab-issued organization's key file`);
+  let org;
+  if (keyFile) {
+    org = JSON.parse(fs.readFileSync(path.resolve(keyFile), "utf8"));
+    if (!org.lab_org_id) throw new Error(`${keyFile} is not a Lab-issued organization's key file`);
+  } else {
+    const parsed = parseLabOrgId(getArg("--lab-id"), getArg("--lab-id").split("-")[1] || "");
+    org = { lab_org_id: parsed.display, tipId: getArg("--tip-id"), dedup_hash: getArg("--dedup-hash") };
+  }
   const vp = loadVp(vpFile);
   const nodeUrl = getArg("--node-url") || org.registered_on;
   if (!nodeUrl) throw new Error("--confirm needs --node-url (the key file names no node)");

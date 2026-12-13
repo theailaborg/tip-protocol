@@ -14,7 +14,7 @@
  *     --incorporated 2027-02-01 \
  *     --region US \
  *     --org-key-file generated/<partner>/org/<tip-id>.tip.json \
- *     --org-key-date 2026-11-03 \
+ *     --org-key-phrase "word1 word2 ... word12" \
  *     --node-url https://node.theailab.org \
  *     --vp-file <VP_KEY_FILE> \
  *     --dry-run
@@ -25,7 +25,9 @@
  *   --incorporated     Its incorporation date on that registry, YYYY-MM-DD (required)
  *   --region           ISO-3166-1 alpha-2 country of that registry (required)
  *   --org-key-file     The org's .tip.json key file (required; it cosigns)
- *   --org-key-date     The date that locks the key file: the founding date used at registration
+ *   --org-key-phrase   The 12-word recovery phrase that locks the key file (tip-key-export-v3)
+ *   --org-key-date     For an older tip-key-export-v2 file only: the founding date it is locked with.
+ *                      One of --org-key-phrase or --org-key-date is required
  *   --vp-file          Key file of the VP that registered the org (required)
  *   --node-url         API to submit to (default http://localhost:4000)
  *   --dry-run          Build, sign and print everything, but do not POST
@@ -70,6 +72,7 @@ const incorporated = getArg("--incorporated");
 const region = (getArg("--region") || "").toUpperCase();
 const orgKeyFile = getArg("--org-key-file");
 const orgKeyDate = getArg("--org-key-date");
+const orgKeyPhrase = getArg("--org-key-phrase");
 const vpFile = getArg("--vp-file");
 const nodeUrl = getArg("--node-url", "http://localhost:4000");
 const dryRun = args.includes("--dry-run");
@@ -105,14 +108,19 @@ function post(url, body) {
 async function main() {
   console.log("\nAttach a registry number to a lab_issued organization\n");
 
-  const missing = ["--tip-id", "--reg-number", "--incorporated", "--region", "--org-key-file", "--org-key-date", "--vp-file"]
+  const missing = ["--tip-id", "--reg-number", "--incorporated", "--region", "--org-key-file", "--vp-file"]
     .filter(f => !getArg(f));
+  if (!orgKeyPhrase && !orgKeyDate) missing.push("--org-key-phrase (or --org-key-date for an older file)");
   if (missing.length) {
     fail(`missing required: ${missing.join(", ")}`);
     process.exit(1);
   }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(incorporated)) {
     fail(`--incorporated must be YYYY-MM-DD, got: ${incorporated}`);
+    process.exit(1);
+  }
+  if (orgKeyPhrase && orgKeyDate) {
+    fail("pass --org-key-phrase or --org-key-date, not both");
     process.exit(1);
   }
 
@@ -128,7 +136,7 @@ async function main() {
 
   await initCrypto();
 
-  const org = readKeyFile(path.resolve(orgKeyFile), datePassword(orgKeyDate));
+  const org = readKeyFile(path.resolve(orgKeyFile), orgKeyPhrase || datePassword(orgKeyDate));
   if (org.tip_id !== tipId) {
     fail(`${orgKeyFile} belongs to ${org.tip_id}, not ${tipId}`);
     process.exit(1);

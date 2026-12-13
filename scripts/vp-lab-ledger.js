@@ -130,6 +130,6 @@ const voidReservation = (vpUrl, body) => postJson(vpUrl, voidPath(body.lab_id), 
 module.exports = {
   buildReservation, buildConfirmation, buildVoid,
   reserve, confirm, voidReservation,
-  getJson, identityOnChain, waitForIdentity,
+  postJson, getJson, identityOnChain, waitForIdentity,
   RESERVE_PATH, confirmPath, voidPath,
 };
