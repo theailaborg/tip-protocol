@@ -37,7 +37,9 @@ export function nonce(i, last) {
   return n;
 }
 
-const coreOf = (h) => ({ v: h.v, suite: h.suite, seg: h.seg, salt: h.salt, fid: h.fid, kc: h.kc });
+// The owner's TIP-ID is part of the core, so the object id depends on the owner and nobody
+// else can take that id at a place (security review round 2, M6).
+const coreOf = (h) => ({ v: h.v, suite: h.suite, seg: h.seg, salt: h.salt, fid: h.fid, kc: h.kc, ...(h.owner != null ? { owner: h.owner } : {}) });
 export const coreCanon = (h) => canon(coreOf(h));
 export async function coreHash(h) { return sha256("tip-vault core v1|" + coreCanon(h)); }
 export async function objectId(h) { return b64((await coreHash(h)).subarray(0, 18)); }
@@ -86,6 +88,7 @@ export function checkHeaderShape(h) {
   for (const f of ["salt", "fid", "kc", "mac"]) unb64(h[f]);
   if (unb64(h.salt).length !== 32 || unb64(h.fid).length !== 16 || unb64(h.kc).length !== 32 || unb64(h.mac).length !== 32) throw new Error("bad header field length");
   if (!Array.isArray(h.stanzas) || h.stanzas.length === 0 || h.stanzas.length > 256) throw new Error("bad stanza list");
+  if (h.owner != null && (typeof h.owner !== "string" || h.owner.length > 128)) throw new Error("bad owner");
   const kids = new Set(); for (const s of h.stanzas) { if (kids.has(s.kid)) throw new Error("duplicate stanza"); kids.add(s.kid); }
 }
 
@@ -101,11 +104,11 @@ async function fileContext(h, fk) {
 
 // Start a new file version. Returns { header, ctx }. ctx.fk is the file key: keep it only
 // as long as needed and pass it to wipeContext() when done.
-export async function createFile(plainLen, recipients) {
+export async function createFile(plainLen, recipients, { owner } = {}) {
   if (!recipients.length) throw new Error("at least one recipient");
   const p = plan(plainLen);
   const fk = randomBytes(32), salt = randomBytes(32);
-  const h = { v: VERSION, suite: p.suite, seg: p.seg, salt: b64(salt), fid: b64(randomBytes(16)), kc: b64(await hkdf(fk, salt, "tip-vault commit v1")), stanzas: [] };
+  const h = { v: VERSION, suite: p.suite, seg: p.seg, salt: b64(salt), fid: b64(randomBytes(16)), kc: b64(await hkdf(fk, salt, "tip-vault commit v1")), ...(owner != null ? { owner } : {}), stanzas: [] };
   for (const r of recipients) h.stanzas.push(await wrap(r, fk, salt));
   h.mac = b64(await headerMac(h, fk));
   return { header: h, ctx: await fileContext(h, fk), plan: p };

@@ -14,11 +14,14 @@ export function createDirectoryClient({ url, logPub, witnessPubs, minWitnesses =
     if (!c?.checkpoint || !CKPT.verify(c.checkpoint, logPub)) throw new Error("Checkpoint not signed by the key log.");
     const b = c.checkpoint.body;
     // Count distinct witnesses, not signatures: one witness repeated is still one.
+    // Count distinct witnesses, and freshness comes from each witness's own date: the log
+    // cannot re-date an old tree on its own (security review round 2, M8).
     const seen = new Set();
-    for (const w of c.cosigs ?? []) { if (w?.body?.size !== b.size || w.body.root !== b.root) continue; witnessPubs.forEach((p, i) => { if (!seen.has(i) && WIT.verify(w, p)) seen.add(i); }); }
-    if (seen.size < minWitnesses) throw new Error("Checkpoint has no valid witness cosignature.");
-    // A log that stops publishing could hide newer entries; a stale checkpoint is refused.
-    if (!(now() - b.at <= maxAgeMs)) throw new Error("The key log checkpoint is too old. Try again later.");
+    for (const w of c.cosigs ?? []) {
+      if (w?.body?.size !== b.size || w.body.root !== b.root || !(now() - w.body.at <= maxAgeMs) || w.body.at > now() + 300000) continue;
+      witnessPubs.forEach((p, i) => { if (!seen.has(i) && WIT.verify(w, p)) seen.add(i); });
+    }
+    if (seen.size < minWitnesses) throw new Error("Checkpoint has no fresh witness cosignature. Try again later.");
     if (pin) {
       if (b.size < pin.size) throw new Error("The key log went backwards. Refusing.");
       if (b.size === pin.size && b.root !== pin.root) throw new Error("The key log forked. Refusing.");

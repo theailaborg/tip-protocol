@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { createClient, unwrapSealKeysForAudit } from "../lib/client.js";
 import { placeSealer } from "../lib/format.js";
 import { createLeafBuilder, levelsFromLeaves, rootOf, challenge, verify as verifyBlock } from "../lib/merkle.js";
-import { placeRoot as PLACE, tombstone as TOMB, receipt as RECEIPT } from "../lib/signed.js";
+import { placeRoot as PLACE, tombstone as TOMB, receipt as RECEIPT, grant as GRANT, headerUpdate as HDR } from "../lib/signed.js";
 import { verifyDeviceCert } from "../lib/keys.js";
 import { parseCertHeader, verifyRequestSig, MAX_SKEW_MS } from "../lib/request.js";
 import { b64, unb64, randomBytes, concat } from "../lib/util.js";
@@ -19,7 +19,8 @@ const HTTPError = (status, message) => Object.assign(new Error(message), { statu
 export async function createCoordinator(cfg) {
   const dir = cfg.dataDir; await mkdir(join(dir, "objects"), { recursive: true });
   const places = new Map(cfg.places.map((p) => [p.id, p]));
-  const svc = createClient({ tipId: "service", deviceSk: cfg.sigSk, cert: null, service: true });
+  const svc = createClient({ tipId: "service", deviceSk: cfg.sigSk, cert: null, service: true, timeoutMs: cfg.placeTimeoutMs ?? 60000 });
+  const TIP_ID_RE = /^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/;
   const auditBlocks = cfg.auditBlocks ?? 32;
   const now = cfg.now ?? (() => Date.now());
   const log = cfg.log ?? (() => {});
@@ -105,7 +106,7 @@ export async function createCoordinator(cfg) {
     if (!cv.ok || cv.tipId !== owner || !RECEIPT.verify(rc, cv.devicePub) || rc.body.owner !== owner || rc.body.object_id !== object_id) throw HTTPError(400, "The owner's receipt does not verify.");
     const sealKeys = await unwrapSealKeysForAudit(seal_keys, cfg.kemSk);
     const w = Math.min(Math.max(1, Number.isSafeInteger(want) ? want : 3), maxWant);
-    const o = { object_id, owner, residency: residency ?? null, want: w, sealKeys, unsealed_root: rc.body.unsealed_root, copies: [], tombstoned: false, created_at: now(), events: [] };
+    const o = { object_id, owner, residency: residency ?? null, want: w, sealKeys, unsealed_root: rc.body.unsealed_root, stored_at: rc.body.created_at, copies: [], tombstoned: false, created_at: now(), events: [] };
     const first = { place_id: primary.place_id, slot: primary.slot, state: "healthy", misses: 0 };
     Object.assign(first, await measure(o, first)); first.signed = signRoot(o, first); first.last_ok = now();
     o.copies.push(first);
@@ -121,7 +122,8 @@ export async function createCoordinator(cfg) {
     const source = live.find((c) => c.state === "healthy") ?? live[0];
     if (!source) { o.events.push({ at: now(), what: "no healthy copy left to repair from" }); await save(o); return o; }
     for (const dst of choosePlaces(o, need)) {
-      const slot = nextSlot(o);
+      let slot;
+      try { slot = nextSlot(o); } catch { o.events.push({ at: now(), what: "every copy slot is used; no more repairs for this file" }); break; }
       try {
         const r = await copy(o, source, dst, slot);
         const c = { place_id: dst.id, slot, state: "healthy", misses: 0, last_ok: now(), ...r }; c.signed = signRoot(o, c);
@@ -162,23 +164,35 @@ export async function createCoordinator(cfg) {
     try { t = await svc.call(pl, "GET", `/v1/vault/audit/${o.object_id}?idx=0`, null, { okStatuses: [410] }); } catch { return false; }
     try { await applyTombstone(o, t.tombstone, t.cert); return true; } catch { return false; }
   }
+  // A statement is believed only if it is dated inside the file's life: after the owner's
+  // receipt and not in the future (security review round 2, H2).
+  const inLife = (o, at) => Number.isSafeInteger(at) && at >= (o.stored_at ?? 0) && at <= now() + MAX_SKEW_MS;
   async function checkTombstone(o, tombstone, cert) {
     const at = tombstone?.body?.at;
+    if (!inLife(o, at)) throw HTTPError(403, "Tombstone refused.");
     const v = await verifyDeviceCert(cert, await keyAt(o.owner, at), at);
     if (!v.ok || v.tipId !== o.owner || !TOMB.verify(tombstone, v.devicePub) || tombstone.body.owner !== o.owner || tombstone.body.object_id !== o.object_id) throw HTTPError(403, "Tombstone refused.");
   }
   async function applyTombstone(o, tombstone, cert) {
     await checkTombstone(o, tombstone, cert);
-    if (!o.tombstoned) { o.tombstoned = true; o.tombstone = { tombstone, cert }; o.events.push({ at: now(), what: "tombstone received" }); await save(o); }
-    const out = [];
-    for (const c of o.copies) out.push(await svc.call(places.get(c.place_id), "DELETE", `/v1/vault/objects/${o.object_id}`, { tombstone, cert }).then(() => ({ place_id: c.place_id, ok: true }), (e) => ({ place_id: c.place_id, ok: false, error: e.message })));
+    if (!o.tombstoned) { o.tombstoned = true; o.tombstone = { tombstone, cert }; o.events.push({ at: now(), what: "tombstone received" }); }
+    return pushTombstone(o, o.copies.map((c) => c.place_id));
+  }
+  // Places that could not be reached stay on a list and get the tombstone on every later pass,
+  // until each one confirms (security review round 2, M3).
+  async function pushTombstone(o, ids) {
+    const { tombstone, cert } = o.tombstone; const out = [];
+    for (const id of ids) out.push(await svc.call(places.get(id), "DELETE", `/v1/vault/objects/${o.object_id}`, { tombstone, cert }).then(() => ({ place_id: id, ok: true }), (e) => ({ place_id: id, ok: e.status === 404, error: e.message })));
+    o.tombstone_pending = out.filter((r) => !r.ok).map((r) => r.place_id);
+    await save(o);
     return out;
   }
 
   async function auditAll({ seedPrefix = b64(randomBytes(16)) } = {}) {
     const report = [];
     for (const id of await all()) {
-      let o = await load(id); if (!o || o.tombstoned) continue;
+      let o = await load(id); if (!o) continue;
+      if (o.tombstoned) { if (o.tombstone && o.tombstone_pending?.length) await pushTombstone(o, o.tombstone_pending); continue; }
       for (const c of o.copies.filter((x) => x.state !== "lost")) {
         const r = await auditOne(o, c, seedPrefix + "|" + id + "|" + c.place_id);
         if (r.deleted) { o = await load(id); break; }
@@ -204,27 +218,46 @@ export async function createCoordinator(cfg) {
   }
 
   // Keep headers and grants in step: push the newest owner-signed header to lagging places.
+  // Only statements whose signatures check out, and that are dated inside the file's life, are
+  // compared, so one bad place cannot shadow a real removal or header change (round 2, M7).
+  async function grantOk(o, g) {
+    try {
+      const b = g?.grant?.body; if (!b || b.object_id !== o.object_id || b.owner !== o.owner || !["read", "none"].includes(b.perms) || !inLife(o, b.issued_at)) return false;
+      const v = await verifyDeviceCert(g.cert, await keyAt(o.owner, b.issued_at), b.issued_at);
+      return v.ok && v.tipId === o.owner && GRANT.verify(g.grant, v.devicePub);
+    } catch { return false; }
+  }
+  async function headerOk(o, m) {
+    try {
+      const hu = m.header_update; const b = hu?.update?.body;
+      if (!b || b.object_id !== o.object_id || b.counter !== m.header_counter || !inLife(o, b.at)) return false;
+      const v = await verifyDeviceCert(hu.cert, await keyAt(o.owner, b.at), b.at);
+      return v.ok && v.tipId === o.owner && HDR.verify(hu.update, v.devicePub);
+    } catch { return false; }
+  }
   async function reconcile(id) {
     const o = await load(id); if (!o || o.tombstoned) return;
     const metas = [];
     for (const c of o.copies.filter((x) => x.state !== "lost")) { try { metas.push({ c, m: await svc.meta(places.get(c.place_id), id) }); } catch {} }
-    const newest = metas.reduce((a, b) => (b.m.header_counter > (a?.m.header_counter ?? -1) ? b : a), null);
-    if (!newest) return;
+    let newest = null;
+    for (const x of metas) if (x.m.header_counter > (newest?.m.header_counter ?? 0) && (await headerOk(o, x.m))) newest = x;
     for (const { c, m } of metas) {
-      if (m.header_counter < newest.m.header_counter && newest.m.header_update) await svc.call(places.get(c.place_id), "PUT", `/v1/vault/objects/${id}/header`, { header: newest.m.header, update: newest.m.header_update.update, cert: newest.m.header_update.cert }).catch(() => {});
+      if (newest && m.header_counter < newest.m.header_counter) await svc.call(places.get(c.place_id), "PUT", `/v1/vault/objects/${id}/header`, { header: newest.m.header, update: newest.m.header_update.update, cert: newest.m.header_update.cert }).catch(() => {});
     }
-    // Grants and signed removals: the newest statement per person, from any copy, goes to every
-    // copy, so a removal that reached one place still wins everywhere (review M8).
     const newestBy = new Map();
-    for (const { m } of metas) for (const g of m.grants ?? []) { const k = g.grant.body.to_tip_id; const cur = newestBy.get(k); if (!cur || g.grant.body.issued_at > cur.grant.body.issued_at) newestBy.set(k, g); }
+    for (const { m } of metas) for (const g of Array.isArray(m.grants) ? m.grants : []) {
+      if (!(await grantOk(o, g))) continue;
+      const k = g.grant.body.to_tip_id; const cur = newestBy.get(k);
+      if (!cur || g.grant.body.issued_at > cur.grant.body.issued_at) newestBy.set(k, g);
+    }
     for (const { c, m } of metas) {
-      const pl = places.get(c.place_id);
+      const pl = places.get(c.place_id); const here = Array.isArray(m.grants) ? m.grants : [];
       for (const g of newestBy.values()) {
-        const here = (m.grants ?? []).find((x) => x.grant.body.to_tip_id === g.grant.body.to_tip_id && x.grant.body.issued_at >= g.grant.body.issued_at);
-        if (!here) await svc.call(pl, "POST", `/v1/vault/objects/${id}/grants`, { grant: g.grant, cert: g.cert }).catch(() => {});
+        const same = here.find((x) => x?.grant?.sig === g.grant.sig);
+        if (!same) await svc.call(pl, "POST", `/v1/vault/objects/${id}/grants`, { grant: g.grant, cert: g.cert }).catch(() => {});
         if (g.grant.body.perms === "read") {
-          const lock = metas.map((x) => (x.m.grants ?? []).find((y) => y.grant.body.to_tip_id === g.grant.body.to_tip_id && y.self_lock)?.self_lock).find(Boolean);
-          if (lock && !(here ?? {}).self_lock) await svc.call(pl, "POST", `/v1/vault/objects/${id}/self-lock`, { lock: lock.lock, cert: lock.cert }).catch(() => {});
+          const lock = metas.map((x) => (Array.isArray(x.m.grants) ? x.m.grants : []).find((y) => y?.grant?.sig === g.grant.sig && y.self_lock)?.self_lock).find(Boolean);
+          if (lock && !same?.self_lock) await svc.call(pl, "POST", `/v1/vault/objects/${id}/self-lock`, { lock: lock.lock, cert: lock.cert }).catch(() => {});
         }
       }
     }
@@ -232,8 +265,11 @@ export async function createCoordinator(cfg) {
 
   // ---------- HTTP API (owner-facing)
   const readBody = (req) => new Promise((res, rej) => { const ch = []; let n = 0; req.on("data", (c) => { n += c.length; if (n > 1 << 20) { rej(HTTPError(413, "too large")); req.destroy(); } else ch.push(c); }); req.on("end", () => res(new Uint8Array(Buffer.concat(ch)))); req.on("error", rej); });
+  const hits = new Map();
+  function rateLimit(key, max) { const k = key + "|" + Math.floor(now() / 60000); const v = (hits.get(k) ?? 0) + 1; hits.set(k, v); if (hits.size > 50000) hits.clear(); if (v > max) throw HTTPError(429, "Too many requests. Try again in a minute."); }
   async function ownerAuth(req, path, body) {
-    const cert = parseCertHeader(req.headers["x-tip-vault-cert"] ?? "");
+    let cert; try { cert = parseCertHeader(req.headers["x-tip-vault-cert"] ?? ""); } catch { throw HTTPError(401, "Unreadable certificate."); }
+    if (!TIP_ID_RE.test(cert?.body?.tip_id ?? "")) throw HTTPError(401, "Missing certificate.");
     const v = await verifyDeviceCert(cert, await cfg.identity(cert.body.tip_id), now()); if (!v.ok) throw HTTPError(401, v.why);
     const r = await verifyRequestSig({ method: req.method, path, body, headers: req.headers, devicePub: v.devicePub, aud: "audit", now: now() }); if (!r.ok) throw HTTPError(401, r.why);
     const t = now(); if (nonces.size > 100000) for (const [k, e] of nonces) if (e < t) nonces.delete(k);
@@ -246,6 +282,7 @@ export async function createCoordinator(cfg) {
     if (req.method === "OPTIONS") { res.writeHead(204, { "access-control-allow-origin": cfg.corsOrigin ?? "*", "access-control-allow-headers": "content-type, x-tip-vault-cert, x-tip-vault-ts, x-tip-vault-nonce, x-tip-vault-sig, x-tip-vault-aud", "access-control-allow-methods": "GET, POST, OPTIONS" }); return res.end(); }
     try {
       const url = new URL(req.url, "http://x"); const seg = url.pathname.split("/").filter(Boolean);
+      rateLimit(req.socket.remoteAddress ?? "", cfg.ipPerMinute ?? 600);
       if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label })), kem_pub: b64(cfg.kemPub), sig_pub: b64(cfg.sigPub) });
       const body = req.method === "GET" ? new Uint8Array(0) : await readBody(req);
       const v = await ownerAuth(req, url.pathname + url.search, body);

@@ -82,6 +82,13 @@ export async function unlockAccount(record, { passkey, recoveryRaw }) {
     const w = record.wraps.find((x) => x.kind === "passkey" && x.id === passkey.id); if (!w) throw new Error("this passkey is not enrolled");
     amk = await unwrapAmk(passkey.prf, salt, "tip-vault-key-wrap-v1|" + record.tip_id, w, "amk|" + record.tip_id + "|" + w.id);
   }
+  // The record must be signed by the account key that comes from this same master key. A
+  // place that re-signs a copy of the record with its own key (to swap the sharing key or the
+  // wraps) is caught here (security review round 2, C1).
+  const k = await accountSigner(amk, salt, record.tip_id);
+  const mine = b64(k.publicKey) === record.acct_pub && verifyAccountRecord(record);
+  wipe(k.secretKey);
+  if (!mine) { wipe(amk); throw new Error("This vault record was not made with your vault key."); }
   return amk;
 }
 
@@ -92,7 +99,9 @@ export async function sessionKeys(record, amk) {
   const idKey = await hkdf(amk, salt, "tip-vault identity seal v1|" + record.tip_id);
   const kemSk = await gcmOpen(idKey, unb64(record.kem_sk.iv), unb64(record.kem_sk.ct), te.encode("kem|" + record.tip_id));
   wipe(idKey);
-  const kemPub = unb64(record.kem_pub);
+  // The sharing public key is rebuilt from the secret, never taken from the record.
+  const kemPub = kem.publicOf(kemSk);
+  if (record.kem_pub && b64(kemPub) !== record.kem_pub) { wipe(kemSk); throw new Error("The sharing key in this vault record does not match its secret."); }
   return {
     owner: { type: "sym", key: ownerKey, kid: await symKid(ownerKey) },
     shareIdentity: { type: "xwing", pub: kemPub, sk: kemSk, kid: "xw:" + b64((await sha256(kemPub)).subarray(0, 16)) },

@@ -17,12 +17,21 @@ export async function createDirectory(cfg) {
   const f = join(cfg.dataDir, "log.json");
   let st; try { st = JSON.parse(await readFile(f, "utf8")); } catch { st = { entries: [], checkpoints: [] }; }
   let leaves = await Promise.all(st.entries.map((e) => leafHash(canon(e))));
+  // Entries indexed by TIP-ID, and proofs cached, so reads stay cheap as the log grows
+  // (security review round 2, M9).
+  const byTip = new Map();
+  const tipOf = (e) => (e.kind === "vault-key" ? e.entry.body.tip_id : e.state?.body?.owner);
+  const indexEntry = (e, i) => { const k = e.kind + "|" + tipOf(e); if (!byTip.has(k)) byTip.set(k, []); byTip.get(k).push(i); };
+  st.entries.forEach(indexEntry);
+  const inclCache = new Map();
+  async function inclusion(i) { const k = i + ":" + leaves.length; let p = inclCache.get(k); if (!p) { p = (await inclusionProof(leaves, i)).map(b64); inclCache.set(k, p); if (inclCache.size > 20000) inclCache.delete(inclCache.keys().next().value); } return p; }
+  const TIP_ID_RE = /^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/;
   const save = async () => { await writeFile(f + ".tmp", JSON.stringify(st)); await rename(f + ".tmp", f); };
   const now = cfg.now ?? (() => Date.now());
 
   async function latest() { return st.checkpoints[st.checkpoints.length - 1] ?? null; }
   async function append(entry) {
-    st.entries.push(entry); leaves.push(await leafHash(canon(entry)));
+    st.entries.push(entry); leaves.push(await leafHash(canon(entry))); indexEntry(entry, st.entries.length - 1);
     const size = leaves.length, root = b64(await mth(leaves));
     const prev = await latest();
     const ck = CKPT.sign({ t: "tip-vault-checkpoint", v: 1, size, root, at: now() }, cfg.logSk);
@@ -45,12 +54,14 @@ export async function createDirectory(cfg) {
       const ck = CKPT.sign({ t: "tip-vault-checkpoint", v: 1, size, root, at: now() }, cfg.logSk);
       const snapshot = leaves.slice(0, size); const getProof = async (m) => (await consistencyProof(snapshot, m, size)).map(b64);
       const cosigs = []; for (const w of cfg.witnesses ?? []) { try { const c = await w.cosign({ checkpoint: ck, getProof }); if (c) cosigs.push(c); } catch {} }
+      // An unwitnessed re-sign would replace a good witnessed checkpoint; keep the old one.
+      if ((cfg.witnesses ?? []).length && !cosigs.length) return;
       st.checkpoints.push({ checkpoint: ck, cosigs }); if (st.checkpoints.length > 1000) st.checkpoints.splice(0, st.checkpoints.length - 1000);
       await save();
     })().finally(() => { reissuing = null; });
     await reissuing; return latest();
   }
-  async function proveIndex(i) { return { index: i, entry: st.entries[i], proof: (await inclusionProof(leaves, i)).map(b64) }; }
+  async function proveIndex(i) { return { index: i, entry: st.entries[i], proof: await inclusion(i) }; }
 
   async function ownerAuth(req, path, body) {
     const cert = parseCertHeader(req.headers["x-tip-vault-cert"] ?? "");
@@ -78,37 +89,49 @@ export async function createDirectory(cfg) {
       if (req.method === "GET" && url.pathname === "/v1/dir/consistency") {
         const m = Number(url.searchParams.get("from")), n = Number(url.searchParams.get("to"));
         if (!(m >= 1 && n >= m && n <= leaves.length)) throw HTTPError(400, "Bad range.");
+        const sizes = new Set(st.checkpoints.map((c) => c.checkpoint.body.size));
+        sizes.add(leaves.length); // the size a witness is being asked to cosign right now
+        if (!sizes.has(m) || !sizes.has(n)) throw HTTPError(400, "Proofs are served only between published checkpoints.");
         return send(200, { from: m, to: n, proof: await consistency(m, n) });
       }
       if (req.method === "GET" && seg[2] === "keys" && seg[3]) {
-        const tip = decodeURIComponent(seg[3]);
-        const idx = st.entries.map((e, i) => [e, i]).filter(([e]) => e.kind === "vault-key" && e.entry.body.tip_id === tip).map(([, i]) => i);
+        let tip; try { tip = decodeURIComponent(seg[3]); } catch { throw HTTPError(400, "Bad TIP-ID."); }
+        const idx = byTip.get("vault-key|" + tip) ?? [];
         return send(200, { tip_id: tip, items: await Promise.all(idx.map(proveIndex)), checkpoint: await fresh() });
       }
       if (req.method === "GET" && seg[2] === "library" && seg[3]) {
-        const tip = decodeURIComponent(seg[3]);
-        const idx = st.entries.map((e, i) => [e, i]).filter(([e]) => e.kind === "library" && e.state.body.owner === tip).map(([, i]) => i);
+        let tip; try { tip = decodeURIComponent(seg[3]); } catch { throw HTTPError(400, "Bad TIP-ID."); }
+        const idx = byTip.get("library|" + tip) ?? [];
         const last = idx[idx.length - 1];
         return send(200, { tip_id: tip, item: last == null ? null : await proveIndex(last), checkpoint: await fresh() });
       }
       const body = await readBody(req);
       if (req.method === "POST" && url.pathname === "/v1/dir/keys") {
-        const { entry } = JSON.parse(new TextDecoder().decode(body));
+        let entry; try { ({ entry } = JSON.parse(new TextDecoder().decode(body))); } catch { throw HTTPError(400, "Bad JSON."); }
+        if (!TIP_ID_RE.test(entry?.body?.tip_id ?? "")) throw HTTPError(400, "Bad TIP-ID.");
+        const ver = entry.body.version;
+        if (!Number.isSafeInteger(ver) || ver < 1 || ver > 2 ** 31) throw HTTPError(400, "Bad version.");
         // A new entry must be made now, by a key valid now: a stolen, expired device key
         // cannot backdate an entry (security review H6).
         if (!Number.isSafeInteger(entry?.body?.created_at) || Math.abs(now() - entry.body.created_at) > MAX_SKEW_MS) throw HTTPError(400, "A vault key entry must be made now. Check this device's clock.");
         const pub = await cfg.identity(entry?.body?.tip_id);
         if (!(await verifyVaultKeyEntry(entry, pub))) throw HTTPError(400, "Vault key entry signature does not verify against this TIP-ID's key.");
         if (entry.cert && !(await verifyDeviceCert(entry.cert, pub, now())).ok) throw HTTPError(400, "The device certificate is not valid now.");
-        const mine = st.entries.filter((e) => e.kind === "vault-key" && e.entry.body.tip_id === entry.body.tip_id);
-        if (mine.some((e) => e.entry.body.version >= entry.body.version)) throw HTTPError(409, "Versions only go up.");
+        // Only entries made with the TIP-ID's current key count, so an entry made with a key
+        // that was later rotated out cannot block the owner (round 2, low).
+        const mine = (byTip.get("vault-key|" + entry.body.tip_id) ?? []).map((i) => st.entries[i]);
+        if (mine.length >= (cfg.maxKeysPerTip ?? 64)) throw HTTPError(429, "This TIP-ID has published too many vault keys.");
+        const current = []; for (const e of mine) if (await verifyVaultKeyEntry(e.entry, pub)) current.push(e);
+        if (current.some((e) => e.entry.body.version >= ver)) throw HTTPError(409, "Versions only go up.");
         return send(200, await append({ kind: "vault-key", entry }));
       }
       if (req.method === "POST" && url.pathname === "/v1/dir/library") {
         const a = await ownerAuth(req, url.pathname, body);
         const { state } = JSON.parse(new TextDecoder().decode(body));
         if (!LIB.verify(state, a.devicePub) || state.body.owner !== a.tipId) throw HTTPError(400, "Library state refused.");
-        const prev = st.entries.filter((e) => e.kind === "library" && e.state.body.owner === a.tipId).pop();
+        const libIdx = byTip.get("library|" + a.tipId) ?? [];
+        if (libIdx.length >= (cfg.maxLibraryPerTip ?? 5000)) throw HTTPError(429, "Too many library states for this TIP-ID.");
+        const prev = libIdx.length ? st.entries[libIdx[libIdx.length - 1]] : null;
         if (prev && state.body.counter <= prev.state.body.counter) throw HTTPError(409, "Library counter must go up.");
         return send(200, await append({ kind: "library", state, cert: a.cert }));
       }

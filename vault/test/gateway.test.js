@@ -60,7 +60,7 @@ test("sign-in rules: no certificate, wrong key, expired, replayed, other people'
 
 test("the place refuses a wrong root, a wrong segment length and a forged receipt", async () => {
   const data = randomBytes(1_500_000);
-  const { header, ctx, plan: p } = await F.createFile(data.length, [ana.session.owner]);
+  const { header, ctx, plan: p } = await F.createFile(data.length, [ana.session.owner], { owner: ana.tipId });
   const id = await F.objectId(header);
   await ana.client.call(P, "POST", "/v1/vault/objects", { object_id: id, header, record: await F.sealRecord(ctx, {}), slot: 0, n: p.n, stored_len: p.storedLen, places: [] });
   await assert.rejects(ana.client.call(P, "PUT", `/v1/vault/objects/${id}/segments/0`, randomBytes(10)), /wrong length/);

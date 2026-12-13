@@ -8,14 +8,14 @@ import { te, b64, unb64, sha256, canon, readU64be } from "./util.js";
 import { kem } from "./pq.js";
 import { verifyDeviceCert } from "./keys.js";
 
-export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fetch.bind(globalThis), service = false }) {
+export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fetch.bind(globalThis), service = false, timeoutMs = 0 }) {
   async function call(place, method, path, body, { raw = false, okStatuses = [200, 201] } = {}) {
     const bytes = body == null ? null : body instanceof Uint8Array ? body : te.encode(JSON.stringify(body));
     // aud names the service (the place id, "audit" or "keylog"), so a request cannot be replayed elsewhere.
     const h = await signRequest({ method, path, body: bytes ?? new Uint8Array(0), deviceSk, cert: service ? { service: true } : cert, aud: place.aud ?? place.id ?? "" });
     if (service) { h["x-tip-vault-service"] = "audit"; delete h["x-tip-vault-cert"]; }
     if (bytes && !(body instanceof Uint8Array)) h["content-type"] = "application/json";
-    const r = await fetchImpl(place.url + path, { method, headers: h, body: bytes });
+    const r = await fetchImpl(place.url + path, { method, headers: h, body: bytes, ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}) });
     if (!okStatuses.includes(r.status)) { let msg = r.statusText; try { msg = (await r.json()).error ?? msg; } catch {} throw Object.assign(new Error(msg), { status: r.status }); }
     return raw ? new Uint8Array(await r.arrayBuffer()) : r.json();
   }
@@ -23,7 +23,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   // Upload one file to one place (the primary). readData(start, end) returns bytes of the
   // plaintext; it is called segment by segment so a 25 GB file never sits in memory.
   async function upload({ place, slot = 0, length, readData, recipients, meta, thumb, onProgress, places = [], now = Date.now() }) {
-    const { header, ctx, plan: p } = await F.createFile(length, recipients);
+    const { header, ctx, plan: p } = await F.createFile(length, recipients, { owner: tipId });
     try {
       const id = await F.objectId(header);
       const sealer = await F.placeSealer(await F.placeKeyRaw(ctx, slot));

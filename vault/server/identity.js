@@ -5,9 +5,14 @@
 // strangers cannot drive up lookup cost (cost line V_tipid).
 import { unhex } from "../lib/util.js";
 
-export function createIdentityResolver({ baseUrl, staticMap, ttlMs = 5 * 60 * 1000, failTtlMs = 60 * 1000, fetchImpl = fetch }) {
+const TIP_ID_RE = /^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/;
+
+export function createIdentityResolver({ baseUrl, staticMap, ttlMs = 5 * 60 * 1000, failTtlMs = 60 * 1000, maxEntries = 50000, fetchImpl = fetch }) {
   const cache = new Map();
+  const remember = (k, v) => { cache.delete(k); cache.set(k, v); while (cache.size > maxEntries) cache.delete(cache.keys().next().value); };
   async function history(tipId) {
+    // Only well-formed TIP-IDs ever reach the read replica (every lookup costs the Lab).
+    if (typeof tipId !== "string" || !TIP_ID_RE.test(tipId)) throw new Error("not a TIP-ID");
     if (staticMap) {
       const v = staticMap[tipId]; if (!v) throw new Error("unknown TIP-ID");
       return Array.isArray(v) ? v.map((k) => ({ pub: unhex(k.public_key), from: k.valid_from_ts ?? 0, to: k.valid_to_ts ?? null })) : [{ pub: unhex(v), from: 0, to: null }];
@@ -22,9 +27,9 @@ export function createIdentityResolver({ baseUrl, staticMap, ttlMs = 5 * 60 * 10
       const keys = (Array.isArray(d?.keys) ? d.keys : []).filter((k) => (k.algorithm ?? "ml-dsa-65") === "ml-dsa-65" && /^[0-9a-f]+$/.test(k.public_key ?? ""))
         .map((k) => ({ pub: unhex(k.public_key), from: Number(k.valid_from_ts ?? 0), to: k.valid_to_ts == null ? null : Number(k.valid_to_ts) }));
       if (!keys.length) throw new Error("no ML-DSA-65 key");
-      cache.set(tipId, { keys, at: Date.now() }); if (cache.size > 50000) cache.delete(cache.keys().next().value);
+      remember(tipId, { keys, at: Date.now() });
       return keys;
-    } catch (e) { cache.set(tipId, { err: e.message, at: Date.now() }); throw e; }
+    } catch (e) { remember(tipId, { err: e.message, at: Date.now() }); throw e; }
   }
   async function resolve(tipId) { const ks = await history(tipId); const cur = ks.filter((k) => k.to == null).pop(); if (!cur) throw new Error("no current key"); return cur.pub; }
   resolve.at = async (tipId, ts) => { const ks = await history(tipId); const k = ks.filter((x) => x.from <= ts && (x.to == null || ts < x.to)).pop() ?? ks.filter((x) => x.to == null).pop(); if (!k) throw new Error("no key for that time"); return k.pub; };

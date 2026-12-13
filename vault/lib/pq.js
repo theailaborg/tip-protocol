@@ -8,6 +8,7 @@ export const kem = {
   keygen: () => { const k = XWing.keygen(); return { publicKey: k.publicKey, secretKey: k.secretKey }; },
   encapsulate: (pub) => { const r = XWing.encapsulate(pub); return { ct: r.cipherText, ss: r.sharedSecret }; },
   decapsulate: (ct, sk) => XWing.decapsulate(ct, sk),
+  publicOf: (sk) => XWing.getPublicKey(sk),
 };
 
 // Every vault signature carries its own context string (FIPS 204 ctx), so no vault
