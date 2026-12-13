@@ -2141,6 +2141,10 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
           org_tip_id: d.org_tip_id,
           member_tip_id: d.member_tip_id,
           role: d.role,
+          // Only from activation, on the frozen tx.timestamp; before it the
+          // field is ignored, exactly as on a node without this code.
+          extra_roles: orgRoster.extraRolesOpen(tx.timestamp) && Array.isArray(d.extra_roles)
+            ? orgRoster.encodeExtraRoles(d.extra_roles) : null,
           status: ORG_MEMBER_STATUS.INVITED,
           invited_at: tx.timestamp,
           invited_claim: d.invited_at,

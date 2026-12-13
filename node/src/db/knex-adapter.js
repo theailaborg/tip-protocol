@@ -1674,6 +1674,7 @@ class KnexAdapter {
       org_tip_id: rec.org_tip_id,
       member_tip_id: rec.member_tip_id,
       role: rec.role,
+      extra_roles: rec.extra_roles ?? null,
       status: rec.status,
       invited_at: rec.invited_at,
       invited_claim: rec.invited_claim ?? null,
