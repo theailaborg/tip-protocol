@@ -156,21 +156,32 @@ test("M8: a removal that reached one place wins everywhere after sync", async ()
   for (const p of places) await assert.rejects(ben.client.meta(p, up.object_id), /No such file/);
 });
 
-test("M9: a bad place cannot pass a changed header or a forged grant to new copies", async () => {
+async function tamperAndRepair(change) {
   const data = randomBytes(70_000);
   const { up, r } = await store(ana, data, { want: 1 });
   const src = placeOf(r.copies[0].place_id);
-  const m = await src.gw.store.getMeta(up.object_id);
-  const mallory = sig.keygen(); book.keys.set("tip://id/US-m900000000000004", mallory);
-  const evil = await F.kemRecipient(kem.keygen().publicKey);
-  m.header = { ...m.header, stanzas: [...m.header.stanzas, { t: "xwing", kid: evil.kid, kem: b64(randomBytes(1120)), iv: b64(randomBytes(12)), wk: b64(randomBytes(48)) }] };
-  m.grants = [{ grant: GRANT.sign({ t: "tip-vault-grant", v: 1, object_id: up.object_id, owner: ana.tipId, to_tip_id: "tip://id/US-m900000000000004", to_kid: evil.kid, stanza_hash: "", perms: "read", issued_at: Date.now() }, mallory.secretKey), cert: ana.cert }];
-  await src.gw.store.putMeta(up.object_id, m);
+  const m = await src.gw.store.getMeta(up.object_id); await change(m, up); await src.gw.store.putMeta(up.object_id, m);
   const o = await coord.load(up.object_id); o.want = 2; await coord.save(o);
   await coord.fill(o);
-  const after = await coord.load(up.object_id);
+  return coord.load(up.object_id);
+}
+
+test("M9a: a bad place cannot pass a changed header to new copies", async () => {
+  const after = await tamperAndRepair(async (m) => {
+    const evil = await F.kemRecipient(kem.keygen().publicKey);
+    m.header = { ...m.header, stanzas: [...m.header.stanzas, { t: "xwing", kid: evil.kid, kem: b64(randomBytes(1120)), iv: b64(randomBytes(12)), wk: b64(randomBytes(48)) }] };
+  });
   assert.equal(after.copies.length, 1);
-  assert.ok(after.events.some((e) => /not the one the owner stored|does not verify|Only the owner/.test(e.what)), after.events.map((e) => e.what).join("; "));
+  assert.ok(after.events.some((e) => /not the one the owner stored/.test(e.what)), after.events.map((e) => e.what).join("; "));
+});
+
+test("M9b: a bad place cannot pass a forged grant to new copies", async () => {
+  const mallory = sig.keygen();
+  const after = await tamperAndRepair(async (m, up) => {
+    m.grants = [{ grant: GRANT.sign({ t: "tip-vault-grant", v: 1, object_id: up.object_id, owner: ana.tipId, to_tip_id: "tip://id/US-m900000000000004", to_kid: "x", stanza_hash: "", perms: "read", issued_at: Date.now() }, mallory.secretKey), cert: ana.cert }];
+  });
+  assert.equal(after.copies.length, 1);
+  assert.ok(after.events.some((e) => /grant signature does not verify/.test(e.what)), after.events.map((e) => e.what).join("; "));
 });
 
 test("L18: a request signed for one place cannot be replayed at another", async () => {
