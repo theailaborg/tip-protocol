@@ -55,7 +55,9 @@ function resolveClaimer(claimerTipId, dag) {
   }
   const deskOrg = getGenesisOrg();
   const membership = deskOrg ? roster.activeMembership(dag, deskOrg, claimerTipId) : null;
-  if (!membership || membership.role !== PRESCAN_REVIEW_DESK.ROLE) {
+  // Any of the member's roster roles counts: extra roles exist only on rows
+  // committed after their activation, so older replay is unchanged.
+  if (!membership || !roster.rolesOf(membership).includes(PRESCAN_REVIEW_DESK.ROLE)) {
     throw schemaError(403, "Only a review desk member can claim a review", "not_desk_member");
   }
   return identity;

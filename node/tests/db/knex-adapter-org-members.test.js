@@ -24,7 +24,7 @@ const T0 = 1791266254000;
 
 function inviteRow(id, member, over = {}) {
   return {
-    invite_tx_id: id, org_tip_id: ORG, member_tip_id: member, role: "editor", status: "invited",
+    invite_tx_id: id, org_tip_id: ORG, member_tip_id: member, role: "editor", extra_roles: null, status: "invited",
     invited_at: T0, invited_claim: T0 - 500, accepted_at: null, add_tx_id: null,
     removed_at: null, remove_tx_id: null, removed_by: null, ...over,
   };
@@ -108,5 +108,22 @@ describe("org_members on the KnexAdapter", () => {
     await a.flush();
     expect(await a.knex("org_members").count({ n: "*" }).first().then(r => Number(r.n))).toBe(0);
     expect(a.getOrgMembersByOrg(ORG)).toEqual([]);
+  });
+
+  test("a member with several roles keeps them and the state root across a restart", async () => {
+    a.saveOrgMember(inviteRow("inv-3", ALICE, { extra_roles: "author,reviewer" }));
+    await a.flush();
+    const rootBefore = computeStateMerkleRoot(a);
+    a.close();
+    const b = new KnexAdapter("better-sqlite3", { dbName: dbFile }, logStub);
+    await b.migrate();
+    try {
+      expect(b.getOrgMember("inv-3").extra_roles).toBe("author,reviewer");
+      expect(computeStateMerkleRoot(b)).toBe(rootBefore);
+    } finally {
+      b.close();
+    }
+    a = new KnexAdapter("better-sqlite3", { dbName: dbFile }, logStub);
+    await a.migrate();
   });
 });

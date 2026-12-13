@@ -913,6 +913,7 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
         extra_roles: Array.isArray(a.extra_roles) ? a.extra_roles : [],
         // Roster role on the signer org (editor, author, ...) when the author is an active member.
         member_role: membership ? membership.role : null,
+        member_roles: membership ? roster.rolesOf(membership) : [],
         tier: sc ? sc.tier.name : null,
         revoked: dag.isRevoked(a.tip_id),
         org_id_basis: orgIdBasisOf(id),

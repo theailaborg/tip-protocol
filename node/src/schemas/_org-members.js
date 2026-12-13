@@ -22,7 +22,7 @@
 const { schemaError, assertBounded } = require("./_common");
 const { nowMs } = require("../../../shared/time");
 const {
-  ORG_MEMBERS, ORG_MEMBER_ROLES, ORG_MEMBER_STATUS, TIP_ID_TYPES, CLAIM_MAX_AGE_MS,
+  ORG_MEMBERS, ORG_MEMBER_ROLES, ORG_MEMBER_EXTRA_ROLES, ORG_MEMBER_STATUS, TIP_ID_TYPES, CLAIM_MAX_AGE_MS,
 } = require("../../../shared/constants");
 
 const ROLE_SPEC = Object.freeze({
@@ -47,6 +47,54 @@ function assertRole(role) {
   if (!ORG_MEMBER_ROLES.includes(role)) {
     throw schemaError(400, `role must be one of ${ORG_MEMBER_ROLES.join(", ")}`, "role_invalid");
   }
+}
+
+/**
+ * Extra-roles gate. The signature dispatcher has no node config, so the
+ * test-cluster override is read here from the environment (same variable
+ * as config.orgMemberExtraRolesActivationMs); `opts.extraRolesActivationMs`
+ * wins for tests. Identical on every node, or an isolated cluster only.
+ */
+function extraRolesActivationMs(opts) {
+  if (opts && Number.isFinite(opts.extraRolesActivationMs)) return opts.extraRolesActivationMs;
+  const raw = process.env.TIP_ORG_MEMBER_EXTRA_ROLES_ACTIVATION_MS;
+  if (raw !== undefined && raw !== "" && /^\d+$/.test(raw.trim())) return parseInt(raw, 10);
+  return ORG_MEMBER_EXTRA_ROLES.ACTIVATION_MS;
+}
+
+function extraRolesOpen(atMs, opts) {
+  return Number.isFinite(atMs) && atMs >= extraRolesActivationMs(opts);
+}
+
+/**
+ * `extra_roles` must be 1 to MAX roster roles other than `role`, each once,
+ * in ORG_MEMBER_ROLES order, so one set of roles has exactly one signed form.
+ */
+function assertExtraRoles(role, extra) {
+  const bad = () => schemaError(
+    400,
+    `extra_roles must list 1 to ${ORG_MEMBER_EXTRA_ROLES.MAX} roles other than role, each once, in this order: ${ORG_MEMBER_ROLES.join(", ")}`,
+    "extra_roles_invalid",
+  );
+  if (!Array.isArray(extra) || extra.length === 0 || extra.length > ORG_MEMBER_EXTRA_ROLES.MAX) throw bad();
+  if (!extra.every(r => typeof r === "string")) throw bad();
+  const pos = extra.map(r => ORG_MEMBER_ROLES.indexOf(r));
+  const inOrder = pos.every((p, i) => p >= 0 && (i === 0 || p > pos[i - 1]));
+  if (!inOrder || extra.includes(role)) throw bad();
+}
+
+/** Stored form: roles joined by "," (no role can contain one), or null. */
+function encodeExtraRoles(extra) {
+  return Array.isArray(extra) && extra.length > 0 ? extra.join(",") : null;
+}
+function decodeExtraRoles(stored) {
+  return typeof stored === "string" && stored.length > 0 ? stored.split(",") : [];
+}
+
+/** Every roster role a row carries: `role` first, then its extra roles. */
+function rolesOf(row) {
+  if (!row) return [];
+  return [row.role, ...decodeExtraRoles(row.extra_roles)];
 }
 
 function isTipId(v) {
@@ -191,6 +239,12 @@ module.exports = {
   fail,
   throwIfFailed,
   assertRole,
+  extraRolesActivationMs,
+  extraRolesOpen,
+  assertExtraRoles,
+  encodeExtraRoles,
+  decodeExtraRoles,
+  rolesOf,
   isTipId,
   activationMs,
   checkActive,
