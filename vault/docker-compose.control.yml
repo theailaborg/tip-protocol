@@ -11,7 +11,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     ports: ["127.0.0.1:7670:7670"]
     volumes: ["audit-data:/data", "${VAULT_SECRETS_DIR:?}:/secrets:ro", "./places.json:/config/places.json:ro"]
-    environment: { VAULT_PORT: "7670", VAULT_AUDIT_KEY_FILE: /secrets/vault-audit-key.json, VAULT_PLACES_FILE: /config/places.json, VAULT_IDENTITY_URL: "${VAULT_IDENTITY_URL:?}", VAULT_CORS_ORIGIN: "${VAULT_CORS_ORIGIN:-https://vault.theailab.org}" }
+    environment: { VAULT_PORT: "7670", VAULT_HEALTH_PATH: "/v1/coord/health", VAULT_AUDIT_KEY_FILE: /secrets/vault-audit-key.json, VAULT_PLACES_FILE: /config/places.json, VAULT_IDENTITY_URL: "${VAULT_IDENTITY_URL:?}", VAULT_CORS_ORIGIN: "${VAULT_CORS_ORIGIN:-https://vault.theailab.org}" }
   vault-keylog:
     build: .
     image: tip-vault:0.1.0
@@ -22,5 +22,5 @@ services:
     security_opt: ["no-new-privileges:true"]
     ports: ["127.0.0.1:7680:7680"]
     volumes: ["keylog-data:/data", "${VAULT_SECRETS_DIR:?}:/secrets:ro"]
-    environment: { VAULT_PORT: "7680", VAULT_LOG_KEY_FILE: /secrets/vault-log-key.json, VAULT_IDENTITY_URL: "${VAULT_IDENTITY_URL:?}", VAULT_WITNESS_URLS: "${VAULT_WITNESS_URLS:?at least one witness outside The AI Lab}", VAULT_CORS_ORIGIN: "${VAULT_CORS_ORIGIN:-https://vault.theailab.org}" }
+    environment: { VAULT_PORT: "7680", VAULT_HEALTH_PATH: "/v1/dir/checkpoint", VAULT_LOG_KEY_FILE: /secrets/vault-log-key.json, VAULT_IDENTITY_URL: "${VAULT_IDENTITY_URL:?}", VAULT_WITNESS_URLS: "${VAULT_WITNESS_URLS:?at least one witness outside The AI Lab}", VAULT_CORS_ORIGIN: "${VAULT_CORS_ORIGIN:-https://vault.theailab.org}" }
 volumes: { audit-data: {}, keylog-data: {} }

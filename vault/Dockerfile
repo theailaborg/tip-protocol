@@ -15,5 +15,7 @@ RUN addgroup -S vault && adduser -S vault -G vault && mkdir -p /data && chown va
 USER vault
 ENV VAULT_DATA_DIR=/data VAULT_HOST=0.0.0.0
 EXPOSE 7600
-HEALTHCHECK --interval=30s --timeout=5s CMD wget -qO- http://127.0.0.1:${VAULT_PORT:-7600}/v1/vault/health >/dev/null 2>&1 || exit 1
+# Each role names its own health path (place /v1/vault/health, audit /v1/coord/health, key log
+# /v1/dir/checkpoint, witness any path); any answer below 500 means the service is up.
+HEALTHCHECK --interval=30s --timeout=5s CMD node -e "fetch('http://127.0.0.1:'+(process.env.VAULT_PORT||7600)+(process.env.VAULT_HEALTH_PATH||'/v1/vault/health')).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))"
 CMD ["node", "server/gateway.js"]
