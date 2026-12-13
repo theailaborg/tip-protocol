@@ -14,6 +14,8 @@ import { createMembershipResolver } from "../server/membership.js";
 import { wrapSealKeysForAudit, createClient, checkSharedFile } from "../lib/client.js";
 import { kem, sig } from "../lib/pq.js";
 import { change as CHANGE } from "../lib/signed.js";
+import { apply as applyChange, initialState } from "../lib/state.js";
+import { sequence } from "../lib/history.js";
 import { randomBytes, equal } from "../lib/util.js";
 
 const book = identityBook();
@@ -161,6 +163,7 @@ test("an approved-only place keeps files only for TIP-IDs its operator approved,
   // The audit service never copies a creator's file to a place that has not approved them.
   const b = await store(ben, randomBytes(20_000), { want: 3 });
   assert.ok(!b.r.copies.some((c) => c.place_id === P.id));
+  assert.equal(b.r.copies.length, 3, "the place that has not approved him is skipped, and the next place takes the copy");
   const onlyEu = await store(ben, randomBytes(9_000), { want: 2, residency: ["us-e", "eu"] });
   assert.ok(!onlyEu.r.copies.some((c) => c.place_id === P.id), "even when it is the only place left in the chosen regions");
   // A copy relayed by the audit service for an unapproved creator is refused by the place itself.
@@ -192,4 +195,24 @@ test("the operator approves and removes TIP-IDs with the admin token, and approv
   P.gw = await createGateway({ dataDir: P.dir, placeId: P.id, identity: book.resolver, membership, auditPub: auditSig.publicKey, accessMode: "approved", adminTokenSha256: createHash("sha256").update(ADMIN).digest("hex"), quiet: true, sweepMs: 3600e3, port: Number(new URL(P.url).port) });
   assert.equal((await admin({ tip_id: ben.tipId, allow: false })).status, 200);
   assert.equal((await ben.client.call(P, "GET", "/v1/vault/access")).approved, false);
+});
+
+test("each guard holds on its own: the history rules, the place and the audit service", async () => {
+  // History rules alone: an editor can never act for a person owner, whatever a roster says.
+  const st0 = await initialState({ objectId: "obj12345", creator: ana.tipId, header: { stanzas: [] } });
+  const st = { ...st0, owners: { ...st0.owners, [ben.tipId]: { added_by: ana.tipId, kind: "person", at: 1 } } };
+  const ch = CHANGE.sign({ t: "tip-vault-change", v: 1, object_id: "obj12345", seq: 1, prev: st.head, by: ed.tipId, as: ben.tipId, at: Date.now(), ops: [{ op: "delete-cancel" }] }, ed.dev.secretKey);
+  await assert.rejects(applyChange(st, { change: ch }, null, { headers: false, isEditor: async () => true }), /only an owner, or an editor/);
+  // ...and acting for an organization needs the editor role at that time.
+  const st2 = { ...st0, owners: { ...st0.owners, [org.tipId]: { added_by: ana.tipId, kind: "org", at: 1 } } };
+  const ch2 = CHANGE.sign({ t: "tip-vault-change", v: 1, object_id: "obj12345", seq: 1, prev: st2.head, by: wes.tipId, as: org.tipId, at: Date.now(), ops: [{ op: "delete-request" }] }, wes.dev.secretKey);
+  await assert.rejects(applyChange(st2, { change: ch2 }, null, { headers: false, isEditor: membership.isEditor }), /only an owner, or an editor/);
+  // A place on its own: a non-editor's change, even put in order with the real audit key, is refused.
+  const f = await orgOwnedFile();
+  const cur = await status(ana, f.up.object_id);
+  const bad = CHANGE.sign({ t: "tip-vault-change", v: 1, object_id: f.up.object_id, seq: cur.seq + 1, prev: cur.head, by: wes.tipId, as: org.tipId, at: Date.now(), ops: [{ op: "delete-request" }] }, wes.dev.secretKey);
+  const svc = createClient({ tipId: "service", deviceSk: auditSig.secretKey, cert: null, service: true });
+  await assert.rejects(svc.call(f.places[0], "POST", `/v1/vault/objects/${f.up.object_id}/changes`, { entries: [{ change: bad, cert: wes.cert, seq: await sequence(bad, auditSig.secretKey, Date.now()) }] }), /only an owner, or an editor/);
+  // The audit service on its own: the same change sent straight to it is refused as unknown.
+  await assert.rejects(wes.client.call(C, "POST", `/v1/coord/objects/${f.up.object_id}/changes`, { change: bad }), /Unknown file/);
 });
