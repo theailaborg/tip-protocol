@@ -4,11 +4,15 @@
 // X-Wing key. Reads never go through it, and any single place restores without it.
 import http from "node:http";
 import { mkdir, readFile, writeFile, rename, readdir } from "node:fs/promises";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import { createClient, unwrapSealKeysForAudit } from "../lib/client.js";
 import { placeSealer } from "../lib/format.js";
 import { createLeafBuilder, levelsFromLeaves, rootOf, challenge, verify as verifyBlock } from "../lib/merkle.js";
-import { placeRoot as PLACE, tombstone as TOMB, receipt as RECEIPT, grant as GRANT, headerUpdate as HDR } from "../lib/signed.js";
+import { placeRoot as PLACE, tombstone as TOMB, receipt as RECEIPT, change as CHANGE, selfLock as SELF, headerHash } from "../lib/signed.js";
+import { initialState, apply as applyChange, replay, isOwner, canOpen, summary as stateSummary, StateError } from "../lib/state.js";
+import { makeEntryVerifier, sequence } from "../lib/history.js";
+import { backupQualifies, copiesWanted } from "../lib/places.js";
 import { verifyDeviceCert } from "../lib/keys.js";
 import { parseCertHeader, verifyRequestSig, MAX_SKEW_MS } from "../lib/request.js";
 import { b64, unb64, randomBytes, concat } from "../lib/util.js";
@@ -17,7 +21,7 @@ export const STATES = ["healthy", "late", "suspect", "lost"];
 const HTTPError = (status, message) => Object.assign(new Error(message), { status });
 
 export async function createCoordinator(cfg) {
-  const dir = cfg.dataDir; await mkdir(join(dir, "objects"), { recursive: true });
+  const dir = cfg.dataDir; await mkdir(join(dir, "objects"), { recursive: true }); await mkdir(join(dir, "notices"), { recursive: true });
   const places = new Map(cfg.places.map((p) => [p.id, p]));
   const svc = createClient({ tipId: "service", deviceSk: cfg.sigSk, cert: null, service: true, timeoutMs: cfg.placeTimeoutMs ?? 60000 });
   const TIP_ID_RE = /^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/;
@@ -27,6 +31,15 @@ export async function createCoordinator(cfg) {
   const maxWant = cfg.maxWant ?? 3;
   const identityAt = cfg.identity.at ?? ((t) => cfg.identity(t));
   const keyAt = async (tipId, at) => identityAt(tipId, at);
+  const verifyEntry = makeEntryVerifier({ identityAt, auditPub: cfg.sigPub });
+  // One change at a time per file, so two owners cannot both take the next place in its history.
+  const fileLocks = new Map();
+  async function lockFile(id) {
+    const prev = fileLocks.get(id) ?? Promise.resolve(); let release;
+    const mine = new Promise((r) => { release = r; }); const chained = prev.then(() => mine);
+    fileLocks.set(id, chained); await prev;
+    return () => { release(); if (fileLocks.get(id) === chained) fileLocks.delete(id); };
+  }
 
   const file = (id) => join(dir, "objects", id.replace(/[^A-Za-z0-9_-]/g, "") + ".json");
   async function load(id) { try { return JSON.parse(await readFile(file(id), "utf8")); } catch { return null; } }
@@ -57,7 +70,10 @@ export async function createCoordinator(cfg) {
     const unseal = await placeSealer(unb64(keys[from.slot])), seal = await placeSealer(unb64(keys[slot]));
     // The destination checks the owner's own signatures on all of this (receipt, header
     // change, grants, own locks), so a bad source cannot pass on a forged header or grant.
-    await svc.call(dst, "POST", "/v1/vault/objects", { object_id: o.object_id, header: mt.header, header_counter: mt.header_counter, header_update: mt.header_update, receipt: mt.receipt, owner_cert: mt.owner_cert, record: mt.record, slot, n: mt.n, stored_len: mt.stored_len, places: mt.places, grants: mt.grants }).catch(async (e) => { if (e.status === 410) await learnDeletion(o, dst); throw e; });
+    // The history comes from this service's own copy, the one it put in order. Own locks come
+    // from the source place. The destination checks every signature and replays every change.
+    const hist = await svc.call(src, "GET", `/v1/vault/objects/${o.object_id}/history`).catch(() => ({ self_locks: {} }));
+    await svc.call(dst, "POST", "/v1/vault/objects", { object_id: o.object_id, header: o.header, first_header: o.first_header, log: o.log, self_locks: hist.self_locks ?? {}, receipt: mt.receipt, owner_cert: mt.owner_cert, record: mt.record, slot, n: mt.n, stored_len: mt.stored_len, places: mt.places }).catch(async (e) => { if (e.status === 410) await learnDeletion(o, dst); throw e; });
     const lb = createLeafBuilder(), unsealed = createLeafBuilder();
     for (let i = 0; i < mt.n; i++) {
       const stored = await svc.call(src, "GET", `/v1/vault/objects/${o.object_id}/segments/${i}`, null, { raw: true });
@@ -72,7 +88,7 @@ export async function createCoordinator(cfg) {
     const leaves = await lb.finish();
     const root = b64(await rootOf(await levelsFromLeaves(leaves)));
     await svc.call(dst, "POST", `/v1/vault/objects/${o.object_id}/complete`, { place_root: root });
-    return { root, n_blocks: leaves.length };
+    return { root, n_blocks: leaves.length, seq: o.state.seq };
   }
 
   // The audit service signs the root it computed itself for every copy.
@@ -105,9 +121,13 @@ export async function createCoordinator(cfg) {
     const rc = mt.receipt; const cv = await verifyDeviceCert(mt.owner_cert, await keyAt(owner, rc?.body?.created_at), rc?.body?.created_at);
     if (!cv.ok || cv.tipId !== owner || !RECEIPT.verify(rc, cv.devicePub) || rc.body.owner !== owner || rc.body.object_id !== object_id) throw HTTPError(400, "The owner's receipt does not verify.");
     const sealKeys = await unwrapSealKeysForAudit(seal_keys, cfg.kemSk);
-    const w = Math.min(Math.max(1, Number.isSafeInteger(want) ? want : 3), maxWant);
-    const o = { object_id, owner, residency: residency ?? null, want: w, sealKeys, unsealed_root: rc.body.unsealed_root, stored_at: rc.body.created_at, copies: [], tombstoned: false, created_at: now(), events: [] };
-    const first = { place_id: primary.place_id, slot: primary.slot, state: "healthy", misses: 0 };
+    // One copy only where that place keeps a qualifying separate backup (lib/places.js).
+    const w = copiesWanted(want, pl, maxWant, now());
+    const hist = await svc.call(pl, "GET", `/v1/vault/objects/${object_id}/history`);
+    if (!hist.first_header || rc.body.header_hash !== await headerHash(hist.first_header)) throw HTTPError(400, "The first header is not the one the owner stored.");
+    const r = await replay({ objectId: object_id, creator: owner, firstHeader: hist.first_header, log: hist.log ?? [], verifyEntry, notBefore: rc.body.created_at }).catch((e) => { throw HTTPError(400, "The file's history does not check out: " + e.message); });
+    const o = { object_id, owner, residency: residency ?? null, want: w, want_asked: Number.isSafeInteger(want) ? want : 3, sealKeys, unsealed_root: rc.body.unsealed_root, stored_at: rc.body.created_at, copies: [], tombstoned: false, created_at: now(), events: [], first_header: hist.first_header, header: r.header, state: r.state, log: hist.log ?? [] };
+    const first = { place_id: primary.place_id, slot: primary.slot, state: "healthy", misses: 0, seq: r.state.seq };
     Object.assign(first, await measure(o, first)); first.signed = signRoot(o, first); first.last_ok = now();
     o.copies.push(first);
     await save(o);
@@ -162,6 +182,8 @@ export async function createCoordinator(cfg) {
   async function learnDeletion(o, pl) {
     let t;
     try { t = await svc.call(pl, "GET", `/v1/vault/audit/${o.object_id}?idx=0`, null, { okStatuses: [410] }); } catch { return false; }
+    // A deletion made through the history is already known here, in the history this service keeps.
+    if (t.history_seq != null) return !!o.state?.deleted;
     try { await applyTombstone(o, t.tombstone, t.cert); return true; } catch { return false; }
   }
   // A statement is believed only if it is dated inside the file's life: after the owner's
@@ -172,6 +194,8 @@ export async function createCoordinator(cfg) {
     if (!inLife(o, at)) throw HTTPError(403, "Tombstone refused.");
     const v = await verifyDeviceCert(cert, await keyAt(o.owner, at), at);
     if (!v.ok || v.tipId !== o.owner || !TOMB.verify(tombstone, v.devicePub) || tombstone.body.owner !== o.owner || tombstone.body.object_id !== o.object_id) throw HTTPError(403, "Tombstone refused.");
+    // A direct deletion is the creator's alone, and only while the creator is still an owner.
+    if (o.state && !isOwner(o.state, o.owner)) throw HTTPError(403, "Tombstone refused.");
   }
   async function applyTombstone(o, tombstone, cert) {
     await checkTombstone(o, tombstone, cert);
@@ -192,7 +216,8 @@ export async function createCoordinator(cfg) {
     const report = [];
     for (const id of await all()) {
       let o = await load(id); if (!o) continue;
-      if (o.tombstoned) { if (o.tombstone && o.tombstone_pending?.length) await pushTombstone(o, o.tombstone_pending); continue; }
+      if (o.tombstoned) { if (o.tombstone?.tombstone && o.tombstone_pending?.length) await pushTombstone(o, o.tombstone_pending); if (o.state?.deleted) await pushChanges(o); continue; }
+      if (o.copies.some((c) => c.state !== "lost" && (c.seq ?? 0) < o.state.seq)) await pushChanges(o);
       for (const c of o.copies.filter((x) => x.state !== "lost")) {
         const r = await auditOne(o, c, seedPrefix + "|" + id + "|" + c.place_id);
         if (r.deleted) { o = await load(id); break; }
@@ -217,49 +242,70 @@ export async function createCoordinator(cfg) {
     return applyTombstone(o, tombstone, cert);
   }
 
-  // Keep headers and grants in step: push the newest owner-signed header to lagging places.
-  // Only statements whose signatures check out, and that are dated inside the file's life, are
-  // compared, so one bad place cannot shadow a real removal or header change (round 2, M7).
-  async function grantOk(o, g) {
+  // ---------- file history: owners send changes here; this service puts them in order,
+  // countersigns each one and sends it to every copy (lib/state.js has the rules).
+  async function change({ object_id, change: ch, header, cert, devicePub, tipId }) {
+    const release = await lockFile(object_id);
     try {
-      const b = g?.grant?.body; if (!b || b.object_id !== o.object_id || b.owner !== o.owner || !["read", "none"].includes(b.perms) || !inLife(o, b.issued_at)) return false;
-      const v = await verifyDeviceCert(g.cert, await keyAt(o.owner, b.issued_at), b.issued_at);
-      return v.ok && v.tipId === o.owner && GRANT.verify(g.grant, v.devicePub);
-    } catch { return false; }
+      const o = await load(object_id); if (!o) throw HTTPError(404, "Unknown file.");
+      const b = ch?.body;
+      if (!b || b.by !== tipId || !CHANGE.verify(ch, devicePub)) throw HTTPError(403, "A change must be signed by the owner who sends it.");
+      if (!Number.isSafeInteger(b.at) || Math.abs(now() - b.at) > MAX_SKEW_MS) throw HTTPError(400, "A change must be dated now.");
+      if (b.seq !== o.state.seq + 1 || b.prev !== o.state.head) throw HTTPError(409, "This file changed meanwhile. Reload and try again.");
+      const before = o.state;
+      let r; try { r = await applyChange(o.state, { change: ch, header }, o.header); } catch (e) { if (e instanceof StateError) throw HTTPError(403, "Change refused: " + e.message + "."); throw e; }
+      const entry = { change: ch, cert, seq: await sequence(ch, cfg.sigSk, now()), ...(header ? { header } : {}) };
+      o.log.push(entry); o.state = r.state; o.header = r.header;
+      if (o.state.deleted && !o.tombstoned) { o.tombstoned = true; o.tombstone = { history_seq: b.seq }; o.events.push({ at: now(), what: "deleted by its owners" }); }
+      o.events.push({ at: now(), what: `change ${b.seq} by ${b.by}: ${b.ops.map((x) => x.op).join(", ")}` }); if (o.events.length > 500) o.events = o.events.slice(-500);
+      await save(o);
+      await noticesFor(o, before, entry);
+      await pushChanges(o);
+      return { seq: o.state.seq, head: o.state.head, entry };
+    } finally { release(); }
   }
-  async function headerOk(o, m) {
-    try {
-      const hu = m.header_update; const b = hu?.update?.body;
-      if (!b || b.object_id !== o.object_id || b.counter !== m.header_counter || !inLife(o, b.at)) return false;
-      const v = await verifyDeviceCert(hu.cert, await keyAt(o.owner, b.at), b.at);
-      return v.ok && v.tipId === o.owner && HDR.verify(hu.update, v.devicePub);
-    } catch { return false; }
+  // Every copy gets the changes it is missing, in order. A copy that could not be reached is
+  // tried again on the next audit pass.
+  async function pushChanges(o) {
+    for (const c of o.copies.filter((x) => x.state !== "lost" && (x.seq ?? 0) < o.state.seq)) {
+      try {
+        const r = await svc.call(places.get(c.place_id), "POST", `/v1/vault/objects/${o.object_id}/changes`, { entries: o.log.slice(c.seq ?? 0) });
+        c.seq = r.seq;
+      } catch (e) { if (e.status === 404) c.seq = c.seq ?? 0; }
+    }
+    await save(o);
   }
   async function reconcile(id) {
-    const o = await load(id); if (!o || o.tombstoned) return;
+    const o = await load(id); if (!o) return;
+    for (const c of o.copies.filter((x) => x.state !== "lost")) { try { c.seq = (await svc.meta(places.get(c.place_id), id)).seq ?? c.seq; } catch {} }
+    await pushChanges(o);
+    if (o.tombstoned) return;
+    // Own locks: a person's lock held by one copy is passed to copies that lack it.
     const metas = [];
     for (const c of o.copies.filter((x) => x.state !== "lost")) { try { metas.push({ c, m: await svc.meta(places.get(c.place_id), id) }); } catch {} }
-    let newest = null;
-    for (const x of metas) if (x.m.header_counter > (newest?.m.header_counter ?? 0) && (await headerOk(o, x.m))) newest = x;
-    for (const { c, m } of metas) {
-      if (newest && m.header_counter < newest.m.header_counter) await svc.call(places.get(c.place_id), "PUT", `/v1/vault/objects/${id}/header`, { header: newest.m.header, update: newest.m.header_update.update, cert: newest.m.header_update.cert }).catch(() => {});
-    }
-    const newestBy = new Map();
-    for (const { m } of metas) for (const g of Array.isArray(m.grants) ? m.grants : []) {
-      if (!(await grantOk(o, g))) continue;
-      const k = g.grant.body.to_tip_id; const cur = newestBy.get(k);
-      if (!cur || g.grant.body.issued_at > cur.grant.body.issued_at) newestBy.set(k, g);
-    }
-    for (const { c, m } of metas) {
-      const pl = places.get(c.place_id); const here = Array.isArray(m.grants) ? m.grants : [];
-      for (const g of newestBy.values()) {
-        const same = here.find((x) => x?.grant?.sig === g.grant.sig);
-        if (!same) await svc.call(pl, "POST", `/v1/vault/objects/${id}/grants`, { grant: g.grant, cert: g.cert }).catch(() => {});
-        if (g.grant.body.perms === "read") {
-          const lock = metas.map((x) => (Array.isArray(x.m.grants) ? x.m.grants : []).find((y) => y?.grant?.sig === g.grant.sig && y.self_lock)?.self_lock).find(Boolean);
-          if (lock && !same?.self_lock) await svc.call(pl, "POST", `/v1/vault/objects/${id}/self-lock`, { lock: lock.lock, cert: lock.cert }).catch(() => {});
-        }
-      }
+    const locks = new Map();
+    for (const { m } of metas) for (const [tip, sl] of Object.entries(m.self_locks ?? {})) if (canOpen(o.state, tip) && !locks.has(tip)) { try { const at = sl.lock.body.at; const v = await verifyDeviceCert(sl.cert, await keyAt(tip, at), at); if (v.ok && v.tipId === tip && SELF.verify(sl.lock, v.devicePub) && sl.lock.body.object_id === id && sl.lock.body.to_tip_id === tip) locks.set(tip, sl); } catch {} }
+    for (const { c, m } of metas) for (const [tip, sl] of locks) if (!m.self_locks?.[tip]) await svc.call(places.get(c.place_id), "POST", `/v1/vault/objects/${id}/self-lock`, { lock: sl.lock, cert: sl.cert }).catch(() => {});
+  }
+
+  // ---------- notices for the VP Inbox: owners hear when an owner is added or removed and when
+  // a deletion is asked for, approved or cancelled; a person hears when a file is shared with them.
+  const noticeFile = (tip) => join(dir, "notices", createHash("sha256").update(tip).digest("hex") + ".json");
+  async function addNotice(tip, n) {
+    let list = []; try { list = JSON.parse(await readFile(noticeFile(tip), "utf8")); } catch {}
+    if (list.some((x) => x.id === n.id)) return;
+    list.unshift(n); list = list.slice(0, 200);
+    const f = noticeFile(tip); await writeFile(f + ".tmp", JSON.stringify(list)); await rename(f + ".tmp", f);
+  }
+  async function notices(tip) { try { return JSON.parse(await readFile(noticeFile(tip), "utf8")); } catch { return []; } }
+  async function noticesFor(o, before, entry) {
+    const b = entry.change.body; const after = o.state;
+    const owners = new Set([...Object.keys(before.owners), ...Object.keys(after.owners)]);
+    const base = { object_id: o.object_id, by: b.by, at: b.at, seq: b.seq };
+    for (const op of b.ops) {
+      const kind = { "add-owner": "owner_added", "remove-owner": "owner_removed", "delete-request": after.deleted ? "deleted" : "delete_requested", "delete-approve": "deleted", "delete-cancel": "delete_cancelled" }[op.op];
+      if (kind) for (const tip of owners) await addNotice(tip, { id: `vault:${o.object_id}:${b.seq}:${kind}`, kind, about: op.to ?? null, ...base });
+      if (op.op === "share") await addNotice(op.to, { id: `vault:${o.object_id}:${b.seq}:shared`, kind: "shared_with_you", about: op.to, ...base });
     }
   }
 
@@ -283,7 +329,16 @@ export async function createCoordinator(cfg) {
     try {
       const url = new URL(req.url, "http://x"); const seg = url.pathname.split("/").filter(Boolean);
       rateLimit(req.socket.remoteAddress ?? "", cfg.ipPerMinute ?? 600);
-      if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label })), kem_pub: b64(cfg.kemPub), sig_pub: b64(cfg.sigPub) });
+      if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label, backup_ok: backupQualifies(p, now()).ok })), kem_pub: b64(cfg.kemPub), sig_pub: b64(cfg.sigPub) });
+      // The VP server reads a person's notices for their Inbox with its own token (hash
+      // configured here, never the token), only after its own sign-in check for that person.
+      if (req.method === "GET" && seg[2] === "notices" && seg[3] && req.headers["x-tip-vault-relay"] != null) {
+        const want = cfg.relayTokenSha256 ? Buffer.from(cfg.relayTokenSha256, "hex") : null;
+        const got = createHash("sha256").update(String(req.headers["x-tip-vault-relay"])).digest();
+        if (!want || want.length !== got.length || !timingSafeEqual(want, got)) throw HTTPError(401, "Not authorized.");
+        const tip = decodeURIComponent(seg[3]); if (!TIP_ID_RE.test(tip)) throw HTTPError(400, "Bad TIP-ID.");
+        return send(200, { notices: await notices(tip) });
+      }
       const body = req.method === "GET" ? new Uint8Array(0) : await readBody(req);
       const v = await ownerAuth(req, url.pathname + url.search, body);
       if (req.method === "POST" && url.pathname === "/v1/coord/objects") {
@@ -292,9 +347,15 @@ export async function createCoordinator(cfg) {
         return send(200, summary(o));
       }
       if (req.method === "GET" && seg[1] === "coord" && seg[2] === "objects" && seg[3]) {
-        const o = await load(seg[3]); if (!o || o.owner !== v.tipId) throw HTTPError(404, "Unknown file.");
+        const o = await load(seg[3]); if (!o || !(o.owner === v.tipId || (o.state && isOwner(o.state, v.tipId)))) throw HTTPError(404, "Unknown file.");
         return send(200, summary(o));
       }
+      if (req.method === "POST" && seg[2] === "objects" && seg[3] && seg[4] === "changes") {
+        const b = JSON.parse(new TextDecoder().decode(body));
+        const r = await change({ object_id: seg[3], change: b.change, header: b.header ?? undefined, cert: parseCertHeader(req.headers["x-tip-vault-cert"]), devicePub: v.devicePub, tipId: v.tipId });
+        return send(200, { seq: r.seq, head: r.head });
+      }
+      if (req.method === "GET" && url.pathname === "/v1/coord/notices") return send(200, { notices: await notices(v.tipId) });
       if (req.method === "POST" && seg[2] === "objects" && seg[4] === "delete") {
         const b = JSON.parse(new TextDecoder().decode(body));
         return send(200, { results: await deleteObject({ object_id: seg[3], tombstone: b.tombstone, cert: parseCertHeader(req.headers["x-tip-vault-cert"]) }) });
@@ -302,20 +363,21 @@ export async function createCoordinator(cfg) {
       throw HTTPError(404, "Not found.");
     } catch (e) { send(e.status ?? 500, { error: e.status ? e.message : "Audit service error." }); if (!e.status && !cfg.quiet) console.error(e); }
   });
-  function summary(o) { return { object_id: o.object_id, tombstoned: o.tombstoned, want: o.want, residency: o.residency, copies: o.copies.map((c) => ({ place_id: c.place_id, region: places.get(c.place_id)?.region, domain: places.get(c.place_id)?.domain, state: c.state, last_ok: c.last_ok, signed_root: c.signed })), protected: protectedLabel(o) }; }
+  function summary(o) { return { object_id: o.object_id, tombstoned: o.tombstoned, want: o.want, want_asked: o.want_asked ?? o.want, residency: o.residency, seq: o.state?.seq ?? 0, head: o.state?.head ?? null, file: o.state ? stateSummary(o.state) : null, copies: o.copies.map((c) => ({ place_id: c.place_id, region: places.get(c.place_id)?.region, domain: places.get(c.place_id)?.domain, state: c.state, last_ok: c.last_ok, signed_root: c.signed })), protected: protectedLabel(o) }; }
   function protectedLabel(o) {
     const live = o.copies.filter((c) => c.state === "healthy");
     const doms = new Set(live.map((c) => places.get(c.place_id)?.domain)), orgs = new Set(live.map((c) => places.get(c.place_id)?.org ?? places.get(c.place_id)?.domain));
     const regions = new Set(live.map((c) => places.get(c.place_id)?.region));
     if (live.length >= 3 && orgs.size >= 3 && regions.size >= 3) return "protected";
     if (live.length >= 3 && doms.size >= 2 && regions.size >= 3) return "kept-3-places";
+    if (live.length >= 1 && o.want === 1 && live.some((c) => backupQualifies(places.get(c.place_id), now()).ok)) return "one-place-backed-up";
     if (live.length >= 1) return "partial";
     return "at-risk";
   }
   await new Promise((r) => server.listen(cfg.port ?? 0, cfg.host ?? "127.0.0.1", r));
   let timer = null;
   if (cfg.auditEveryMs) { timer = setInterval(() => auditAll().catch((e) => log("audit error", e)), cfg.auditEveryMs); timer.unref?.(); }
-  return { server, port: server.address().port, register, fill, auditAll, auditOne, deleteObject, applyTombstone, learnDeletion, reconcile, load, save, summary, choosePlaces, async close() { clearInterval(timer); await new Promise((r) => server.close(r)); } };
+  return { server, port: server.address().port, register, fill, auditAll, auditOne, deleteObject, applyTombstone, learnDeletion, reconcile, change, pushChanges, notices, load, save, summary, choosePlaces, async close() { clearInterval(timer); await new Promise((r) => server.close(r)); } };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -323,6 +385,6 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const { createIdentityResolver } = await import("../server/identity.js");
   const env = process.env; const k = JSON.parse(readFileSync(env.VAULT_AUDIT_KEY_FILE, "utf8"));
   const places = JSON.parse(readFileSync(env.VAULT_PLACES_FILE, "utf8"));
-  const c = await createCoordinator({ dataDir: env.VAULT_DATA_DIR ?? "./audit", places, sigSk: unb64(k.sig_sk), sigPub: unb64(k.sig_pub), kemSk: unb64(k.kem_sk), kemPub: unb64(k.kem_pub), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), port: Number(env.VAULT_PORT ?? 7670), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN, auditEveryMs: Number(env.VAULT_AUDIT_EVERY_MS ?? 24 * 3600 * 1000), auditBlocks: Number(env.VAULT_AUDIT_BLOCKS ?? 32), log: (...a) => console.log("[vault audit]", ...a) });
+  const c = await createCoordinator({ dataDir: env.VAULT_DATA_DIR ?? "./audit", places, sigSk: unb64(k.sig_sk), sigPub: unb64(k.sig_pub), kemSk: unb64(k.kem_sk), kemPub: unb64(k.kem_pub), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), relayTokenSha256: env.VAULT_RELAY_TOKEN_SHA256, port: Number(env.VAULT_PORT ?? 7670), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN, auditEveryMs: Number(env.VAULT_AUDIT_EVERY_MS ?? 24 * 3600 * 1000), auditBlocks: Number(env.VAULT_AUDIT_BLOCKS ?? 32), log: (...a) => console.log("[vault audit]", ...a) });
   console.log(`[vault audit] listening on ${c.port}, ${places.length} places`);
 }

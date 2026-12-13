@@ -11,14 +11,14 @@ function make(kind, ctx) {
 }
 
 export const receipt = make("tip-vault-receipt", CTX.receipt);       // owner: what was stored
-export const grant = make("tip-vault-grant", CTX.grant);             // owner: who may open
-export const headerUpdate = make("tip-vault-header", CTX.header);    // owner or grantee: new stanza list
 export const library = make("tip-vault-library", CTX.library);       // owner: list of files + counter
 export const tombstone = make("tip-vault-tombstone", CTX.tombstone); // owner: delete
 export const placeRoot = make("tip-vault-place", CTX.place);         // audit service: per-copy root
 export const checkpoint = make("tip-vault-checkpoint", CTX.checkpoint); // key log operator
 export const witnessSig = make("tip-vault-witness", CTX.witness);    // outside witness
-export const selfLock = make("tip-vault-self-lock", CTX.selfLock);   // grantee: its own symmetric lock
+export const selfLock = make("tip-vault-self-lock", CTX.selfLock);   // reader or co-owner: its own symmetric lock
+export const change = make("tip-vault-change", CTX.change);          // an owner: one change to a file's history
+export const seqSig = make("tip-vault-seq", CTX.seq);                // audit service: puts a change in order
 
 export async function headerHash(h) { return b64(await sha256("tip-vault header v1|" + canon(h))); }
 
@@ -33,12 +33,4 @@ export function acceptLibrary(pinned, state, ownerDevicePubOk) {
   if (!ownerDevicePubOk) throw new Error("bad owner signature");
   if (!Number.isSafeInteger(state.body.counter) || state.body.counter < (pinned ?? 0)) throw new Error("stale library state");
   return state.body.counter;
-}
-
-// A grant with perms "none" is a signed removal. The newest statement per recipient wins.
-export const grantActive = (g) => g?.body?.perms === "read";
-export function newestGrants(list) {
-  const by = new Map();
-  for (const g of list) { if (!g?.grant?.body || !Number.isSafeInteger(g.grant.body.issued_at)) continue; const k = g.grant.body.to_tip_id; const cur = by.get(k); if (!cur || g.grant.body.issued_at > cur.grant.body.issued_at) by.set(k, g); }
-  return [...by.values()];
 }

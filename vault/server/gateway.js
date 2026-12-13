@@ -9,10 +9,12 @@ import { b64, unb64, concat, canon, sha256 } from "../lib/util.js";
 import { objectId, coreHash, coreCanon, checkHeaderShape, TAG, SEG_SMALL, SEG_LARGE } from "../lib/format.js";
 import { verifyDeviceCert, verifyAccountRecord } from "../lib/keys.js";
 import { parseCertHeader, verifyRequestSig, precheck, MAX_SKEW_MS } from "../lib/request.js";
-import { receipt as RECEIPT, grant as GRANT, headerUpdate as HDR, library as LIB, tombstone as TOMB, selfLock as SELF, headerHash, grantActive, newestGrants } from "../lib/signed.js";
+import { receipt as RECEIPT, library as LIB, tombstone as TOMB, selfLock as SELF, headerHash } from "../lib/signed.js";
+import { initialState, apply as applyChange, replay, canOpen, isOwner as ownerIn, summary as stateSummary, StateError } from "../lib/state.js";
+import { makeEntryVerifier } from "../lib/history.js";
 import { AUDIT_BLOCK, createLeafBuilder, levelsFromLeaves, rootOf, prove } from "../lib/merkle.js";
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.3.0";
 const HTTPError = (status, message) => Object.assign(new Error(message), { status });
 const isStr = (x, max = 4096) => typeof x === "string" && x.length <= max;
 export const TIP_ID_RE = /^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/;
@@ -35,6 +37,7 @@ export async function createGateway(cfg) {
   const nonces = new Map();
   const ipHits = new Map(), inflight = new Map(); let inflightAll = 0;
   const levelCache = new Map();
+  const verifyEntry = makeEntryVerifier({ identityAt, auditPub });
   const ownerLocks = new Map();
   async function lockOwner(owner) {
     const prev = ownerLocks.get(owner) ?? Promise.resolve(); let release;
@@ -94,16 +97,18 @@ export async function createGateway(cfg) {
     nonces.set(n, ts + 10 * 60 * 1000);
   }
 
-  const activeGrants = (m) => newestGrants(m.grants ?? []).filter((g) => grantActive(g.grant));
-  const isOwner = (a, m) => !!a.tipId && m.owner === a.tipId;
-  const grantOf = (a, m) => (a.tipId ? activeGrants(m).find((g) => g.grant.body.to_tip_id === a.tipId) : null);
-  function mustRead(a, m) { if (!(a.service || isOwner(a, m) || grantOf(a, m))) throw HTTPError(404, "No such file."); }
+  // m.owner is the creator, who is charged for the space. Who may open or manage the file
+  // comes from its history (m.file_state): owners and the people it is shared with.
+  const isCreator = (a, m) => !!a.tipId && m.owner === a.tipId;
+  const isOwner = (a, m) => !!a.tipId && !!m.file_state && ownerIn(m.file_state, a.tipId);
+  function mustRead(a, m) { if (!(a.service || (m.file_state && canOpen(m.file_state, a.tipId)) || (m.state === "deleted" && isOwner(a, m)))) throw HTTPError(404, "No such file."); }
+  const asState = (e) => { if (e instanceof StateError) throw HTTPError(400, "Change refused: " + e.message + "."); throw e; };
   async function loadMeta(id) { const m = await store.getMeta(id); if (!m || m.state === "purged") throw HTTPError(404, "No such file."); return m; }
   const segSize = (m) => m.header.seg;
   const expectedLen = (m, i) => (i < m.n - 1 ? segSize(m) + TAG : m.stored_len - (segSize(m) + TAG) * (m.n - 1));
 
   // A signed statement plus the device certificate that signed it, checked at a given time.
-  const KINDS = { receipt: RECEIPT, grant: GRANT, header: HDR, library: LIB, tombstone: TOMB, self: SELF };
+  const KINDS = { receipt: RECEIPT, library: LIB, tombstone: TOMB, self: SELF };
   async function checkSigned(kind, s, cert, at) {
     if (!s?.body) throw HTTPError(400, `Missing ${kind}.`);
     const v = await certAt(cert, at);
@@ -119,12 +124,6 @@ export async function createGateway(cfg) {
     return at;
   }
   function checkStanzaShape(h) { try { checkHeaderShape(h); } catch (e) { throw HTTPError(400, "Bad header: " + e.message + "."); } }
-  async function verifyGrantFor(id, owner, g, cert, mt) {
-    if (mt) inWindow(mt, g?.body?.issued_at);
-    const v = await checkSigned("grant", g, cert, g?.body?.issued_at);
-    if (v.tipId !== owner || g.body.owner !== owner || g.body.object_id !== id || !["read", "none"].includes(g.body.perms) || !isStr(g.body.to_tip_id, 128)) throw HTTPError(403, "Only the owner can share or unshare this file.");
-  }
-
   // ---------- routes
   async function route(req, res) {
     const url = new URL(req.url, "http://x"); const path = url.pathname; const m = req.method;
@@ -185,28 +184,31 @@ export async function createGateway(cfg) {
       const stride = header.seg + TAG;
       if (![SEG_SMALL, SEG_LARGE].includes(header.seg) || !Number.isSafeInteger(n) || n < 1 || !Number.isSafeInteger(stored_len) || stored_len - stride * (n - 1) < TAG + 1 || stored_len > stride * n) throw HTTPError(400, "Bad size.");
       if (!record || !isStr(record.iv, 64) || !isStr(record.ct, 1 << 20)) throw HTTPError(400, "Bad file record.");
-      let owner = a.tipId, receipt = null, ownerCert = null, headerUpdateSaved = null, grants = [], counter = 0;
+      let owner = a.tipId, receipt = null, ownerCert = null, fileState = null, log = [], firstHeader = header, selfLocks = {};
       if (a.service) {
-        // A copy relayed by the audit service must carry the owner's own signed history
-        // (security review H3, M9): the receipt, any header change, and every grant.
+        // A copy relayed by the audit service carries the owner's receipt, the first header and
+        // the file's whole history. The place checks every signature and replays every change,
+        // so a bad source place cannot pass on a forged header, owner or share.
         receipt = b.receipt; ownerCert = b.owner_cert;
         const rv = await checkSigned("receipt", receipt, ownerCert, receipt?.body?.created_at);
         const rb = receipt.body; owner = rb.owner;
         if (header.owner !== owner) throw HTTPError(400, "The header names another owner.");
         if (rv.tipId !== owner || rb.object_id !== id || rb.core_hash !== b64(await coreHash(header)) || rb.stored_len !== stored_len || rb.n !== n || rb.record_hash !== b64(await sha256(canon(record)))) throw HTTPError(400, "The receipt does not match this file.");
-        counter = Number.isSafeInteger(b.header_counter) ? b.header_counter : 0;
-        if (counter === 0) { if (rb.header_hash !== await headerHash(header)) throw HTTPError(400, "The header is not the one the owner stored."); }
-        else {
-          const hu = b.header_update; inWindow({ receipt }, hu?.update?.body?.at); const hv = await checkSigned("header", hu?.update, hu?.cert, hu?.update?.body?.at);
-          if (hv.tipId !== owner || hu.update.body.object_id !== id || hu.update.body.header_hash !== await headerHash(header) || hu.update.body.counter !== counter) throw HTTPError(400, "The header change is not signed by the owner.");
-          headerUpdateSaved = hu;
+        firstHeader = b.first_header ?? header;
+        try { checkHeaderShape(firstHeader); } catch { throw HTTPError(400, "Bad first header."); }
+        if (coreCanon(firstHeader) !== coreCanon(header) || rb.header_hash !== await headerHash(firstHeader)) throw HTTPError(400, "The first header is not the one the owner stored.");
+        log = Array.isArray(b.log) ? b.log : [];
+        const r = await replay({ objectId: id, creator: owner, firstHeader, log, verifyEntry, notBefore: rb.created_at }).catch(asState);
+        if (r.state.deleted) throw HTTPError(410, "This file was deleted.");
+        if (await headerHash(r.header) !== await headerHash(header)) throw HTTPError(400, "The header does not match the file's history.");
+        fileState = r.state;
+        for (const [tip, sl] of Object.entries(b.self_locks && typeof b.self_locks === "object" ? b.self_locks : {}).slice(0, 256)) {
+          const at = sl?.lock?.body?.at;
+          if (!canOpen(fileState, tip) || !Number.isSafeInteger(at) || at < rb.created_at || at > now() + MAX_SKEW_MS) continue;
+          try { const sv = await checkSigned("self", sl.lock, sl.cert, at); if (sv.tipId === tip && sl.lock.body.to_tip_id === tip && sl.lock.body.object_id === id) selfLocks[tip] = { lock: sl.lock, cert: sl.cert }; } catch {}
         }
-        for (const g of Array.isArray(b.grants) ? b.grants.slice(0, 256) : []) {
-          await verifyGrantFor(id, owner, g.grant, g.cert, { receipt });
-          let self_lock = null;
-          if (g.self_lock && Number.isSafeInteger(g.self_lock.lock?.body?.at) && g.self_lock.lock.body.at >= rb.created_at && g.self_lock.lock.body.at <= now() + MAX_SKEW_MS) { const sv = await checkSigned("self", g.self_lock.lock, g.self_lock.cert, g.self_lock.lock?.body?.at); if (sv.tipId === g.grant.body.to_tip_id && g.self_lock.lock.body.object_id === id) self_lock = g.self_lock; }
-          grants.push({ grant: g.grant, cert: g.cert, self_lock });
-        }
+      } else {
+        fileState = await initialState({ objectId: id, creator: a.tipId, header, at: now() }).catch(asState);
       }
       if (!isStr(owner, 128)) throw HTTPError(400, "Missing owner.");
       const existing = await store.getMeta(id);
@@ -224,7 +226,7 @@ export async function createGateway(cfg) {
           const open = mine.filter((x) => x.state === "uploading" && x.expires_at > now()).length;
           if (open >= maxConcurrent) throw HTTPError(429, `You can upload ${maxConcurrent} files at a time. Wait for one to finish.`);
         }
-        await store.putMeta(id, { id, owner, header, header_hash: await headerHash(header), header_counter: counter, header_update: headerUpdateSaved, receipt, owner_cert: ownerCert, record, slot, n, stored_len, places: Array.isArray(places) ? places.filter((x) => isStr(x, 64)).slice(0, 16) : [], grants, state: "uploading", created_at: now(), expires_at: now() + uploadTtlMs });
+        await store.putMeta(id, { id, owner, header, header_hash: await headerHash(header), first_header: firstHeader, file_state: fileState, log, self_locks: selfLocks, receipt, owner_cert: ownerCert, record, slot, n, stored_len, places: Array.isArray(places) ? places.filter((x) => isStr(x, 64)).slice(0, 16) : [], state: "uploading", created_at: now(), expires_at: now() + uploadTtlMs });
       } finally { release(); }
       return json(res, 201, { ok: true, state: "uploading" });
     }
@@ -233,7 +235,7 @@ export async function createGateway(cfg) {
       const id = seg[3];
       if (m === "PUT" && seg[4] === "segments" && seg.length === 6) {
         const mt = await loadMeta(id); const i = Number(seg[5]);
-        if (!(a.service || isOwner(a, mt)) || mt.state !== "uploading") throw HTTPError(403, "You cannot add to this file.");
+        if (!(a.service || isCreator(a, mt)) || mt.state !== "uploading") throw HTTPError(403, "You cannot add to this file.");
         if (a.service ? !brake.allowRepair(body.length) : brake.engaged) { res.setHeader("retry-after", "30"); throw HTTPError(503, "This place is busy. Retrying shortly."); }
         if (!Number.isSafeInteger(i) || i < 0 || i >= mt.n) throw HTTPError(400, "Bad segment number.");
         if (body.length !== expectedLen(mt, i)) throw HTTPError(400, "Segment has the wrong length.");
@@ -241,14 +243,14 @@ export async function createGateway(cfg) {
         return json(res, 200, { ok: true });
       }
       if (m === "PUT" && seg[4] === "thumb") {
-        const mt = await loadMeta(id); if (!(a.service || isOwner(a, mt))) throw HTTPError(403, "Not yours.");
+        const mt = await loadMeta(id); if (!(a.service || isCreator(a, mt))) throw HTTPError(403, "Not yours.");
         if (mt.state !== "uploading" && (await store.getThumb(id))) throw HTTPError(409, "The thumbnail is already stored.");
         if (![12 + 16384 + 16, 12 + 65536 + 16].includes(body.length)) throw HTTPError(400, "Bad thumbnail size.");
         await store.putThumb(id, body); return json(res, 200, { ok: true });
       }
       if (m === "POST" && seg[4] === "complete") {
         const mt = await loadMeta(id); const b = parseJson(body);
-        if (!(a.service || isOwner(a, mt))) throw HTTPError(403, "Not yours.");
+        if (!(a.service || isCreator(a, mt))) throw HTTPError(403, "Not yours.");
         if (mt.state === "stored") return json(res, 200, { ok: true, state: "stored" });
         let rcpt = mt.receipt, ownerCert = mt.owner_cert;
         if (!a.service) {
@@ -271,9 +273,12 @@ export async function createGateway(cfg) {
       if (m === "GET" && seg.length === 4) {
         const mt = await loadMeta(id); mustRead(a, mt);
         if (mt.state === "deleted" && !a.service) throw HTTPError(410, "This file was deleted.");
-        const mine = a.service || isOwner(a, mt);
-        const grants = mine ? newestGrants(mt.grants) : activeGrants(mt).filter((g) => g.grant.body.to_tip_id === a.tipId);
-        return json(res, 200, { object_id: id, owner: mt.owner, header: mt.header, header_hash: mt.header_hash, header_counter: mt.header_counter, header_update: mt.header_update, receipt: mt.receipt, owner_cert: mt.owner_cert, record: mt.record, slot: mt.slot, n: mt.n, stored_len: mt.stored_len, place_root: mt.place_root, places: mt.places, grants, state: mt.state, created_at: mt.created_at, has_thumb: !!(await store.getThumb(id)), legal_hold: !!mt.legal_hold, purge_after: mt.purge_after ?? null });
+        // Owners, the people a file is shared with and the audit service see the whole history,
+        // so each of them can check every change themselves. Headers inside it are left out here
+        // (GET .../history returns them) to keep this answer small.
+        const log = (mt.log ?? []).map(({ header: _h, ...e }) => e);
+        const mySelfLock = a.service ? null : mt.self_locks?.[a.tipId] ?? null;
+        return json(res, 200, { object_id: id, owner: mt.owner, header: mt.header, header_hash: mt.header_hash, receipt: mt.receipt, owner_cert: mt.owner_cert, record: mt.record, slot: mt.slot, n: mt.n, stored_len: mt.stored_len, place_root: mt.place_root, places: mt.places, file: stateSummary(mt.file_state), seq: mt.file_state.seq, head: mt.file_state.head, log, self_lock: mySelfLock, ...(a.service ? { self_locks: mt.self_locks ?? {} } : {}), state: mt.state, created_at: mt.created_at, has_thumb: !!(await store.getThumb(id)), legal_hold: !!mt.legal_hold, purge_after: mt.purge_after ?? null });
       }
       if (m === "GET" && seg[4] === "segments" && seg.length === 6) {
         const mt = await loadMeta(id); mustRead(a, mt);
@@ -287,36 +292,43 @@ export async function createGateway(cfg) {
         if (mt.state === "deleted" && !a.service) throw HTTPError(410, "This file was deleted.");
         const t = await store.getThumb(id); if (!t) throw HTTPError(404, "No thumbnail."); return bytes(res, t);
       }
-      if (m === "PUT" && seg[4] === "header") {
-        // Only the owner changes the shared header (security review H2). People a file is
-        // shared with keep their own lock beside their grant instead (POST self-lock).
-        const mt = await loadMeta(id); const b = parseJson(body);
-        const cert = a.service ? b.cert : a.cert;
-        if (a.service) inWindow(mt, b.update?.body?.at);
-        const v = await checkSigned("header", b.update, cert, a.service ? b.update?.body?.at : now());
-        if (v.tipId !== mt.owner) throw HTTPError(403, "Only the owner can change who holds a lock.");
-        const u = b.update.body, h = b.header;
-        checkStanzaShape(h);
-        if (u.object_id !== id || coreCanon(h) !== coreCanon(mt.header)) throw HTTPError(400, "The fixed part of the header cannot change.");
-        if (u.header_hash !== await headerHash(h)) throw HTTPError(400, "Header hash mismatch.");
-        if (u.counter <= mt.header_counter) return json(res, 200, { ok: true, state: "already newer" });
-        if (!a.service && (u.counter !== mt.header_counter + 1 || u.prev_header_hash !== mt.header_hash)) throw HTTPError(409, "Header changed meanwhile. Reload and try again.");
-        mt.header = h; mt.header_hash = u.header_hash; mt.header_counter = u.counter; mt.header_update = { update: b.update, cert };
-        await store.putMeta(id, mt);
-        return json(res, 200, { ok: true, header_counter: mt.header_counter });
+      if (m === "GET" && seg[4] === "history" && seg.length === 5) {
+        // The full history with headers, for the audit service when it makes a copy.
+        if (!a.service) throw HTTPError(403, "Audit service only.");
+        const mt = await loadMeta(id);
+        return json(res, 200, { first_header: mt.first_header, log: mt.log ?? [], self_locks: mt.self_locks ?? {} });
       }
-      if (m === "POST" && seg[4] === "grants") {
-        // A grant gives access ("read"); a signed grant with "none" removes it. Newest wins.
+      if (m === "POST" && seg[4] === "changes" && seg.length === 5) {
+        // Changes reach a place only from the audit service, which put them in order. Each one is
+        // checked again here: the owner's signature at the change's own time, the audit
+        // service's countersignature, and every rule in lib/state.js.
+        if (!a.service) throw HTTPError(403, "Changes go through the audit service, which puts them in order.");
         const mt = await loadMeta(id); const b = parseJson(body);
-        const cert = a.service ? b.cert : a.cert;
-        await verifyGrantFor(id, mt.owner, b.grant, cert, a.service ? mt : null);
-        if (!a.service && Math.abs(now() - b.grant.body.issued_at) > MAX_SKEW_MS) throw HTTPError(400, "A grant must be dated now.");
-        if (!a.service && !isOwner(a, mt)) throw HTTPError(403, "Only the owner can share this file.");
-        if (!mt.grants.some((g) => g.grant.sig === b.grant.sig)) mt.grants.push({ grant: b.grant, cert, self_lock: null });
-        const keep = newestGrants(mt.grants);
-        mt.grants = keep.concat(mt.grants.filter((g) => !keep.includes(g)).slice(-32));
-        await store.putMeta(id, mt);
-        return json(res, 200, { ok: true });
+        if (mt.state === "uploading") throw HTTPError(409, "This file is not stored yet.");
+        const entries = Array.isArray(b.entries) ? b.entries.slice(0, 64) : [];
+        let st = mt.file_state, header = mt.header, changed = false;
+        for (const e of entries) {
+          const sq = e?.change?.body?.seq;
+          if (Number.isSafeInteger(sq) && sq <= st.seq) {
+            if (JSON.stringify(mt.log[sq - 1]?.change) !== JSON.stringify(e.change)) throw HTTPError(409, "This place holds a different change at that position.");
+            continue;
+          }
+          await verifyEntry(e, st, { notBefore: mt.receipt?.body?.created_at ?? mt.created_at }).catch(asState);
+          ({ state: st, header } = await applyChange(st, e, header).catch(asState));
+          mt.log.push(e.header ? e : { change: e.change, cert: e.cert, seq: e.seq }); changed = true;
+        }
+        if (changed) {
+          mt.file_state = st; mt.header = header; mt.header_hash = await headerHash(header);
+          // Drop own locks of people who can no longer open the file.
+          for (const tip of Object.keys(mt.self_locks ?? {})) if (!canOpen(st, tip)) delete mt.self_locks[tip];
+          if (st.deleted && mt.state !== "deleted") {
+            await store.putTombstone(id, { history_seq: st.deletion.approved_seq ?? st.deletion.seq, at: now(), owner: mt.owner });
+            // The purge clock starts when this place hears of the deletion (review round 2, H2).
+            mt.state = "deleted"; mt.purge_after = now() + purgeDelayMs;
+          }
+          await store.putMeta(id, mt);
+        }
+        return json(res, 200, { ok: true, seq: st.seq, head: st.head });
       }
       if (m === "POST" && seg[4] === "self-lock") {
         const mt = await loadMeta(id); const b = parseJson(body);
@@ -324,10 +336,9 @@ export async function createGateway(cfg) {
         if (a.service) inWindow(mt, b.lock?.body?.at);
         const v = await checkSigned("self", b.lock, cert, a.service ? b.lock?.body?.at : now());
         const L = b.lock.body;
-        const g = activeGrants(mt).find((x) => x.grant.body.to_tip_id === v.tipId);
-        if (!g || L.object_id !== id || L.to_tip_id !== v.tipId) throw HTTPError(403, "You do not have access to this file.");
+        if (!canOpen(mt.file_state, v.tipId) || L.object_id !== id || L.to_tip_id !== v.tipId || v.tipId === mt.owner) throw HTTPError(403, "You do not have access to this file.");
         if (L.stanza?.t !== "sym" || !isStr(L.stanza.kid, 64) || !L.stanza.kid.startsWith("sym:") || !isStr(L.stanza.iv, 32) || !isStr(L.stanza.wk, 128)) throw HTTPError(400, "Bad lock.");
-        g.self_lock = { lock: b.lock, cert };
+        mt.self_locks = mt.self_locks ?? {}; mt.self_locks[v.tipId] = { lock: b.lock, cert };
         await store.putMeta(id, mt);
         return json(res, 200, { ok: true });
       }
@@ -338,7 +349,9 @@ export async function createGateway(cfg) {
         if (a.service) inWindow(mt, b.tombstone?.body?.at);
         const v = await checkSigned("tombstone", b.tombstone, cert, a.service ? b.tombstone?.body?.at : now());
         const t = b.tombstone.body;
-        if (t.object_id !== id || t.owner !== mt.owner || v.tipId !== mt.owner) throw HTTPError(403, "Only the owner can delete this file.");
+        // The creator alone may delete at a place, and only while still an owner. Deletions that
+        // need two owners go through the file's history instead.
+        if (t.object_id !== id || t.owner !== mt.owner || v.tipId !== mt.owner || !ownerIn(mt.file_state, mt.owner)) throw HTTPError(403, "Only the creator can delete this file here. Co-owners ask through the vault.");
         await store.putTombstone(id, { tombstone: b.tombstone, cert, at: now(), owner: mt.owner });
         // The purge clock starts when this place receives the deletion, never at a date the
         // signer chose (security review round 2, H2).
@@ -350,10 +363,12 @@ export async function createGateway(cfg) {
     if (m === "GET" && seg[2] === "library" && seg.length === 3) {
       if (!a.tipId) throw HTTPError(403, "Owners only.");
       const out = [], shared = [];
-      for (const x of [...store.ownerObjects(a.tipId).map((e) => e.id), ...store.granteeObjects(a.tipId)]) {
-        const mt = await store.getMeta(x); if (!mt || mt.state === "purged") continue;
-        if (mt.owner === a.tipId) out.push({ object_id: x, header_hash: mt.header_hash, state: mt.state, stored_len: mt.stored_len, created_at: mt.created_at, record: mt.record, slot: mt.slot, places: mt.places, deleted: mt.state === "deleted" });
-        else if (mt.state === "stored" && activeGrants(mt).some((g) => g.grant.body.to_tip_id === a.tipId)) shared.push({ object_id: x, owner: mt.owner, header_hash: mt.header_hash, record: mt.record, stored_len: mt.stored_len });
+      // objects: files this TIP-ID owns (made or co-owns). shared_with_me: files it can open.
+      for (const x of new Set([...store.ownerObjects(a.tipId).map((e) => e.id), ...store.personObjects(a.tipId)])) {
+        const mt = await store.getMeta(x); if (!mt || mt.state === "purged" || !mt.file_state) continue;
+        const row = { object_id: x, owner: mt.owner, header_hash: mt.header_hash, state: mt.state, stored_len: mt.stored_len, created_at: mt.created_at, record: mt.record, slot: mt.slot, places: mt.places, deleted: mt.state === "deleted", seq: mt.file_state.seq, deletion_waiting: !!mt.file_state.deletion && !mt.file_state.deleted };
+        if (ownerIn(mt.file_state, a.tipId) || (mt.owner === a.tipId && mt.state !== "stored")) out.push({ ...row, role: mt.owner === a.tipId ? "creator" : "owner" });
+        else if (mt.state === "stored" && canOpen(mt.file_state, a.tipId)) shared.push({ ...row, role: "reader" });
       }
       const acct = await store.getAccount(a.tipId);
       return json(res, 200, { objects: out, shared_with_me: shared, library_state: acct?.library_state ?? null });
@@ -374,7 +389,7 @@ export async function createGateway(cfg) {
       const id = seg[3]; const mt = await store.getMeta(id);
       const tomb = await store.getTombstone(id);
       // The audit service learns about deletions here, even ones made directly at places.
-      if (tomb && (!mt || mt.state === "deleted" || mt.state === "purged")) return json(res, 410, { error: "deleted", tombstone: tomb.tombstone, cert: tomb.cert });
+      if (tomb && (!mt || mt.state === "deleted" || mt.state === "purged")) return json(res, 410, { error: "deleted", tombstone: tomb.tombstone ?? null, cert: tomb.cert ?? null, history_seq: tomb.history_seq ?? null });
       if (!mt || mt.state === "purged") throw HTTPError(404, "No such file.");
       if (mt.state !== "stored") throw HTTPError(409, "Not stored.");
       const idx = (url.searchParams.get("idx") ?? "").split(",").filter(Boolean).map(Number);

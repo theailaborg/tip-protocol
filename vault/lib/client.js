@@ -3,7 +3,8 @@
 import * as F from "./format.js";
 import { createLeafBuilder, levelsFromLeaves, rootOf } from "./merkle.js";
 import { signRequest } from "./request.js";
-import { receipt as RECEIPT, grant as GRANT, headerUpdate as HDR, library as LIB, tombstone as TOMB, selfLock as SELF, headerHash, libraryRoot } from "./signed.js";
+import { receipt as RECEIPT, library as LIB, tombstone as TOMB, selfLock as SELF, change as CHANGE, seqSig as SEQ, headerHash, libraryRoot } from "./signed.js";
+import { initialState, apply as applyChange, changeHash, canOpen } from "./state.js";
 import { te, b64, unb64, sha256, canon, readU64be } from "./util.js";
 import { kem } from "./pq.js";
 import { verifyDeviceCert } from "./keys.js";
@@ -53,10 +54,10 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   async function meta(place, id) { return call(place, "GET", `/v1/vault/objects/${id}`); }
 
   // Download and open from one place. Works from any single place on its own.
-  // identity may be one identity or a list (owner lock first, then share lock). A person a
-  // file is shared with may also hold their own lock, kept beside their grant (never in the
-  // shared header, which only the owner changes).
-  const ownLocks = (mt) => (mt.grants ?? []).filter((g) => g.grant?.body?.to_tip_id === tipId && g.self_lock).map((g) => g.self_lock.lock.body.stanza);
+  // identity may be one identity or a list (own lock first, then share lock). A co-owner or a
+  // person a file is shared with may hold their own lock, kept beside the file (never in the
+  // shared header, which changes only through the file's history).
+  const ownLocks = (mt) => (mt.self_lock?.lock?.body?.to_tip_id === tipId ? [mt.self_lock.lock.body.stanza] : []);
   const pick = (mt, identity) => {
     const list = Array.isArray(identity) ? identity : [identity]; const extra = ownLocks(mt);
     return list.find((x) => extra.some((s) => s.kid === x.kid)) ?? list.find((x) => mt.header.stanzas.some((s) => s.kid === x.kid)) ?? list[0];
@@ -100,45 +101,68 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     try { return { record: await F.openRecord(ctx, mt.record), meta: mt }; } finally { F.wipeContext(ctx); }
   }
 
-  // Header change by the owner, signed, sent to every place. The counter stops replays.
-  async function pushHeader(places, id, newHeader, prev) {
-    const update = HDR.sign({ t: "tip-vault-header", v: 1, object_id: id, header_hash: await headerHash(newHeader), prev_header_hash: prev.header_hash ?? await headerHash(prev.header), counter: prev.header_counter + 1, at: Date.now() }, deviceSk);
-    return Promise.all(places.map((pl) => call(pl, "PUT", `/v1/vault/objects/${id}/header`, { header: newHeader, update }).then(() => ({ place: pl.id, ok: true }), (e) => ({ place: pl.id, ok: false, error: e.message }))));
+  // ---------- the file's history. An owner signs one change; the audit service (coord) puts it
+  // in order and sends it to every copy. Rules are in state.js.
+  async function status(coord, id) { return call(coord, "GET", `/v1/coord/objects/${id}`); }
+  async function propose({ coord, id, ops, header, retries = 1 }) {
+    for (let attempt = 0; ; attempt++) {
+      const st = await status(coord, id);
+      const change = CHANGE.sign({ t: "tip-vault-change", v: 1, object_id: id, seq: st.seq + 1, prev: st.head, by: tipId, at: Date.now(), ops: typeof ops === "function" ? await ops(st) : ops }, deviceSk);
+      try { return await call(coord, "POST", `/v1/coord/objects/${id}/changes`, { change, ...(header ? { header: typeof header === "function" ? await header(st) : header } : {}) }); }
+      catch (e) { if (e.status !== 409 || attempt >= retries) throw e; }
+    }
   }
-  const toAll = (places, path, body) => Promise.all(places.map((pl) => call(pl, "POST", path, body).then(() => ({ place: pl.id, ok: true }), (e) => ({ place: pl.id, ok: false, error: e.message }))));
+  // A header change made with the file key, which this person opens with their own lock.
+  async function withKey(place, id, identity, fn) {
+    const mt = await meta(place, id); const ctx = await openMeta(mt, identity);
+    try { return await fn(ctx, mt); } finally { F.wipeContext(ctx); }
+  }
+  const lockOf = (st, tip) => Object.entries(st.file?.kids ?? {}).filter(([, t]) => t === tip).map(([k]) => k);
 
-  // Share with another TIP-ID: one new lock plus an owner-signed grant.
-  async function share({ places, id, owner, recipientTipId, recipientKemPub }) {
-    const mt = await meta(places[0], id);
-    const ctx = await F.openHeader(mt.header, owner);
-    try {
+  // Share with another TIP-ID: one new lock in the header plus a "share" change, together.
+  async function share({ coord, places, id, identity, recipientTipId, recipientKemPub }) {
+    return withKey(places[0], id, identity, async (ctx) => {
       const r = await F.kemRecipient(recipientKemPub);
       const h = await F.rewriteStanzas(ctx, { add: [r] });
-      const st = h.stanzas.find((s) => s.kid === r.kid);
-      const g = GRANT.sign({ t: "tip-vault-grant", v: 1, object_id: id, owner: tipId, to_tip_id: recipientTipId, to_kid: r.kid, stanza_hash: b64(await sha256(canon(st))), perms: "read", issued_at: Date.now() }, deviceSk);
-      const hres = await pushHeader(places, id, h, { header: mt.header, header_counter: mt.header_counter });
-      const gres = await toAll(places, `/v1/vault/objects/${id}/grants`, { grant: g });
-      return { grant: g, header: hres, grants: gres };
-    } finally { F.wipeContext(ctx); }
+      return propose({ coord, id, ops: [{ op: "share", to: recipientTipId, kid: r.kid }, { op: "header", header_hash: await headerHash(h) }], header: h, retries: 0 });
+    });
   }
-
-  // Remove someone: a signed removal (a grant with perms "none") that beats the older grant
-  // everywhere, plus their lock out of the header. Copies they already saved stay theirs.
-  async function unshare({ places, id, owner, recipientTipId }) {
-    const mt = await meta(places[0], id);
-    const g = mt.grants.find((x) => x.grant.body.to_tip_id === recipientTipId);
-    const removal = GRANT.sign({ t: "tip-vault-grant", v: 1, object_id: id, owner: tipId, to_tip_id: recipientTipId, to_kid: g?.grant.body.to_kid ?? "", stanza_hash: "", perms: "none", issued_at: Math.max(Date.now(), (g?.grant.body.issued_at ?? 0) + 1) }, deviceSk);
-    const gres = await toAll(places, `/v1/vault/objects/${id}/grants`, { grant: removal });
-    const ctx = await F.openHeader(mt.header, owner);
-    try {
-      const kids = [g?.grant.body.to_kid].filter((k) => k && mt.header.stanzas.some((s) => s.kid === k));
-      const hres = kids.length ? await pushHeader(places, id, await F.rewriteStanzas(ctx, { removeKids: kids }), { header: mt.header, header_counter: mt.header_counter }) : [];
-      return { removal, grants: gres, header: hres };
-    } finally { F.wipeContext(ctx); }
+  // Add an owner (a person's or an organization's TIP-ID). They open with their own vault.
+  async function addOwner({ coord, places, id, identity, ownerTipId, kind = "person", ownerKemPub }) {
+    return withKey(places[0], id, identity, async (ctx) => {
+      const r = await F.kemRecipient(ownerKemPub);
+      const h = await F.rewriteStanzas(ctx, { add: [r] });
+      const ops = [{ op: "add-owner", to: ownerTipId, kind, kid: r.kid }];
+      if (h.stanzas.length !== ctx.header.stanzas.length) ops.push({ op: "header", header_hash: await headerHash(h) });
+      return propose({ coord, id, ops, header: ops.length > 1 ? h : undefined, retries: 0 });
+    });
   }
+  // Remove a reader or an owner: the change, and their locks out of the header, together.
+  // Copies they already saved stay theirs.
+  async function unshare({ coord, places, id, identity, recipientTipId }) { return removePerson({ coord, places, id, identity, tip: recipientTipId, op: "unshare" }); }
+  async function removeOwner({ coord, places, id, identity, ownerTipId }) { return removePerson({ coord, places, id, identity, tip: ownerTipId, op: "remove-owner" }); }
+  async function removePerson({ coord, places, id, identity, tip, op }) {
+    const st = await status(coord, id);
+    const kids = lockOf(st, tip);
+    return withKey(places[0], id, identity, async (ctx) => {
+      const gone = kids.filter((k) => ctx.header.stanzas.some((s) => s.kid === k));
+      const ops = [{ op, to: tip }];
+      if (!gone.length) return propose({ coord, id, ops, retries: 0 });
+      const h = await F.rewriteStanzas(ctx, { removeKids: gone });
+      ops.push({ op: "header", header_hash: await headerHash(h) });
+      return propose({ coord, id, ops, header: h, retries: 0 });
+    });
+  }
+  // Deletion. The creator alone may delete; any other owner asks, and a second owner who did
+  // not bring them in (and was not brought in by them) approves. Any owner may cancel.
+  const requestDelete = ({ coord, id }) => propose({ coord, id, ops: [{ op: "delete-request" }] });
+  const approveDelete = ({ coord, id, requestSeq }) => propose({ coord, id, ops: [{ op: "delete-approve", request_seq: requestSeq }], retries: 0 });
+  const cancelDelete = ({ coord, id }) => propose({ coord, id, ops: [{ op: "delete-cancel" }], retries: 0 });
+  // Link a CTID made for this file on the TIP network (media_id is SHAKE-256 of the file).
+  const linkCtid = ({ coord, id, ctid, mediaId }) => propose({ coord, id, ops: [{ op: "ctid", ctid, media_id: mediaId }] });
 
-  // Recipient, on first open: add its own symmetric lock beside its grant, so the file stays
-  // open after the recipient changes its sharing key. The shared header is not touched.
+  // A co-owner or reader, on first open: their own symmetric lock beside the file, so it stays
+  // open after they change their sharing key. The shared header is not touched.
   async function adoptShare({ places, id, shareIdentity, ownKey }) {
     const mt = await meta(places[0], id);
     if (ownLocks(mt).length) return { changed: false };
@@ -150,6 +174,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
       return { changed: true, results: await toAll(places, `/v1/vault/objects/${id}/self-lock`, { lock }) };
     } finally { F.wipeContext(ctx); }
   }
+  const toAll = (places, path, body) => Promise.all(places.map((pl) => call(pl, "POST", path, body).then(() => ({ place: pl.id, ok: true }), (e) => ({ place: pl.id, ok: false, error: e.message }))));
 
   // Delete: the owner's signed tombstone. Returned so the caller can also hand it to the
   // audit service, which spreads it to every copy.
@@ -170,7 +195,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
 
   async function putAccount(place, record) { return call(place, "PUT", "/v1/vault/account", { record }); }
 
-  return { call, upload, download, record, thumb, meta, share, unshare, adoptShare, remove, library, signLibrary, putAccount, pushHeader };
+  return { call, upload, download, record, thumb, meta, status, propose, share, unshare, addOwner, removeOwner, requestDelete, approveDelete, cancelDelete, linkCtid, adoptShare, remove, library, signLibrary, putAccount };
 }
 
 // The encrypted account record is readable without sign-in (recovery with the code alone).
@@ -194,17 +219,22 @@ export async function unwrapSealKeysForAudit(w, auditKemSk) {
   return JSON.parse(new TextDecoder().decode(await gcmOpen(k, unb64(w.iv), unb64(w.ct), te.encode("audit"))));
 }
 
-// For a file shared with me: did the person named as owner really store it and really share it
-// with me? Checks the owner's receipt and the grant against the owner's TIP-ID key, so a place
+// For a file someone else made: did the creator really store it, and was every change that
+// gave this TIP-ID access signed by a real owner and put in order by the audit service? keyOf
+// returns a TIP-ID's current public key; auditPub is the audit service's signing key. A place
 // cannot label a file it made itself as coming from someone else (security review M10).
-export async function checkSharedFile(mt, ownerPub, myTipId) {
+export async function checkSharedFile(mt, keyOf, myTipId, auditPub) {
   try {
     const rc = mt.receipt; const at = rc?.body?.created_at;
-    const cv = await verifyDeviceCert(mt.owner_cert, ownerPub, at);
+    const cv = await verifyDeviceCert(mt.owner_cert, await keyOf(mt.owner), at);
     if (!cv.ok || cv.tipId !== mt.owner || !RECEIPT.verify(rc, cv.devicePub) || rc.body.owner !== mt.owner || rc.body.object_id !== mt.object_id) return false;
-    const g = (mt.grants ?? []).find((x) => x.grant?.body?.to_tip_id === myTipId && x.grant.body.perms === "read");
-    if (!g) return false;
-    const gv = await verifyDeviceCert(g.cert, ownerPub, g.grant.body.issued_at);
-    return gv.ok && gv.tipId === mt.owner && GRANT.verify(g.grant, gv.devicePub) && g.grant.body.owner === mt.owner && g.grant.body.object_id === mt.object_id;
+    let st = await initialState({ objectId: mt.object_id, creator: mt.owner, header: { stanzas: [] } });
+    for (const e of mt.log ?? []) {
+      const b = e.change?.body; const v = await verifyDeviceCert(e.cert, await keyOf(b.by), b.at);
+      if (!v.ok || v.tipId !== b.by || !CHANGE.verify(e.change, v.devicePub)) return false;
+      if (!SEQ.verify(e.seq, auditPub) || e.seq.body.seq !== b.seq || e.seq.body.change_hash !== await changeHash(e.change) || e.seq.body.object_id !== mt.object_id) return false;
+      ({ state: st } = await applyChange(st, e, null, { headers: false }));
+    }
+    return st.seq === mt.seq && canOpen(st, myTipId);
   } catch { return false; }
 }

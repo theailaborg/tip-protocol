@@ -74,34 +74,19 @@ test("the place refuses a wrong root, a wrong segment length and a forged receip
   F.wipeContext(ctx);
 });
 
-test("share, open, adopt, then remove access", async () => {
-  const data = randomBytes(900_000);
-  const up = await ana.client.upload({ place: P, length: data.length, readData: rd(data), recipients: [ana.session.owner], meta: { name: "contract.pdf" } });
-  await ana.client.share({ places: [P], id: up.object_id, owner: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
-  const got = await ben.client.download({ place: P, id: up.object_id, identity: ben.session.shareIdentity });
-  assert.ok(equal(got.data, data));
-  assert.equal((await ben.client.library(P)).shared_with_me.length, 1);
-  // Ben adds his own symmetric lock beside his grant. The shared header does not change.
-  const before = await ana.client.meta(P, up.object_id);
-  const ad = await ben.client.adoptShare({ places: [P], id: up.object_id, shareIdentity: ben.session.shareIdentity, ownKey: ben.session.owner.key });
-  assert.equal(ad.changed, true); assert.ok(ad.results.every((r) => r.ok));
-  const mt = await ben.client.meta(P, up.object_id);
-  assert.equal(mt.header_hash, before.header_hash);
-  assert.ok(mt.grants[0].self_lock);
-  assert.ok(equal((await ben.client.download({ place: P, id: up.object_id, identity: ben.session.owner })).data, data));
-  // a viewer holding both identities opens whichever lock the current header has
-  assert.ok(equal((await ben.client.download({ place: P, id: up.object_id, identity: [ben.session.owner, ben.session.shareIdentity] })).data, data));
-  // Ben cannot change the shared header at all (security review H2)
-  const ctx = await F.openHeader(mt.header, ben.session.shareIdentity);
-  const evil = await F.rewriteStanzas(ctx, { removeKids: [ana.session.owner.kid] });
-  const r = await ben.client.pushHeader([P], up.object_id, evil, { header: mt.header, header_counter: mt.header_counter });
-  assert.equal(r[0].ok, false); assert.match(r[0].error, /Only the owner/);
-  F.wipeContext(ctx);
-  assert.ok(equal((await ana.client.download({ place: P, id: up.object_id, identity: ana.session.owner })).data, data));
-  // Ana removes Ben
-  await ana.client.unshare({ places: [P], id: up.object_id, owner: ana.session.owner, recipientTipId: ben.tipId });
+test("a place takes changes only from the audit service, never straight from an owner", async () => {
+  const data = randomBytes(40_000);
+  const up = await ana.client.upload({ place: P, length: data.length, readData: rd(data), recipients: [ana.session.owner] });
+  const { change } = await import("../lib/signed.js");
+  const ch = change.sign({ t: "tip-vault-change", v: 1, object_id: up.object_id, seq: 1, prev: "x", by: ana.tipId, at: Date.now(), ops: [{ op: "delete-request" }] }, ana.dev.secretKey);
+  await assert.rejects(ana.client.call(P, "POST", `/v1/vault/objects/${up.object_id}/changes`, { entries: [{ change: ch, cert: ana.cert }] }), /audit service/);
+  // The old direct routes for headers and grants are gone.
+  await assert.rejects(ana.client.call(P, "PUT", `/v1/vault/objects/${up.object_id}/header`, { header: up.header }), /Not found/);
+  await assert.rejects(ana.client.call(P, "POST", `/v1/vault/objects/${up.object_id}/grants`, {}), /Not found/);
+  // Ben is nobody on this file: no meta, no lock of his own.
   await assert.rejects(ben.client.meta(P, up.object_id), /No such file/);
-  assert.ok(equal((await ana.client.download({ place: P, id: up.object_id, identity: ana.session.owner })).data, data));
+  const mt = await ana.client.meta(P, up.object_id);
+  assert.equal(mt.file.creator, ana.tipId); assert.deepEqual(mt.file.owners.map((o) => o.tip_id), [ana.tipId]); assert.equal(mt.seq, 0);
 });
 
 test("delete: gone at once, purged after the delay, a legal hold stops the purge", async () => {

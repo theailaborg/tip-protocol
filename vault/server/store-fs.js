@@ -1,5 +1,5 @@
 // Disk storage for one vault place. Layout under dataDir:
-//   objects/<id>/meta.json   header, receipt, record, grants, slot, state
+//   objects/<id>/meta.json   header, receipt, record, history, slot, state
 //   objects/<id>/seg/<i>     sealed segment bytes
 //   objects/<id>/leaves      32-byte leaf hashes of the 64 KiB audit blocks
 //   objects/<id>/thumb       sealed thumbnail
@@ -28,7 +28,8 @@ export function createFsStore(dataDir) {
   }
   function index(id, m) {
     unindex(id); if (!m) return;
-    const grantees = [...new Set((m.grants ?? []).map((g) => g?.grant?.body?.to_tip_id).filter((x) => typeof x === "string"))];
+    // Everyone who can open the file or manage it: co-owners and the people it is shared with.
+    const fs = m.file_state; const grantees = fs ? [...new Set([...Object.keys(fs.owners ?? {}), ...Object.keys(fs.readers ?? {})])].filter((x) => x !== m.owner) : [];
     const e = { owner: m.owner, bytes: chargeOf(m), state: m.state, expires_at: m.expires_at ?? 0, grantees };
     entry.set(id, e);
     if (!byOwner.has(m.owner)) byOwner.set(m.owner, new Map()); byOwner.get(m.owner).set(id, e);
@@ -41,7 +42,7 @@ export function createFsStore(dataDir) {
       for (const id of await this.listObjects()) { try { index(id, JSON.parse(await readFile(p("objects", id, "meta.json"), "utf8"))); } catch {} }
     },
     ownerObjects(owner) { return [...(byOwner.get(owner) ?? new Map()).entries()].map(([id, e]) => ({ id, ...e })); },
-    granteeObjects(tipId) { return [...(byGrantee.get(tipId) ?? [])]; },
+    personObjects(tipId) { return [...(byGrantee.get(tipId) ?? [])]; },
     async getMeta(id) { try { return JSON.parse(await readFile(p("objects", safeId(id), "meta.json"), "utf8")); } catch (e) { if (e.code === "ENOENT") return null; throw e; } },
     async putMeta(id, meta) { await mkdir(p("objects", safeId(id), "seg"), { recursive: true }); await atomicWrite(p("objects", id, "meta.json"), JSON.stringify(meta)); index(id, meta); },
     async putSegment(id, i, bytes) { await atomicWrite(p("objects", safeId(id), "seg", String(i)), bytes); },

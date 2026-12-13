@@ -14,19 +14,24 @@ import * as K from "../lib/keys.js";
 import * as F from "../lib/format.js";
 import { kem, sig } from "../lib/pq.js";
 import { signRequest } from "../lib/request.js";
-import { checkpoint as CKPT, witnessSig as WIT, tombstone as TOMB, grant as GRANT } from "../lib/signed.js";
+import { checkpoint as CKPT, witnessSig as WIT, tombstone as TOMB, change as CHANGE, headerHash } from "../lib/signed.js";
+import { startHash } from "../lib/state.js";
+import { sequence } from "../lib/history.js";
 import { leafHash, mth, consistencyProof } from "../lib/translog.js";
 import { randomBytes, equal, b64 } from "../lib/util.js";
 
 const book = identityBook();
 const auditSig = sig.keygen(), auditKem = kem.keygen();
+// place-0 keeps a separate backup that meets every rule, so a file may live there alone.
+const BACKUP = { region: "us-w2", account: "acct-backup", lock_days: 30, restore_tested: new Date().toISOString() };
 const LAYOUT = [
-  { region: "us-e", domain: "lab-a", org: "lab" }, { region: "us-w", domain: "lab-b", org: "lab" },
+  { region: "us-e", domain: "lab-a", org: "lab", account: "acct-a", backup: BACKUP }, { region: "us-w", domain: "lab-b", org: "lab" },
   { region: "in", domain: "lab-a", org: "lab" }, { region: "eu", domain: "p-eu", org: "p-eu" }, { region: "za", domain: "p-za", org: "p-za" },
 ];
 const net = await startPlaces(5, book, { cfg: (i) => ({ auditPub: auditSig.publicKey, region: LAYOUT[i].region, domain: LAYOUT[i].domain }) });
 const coordDir = await mkdtemp(join(tmpdir(), "tip-vault-attack-"));
-const coord = await createCoordinator({ dataDir: coordDir, places: net.places.map((p, i) => ({ id: p.id, url: p.url, ...LAYOUT[i] })), sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true });
+const placesCfg = net.places.map((p, i) => ({ id: p.id, url: p.url, ...LAYOUT[i] }));
+const coord = await createCoordinator({ dataDir: coordDir, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true });
 const C = { url: `http://127.0.0.1:${coord.port}`, aud: "audit" };
 test.after(async () => { await coord.close(); await net.stop(); await rm(coordDir, { recursive: true, force: true }); });
 
@@ -67,19 +72,22 @@ test("C1: a second setup cannot replace a vault; only the same master key moves 
 
 test("H2: a person a file is shared with cannot lock the owner out", async () => {
   const data = randomBytes(200_000);
-  const P = net.places[0];
-  const up = await ana.client.upload({ place: P, length: data.length, readData: rd(data), recipients: [ana.session.owner] });
-  await ana.client.share({ places: [P], id: up.object_id, owner: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
+  const { up, r } = await store(ana, data, { want: 1 });
+  const P = placeOf(r.copies[0].place_id);
+  await ana.client.share({ coord: C, places: [P], id: up.object_id, identity: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
   const mt = await ben.client.meta(P, up.object_id);
-  // Random MAC, duplicate owner stanza, extra locks: every header write by Ben is refused.
-  const bad1 = { ...structuredClone(mt.header), mac: b64(randomBytes(32)) };
-  const bad2 = structuredClone(mt.header); bad2.stanzas.unshift({ ...bad2.stanzas[0] });
-  for (const h of [bad1, bad2]) {
-    const r = await ben.client.pushHeader([P], up.object_id, h, { header: mt.header, header_counter: mt.header_counter });
-    assert.equal(r[0].ok, false);
-  }
-  // A lock for someone else is refused too.
   const ctx = await F.openHeader(mt.header, ben.session.shareIdentity);
+  // Ben signs a change that strips Ana's lock. The audit service refuses it (he is no owner),
+  // and the place refuses anything that does not come from the audit service.
+  const evil = await F.rewriteStanzas(ctx, { removeKids: [ana.session.owner.kid] });
+  const ch = CHANGE.sign({ t: "tip-vault-change", v: 1, object_id: up.object_id, seq: mt.seq + 1, prev: mt.head, by: ben.tipId, at: Date.now(), ops: [{ op: "header", header_hash: await headerHash(evil) }] }, ben.dev.secretKey);
+  await assert.rejects(ben.client.call(C, "POST", `/v1/coord/objects/${up.object_id}/changes`, { change: ch, header: evil }), /only an owner/);
+  await assert.rejects(ben.client.call(P, "POST", `/v1/vault/objects/${up.object_id}/changes`, { entries: [{ change: ch, cert: ben.cert, header: evil }] }), /audit service/);
+  // Even ordered by a key that is not the audit service's, the place refuses it.
+  const fake = sig.keygen();
+  const svcFake = createClient({ tipId: "service", deviceSk: fake.secretKey, cert: null, service: true });
+  await assert.rejects(svcFake.call(P, "POST", `/v1/vault/objects/${up.object_id}/changes`, { entries: [{ change: ch, cert: ben.cert, header: evil, seq: await sequence(ch, fake.secretKey, Date.now()) }] }), /Service signature refused/);
+  // A lock for someone else is refused too.
   const { selfLock } = await import("../lib/signed.js");
   const lock = selfLock.sign({ t: "tip-vault-self-lock", v: 1, object_id: up.object_id, to_tip_id: ana.tipId, stanza: await F.lockFor(ctx, ben.session.owner), at: Date.now() }, ben.dev.secretKey);
   await assert.rejects(ben.client.call(P, "POST", `/v1/vault/objects/${up.object_id}/self-lock`, { lock }), /do not have access/);
@@ -145,43 +153,59 @@ test("H7: after the owner changes TIP-ID key, older files still repair", async (
   assert.ok(equal((await again.client.download({ place: placeOf(fresh.place_id), id: up.object_id, identity: cara.session.owner })).data, data));
 });
 
-test("M8: a removal that reached one place wins everywhere after sync", async () => {
+test("M8: a removal reaches a place that was down when it was made", async () => {
   const data = randomBytes(80_000);
   const { up, r } = await store(ana, data);
   const places = r.copies.map((c) => placeOf(c.place_id));
-  await ana.client.share({ places, id: up.object_id, owner: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
+  await ana.client.share({ coord: C, places, id: up.object_id, identity: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
   await ben.client.adoptShare({ places, id: up.object_id, shareIdentity: ben.session.shareIdentity, ownKey: ben.session.owner.key });
-  await ana.client.unshare({ places: [places[0]], id: up.object_id, owner: ana.session.owner, recipientTipId: ben.tipId });
-  await coord.reconcile(up.object_id);
+  const down = placesCfg.find((p) => p.id === places[2].id); const realUrl = down.url; down.url = "http://127.0.0.1:1";
+  await ana.client.unshare({ coord: C, places, id: up.object_id, identity: ana.session.owner, recipientTipId: ben.tipId });
+  assert.ok((await ben.client.meta(places[2], up.object_id)).file, "the place that was down still shows the old state");
+  down.url = realUrl;
+  await coord.auditAll();
   for (const p of places) await assert.rejects(ben.client.meta(p, up.object_id), /No such file/);
 });
 
 async function tamperAndRepair(change) {
   const data = randomBytes(70_000);
   const { up, r } = await store(ana, data, { want: 1 });
+  assert.equal(r.copies.length, 1); assert.equal(r.protected, "one-place-backed-up");
+  await ana.client.share({ coord: C, places: [placeOf(r.copies[0].place_id)], id: up.object_id, identity: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
   const src = placeOf(r.copies[0].place_id);
   const m = await src.gw.store.getMeta(up.object_id); await change(m, up); await src.gw.store.putMeta(up.object_id, m);
   const o = await coord.load(up.object_id); o.want = 2; await coord.save(o);
   await coord.fill(o);
-  return coord.load(up.object_id);
+  return Object.assign(await coord.load(up.object_id), { _data: data });
 }
 
-test("M9a: a bad place cannot pass a changed header to new copies", async () => {
+test("M9a: a bad place cannot pass a changed header or history to new copies", async () => {
+  const evil = await F.kemRecipient(kem.keygen().publicKey);
+  let realHash;
   const after = await tamperAndRepair(async (m) => {
-    const evil = await F.kemRecipient(kem.keygen().publicKey);
+    realHash = m.header_hash;
     m.header = { ...m.header, stanzas: [...m.header.stanzas, { t: "xwing", kid: evil.kid, kem: b64(randomBytes(1120)), iv: b64(randomBytes(12)), wk: b64(randomBytes(48)) }] };
+    m.log = []; m.file_state.readers = {};
   });
-  assert.equal(after.copies.length, 1);
-  assert.ok(after.events.some((e) => /not the one the owner stored/.test(e.what)), after.events.map((e) => e.what).join("; "));
+  assert.equal(after.copies.length, 2, after.events.map((e) => e.what).join("; "));
+  // The new copy holds the history the audit service put in order, not the bad place's.
+  const fresh = placeOf(after.copies[1].place_id);
+  const m2 = await fresh.gw.store.getMeta(after.object_id);
+  assert.equal(m2.header_hash, realHash); assert.equal(m2.file_state.seq, 1); assert.ok(m2.file_state.readers[ben.tipId]);
+  assert.ok(equal((await ben.client.download({ place: fresh, id: after.object_id, identity: ben.session.shareIdentity })).data, after._data));
 });
 
-test("M9b: a bad place cannot pass a forged grant to new copies", async () => {
+test("M9b: a forged change in a relayed history is refused", async () => {
+  const data = randomBytes(30_000);
+  const { up, r } = await store(ana, data, { want: 1 });
+  const src = placeOf(r.copies[0].place_id); const mt = await ana.client.meta(src, up.object_id);
+  const hist = await createClient({ tipId: "service", deviceSk: auditSig.secretKey, cert: null, service: true }).call(src, "GET", `/v1/vault/objects/${up.object_id}/history`);
   const mallory = sig.keygen();
-  const after = await tamperAndRepair(async (m, up) => {
-    m.grants = [{ grant: GRANT.sign({ t: "tip-vault-grant", v: 1, object_id: up.object_id, owner: ana.tipId, to_tip_id: "tip://id/US-m900000000000004", to_kid: "x", stanza_hash: "", perms: "read", issued_at: Date.now() }, mallory.secretKey), cert: ana.cert }];
-  });
-  assert.equal(after.copies.length, 1);
-  assert.ok(after.events.some((e) => /grant signature does not verify/.test(e.what)), after.events.map((e) => e.what).join("; "));
+  // A change claiming to be Ana's, signed by another key, even with a real audit-service order.
+  const ch = CHANGE.sign({ t: "tip-vault-change", v: 1, object_id: up.object_id, seq: 1, prev: await startHash(up.object_id), by: ana.tipId, at: Date.now(), ops: [{ op: "delete-request" }] }, mallory.secretKey);
+  const svc = createClient({ tipId: "service", deviceSk: auditSig.secretKey, cert: null, service: true });
+  const dst = net.places.find((p) => p.id !== src.id);
+  await assert.rejects(svc.call(dst, "POST", "/v1/vault/objects", { object_id: up.object_id, header: mt.header, first_header: hist.first_header, log: [{ change: ch, cert: ana.cert, seq: await sequence(ch, auditSig.secretKey, Date.now()) }], receipt: mt.receipt, owner_cert: mt.owner_cert, record: mt.record, slot: 1, n: mt.n, stored_len: mt.stored_len }), /change signature does not verify/);
 });
 
 test("L18: a request signed for one place cannot be replayed at another", async () => {
@@ -217,14 +241,18 @@ test("M10: a file a place made itself cannot pass as shared by someone else", as
   const data = randomBytes(30_000);
   const P = net.places[0];
   const up = await ana.client.upload({ place: P, length: data.length, readData: rd(data), recipients: [ana.session.owner] });
-  await ana.client.share({ places: [P], id: up.object_id, owner: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
+  await ana.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: P.id, slot: 0 }, want: 1, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey) });
+  await ana.client.share({ coord: C, places: [P], id: up.object_id, identity: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
+  const keyOf = async (t) => book.keys.get(t).publicKey;
   const real = await ben.client.meta(P, up.object_id);
-  assert.equal(await checkSharedFile(real, ana.id.publicKey, ben.tipId), true);
+  assert.equal(await checkSharedFile(real, keyOf, ben.tipId, auditSig.publicKey), true);
+  assert.equal(await checkSharedFile(real, keyOf, ben.tipId, sig.keygen().publicKey), false, "an order not signed by the audit service fails");
   assert.ok(equal(await ben.client.thumb(P, up.object_id, ben.session.shareIdentity) ?? new Uint8Array(0), new Uint8Array(0)));
   // A place relabels a file Mallory stored as coming from Ana.
   const mallory = await person(book, "tip://id/US-d900000000000005");
   const fake = await mallory.client.upload({ place: P, length: data.length, readData: rd(data), recipients: [mallory.session.owner] });
-  await mallory.client.share({ places: [P], id: fake.object_id, owner: mallory.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
+  await mallory.client.call(C, "POST", "/v1/coord/objects", { object_id: fake.object_id, primary: { place_id: P.id, slot: 0 }, want: 1, seal_keys: await wrapSealKeysForAudit(fake.sealKeys, auditKem.publicKey) });
+  await mallory.client.share({ coord: C, places: [P], id: fake.object_id, identity: mallory.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
   const forged = { ...(await ben.client.meta(P, fake.object_id)), owner: ana.tipId };
-  assert.equal(await checkSharedFile(forged, ana.id.publicKey, ben.tipId), false);
+  assert.equal(await checkSharedFile(forged, keyOf, ben.tipId, auditSig.publicKey), false);
 });

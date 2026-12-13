@@ -122,15 +122,27 @@ test("a deletion beats repair: copies are deleted everywhere and never rebuilt",
   for (const c of r.copies) { const m = await net.places.find((p) => p.id === c.place_id).gw.store.getMeta(up.object_id); assert.ok(!m || m.state === "deleted"); }
 });
 
-test("a share made at one place reaches every copy through reconcile", async () => {
+test("share through the history: every copy gets it; the reader adopts a lock, then loses access everywhere", async () => {
   const data = randomBytes(300_000);
   const { up, r } = await storeAndRegister(data);
-  const P0 = net.places.find((p) => p.id === r.copies[0].place_id);
-  await ana.client.share({ places: [P0], id: up.object_id, owner: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
-  await coord.reconcile(up.object_id);
-  const far = net.places.find((p) => p.id === r.copies[2].place_id);
-  const got = await ben.client.download({ place: far, id: up.object_id, identity: ben.session.shareIdentity });
-  assert.ok(equal(got.data, data));
+  const places = r.copies.map((c) => net.places.find((p) => p.id === c.place_id));
+  const res = await ana.client.share({ coord: C, places, id: up.object_id, identity: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
+  assert.equal(res.seq, 1);
+  for (const P of places) assert.ok(equal((await ben.client.download({ place: P, id: up.object_id, identity: ben.session.shareIdentity })).data, data));
+  assert.equal((await ben.client.library(places[2])).shared_with_me.length, 1);
+  const before = await ana.client.meta(places[0], up.object_id);
+  const ad = await ben.client.adoptShare({ places, id: up.object_id, shareIdentity: ben.session.shareIdentity, ownKey: ben.session.owner.key });
+  assert.ok(ad.results.every((x) => x.ok));
+  const mt = await ben.client.meta(places[1], up.object_id);
+  assert.equal(mt.header_hash, before.header_hash, "an own lock never changes the shared header");
+  assert.ok(mt.self_lock);
+  assert.ok(equal((await ben.client.download({ place: places[1], id: up.object_id, identity: [ben.session.owner, ben.session.shareIdentity] })).data, data));
+  // Ben is a reader: he cannot change the file in any way.
+  await assert.rejects(ben.client.requestDelete({ coord: C, id: up.object_id }), /Unknown file|only an owner/);
+  await ana.client.unshare({ coord: C, places, id: up.object_id, identity: ana.session.owner, recipientTipId: ben.tipId });
+  for (const P of places) await assert.rejects(ben.client.meta(P, up.object_id), /No such file/);
+  for (const P of places) { const m = await P.gw.store.getMeta(up.object_id); assert.equal(m.self_locks[ben.tipId], undefined); assert.ok(!m.header.stanzas.some((x) => x.kid === ben.session.shareIdentity.kid)); }
+  assert.ok(equal((await ana.client.download({ place: places[2], id: up.object_id, identity: ana.session.owner })).data, data));
 });
 
 test("the owner sees copy states; another person cannot", async () => {

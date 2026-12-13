@@ -12,7 +12,8 @@ import { createDirectoryClient } from "../lib/directory-client.js";
 import { wrapSealKeysForAudit, createClient } from "../lib/client.js";
 import * as K from "../lib/keys.js";
 import { kem, sig } from "../lib/pq.js";
-import { checkpoint as CKPT, witnessSig as WIT, tombstone as TOMB, headerUpdate as HDR, headerHash } from "../lib/signed.js";
+import { checkpoint as CKPT, witnessSig as WIT, tombstone as TOMB, change as CHANGE } from "../lib/signed.js";
+import { sequence } from "../lib/history.js";
 import { randomBytes, b64, te, canon } from "../lib/util.js";
 
 const book = identityBook();
@@ -20,7 +21,7 @@ let lookups = 0;
 const counting = Object.assign(async (t) => { lookups++; return book.resolver(t); }, { at: async (t, ts) => { lookups++; return book.resolver.at(t, ts); } });
 const auditSig = sig.keygen(), auditKem = kem.keygen();
 const LAYOUT = [
-  { region: "us-e", domain: "lab-a", org: "lab" }, { region: "us-w", domain: "lab-b", org: "lab" },
+  { region: "us-e", domain: "lab-a", org: "lab", account: "acct-a", backup: { region: "us-w2", account: "acct-bk", lock_days: 30, restore_tested: new Date().toISOString() } }, { region: "us-w", domain: "lab-b", org: "lab" },
   { region: "in", domain: "lab-a", org: "lab" }, { region: "eu", domain: "p-eu", org: "p-eu" },
 ];
 const net = await startPlaces(4, book, { cfg: (i) => ({ auditPub: auditSig.publicKey, region: LAYOUT[i].region, domain: LAYOUT[i].domain, identity: counting }) });
@@ -54,7 +55,7 @@ test("R2-C1: a place cannot re-sign a copy of the account record with its own ke
   await assert.rejects(K.sessionKeys(swapped, amk), /does not match its secret/);
 });
 
-test("R2-H2: an expired device key cannot backdate a deletion or a header change", async () => {
+test("R2-H2: an expired device key cannot backdate a deletion or a change", async () => {
   const { up, r } = await store(randomBytes(50_000));
   const longAgo = Date.now() - 30 * 24 * 3600e3;
   const dev = sig.keygen();
@@ -64,8 +65,13 @@ test("R2-H2: an expired device key cannot backdate a deletion or a header change
   await assert.rejects(svc.call(P, "DELETE", `/v1/vault/objects/${up.object_id}`, { tombstone: t, cert: oldCert }), /outside this file's life/);
   await assert.rejects(coord.applyTombstone(await coord.load(up.object_id), t, oldCert), /Tombstone refused/);
   const mt = await ana.client.meta(P, up.object_id);
-  const u = HDR.sign({ t: "tip-vault-header", v: 1, object_id: up.object_id, header_hash: await headerHash(mt.header), prev_header_hash: mt.header_hash, counter: 99, at: longAgo + 1000 }, dev.secretKey);
-  await assert.rejects(svc.call(P, "PUT", `/v1/vault/objects/${up.object_id}/header`, { header: mt.header, update: u, cert: oldCert }), /outside this file's life/);
+  // A change dated long ago, signed with the old device key: the audit service wants changes
+  // dated now, and a place given it with a real order refuses the expired certificate.
+  const ch = CHANGE.sign({ t: "tip-vault-change", v: 1, object_id: up.object_id, seq: mt.seq + 1, prev: mt.head, by: ana.tipId, at: longAgo + 1000, ops: [{ op: "delete-request" }] }, dev.secretKey);
+  await assert.rejects(ana.client.call(C, "POST", `/v1/coord/objects/${up.object_id}/changes`, { change: ch }), /signed by the owner who sends it|dated now/);
+  await assert.rejects(svc.call(P, "POST", `/v1/vault/objects/${up.object_id}/changes`, { entries: [{ change: ch, cert: oldCert, seq: await sequence(ch, auditSig.secretKey, Date.now()) }] }), /long after it was made/);
+  // Even ordered at its own (old) time, it predates the file, so it is refused.
+  await assert.rejects(svc.call(P, "POST", `/v1/vault/objects/${up.object_id}/changes`, { entries: [{ change: ch, cert: oldCert, seq: await sequence(ch, auditSig.secretKey, longAgo + 1000) }] }), /before the file was stored/);
   // A real deletion dated 6 days back: the purge clock still starts when the place receives it.
   const before = Date.now();
   const back = TOMB.sign({ t: "tip-vault-tombstone", v: 1, object_id: up.object_id, owner: ana.tipId, at: before - 6 * 24 * 3600e3 }, ana.dev.secretKey);
@@ -112,21 +118,19 @@ test("R2-M5: a malformed TIP-ID never reaches the identity lookup", async () => 
 
 test("R2-M6: a person a file is shared with cannot take its id at another place", async () => {
   const { up } = await store(randomBytes(30_000), { want: 1 });
-  await ana.client.share({ places: [net.places[0]], id: up.object_id, owner: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
+  await ana.client.share({ coord: C, places: [net.places[0]], id: up.object_id, identity: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
   const mt = await ben.client.meta(net.places[0], up.object_id);
   await assert.rejects(ben.client.call(net.places[3], "POST", "/v1/vault/objects", { object_id: up.object_id, header: mt.header, record: mt.record, slot: 0, n: mt.n, stored_len: mt.stored_len }), /files you own/);
 });
 
-test("R2-M7: junk grants at one place do not stop a removal from spreading", async () => {
+test("R2-M7: junk sent to a place is refused and does not stop later real changes", async () => {
   const { up, r } = await store(randomBytes(30_000));
   const [A, B, Cp] = r.copies.map((c) => placeOf(c.place_id));
-  await ana.client.share({ places: [A, B, Cp], id: up.object_id, owner: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
-  await ana.client.unshare({ places: [A], id: up.object_id, owner: ana.session.owner, recipientTipId: ben.tipId });
-  const m = await Cp.gw.store.getMeta(up.object_id);
-  m.grants.push({ grant: { body: { object_id: up.object_id, owner: ana.tipId, to_tip_id: ben.tipId, perms: "read", issued_at: 9e15 }, sig: "AAAA" }, cert: ana.cert });
-  await Cp.gw.store.putMeta(up.object_id, m);
-  await coord.reconcile(up.object_id);
-  await assert.rejects(ben.client.meta(B, up.object_id), /No such file/);
+  const junk = { change: { body: { t: "tip-vault-change", v: 1, object_id: up.object_id, seq: 1, prev: "x", by: ana.tipId, at: 9e15, ops: [] }, sig: "AAAA" }, cert: ana.cert, seq: { body: {}, sig: "AAAA" } };
+  await assert.rejects(svc.call(Cp, "POST", `/v1/vault/objects/${up.object_id}/changes`, { entries: [junk] }), /refused|signature|order/);
+  await ana.client.share({ coord: C, places: [A, B, Cp], id: up.object_id, identity: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
+  await ana.client.unshare({ coord: C, places: [A, B, Cp], id: up.object_id, identity: ana.session.owner, recipientTipId: ben.tipId });
+  for (const p of [A, B, Cp]) await assert.rejects(ben.client.meta(p, up.object_id), /No such file/);
 });
 
 test("R2-M8: the key log cannot re-date an old witnessed tree; versions must be sane", async () => {

@@ -218,12 +218,13 @@ test("vault key entry is bound to the full identity key", async () => {
 });
 
 // ---------- signed statements, requests, library freshness
-test("signed statements: each context is separate; a grant cannot pass as a receipt", async () => {
+test("signed statements: each context is separate; a change cannot pass as a receipt or an order", async () => {
   const k = sig.keygen();
-  const g = S.grant.sign({ t: "tip-vault-grant", v: 1, object_id: "o", to_kid: "xw:a", stanza_hash: "h", issued_at: 1 }, k.secretKey);
-  assert.ok(S.grant.verify(g, k.publicKey));
+  const g = S.change.sign({ t: "tip-vault-change", v: 1, object_id: "o", seq: 1, prev: "p", by: "x", at: 1, ops: [] }, k.secretKey);
+  assert.ok(S.change.verify(g, k.publicKey));
   assert.ok(!S.receipt.verify({ body: { ...g.body, t: "tip-vault-receipt" }, sig: g.sig }, k.publicKey));
-  assert.throws(() => S.receipt.sign({ t: "tip-vault-grant" }, k.secretKey));
+  assert.ok(!S.seqSig.verify({ body: { ...g.body, t: "tip-vault-seq" }, sig: g.sig }, k.publicKey));
+  assert.throws(() => S.receipt.sign({ t: "tip-vault-change" }, k.secretKey));
 });
 
 test("requests: signature, time window, body binding", async () => {
