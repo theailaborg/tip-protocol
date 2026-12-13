@@ -50,7 +50,7 @@ test("sign-in rules: no certificate, wrong key, expired, replayed, other people'
   const old = await signInAgain(book, ana, { now: Date.now() - 13 * 3600e3 });
   await assert.rejects(old.client.library(P), /expired/);
   // replayed request
-  const h = await signRequest({ method: "GET", path: "/v1/vault/library", body: new Uint8Array(0), deviceSk: ana.dev.secretKey, cert: ana.cert });
+  const h = await signRequest({ method: "GET", path: "/v1/vault/library", body: new Uint8Array(0), deviceSk: ana.dev.secretKey, cert: ana.cert, aud: P.id });
   assert.equal((await fetch(P.url + "/v1/vault/library", { headers: h })).status, 200);
   assert.equal((await fetch(P.url + "/v1/vault/library", { headers: h })).status, 401);
   // Ben cannot see Ana's file
@@ -67,7 +67,7 @@ test("the place refuses a wrong root, a wrong segment length and a forged receip
   for (let i = 0; i < p.n; i++) await ana.client.call(P, "PUT", `/v1/vault/objects/${id}/segments/${i}`, randomBytes(i < p.n - 1 ? p.seg + 16 : p.storedLen - (p.seg + 16) * (p.n - 1)));
   const { receipt } = await import("../lib/signed.js"); const { b64, sha256, canon } = await import("../lib/util.js");
   const rec = (await ana.client.meta(P, id)).record;
-  const goodBody = { t: "tip-vault-receipt", v: 1, object_id: id, owner: ana.tipId, core_hash: b64(await F.coreHash(header)), suite: header.suite, stored_len: p.storedLen, n: p.n, unsealed_root: b64(randomBytes(32)), record_hash: b64(await sha256(canon(rec))), created_at: Date.now() };
+  const goodBody = { t: "tip-vault-receipt", v: 1, object_id: id, owner: ana.tipId, core_hash: b64(await F.coreHash(header)), suite: header.suite, stored_len: p.storedLen, n: p.n, unsealed_root: b64(randomBytes(32)), record_hash: b64(await sha256(canon(rec))), header_hash: (await ana.client.meta(P, id)).header_hash, created_at: Date.now() };
   await assert.rejects(ana.client.call(P, "POST", `/v1/vault/objects/${id}/complete`, { receipt: receipt.sign(goodBody, ana.dev.secretKey), place_root: b64(randomBytes(32)) }), /do not match the expected root/);
   await assert.rejects(ana.client.call(P, "POST", `/v1/vault/objects/${id}/complete`, { receipt: receipt.sign({ ...goodBody, stored_len: 5 }, ana.dev.secretKey), place_root: b64(randomBytes(32)) }), /receipt does not match/);
   await assert.rejects(ana.client.call(P, "POST", `/v1/vault/objects/${id}/complete`, { receipt: receipt.sign(goodBody, ben.dev.secretKey), place_root: b64(randomBytes(32)) }), /signature does not verify/);
@@ -81,20 +81,23 @@ test("share, open, adopt, then remove access", async () => {
   const got = await ben.client.download({ place: P, id: up.object_id, identity: ben.session.shareIdentity });
   assert.ok(equal(got.data, data));
   assert.equal((await ben.client.library(P)).shared_with_me.length, 1);
-  // Ben swaps the X-Wing lock for his own symmetric lock
+  // Ben adds his own symmetric lock beside his grant. The shared header does not change.
+  const before = await ana.client.meta(P, up.object_id);
   const ad = await ben.client.adoptShare({ places: [P], id: up.object_id, shareIdentity: ben.session.shareIdentity, ownKey: ben.session.owner.key });
   assert.equal(ad.changed, true); assert.ok(ad.results.every((r) => r.ok));
   const mt = await ben.client.meta(P, up.object_id);
-  assert.ok(!mt.header.stanzas.some((s) => s.t === "xwing"));
+  assert.equal(mt.header_hash, before.header_hash);
+  assert.ok(mt.grants[0].self_lock);
   assert.ok(equal((await ben.client.download({ place: P, id: up.object_id, identity: ben.session.owner })).data, data));
   // a viewer holding both identities opens whichever lock the current header has
   assert.ok(equal((await ben.client.download({ place: P, id: up.object_id, identity: [ben.session.owner, ben.session.shareIdentity] })).data, data));
-  // Ben cannot remove Ana's own lock
-  const ctx = await F.openHeader(mt.header, ben.session.owner);
+  // Ben cannot change the shared header at all (security review H2)
+  const ctx = await F.openHeader(mt.header, ben.session.shareIdentity);
   const evil = await F.rewriteStanzas(ctx, { removeKids: [ana.session.owner.kid] });
   const r = await ben.client.pushHeader([P], up.object_id, evil, { header: mt.header, header_counter: mt.header_counter });
-  assert.equal(r[0].ok, false); assert.match(r[0].error, /only replace your own lock/);
+  assert.equal(r[0].ok, false); assert.match(r[0].error, /Only the owner/);
   F.wipeContext(ctx);
+  assert.ok(equal((await ana.client.download({ place: P, id: up.object_id, identity: ana.session.owner })).data, data));
   // Ana removes Ben
   await ana.client.unshare({ places: [P], id: up.object_id, owner: ana.session.owner, recipientTipId: ben.tipId });
   await assert.rejects(ben.client.meta(P, up.object_id), /No such file/);

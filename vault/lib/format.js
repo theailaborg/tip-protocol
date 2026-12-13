@@ -80,7 +80,7 @@ async function unwrapStanza(st, me, salt) {
   throw new Error("stanza type does not match identity");
 }
 
-function checkHeaderShape(h) {
+export function checkHeaderShape(h) {
   if (!h || h.v !== VERSION) throw new Error("unsupported version");
   if (SUITES[h.seg] !== h.suite) throw new Error("unsupported suite");
   for (const f of ["salt", "fid", "kc", "mac"]) unb64(h[f]);
@@ -111,9 +111,11 @@ export async function createFile(plainLen, recipients) {
   return { header: h, ctx: await fileContext(h, fk), plan: p };
 }
 
-export async function openHeader(h, me) {
+// extra: locks kept outside the header (a recipient's own symmetric lock, stored with its
+// grant so recipients never change the shared header). The header seal is still checked.
+export async function openHeader(h, me, { extra = [] } = {}) {
   checkHeaderShape(h);
-  const st = h.stanzas.find((s) => s.kid === me.kid);
+  const st = extra.find((s) => s?.kid === me.kid && s.t === me.type) ?? h.stanzas.find((s) => s.kid === me.kid);
   if (!st) throw new Error("not a recipient");
   const fk = await unwrapStanza(st, me, unb64(h.salt));
   try { return await fileContext(h, fk); } catch (e) { wipe(fk); throw e; }
@@ -152,6 +154,14 @@ export function finish(firstSegPlain, lastSegPlain, n, seg) {
   return L;
 }
 
+// Padding may span several segments of a large file; every byte after the data is zero.
+export function checkPadding(i, pt, L, seg) {
+  const start = i * seg, padStart = L + 8;
+  for (let k = Math.max(0, padStart - start); k < pt.length; k++) if (pt[k] !== 0) throw new Error("bad padding");
+}
+// A lock for one more person, made by anyone holding the file key (used for own locks).
+export async function lockFor(ctx, rcpt) { return wrap(rcpt, ctx.fk, ctx.salt); }
+
 // Whole-file helpers for small files and tests.
 export async function sealBytes(data, recipients) {
   const { header, ctx, plan: p } = await createFile(data.length, recipients);
@@ -166,6 +176,7 @@ export async function openBytes(obj, me) {
     const parts = [];
     for (let i = 0; i < n; i++) parts.push(await openSegment(ctx, i, n, obj.segments[i]));
     const L = finish(parts[0], parts[n - 1], n, ctx.seg);
+    parts.forEach((pt, i) => checkPadding(i, pt, L, ctx.seg));
     return concat(...parts).subarray(8, 8 + L);
   } finally { wipeContext(ctx); }
 }

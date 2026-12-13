@@ -6,15 +6,19 @@ import { leafHash, verifyInclusion, verifyConsistency } from "./translog.js";
 import { verifyVaultKeyEntry } from "./keys.js";
 import { canon, unb64 } from "./util.js";
 
-export function createDirectoryClient({ url, logPub, witnessPubs, minWitnesses = 1, pinned = null, fetchImpl = globalThis.fetch.bind(globalThis), onPin }) {
+export function createDirectoryClient({ url, logPub, witnessPubs, minWitnesses = 1, pinned = null, maxAgeMs = 7 * 24 * 3600 * 1000, now = () => Date.now(), fetchImpl = globalThis.fetch.bind(globalThis), onPin }) {
   let pin = pinned; // { size, root }
   async function getJson(path) { const r = await fetchImpl(url + path); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error ?? "directory error"); return r.json(); }
 
   async function acceptCheckpoint(c) {
     if (!c?.checkpoint || !CKPT.verify(c.checkpoint, logPub)) throw new Error("Checkpoint not signed by the key log.");
     const b = c.checkpoint.body;
-    const good = (c.cosigs ?? []).filter((w) => w.body.size === b.size && w.body.root === b.root && witnessPubs.some((p) => WIT.verify(w, p)));
-    if (good.length < minWitnesses) throw new Error("Checkpoint has no valid witness cosignature.");
+    // Count distinct witnesses, not signatures: one witness repeated is still one.
+    const seen = new Set();
+    for (const w of c.cosigs ?? []) { if (w?.body?.size !== b.size || w.body.root !== b.root) continue; witnessPubs.forEach((p, i) => { if (!seen.has(i) && WIT.verify(w, p)) seen.add(i); }); }
+    if (seen.size < minWitnesses) throw new Error("Checkpoint has no valid witness cosignature.");
+    // A log that stops publishing could hide newer entries; a stale checkpoint is refused.
+    if (!(now() - b.at <= maxAgeMs)) throw new Error("The key log checkpoint is too old. Try again later.");
     if (pin) {
       if (b.size < pin.size) throw new Error("The key log went backwards. Refusing.");
       if (b.size === pin.size && b.root !== pin.root) throw new Error("The key log forked. Refusing.");

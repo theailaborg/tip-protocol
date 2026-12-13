@@ -40,6 +40,22 @@ async function unwrapAmk(kekIkm, salt, label, w, aad) { return gcmOpen(await hkd
 
 export const PRF_SALT_LABEL = "tip-vault-prf-v1"; // passed to WebAuthn PRF as the salt input; never the signing key's label
 
+// The account record is signed by a key derived from the master key, so only someone who
+// holds the master key can replace it (security review C1). Places refuse anything else.
+export async function accountSigner(amk, salt, tipId) {
+  const seed = await hkdf(amk, salt, "tip-vault account sig v1|" + tipId, 32);
+  const k = sig.keygen(seed); wipe(seed); return k;
+}
+const recordBody = (r) => { const { sig: _s, library_state: _l, ...rest } = r; return rest; };
+export function signAccount(record, acctSk) { record.sig = b64(sig.sign(te.encode(canon(recordBody(record))), acctSk, CTX.account)); return record; }
+export function verifyAccountRecord(record) {
+  try { return typeof record?.acct_pub === "string" && sig.verify(unb64(record.sig || ""), te.encode(canon(recordBody(record))), unb64(record.acct_pub), CTX.account); } catch { return false; }
+}
+async function resign(record, amk) {
+  const k = await accountSigner(amk, unb64(record.salt), record.tip_id);
+  record.epoch = (record.epoch ?? 1) + 1; signAccount(record, k.secretKey); wipe(k.secretKey); return record;
+}
+
 export async function createAccount(tipId, { passkeys, recoveryRaw }) {
   if (!passkeys?.length) throw new Error("at least one passkey");
   const amk = randomBytes(32), salt = randomBytes(32);
@@ -49,8 +65,10 @@ export async function createAccount(tipId, { passkeys, recoveryRaw }) {
   const k = kem.keygen();
   const idKey = await hkdf(amk, salt, "tip-vault identity seal v1|" + tipId);
   const iv = randomBytes(12);
-  const record = { v: 1, tip_id: tipId, salt: b64(salt), wraps, kem_pub: b64(k.publicKey), kem_sk: { iv: b64(iv), ct: b64(await gcmSeal(idKey, iv, k.secretKey, te.encode("kem|" + tipId))) }, epoch: 1 };
-  wipe(idKey); wipe(k.secretKey);
+  const signer = await accountSigner(amk, salt, tipId);
+  const record = { v: 1, tip_id: tipId, salt: b64(salt), wraps, kem_pub: b64(k.publicKey), kem_sk: { iv: b64(iv), ct: b64(await gcmSeal(idKey, iv, k.secretKey, te.encode("kem|" + tipId))) }, epoch: 1, acct_pub: b64(signer.publicKey) };
+  signAccount(record, signer.secretKey);
+  wipe(idKey); wipe(k.secretKey); wipe(signer.secretKey);
   return { record, amk };
 }
 
@@ -85,18 +103,18 @@ export async function addPasskey(record, amk, passkey) {
   if (record.wraps.some((w) => w.id === passkey.id)) throw new Error("already enrolled");
   const salt = unb64(record.salt);
   record.wraps.push({ kind: "passkey", id: passkey.id, ...(await wrapAmk(passkey.prf, salt, "tip-vault-key-wrap-v1|" + record.tip_id, amk, "amk|" + record.tip_id + "|" + passkey.id)) });
-  return record;
+  return resign(record, amk);
 }
-export function removePasskey(record, id) {
+export async function removePasskey(record, id, amk) {
   if (record.wraps.filter((w) => w.kind === "passkey" && w.id !== id).length === 0 && !record.wraps.some((w) => w.kind === "recovery")) throw new Error("would leave no way in");
   record.wraps = record.wraps.filter((w) => w.id !== id);
-  return record;
+  return resign(record, amk);
 }
 export async function replaceRecoveryCode(record, amk, newRaw) {
   const salt = unb64(record.salt);
   record.wraps = record.wraps.filter((w) => w.kind !== "recovery");
   record.wraps.push({ kind: "recovery", id: "recovery", ...(await wrapAmk(newRaw, salt, "tip-vault-recovery-v1|" + record.tip_id, amk, "amk|" + record.tip_id + "|recovery")) });
-  return record;
+  return resign(record, amk);
 }
 
 // ---- Device key: short-lived ML-DSA-65 key the TIP-ID certifies once per session.

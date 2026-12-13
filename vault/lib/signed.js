@@ -18,6 +18,7 @@ export const tombstone = make("tip-vault-tombstone", CTX.tombstone); // owner: d
 export const placeRoot = make("tip-vault-place", CTX.place);         // audit service: per-copy root
 export const checkpoint = make("tip-vault-checkpoint", CTX.checkpoint); // key log operator
 export const witnessSig = make("tip-vault-witness", CTX.witness);    // outside witness
+export const selfLock = make("tip-vault-self-lock", CTX.selfLock);   // grantee: its own symmetric lock
 
 export async function headerHash(h) { return b64(await sha256("tip-vault header v1|" + canon(h))); }
 
@@ -32,4 +33,12 @@ export function acceptLibrary(pinned, state, ownerDevicePubOk) {
   if (!ownerDevicePubOk) throw new Error("bad owner signature");
   if (!Number.isSafeInteger(state.body.counter) || state.body.counter < (pinned ?? 0)) throw new Error("stale library state");
   return state.body.counter;
+}
+
+// A grant with perms "none" is a signed removal. The newest statement per recipient wins.
+export const grantActive = (g) => g?.body?.perms === "read";
+export function newestGrants(list) {
+  const by = new Map();
+  for (const g of list) { const k = g.grant.body.to_tip_id; const cur = by.get(k); if (!cur || g.grant.body.issued_at > cur.grant.body.issued_at) by.set(k, g); }
+  return [...by.values()];
 }

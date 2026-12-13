@@ -24,6 +24,8 @@ export const CTX = Object.freeze({
   place: "tip-vault-place-v1",
   checkpoint: "tip-vault-checkpoint-v1",
   witness: "tip-vault-witness-v1",
+  account: "tip-vault-account-v1",
+  selfLock: "tip-vault-self-lock-v1",
 });
 
 const enc = new TextEncoder();

@@ -9,12 +9,14 @@ import { randomBytes } from "../lib/util.js";
 
 // A tiny stand-in for the TIP read replica: TIP-ID -> current ML-DSA public key.
 export function identityBook() {
-  const keys = new Map();
+  const keys = new Map(), hist = new Map();
+  const resolver = async (tipId) => { const k = keys.get(tipId); if (!k) throw new Error("unknown"); return k.publicKey; };
+  resolver.at = async (tipId, ts) => { const h = hist.get(tipId) ?? []; const k = h.filter((x) => x.from <= ts && (x.to == null || ts < x.to)).pop() ?? h[h.length - 1]; if (!k) throw new Error("unknown"); return k.key.publicKey; };
   return {
     keys,
-    add(tipId) { const k = sig.keygen(); keys.set(tipId, k); return k; },
-    rotate(tipId) { const k = sig.keygen(); keys.set(tipId, k); return k; },
-    resolver: async (tipId) => { const k = keys.get(tipId); if (!k) throw new Error("unknown"); return k.publicKey; },
+    add(tipId) { const k = sig.keygen(); keys.set(tipId, k); hist.set(tipId, [{ key: k, from: 0, to: null }]); return k; },
+    rotate(tipId) { const k = sig.keygen(); const now = Date.now(); const h = hist.get(tipId) ?? []; if (h.length) h[h.length - 1].to = now; h.push({ key: k, from: now, to: null }); hist.set(tipId, h); keys.set(tipId, k); return k; },
+    resolver,
   };
 }
 

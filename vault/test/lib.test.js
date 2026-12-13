@@ -188,7 +188,8 @@ test("account: any passkey or the code opens it; lost phone flow; no way to remo
   // phone lost: recover, add new phone, drop old phone
   const a = await K.unlockAccount(record, { recoveryRaw: await K.parseRecoveryCode(rc.text) });
   const newPhone = { id: "phone2", prf: randomBytes(32) };
-  await K.addPasskey(record, a, newPhone); K.removePasskey(record, "phone");
+  await K.addPasskey(record, a, newPhone); await K.removePasskey(record, "phone", a);
+  assert.ok(K.verifyAccountRecord(record), "every change is signed again with the account key");
   await assert.rejects(K.unlockAccount(record, { passkey: phone }));
   const s2 = await K.sessionKeys(record, await K.unlockAccount(record, { passkey: newPhone }));
   assert.ok(equal(await F.openBytes(obj, s2.owner), pt));

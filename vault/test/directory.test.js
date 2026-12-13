@@ -54,11 +54,11 @@ test("pins only move forward: a rolled-back or forked checkpoint is refused", as
   await c.vaultKeyOf(ana.tipId, ana.id.publicKey);
   const pinnedSize = c.pin.size;
   // Old checkpoint (size 1) signed by the log and a witness: still refused as a rollback.
-  const old = CKPT.sign({ t: "tip-vault-checkpoint", v: 1, size: 1, root: c.pin.root, at: 1 }, logKey.secretKey);
-  const w = (await import("../lib/signed.js")).witnessSig.sign({ t: "tip-vault-witness", v: 1, size: 1, root: c.pin.root, at: 1 }, wKey.secretKey);
+  const old = CKPT.sign({ t: "tip-vault-checkpoint", v: 1, size: 1, root: c.pin.root, at: Date.now() }, logKey.secretKey);
+  const w = (await import("../lib/signed.js")).witnessSig.sign({ t: "tip-vault-witness", v: 1, size: 1, root: c.pin.root, at: Date.now() }, wKey.secretKey);
   await assert.rejects(c.acceptCheckpoint({ checkpoint: old, cosigs: [w] }), /backwards/);
-  const forked = CKPT.sign({ t: "tip-vault-checkpoint", v: 1, size: pinnedSize, root: "AAAA" + c.pin.root.slice(4), at: 1 }, logKey.secretKey);
-  const w2 = (await import("../lib/signed.js")).witnessSig.sign({ t: "tip-vault-witness", v: 1, size: pinnedSize, root: forked.body.root, at: 1 }, wKey.secretKey);
+  const forked = CKPT.sign({ t: "tip-vault-checkpoint", v: 1, size: pinnedSize, root: "AAAA" + c.pin.root.slice(4), at: Date.now() }, logKey.secretKey);
+  const w2 = (await import("../lib/signed.js")).witnessSig.sign({ t: "tip-vault-witness", v: 1, size: pinnedSize, root: forked.body.root, at: Date.now() }, wKey.secretKey);
   await assert.rejects(c.acceptCheckpoint({ checkpoint: forked, cosigs: [w2] }), /forked/);
 });
 
@@ -83,7 +83,7 @@ test("after a TIP-ID key change, only entries signed by the current key count", 
 test("library states are logged with counters that only go up", async () => {
   const S = await import("../lib/signed.js");
   const st = (n) => S.library.sign({ t: "tip-vault-library", v: 1, owner: ben.tipId, counter: n, root: "r" + n, at: Date.now() }, ben.dev.secretKey);
-  const C = { url };
+  const C = { url, aud: "keylog" };
   await ben.client.call(C, "POST", "/v1/dir/library", { state: st(3) });
   await assert.rejects(ben.client.call(C, "POST", "/v1/dir/library", { state: st(2) }), /go up/);
   const got = await (await fetch(url + "/v1/dir/library/" + encodeURIComponent(ben.tipId))).json();
@@ -123,4 +123,16 @@ test("a remote witness server cosigns over HTTP, survives a restart, and refuses
   const old = CKPT.sign({ t: "tip-vault-checkpoint", v: 1, size: 1, root: r1.checkpoint.body.root, at: 1 }, logK.secretKey);
   await assert.rejects(remoteWitness(wurl()).cosign({ checkpoint: old }), /backwards/);
   await ws.close(); await D2.close();
+});
+
+test("H6: a stolen, expired device key cannot backdate a vault key entry", async () => {
+  const dev = sig.keygen();
+  const longAgo = Date.now() - 30 * 24 * 3600e3;
+  const cert = await K.certifyDevice({ tipId: ana.tipId, devicePub: dev.publicKey, identityPub: ana.id.publicKey, identitySk: ana.id.secretKey, now: longAgo });
+  const evil = kem.keygen();
+  for (const now of [longAgo + 1000, Date.now()]) {
+    const e = await K.vaultKeyEntry({ tipId: ana.tipId, identityPub: ana.id.publicKey, deviceSk: dev.secretKey, cert, kemPub: evil.publicKey, version: 99, now });
+    const r = await fetch(url + "/v1/dir/keys", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ entry: e }) });
+    assert.equal(r.status, 400);
+  }
 });
