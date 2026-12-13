@@ -136,3 +136,12 @@ test("H6: a stolen, expired device key cannot backdate a vault key entry", async
     assert.equal(r.status, 400);
   }
 });
+
+test("an empty key log answers 'no vault key yet', not a bad checkpoint", async () => {
+  const dir2 = await mkdtemp(join(tmpdir(), "tip-vault-dir2-"));
+  const D2 = await createDirectory({ dataDir: dir2, logSk: logKey.secretKey, identity: book.resolver, witnesses: [], quiet: true });
+  try {
+    const c = createDirectoryClient({ url: `http://127.0.0.1:${D2.port}`, logPub: logKey.publicKey, witnessPubs: [wKey.publicKey] });
+    await assert.rejects(c.vaultKeyOf(ana.tipId, ana.id.publicKey), /no vault key yet/);
+  } finally { await D2.close(); await rm(dir2, { recursive: true, force: true }); }
+});

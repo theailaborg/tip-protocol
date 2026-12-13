@@ -34,6 +34,7 @@ export function createDirectoryClient({ url, logPub, witnessPubs, minWitnesses =
   // The current vault key of a TIP-ID, bound to its full identity key, freshly checked.
   async function vaultKeyOf(tipId, identityPub) {
     const r = await getJson(`/v1/dir/keys/${encodeURIComponent(tipId)}`);
+    if (!Array.isArray(r.items) || !r.items.length) throw new Error("This TIP-ID has no vault key yet.");
     const cp = await acceptCheckpoint(r.checkpoint);
     let best = null;
     for (const it of r.items) {
