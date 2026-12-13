@@ -9,6 +9,32 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+**Node 2.9.25: several roster roles for one team member** (commit rule, gated on
+`ORG_MEMBER_EXTRA_ROLES.ACTIVATION_MS` = 2026-12-13 20:00 UTC; every node, partners
+included, on 2.9.25 before it)
+- `ORG_MEMBER_INVITED` may carry an optional signed `extra_roles` next to `role`, for
+  example `"role": "author", "extra_roles": ["editor", "reviewer"]`. It is bound into
+  the signed payload only when present and only for a tx stamped at or after the
+  activation time, so every one-role invite and every existing signature is unchanged
+  (the `ORG_MEMBER_INVITED:base` vector still holds).
+- Before the activation time a node ignores the field everywhere (signature, checks,
+  storage), exactly as 2.9.24 does, so a fleet mixing 2.9.24 and 2.9.25 commits the
+  same rows and the same state root through the whole rollout. Checked by
+  `tests/sim/roster-extra-roles-mixed-sim.js` against the 2.9.24 code. From the
+  activation time a 2.9.24 node would refuse an invite with extra roles, so the
+  upgrade must finish first.
+- Rules: 1 to 4 roster roles other than `role`, each once, in roster order
+  (`400 extra_roles_invalid`). Before the activation time the API answers
+  `409 extra_roles_not_open`. `TIP_ORG_MEMBER_EXTRA_ROLES_ACTIVATION_MS` overrides it
+  on an isolated cluster.
+- Storage: `org_members.extra_roles` (migration 028), the roles joined by ",", in the
+  canonical row only when present, so every existing row keeps its hash.
+- API: roster rows (`/members`, `/invites`, `/memberships`) gain `extra_roles` (`[]`
+  when none) and `roles` (main role first); `authors_resolved[]` gains `member_roles`.
+  The review desk accepts a member whose roles include `reviewer`.
+
 ### Changed
 
 **Node 2.9.24: a restarted node fetches the certificates it missed**

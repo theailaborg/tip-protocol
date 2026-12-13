@@ -19,6 +19,8 @@ function _view(row) {
     org_tip_id: row.org_tip_id,
     member_tip_id: row.member_tip_id,
     role: row.role,
+    extra_roles: roster.decodeExtraRoles(row.extra_roles),
+    roles: roster.rolesOf(row),
     status: row.status,
     invited_at: row.invited_at,
     accepted_at: row.accepted_at ?? null,
@@ -121,12 +123,16 @@ function createOrgMemberService({ dag, config, submitTx, seatAllowance }) {
       org_tip_id: body.org_tip_id,
       member_tip_id: body.member_tip_id,
       role: body.role,
+      // Absent, never [], when there is one role (strip rule).
+      ...(body.extra_roles != null ? { extra_roles: [...body.extra_roles] } : {}),
       invited_at: body.invited_at,
     }, body.signature);
     _hold(body.org_tip_id, "inv", body.member_tip_id);
-    log.info(`Org member invited: ${body.org_tip_id} -> ${body.member_tip_id} (${body.role})`);
+    const roles = [body.role, ...(body.extra_roles || [])];
+    log.info(`Org member invited: ${body.org_tip_id} -> ${body.member_tip_id} (${roles.join(", ")})`);
     return {
       org_tip_id: body.org_tip_id, member_tip_id: body.member_tip_id, role: body.role,
+      extra_roles: body.extra_roles ? [...body.extra_roles] : [], roles,
       invite_tx_id: tx.tx_id, invited_at: body.invited_at, proposed_at: tx.timestamp, confirmation: "proposed",
     };
   }

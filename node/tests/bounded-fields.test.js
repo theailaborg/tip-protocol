@@ -152,6 +152,18 @@ describe("client-fillable bounded columns reject over-length values", () => {
     })).toThrow(expect.objectContaining({ code: "role_invalid" }));
   });
 
+  test("org_members.extra_roles: the longest allowed set fits the column", () => {
+    const max = columnsOf("org_members").extra_roles;
+    const { ORG_MEMBER_ROLES, ORG_MEMBER_EXTRA_ROLES } = require("../../shared/constants");
+    const roster = require("../src/schemas/_org-members");
+    // Worst case: the MAX longest roles, joined as stored.
+    const longest = [...ORG_MEMBER_ROLES].sort((x, y) => y.length - x.length).slice(0, ORG_MEMBER_EXTRA_ROLES.MAX);
+    expect(roster.encodeExtraRoles(longest).length).toBeLessThanOrEqual(max);
+    const base = { org_tip_id: "tip://id/US-1", member_tip_id: "tip://id/US-2", role: "author", invited_at: 1767225600000 };
+    expect(() => orgMemberInvited.buildSigningPayload({ ...base, extra_roles: ["a".repeat(max + 1)] }, { withExtraRoles: true }))
+      .toThrow(expect.objectContaining({ code: "extra_roles_invalid" }));
+  });
+
   test("domain_bindings.domain", () => {
     const max = columnsOf("domain_bindings").domain;
     expect(max).toBe(253);
@@ -192,7 +204,8 @@ describe("no unreviewed bounded columns", () => {
     },
     org_members: {
       invite_tx_id: "server-derived", org_tip_id: "DAG-resolved", member_tip_id: "DAG-resolved",
-      role: "assertBounded, both paths", status: "server-set", add_tx_id: "server-derived",
+      role: "assertBounded, both paths", extra_roles: "enum allow-list, at most 4, both paths",
+      status: "server-set", add_tx_id: "server-derived",
       remove_tx_id: "server-derived", removed_by: "DAG-resolved",
     },
     nodes: { node_id: "server-derived", status: "server-set", operated_by: "DAG-resolved" },

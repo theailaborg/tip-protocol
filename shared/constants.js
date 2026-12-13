@@ -1313,6 +1313,16 @@ const ORG_MEMBERS = Object.freeze({
 // Roster roles are labels only (no permission is attached yet); locked so the
 // chain never carries variants of the same word.
 const ORG_MEMBER_ROLES = Object.freeze(["author", "editor", "contributor", "reviewer", "correspondent"]);
+// A team member's further roles on the roster, next to `role`: optional
+// signed `extra_roles` on ORG_MEMBER_INVITED, absent when there are none
+// (strip rule, so a one-role invite signs and hashes as before). Each role
+// appears once, in ORG_MEMBER_ROLES order, never repeating `role`. Before
+// ACTIVATION_MS every node ignores the field exactly as nodes without this
+// code do, so a mixed fleet agrees; from it the field is signed and stored.
+const ORG_MEMBER_EXTRA_ROLES = Object.freeze({
+  MAX: 4,
+  ACTIVATION_MS: 1797192000000, // 2026-12-13 20:00:00 UTC mainnet activation
+});
 // A person's further roles on one post, next to `role`: optional signed
 // `authors[].extra_roles`, absent when there are none (strip rule). Each role
 // appears once, in ORG_MEMBER_ROLES order. New commit rule, so epoch-gated.
@@ -1436,6 +1446,7 @@ module.exports = {
   EMAIL_SEALS_REQUIRED_ACTIVATION_MS,
   SEALED_REQUEUE_ACTIVATION_MS,
   ORG_MEMBER_ROLES,
+  ORG_MEMBER_EXTRA_ROLES,
   AUTHOR_EXTRA_ROLES,
   ORG_MEMBER_STATUS,
   PARENT_URL_LOOKUP,
