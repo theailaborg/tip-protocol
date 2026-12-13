@@ -11,32 +11,36 @@ import { createDirectory, createWitness } from "../directory/directory.js";
 import { createIdentityResolver } from "../server/identity.js";
 import { sig, kem } from "../lib/pq.js";
 import { b64 } from "../lib/util.js";
+import { createHash } from "node:crypto";
 
 export const LAYOUT = [
-  { id: "lab-us-east", label: "The AI Lab, US East", region: "us-e", country: "United States", domain: "lab-cloud-a", org: "the-ai-lab" },
-  { id: "lab-us-west", label: "The AI Lab, US West", region: "us-w", country: "United States", domain: "lab-cloud-b", org: "the-ai-lab" },
-  { id: "lab-india", label: "The AI Lab, India", region: "in", country: "India", domain: "lab-cloud-a", org: "the-ai-lab" },
-  { id: "partner-eu", label: "A company node (example)", region: "eu", country: "Germany", domain: "partner-eu", org: "partner-eu", partner: true },
-  { id: "partner-za", label: "A nonprofit node (example)", region: "za", country: "South Africa", domain: "partner-za", org: "partner-za", partner: true },
+  // US East keeps a separate backup that meets every rule (lib/places.js), so a file may live there alone.
+  { id: "lab-us-east", label: "The AI Lab, US East", region: "us-e", country: "United States", domain: "lab-cloud-a", org: "the-ai-lab", account: "lab-a-1", backup: { region: "us-e2", label: "US East 2", account: "lab-backup-1", lock_days: 30 } },
+  { id: "lab-us-west", label: "The AI Lab, US West", region: "us-w", country: "United States", domain: "lab-cloud-b", org: "the-ai-lab", account: "lab-b-1" },
+  { id: "lab-india", label: "The AI Lab, India", region: "in", country: "India", domain: "lab-cloud-a", org: "the-ai-lab", account: "lab-a-1" },
+  { id: "partner-eu", label: "A company node (example)", region: "eu", country: "Germany", domain: "partner-eu", org: "partner-eu", partner: true, account: "p-eu" },
+  { id: "partner-za", label: "A nonprofit node (example)", region: "za", country: "South Africa", domain: "partner-za", org: "partner-za", partner: true, account: "p-za" },
 ];
 
-export async function startStack({ identity, basePort = 0, host = "127.0.0.1", quiet = true, auditEveryMs = 0 } = {}) {
+export async function startStack({ identity, basePort = 0, host = "127.0.0.1", quiet = true, auditEveryMs = 0, relayToken = null, features = { sharing: true, owners: true, ctid: true } } = {}) {
   const root = await mkdtemp(join(tmpdir(), "tip-vault-stack-"));
   const auditSig = sig.keygen(), auditKem = kem.keygen(), logKey = sig.keygen(), witKey = sig.keygen();
   const port = (i) => (basePort ? basePort + i : 0);
   const gws = [];
   for (let i = 0; i < LAYOUT.length; i++) gws.push(await createGateway({ dataDir: join(root, LAYOUT[i].id), placeId: LAYOUT[i].id, region: LAYOUT[i].region, domain: LAYOUT[i].domain, identity, auditPub: auditSig.publicKey, port: port(i), host, quiet, sweepMs: 3600e3 }));
-  const places = LAYOUT.map((p, i) => ({ ...p, url: `http://${host}:${gws[i].port}` }));
-  const coord = await createCoordinator({ dataDir: join(root, "audit"), places, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity, port: port(10), host, quiet, auditEveryMs });
+  const tested = new Date().toISOString();
+  const places = LAYOUT.map((p, i) => ({ ...p, ...(p.backup ? { backup: { ...p.backup, restore_tested: tested } } : {}), url: `http://${host}:${gws[i].port}` }));
+  const coord = await createCoordinator({ dataDir: join(root, "audit"), places, relayTokenSha256: relayToken ? createHash("sha256").update(relayToken).digest("hex") : undefined, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity, port: port(10), host, quiet, auditEveryMs });
   const witness = createWitness({ sk: witKey.secretKey, logPub: logKey.publicKey });
   const dir = await createDirectory({ dataDir: join(root, "keylog"), logSk: logKey.secretKey, identity, witnesses: [witness], port: port(11), host, quiet });
   const config = {
     enabled: true, version: 1,
-    places: places.map(({ id, label, region, country, domain, org, partner, url }) => ({ id, label, region, country, domain, org, partner: !!partner, url })),
+    places: places.map(({ id, label, region, country, domain, org, partner, url, account, backup }) => ({ id, label, region, country, domain, org, partner: !!partner, url, account, ...(backup ? { backup } : {}) })),
     default_places: ["lab-us-east", "lab-us-west", "lab-india"],
     coordinator: { url: `http://${host}:${coord.port}`, kem_pub: b64(auditKem.publicKey), sig_pub: b64(auditSig.publicKey) },
     directory: { url: `http://${host}:${dir.port}`, log_pub: b64(logKey.publicKey), witness_pubs: [b64(witKey.publicKey)] },
     alpha: true,
+    features,
   };
   return { config, gws, coord, dir, root, async stop() { await coord.close(); await dir.close(); for (const g of gws) await g.close(); await rm(root, { recursive: true, force: true }); } };
 }
