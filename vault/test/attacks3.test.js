@@ -110,6 +110,17 @@ test("R3-4: a place cannot show a reader a file it made itself under the creator
   await assert.rejects(dan.client.download({ place: P, id: f.id, identity: dan.session.shareIdentity }), /not the file it claims/);
 });
 
+test("R3-4b: a place cannot serve an older header the history has moved past", async () => {
+  const f = await store(ana, randomBytes(9_000), 1);
+  await ana.client.share({ coord: C, places: f.places, id: f.id, identity: ana.session.owner, recipientTipId: dan.tipId, recipientKemPub: dan.session.shareIdentity.pub });
+  const P = f.places[0]; const old = (await P.gw.store.getMeta(f.id)).header;
+  await ana.client.share({ coord: C, places: f.places, id: f.id, identity: ana.session.owner, recipientTipId: h1.tipId, recipientKemPub: h1.session.shareIdentity.pub });
+  const keyOf = async (t) => book.keys.get(t).publicKey;
+  assert.equal(await checkSharedFile(await dan.client.meta(P, f.id), keyOf, dan.tipId, auditSig.publicKey), true);
+  const m = await P.gw.store.getMeta(f.id); m.header = old; m.header_hash = await headerHash(old); await P.gw.store.putMeta(f.id, m);
+  assert.equal(await checkSharedFile(await dan.client.meta(P, f.id), keyOf, dan.tipId, auditSig.publicKey), false);
+});
+
 test("R3-5: a full history still lets owners remove people; one owner cannot flood it; CTIDs can be unlinked", async () => {
   // History rules: past the cap, only removal changes are taken.
   const st0 = await initialState({ objectId: "obj12345", creator: ana.tipId, header: { stanzas: [] } });
