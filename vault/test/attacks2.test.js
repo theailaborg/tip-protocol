@@ -66,10 +66,11 @@ test("R2-H2: an expired device key cannot backdate a deletion or a header change
   const mt = await ana.client.meta(P, up.object_id);
   const u = HDR.sign({ t: "tip-vault-header", v: 1, object_id: up.object_id, header_hash: await headerHash(mt.header), prev_header_hash: mt.header_hash, counter: 99, at: longAgo + 1000 }, dev.secretKey);
   await assert.rejects(svc.call(P, "PUT", `/v1/vault/objects/${up.object_id}/header`, { header: mt.header, update: u, cert: oldCert }), /outside this file's life/);
-  // A real deletion: the purge clock starts when the place receives it.
+  // A real deletion dated 6 days back: the purge clock still starts when the place receives it.
   const before = Date.now();
-  const res = await ana.client.remove({ places: [P], id: up.object_id });
-  assert.ok(res[0].purge_after >= before + 6 * 24 * 3600e3);
+  const back = TOMB.sign({ t: "tip-vault-tombstone", v: 1, object_id: up.object_id, owner: ana.tipId, at: before - 6 * 24 * 3600e3 }, ana.dev.secretKey);
+  const res = await ana.client.call(P, "DELETE", `/v1/vault/objects/${up.object_id}`, { tombstone: back });
+  assert.ok(res.purge_after >= before + 6.9 * 24 * 3600e3, "purge is a full delay after the place got it");
 });
 
 test("R2-M3: a place that was down when a file was deleted gets the deletion later", async () => {
@@ -122,7 +123,7 @@ test("R2-M7: junk grants at one place do not stop a removal from spreading", asy
   await ana.client.share({ places: [A, B, Cp], id: up.object_id, owner: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
   await ana.client.unshare({ places: [A], id: up.object_id, owner: ana.session.owner, recipientTipId: ben.tipId });
   const m = await Cp.gw.store.getMeta(up.object_id);
-  m.grants.push({}, { grant: { body: { object_id: up.object_id, owner: ana.tipId, to_tip_id: ben.tipId, perms: "read", issued_at: 9e15 }, sig: "AAAA" }, cert: ana.cert });
+  m.grants.push({ grant: { body: { object_id: up.object_id, owner: ana.tipId, to_tip_id: ben.tipId, perms: "read", issued_at: 9e15 }, sig: "AAAA" }, cert: ana.cert });
   await Cp.gw.store.putMeta(up.object_id, m);
   await coord.reconcile(up.object_id);
   await assert.rejects(ben.client.meta(B, up.object_id), /No such file/);

@@ -39,6 +39,6 @@ export function acceptLibrary(pinned, state, ownerDevicePubOk) {
 export const grantActive = (g) => g?.body?.perms === "read";
 export function newestGrants(list) {
   const by = new Map();
-  for (const g of list) { const k = g.grant.body.to_tip_id; const cur = by.get(k); if (!cur || g.grant.body.issued_at > cur.grant.body.issued_at) by.set(k, g); }
+  for (const g of list) { if (!g?.grant?.body || !Number.isSafeInteger(g.grant.body.issued_at)) continue; const k = g.grant.body.to_tip_id; const cur = by.get(k); if (!cur || g.grant.body.issued_at > cur.grant.body.issued_at) by.set(k, g); }
   return [...by.values()];
 }
