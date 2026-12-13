@@ -61,6 +61,19 @@ export async function leavesOfSegments(segments) {
   return leaves;
 }
 
+// Streaming version: push segments one at a time, keep only the 32-byte leaf hashes.
+export function createLeafBuilder() {
+  const leaves = []; let carry = new Uint8Array(0); let idx = 0;
+  return {
+    async push(seg) {
+      const buf = carry.length ? concat(carry, seg) : seg; let o = 0;
+      while (buf.length - o >= AUDIT_BLOCK) { leaves.push(await leafHash(idx++, buf.subarray(o, o + AUDIT_BLOCK))); o += AUDIT_BLOCK; }
+      carry = buf.slice(o);
+    },
+    async finish() { if (carry.length) { leaves.push(await leafHash(idx++, carry)); carry = new Uint8Array(0); } return leaves; },
+  };
+}
+
 // Pick k distinct block indexes from an unpredictable seed.
 export async function challenge(n, k, seed) {
   const out = new Set(); let ctr = 0;

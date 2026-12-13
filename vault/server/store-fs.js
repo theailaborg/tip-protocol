@@ -1,0 +1,39 @@
+// Disk storage for one vault place. Layout under dataDir:
+//   objects/<id>/meta.json   header, receipt, record, grants, slot, state
+//   objects/<id>/seg/<i>     sealed segment bytes
+//   objects/<id>/leaves      32-byte leaf hashes of the 64 KiB audit blocks
+//   objects/<id>/thumb       sealed thumbnail
+//   accounts/<sha>.json      encrypted account records
+//   tombstones/<id>.json     kept forever
+// An S3 store implements the same methods (store-s3.js) for production buckets.
+import { mkdir, readFile, writeFile, rm, readdir, rename, stat } from "node:fs/promises";
+import { join } from "node:path";
+import { createHash } from "node:crypto";
+
+const safeId = (id) => { if (!/^[A-Za-z0-9_-]{8,64}$/.test(id)) throw Object.assign(new Error("bad object id"), { status: 400 }); return id; };
+const acctFile = (tipId) => createHash("sha256").update(tipId).digest("hex") + ".json";
+
+export function createFsStore(dataDir) {
+  const p = (...a) => join(dataDir, ...a);
+  async function atomicWrite(file, data) { const tmp = file + ".tmp" + process.pid + Math.random().toString(36).slice(2); await writeFile(tmp, data); await rename(tmp, file); }
+  return {
+    async init() { for (const d of ["objects", "accounts", "tombstones"]) await mkdir(p(d), { recursive: true }); },
+    async getMeta(id) { try { return JSON.parse(await readFile(p("objects", safeId(id), "meta.json"), "utf8")); } catch (e) { if (e.code === "ENOENT") return null; throw e; } },
+    async putMeta(id, meta) { await mkdir(p("objects", safeId(id), "seg"), { recursive: true }); await atomicWrite(p("objects", id, "meta.json"), JSON.stringify(meta)); },
+    async putSegment(id, i, bytes) { await atomicWrite(p("objects", safeId(id), "seg", String(i)), bytes); },
+    async getSegment(id, i) { try { return new Uint8Array(await readFile(p("objects", safeId(id), "seg", String(i)))); } catch (e) { if (e.code === "ENOENT") return null; throw e; } },
+    async segmentCount(id) { try { return (await readdir(p("objects", safeId(id), "seg"))).filter((f) => /^\d+$/.test(f)).length; } catch { return 0; } },
+    async putLeaves(id, buf) { await atomicWrite(p("objects", safeId(id), "leaves"), buf); },
+    async getLeaves(id) { try { return new Uint8Array(await readFile(p("objects", safeId(id), "leaves"))); } catch { return null; } },
+    async putThumb(id, bytes) { await atomicWrite(p("objects", safeId(id), "thumb"), bytes); },
+    async getThumb(id) { try { return new Uint8Array(await readFile(p("objects", safeId(id), "thumb"))); } catch { return null; } },
+    async deleteObjectData(id) { await rm(p("objects", safeId(id)), { recursive: true, force: true }); },
+    async listObjects() { try { return (await readdir(p("objects"))).filter((f) => /^[A-Za-z0-9_-]{8,64}$/.test(f)); } catch { return []; } },
+    async getAccount(tipId) { try { return JSON.parse(await readFile(p("accounts", acctFile(tipId)), "utf8")); } catch { return null; } },
+    async putAccount(tipId, rec) { await atomicWrite(p("accounts", acctFile(tipId)), JSON.stringify(rec)); },
+    async getTombstone(id) { try { return JSON.parse(await readFile(p("tombstones", safeId(id) + ".json"), "utf8")); } catch { return null; } },
+    async putTombstone(id, t) { await atomicWrite(p("tombstones", safeId(id) + ".json"), JSON.stringify(t)); },
+    async usedBytes(tipId, metas) { return metas.filter((m) => m.owner === tipId && m.state !== "purged").reduce((a, m) => a + (m.stored_len || 0), 0); },
+    async exists(id) { try { await stat(p("objects", safeId(id), "meta.json")); return true; } catch { return false; } },
+  };
+}
