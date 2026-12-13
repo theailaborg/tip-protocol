@@ -65,7 +65,7 @@ Recovery code: 32 random bytes shown as 13 groups of 4 Crockford base32 characte
 
 No password or passphrase opens the AMK.
 
-The account record is signed with an account key derived from the AMK (`seed = HKDF(amk, salt, "tip-vault account sig v1|" || tipId)`, ML-DSA-65, context `tip-vault-account-v1`); `acct_pub` and an `epoch` sit in the record. A place stores a record only if it verifies under its own `acct_pub`; it replaces a stored record only if `acct_pub` is unchanged and `epoch` is higher. So only a holder of the same AMK can change a vault, a second setup can never overwrite one, and an old record cannot be replayed. Clients offer setup only when every place answers "no vault" (a busy or unreachable place never counts as no vault).
+The account record is signed with an account key derived from the AMK (`seed = HKDF(amk, salt, "tip-vault account sig v1|" || tipId)`, ML-DSA-65, context `tip-vault-account-v1`); `acct_pub` and an `epoch` sit in the record. A place stores a record only if it verifies under its own `acct_pub`; it replaces a stored record only if `acct_pub` is unchanged and `epoch` is higher. So only a holder of the same AMK can change a vault, a second setup can never overwrite one, and an old record cannot be replayed. Unlocking also checks that `acct_pub` is the account key derived from the unlocked AMK, and the sharing public key is rebuilt from the decrypted X-Wing secret rather than read from the record, so a place cannot serve a copy re-signed with its own key. Clients treat every validly signed record as a candidate, keep the one the vault key opens, and remember its `acct_pub`. Clients offer setup only when every place answers "no vault" (a busy or unreachable place never counts as no vault).
 
 Known limit: replacing the recovery code or removing a passkey keeps the same AMK. Anyone who once held the old code and a copy of the old record still holds the AMK. Moving a vault to a new AMK (new owner key, every owner stanza re-wrapped) is planned and not built.
 
@@ -133,7 +133,7 @@ All signatures are ML-DSA-65 with a FIPS 204 context string. TIP transactions us
 | checkpoint | key log | `tip-vault-checkpoint-v1` |
 | witness cosignature | outside witness | `tip-vault-witness-v1` |
 
-The receipt binds the object id, `core_hash`, sizes, the record hash, the hash of the first header and the root of the unsealed segments. A grant with `perms: "none"` is a signed removal; per recipient the statement with the newest `issued_at` wins everywhere. Copies made by the audit service carry the owner's receipt, header update and grants, and the receiving place verifies each against the owner's TIP-ID key that was valid at the statement's own time, so a later key change does not break repair and a bad source place cannot pass on a forged header or grant.
+The receipt binds the object id, `core_hash`, sizes, the record hash, the hash of the first header and the root of the unsealed segments. A grant with `perms: "none"` is a signed removal; per recipient the statement with the newest `issued_at` wins everywhere. The owner's TIP-ID is part of the header core, so the object id depends on the owner, and a place accepts a direct upload only from the owner the header names. A receipt sent with a direct upload must be dated now. Statements the audit service relays (header changes, grants, own locks, tombstones) must be dated after the owner's receipt and not in the future. Copies made by the audit service carry the owner's receipt, header update and grants, and the receiving place verifies each against the owner's TIP-ID key that was valid at the statement's own time, so a later key change does not break repair and a bad source place cannot pass on a forged header or grant.
 
 The device certificate is built by the identity side (TIP plugin or app) from a fixed template; it accepts only a device public key from the vault page, lasts at most 12 hours, and binds SHA-256 of the full identity public key.
 
@@ -156,7 +156,7 @@ An append-only log (RFC 6962 hashing, RFC 9162 proofs) holds vault key entries, 
 
 ## 12. Deletion
 
-A delete is an owner-signed tombstone. A place accepts one only for a file it holds and only from that file's owner. Places stop serving at once, purge after the delay (default 7 days), and keep tombstones forever. Places answer audits for a deleted file with the tombstone; the audit service verifies it, stops repair for good and sends it to every other copy, so a deletion that reached any one place reaches all of them. A tombstone always beats a pending repair. A legal hold blocks the purge and overrides the tombstone until released.
+A delete is an owner-signed tombstone. A place accepts one only for a file it holds and only from that file's owner. Places stop serving at once, purge a full delay (default 7 days) after they receive the tombstone, never from a date the signer chose, and keep tombstones forever. The audit service keeps a list of places that missed a tombstone and retries them on every pass until each confirms. Places answer audits for a deleted file with the tombstone; the audit service verifies it, stops repair for good and sends it to every other copy, so a deletion that reached any one place reaches all of them. A tombstone always beats a pending repair. A legal hold blocks the purge and overrides the tombstone until released.
 
 ## 13. Known limits (alpha)
 
@@ -164,4 +164,6 @@ A delete is an owner-signed tombstone. A place accepts one only for a file it ho
 - The vault passkey's relying party is the VP host during the alpha, not a dedicated vault host.
 - The master key is held as raw bytes in the page, not as a non-extractable WebCrypto key.
 - After the owner changes their TIP-ID key, recipients see older shared files as "sender not verified" until key history is served to the page.
+- A TIP-ID key that leaked before it was rotated out can still sign statements dated inside its own validity window for files stored before the rotation.
+- The key log's answer for one TIP-ID has no completeness proof, so a dishonest log could leave out a newer vault key when a sender looks it up; owners see their own entries at every unlock. Running at least two outside witnesses is recommended.
 - The library is the union of what every place lists; signed library states with counters are logged but not yet enforced by the page.
