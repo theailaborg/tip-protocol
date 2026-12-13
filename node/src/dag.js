@@ -303,14 +303,17 @@ const SQL_TITLE = "coalesce(CASE WHEN json_valid(extras) THEN CASE WHEN json_typ
 // Org members: every column participates in state_merkle_root. One row per
 // invite (pk = invite_tx_id); status walks invited -> active -> removed, or
 // invited -> cancelled (removed_* then hold the cancel). Signatures are
-// reachable through the tx ids, not duplicated here. invited_claim is
-// strip-when-absent so rows written before the column keep their hash.
+// reachable through the tx ids, not duplicated here. invited_claim and
+// extra_roles are strip-when-absent so rows written before each column (and
+// every one-role row) keep their hash. extra_roles is the stored form from
+// _org-members.encodeExtraRoles: roles joined by ",".
 function _canonOrgMember(r) {
   return {
     invite_tx_id: r.invite_tx_id,
     org_tip_id: r.org_tip_id,
     member_tip_id: r.member_tip_id,
     role: r.role,
+    ...(r.extra_roles != null ? { extra_roles: r.extra_roles } : {}),
     status: r.status,
     invited_at: r.invited_at,
     ...(r.invited_claim != null ? { invited_claim: r.invited_claim } : {}),
@@ -3191,9 +3194,9 @@ class SQLiteStore {
 
       saveOrgMember: this.db.prepare(
         `INSERT OR REPLACE INTO org_members
-         (invite_tx_id, org_tip_id, member_tip_id, role, status, invited_at, invited_claim,
+         (invite_tx_id, org_tip_id, member_tip_id, role, extra_roles, status, invited_at, invited_claim,
           accepted_at, add_tx_id, removed_at, remove_tx_id, removed_by)
-         VALUES (@invite_tx_id, @org_tip_id, @member_tip_id, @role, @status, @invited_at, @invited_claim,
+         VALUES (@invite_tx_id, @org_tip_id, @member_tip_id, @role, @extra_roles, @status, @invited_at, @invited_claim,
                  @accepted_at, @add_tx_id, @removed_at, @remove_tx_id, @removed_by)`
       ),
       getOrgMember: this.db.prepare("SELECT * FROM org_members WHERE invite_tx_id=?"),
@@ -4174,7 +4177,7 @@ class SQLiteStore {
   }
 
   // ── Org members (canonical) ──────────────────────────────────────────────
-  saveOrgMember(rec) { this._stmts.saveOrgMember.run({ invited_claim: null, ..._canonOrgMember(rec) }); }
+  saveOrgMember(rec) { this._stmts.saveOrgMember.run({ invited_claim: null, extra_roles: null, ..._canonOrgMember(rec) }); }
   getOrgMember(inviteTxId) { return this._stmts.getOrgMember.get(inviteTxId) || null; }
   getOrgMemberByAddTxId(addTxId) { return this._stmts.getOrgMemberByAddTxId.get(addTxId) || null; }
   getOrgMembersByOrg(orgTipId) { return this._stmts.getOrgMembersByOrg.all(orgTipId); }
