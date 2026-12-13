@@ -1,0 +1,115 @@
+// Vault key directory: an append-only log of vault key entries and library states, with
+// signed checkpoints that outside witnesses cosign only when the log grew append-only.
+// Kept off-chain in v1; nothing here touches TIP consensus.
+import http from "node:http";
+import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
+import { join } from "node:path";
+import { leafHash, mth, inclusionProof, consistencyProof, verifyConsistency } from "../lib/translog.js";
+import { checkpoint as CKPT, witnessSig as WIT, library as LIB } from "../lib/signed.js";
+import { verifyVaultKeyEntry, verifyDeviceCert } from "../lib/keys.js";
+import { parseCertHeader, verifyRequestSig } from "../lib/request.js";
+import { b64, unb64, canon, te } from "../lib/util.js";
+
+const HTTPError = (s, m) => Object.assign(new Error(m), { status: s });
+
+export async function createDirectory(cfg) {
+  await mkdir(cfg.dataDir, { recursive: true });
+  const f = join(cfg.dataDir, "log.json");
+  let st; try { st = JSON.parse(await readFile(f, "utf8")); } catch { st = { entries: [], checkpoints: [] }; }
+  let leaves = await Promise.all(st.entries.map((e) => leafHash(canon(e))));
+  const save = async () => { await writeFile(f + ".tmp", JSON.stringify(st)); await rename(f + ".tmp", f); };
+  const now = cfg.now ?? (() => Date.now());
+
+  async function latest() { return st.checkpoints[st.checkpoints.length - 1] ?? null; }
+  async function append(entry) {
+    st.entries.push(entry); leaves.push(await leafHash(canon(entry)));
+    const size = leaves.length, root = b64(await mth(leaves));
+    const prev = await latest();
+    const ck = CKPT.sign({ t: "tip-vault-checkpoint", v: 1, size, root, at: now() }, cfg.logSk);
+    const snapshot = leaves.slice(0, size);
+    const getProof = async (m) => (await consistencyProof(snapshot, m, size)).map(b64);
+    const cosigs = [];
+    for (const w of cfg.witnesses ?? []) { try { const c = await w.cosign({ checkpoint: ck, getProof }); if (c) cosigs.push(c); } catch {} }
+    st.checkpoints.push({ checkpoint: ck, cosigs });
+    await save();
+    return { index: size - 1, checkpoint: ck, cosigs };
+  }
+  async function proveIndex(i) { return { index: i, entry: st.entries[i], proof: (await inclusionProof(leaves, i)).map(b64) }; }
+
+  async function ownerAuth(req, path, body) {
+    const cert = parseCertHeader(req.headers["x-tip-vault-cert"] ?? "");
+    const v = await verifyDeviceCert(cert, await cfg.identity(cert.body.tip_id), now()); if (!v.ok) throw HTTPError(401, v.why);
+    const r = await verifyRequestSig({ method: req.method, path, body, headers: req.headers, devicePub: v.devicePub, now: now() }); if (!r.ok) throw HTTPError(401, r.why);
+    return { ...v, cert };
+  }
+  const readBody = (req) => new Promise((res, rej) => { const ch = []; req.on("data", (c) => ch.push(c)); req.on("end", () => res(new Uint8Array(Buffer.concat(ch)))); req.on("error", rej); });
+
+  const server = http.createServer(async (req, res) => {
+    const send = (s, o) => { res.writeHead(s, { "content-type": "application/json", "access-control-allow-origin": cfg.corsOrigin ?? "*" }); res.end(JSON.stringify(o)); };
+    if (req.method === "OPTIONS") { res.writeHead(204, { "access-control-allow-origin": cfg.corsOrigin ?? "*", "access-control-allow-headers": "content-type, x-tip-vault-cert, x-tip-vault-ts, x-tip-vault-nonce, x-tip-vault-sig", "access-control-allow-methods": "GET, POST, OPTIONS" }); return res.end(); }
+    try {
+      const url = new URL(req.url, "http://x"); const seg = url.pathname.split("/").filter(Boolean);
+      if (req.method === "GET" && url.pathname === "/v1/dir/checkpoint") return send(200, (await latest()) ?? { checkpoint: null, cosigs: [] });
+      if (req.method === "GET" && url.pathname === "/v1/dir/consistency") {
+        const m = Number(url.searchParams.get("from")), n = Number(url.searchParams.get("to"));
+        if (!(m >= 1 && n >= m && n <= leaves.length)) throw HTTPError(400, "Bad range.");
+        return send(200, { from: m, to: n, proof: (await consistencyProof(leaves.slice(0, n), m)).map(b64) });
+      }
+      if (req.method === "GET" && seg[2] === "keys" && seg[3]) {
+        const tip = decodeURIComponent(seg[3]);
+        const idx = st.entries.map((e, i) => [e, i]).filter(([e]) => e.kind === "vault-key" && e.entry.body.tip_id === tip).map(([, i]) => i);
+        return send(200, { tip_id: tip, items: await Promise.all(idx.map(proveIndex)), checkpoint: await latest() });
+      }
+      if (req.method === "GET" && seg[2] === "library" && seg[3]) {
+        const tip = decodeURIComponent(seg[3]);
+        const idx = st.entries.map((e, i) => [e, i]).filter(([e]) => e.kind === "library" && e.state.body.owner === tip).map(([, i]) => i);
+        const last = idx[idx.length - 1];
+        return send(200, { tip_id: tip, item: last == null ? null : await proveIndex(last), checkpoint: await latest() });
+      }
+      const body = await readBody(req);
+      if (req.method === "POST" && url.pathname === "/v1/dir/keys") {
+        const { entry } = JSON.parse(new TextDecoder().decode(body));
+        const pub = await cfg.identity(entry?.body?.tip_id);
+        if (!(await verifyVaultKeyEntry(entry, pub))) throw HTTPError(400, "Vault key entry signature does not verify against this TIP-ID's key.");
+        const mine = st.entries.filter((e) => e.kind === "vault-key" && e.entry.body.tip_id === entry.body.tip_id);
+        if (mine.some((e) => e.entry.body.version >= entry.body.version)) throw HTTPError(409, "Versions only go up.");
+        return send(200, await append({ kind: "vault-key", entry }));
+      }
+      if (req.method === "POST" && url.pathname === "/v1/dir/library") {
+        const a = await ownerAuth(req, url.pathname, body);
+        const { state } = JSON.parse(new TextDecoder().decode(body));
+        if (!LIB.verify(state, a.devicePub) || state.body.owner !== a.tipId) throw HTTPError(400, "Library state refused.");
+        const prev = st.entries.filter((e) => e.kind === "library" && e.state.body.owner === a.tipId).pop();
+        if (prev && state.body.counter <= prev.state.body.counter) throw HTTPError(409, "Library counter must go up.");
+        return send(200, await append({ kind: "library", state, cert: a.cert }));
+      }
+      throw HTTPError(404, "Not found.");
+    } catch (e) { send(e.status ?? 500, { error: e.status ? e.message : "Directory error." }); if (!e.status && !cfg.quiet) console.error(e); }
+  });
+  await new Promise((r) => server.listen(cfg.port ?? 0, cfg.host ?? "127.0.0.1", r));
+  return { server, port: server.address().port, append, latest, get size() { return leaves.length; }, close: () => new Promise((r) => server.close(r)) };
+}
+
+// An outside witness: cosigns a checkpoint only if it extends the last one it cosigned.
+export function createWitness({ sk, logPub }) {
+  let last = null;
+  return {
+    get last() { return last; },
+    // getProof(m) returns the consistency proof from size m to this checkpoint. A remote
+    // witness fetches it from the log's /v1/dir/consistency endpoint instead.
+    async cosign({ checkpoint, getProof }) {
+      if (!CKPT.verify(checkpoint, logPub)) throw new Error("bad log signature");
+      const b = checkpoint.body;
+      if (last) {
+        if (b.size < last.size) throw new Error("log went backwards");
+        if (b.size === last.size && b.root !== last.root) throw new Error("fork at the same size");
+        if (b.size > last.size) {
+          const proof = await getProof(last.size);
+          if (!(await verifyConsistency(last.size, b.size, unb64(last.root), unb64(b.root), proof.map(unb64)))) throw new Error("not append-only");
+        }
+      }
+      last = { size: b.size, root: b.root };
+      return WIT.sign({ t: "tip-vault-witness", v: 1, size: b.size, root: b.root, at: Date.now() }, sk);
+    },
+  };
+}
