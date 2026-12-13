@@ -12,7 +12,7 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 **Node 2.9.25: several roster roles for one team member** (commit rule, gated on
-`ORG_MEMBER_EXTRA_ROLES.ACTIVATION_MS` = 2026-12-21 15:00 UTC; every node, partners
+`ORG_MEMBER_EXTRA_ROLES.ACTIVATION_MS` = 2026-12-13 20:00 UTC; every node, partners
 included, on 2.9.25 before it)
 - `ORG_MEMBER_INVITED` may carry an optional signed `extra_roles` next to `role`, for
   example `"role": "author", "extra_roles": ["editor", "reviewer"]`. It is bound into

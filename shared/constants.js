@@ -1321,7 +1321,7 @@ const ORG_MEMBER_ROLES = Object.freeze(["author", "editor", "contributor", "revi
 // code do, so a mixed fleet agrees; from it the field is signed and stored.
 const ORG_MEMBER_EXTRA_ROLES = Object.freeze({
   MAX: 4,
-  ACTIVATION_MS: 1797865200000, // 2026-12-21 15:00:00 UTC mainnet activation
+  ACTIVATION_MS: 1797192000000, // 2026-12-13 20:00:00 UTC mainnet activation
 });
 // A person's further roles on one post, next to `role`: optional signed
 // `authors[].extra_roles`, absent when there are none (strip rule). Each role
