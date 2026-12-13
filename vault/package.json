@@ -7,7 +7,7 @@
   "license": "SEE LICENSE IN ../LICENSE.txt",
   "engines": { "node": ">=24.7.0" },
   "scripts": {
-    "test": "node --test --test-concurrency=1 test/",
+    "test": "node --test --test-concurrency=1 test/*.test.js",
     "gateway": "node server/gateway.js",
     "coordinator": "node coordinator/coordinator.js",
     "directory": "node directory/directory.js",
