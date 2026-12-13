@@ -6,7 +6,7 @@ All encodings are UTF-8. `b64` is base64url without padding. `canon(x)` is canon
 
 ## 1. Goals and non-goals
 
-Goals: files encrypted on the owner's device; places that store them learn only padded sizes, timing and the owner's TIP-ID; any single stored copy can be restored with the owner's recovery code alone; storage can never slow consensus.
+Goals: files encrypted on the owner's device; places that store them learn only padded sizes, timing and the owner's TIP-ID; any single stored copy can be restored with the owner's recovery code plus a signed-in TIP-ID (places serve file bytes only to a request signed by a device the TIP-ID certified, so the code alone is not enough to download); storage can never slow consensus.
 
 Non-goals for v1: hiding that a TIP-ID uses the vault; recalling plaintext a recipient already saved; proving continuous storage between audits (audits prove possession at audit time).
 
@@ -65,6 +65,10 @@ Recovery code: 32 random bytes shown as 13 groups of 4 Crockford base32 characte
 
 No password or passphrase opens the AMK.
 
+The account record is signed with an account key derived from the AMK (`seed = HKDF(amk, salt, "tip-vault account sig v1|" || tipId)`, ML-DSA-65, context `tip-vault-account-v1`); `acct_pub` and an `epoch` sit in the record. A place stores a record only if it verifies under its own `acct_pub`; it replaces a stored record only if `acct_pub` is unchanged and `epoch` is higher. So only a holder of the same AMK can change a vault, a second setup can never overwrite one, and an old record cannot be replayed. Clients offer setup only when every place answers "no vault" (a busy or unreachable place never counts as no vault).
+
+Known limit: replacing the recovery code or removing a passkey keeps the same AMK. Anyone who once held the old code and a copy of the old record still holds the AMK. Moving a vault to a new AMK (new owner key, every owner stanza re-wrapped) is planned and not built.
+
 ## 5. Stanzas (who can open a file)
 
 Owner stanza, symmetric, no public-key math:
@@ -84,7 +88,7 @@ kek  = HKDF(ss, salt, "tip-vault wrap v1|" || kid || "|" || b64(SHA-256(ct)))
 wk   = AES-GCM(kek, iv, fk, kid)
 ```
 
-On first open a recipient replaces its X-Wing stanza with its own symmetric stanza, so no KEM stanza stays stored for long. Every opener recomputes `kc` and the header MAC before using the key. The stanza MAC only proves the writer knew `fk`; who may open a file is decided by owner-signed grants (section 8).
+Only the owner changes the shared header (stanza list and MAC); every header change is an owner-signed header update with a counter. On first open a recipient makes its own symmetric stanza and stores it beside its grant as a recipient-signed "own lock" statement; it never touches the shared header. Openers look for their own lock first, then the header. Every opener recomputes `kc` and the header MAC before using the key. The stanza MAC only proves the writer knew `fk`; who may open a file is decided by owner-signed grants (section 8).
 
 ## 6. Per-place outer seal
 
@@ -123,9 +127,13 @@ All signatures are ML-DSA-65 with a FIPS 204 context string. TIP transactions us
 | header update | device key | `tip-vault-header-v1` |
 | library state | device key | `tip-vault-library-v1` |
 | tombstone | device key | `tip-vault-tombstone-v1` |
+| own lock (recipient) | recipient's device key | `tip-vault-self-lock-v1` |
+| account record | account key (from the AMK) | `tip-vault-account-v1` |
 | place root | audit service | `tip-vault-place-v1` |
 | checkpoint | key log | `tip-vault-checkpoint-v1` |
 | witness cosignature | outside witness | `tip-vault-witness-v1` |
+
+The receipt binds the object id, `core_hash`, sizes, the record hash, the hash of the first header and the root of the unsealed segments. A grant with `perms: "none"` is a signed removal; per recipient the statement with the newest `issued_at` wins everywhere. Copies made by the audit service carry the owner's receipt, header update and grants, and the receiving place verifies each against the owner's TIP-ID key that was valid at the statement's own time, so a later key change does not break repair and a bad source place cannot pass on a forged header or grant.
 
 The device certificate is built by the identity side (TIP plugin or app) from a fixed template; it accepts only a device public key from the vault page, lasts at most 12 hours, and binds SHA-256 of the full identity public key.
 
@@ -136,16 +144,24 @@ Every header carries `suite`. A KEM change re-wraps file keys only. A bulk ciphe
 ## 10. Requests
 
 ```
-digest = "TIPVAULT-REQ-V1\n" || METHOD || "\n" || path || "\n" || b64(SHA-256(body)) || "\n" || ts || "\n" || nonce
-headers: x-tip-vault-cert (b64 canon cert), x-tip-vault-ts, x-tip-vault-nonce, x-tip-vault-sig
+digest = "TIPVAULT-REQ-V2\n" || aud || "\n" || METHOD || "\n" || path || "\n" || b64(SHA-256(body)) || "\n" || ts || "\n" || nonce
+headers: x-tip-vault-cert (b64 canon cert), x-tip-vault-ts, x-tip-vault-nonce, x-tip-vault-sig, x-tip-vault-aud
 ```
 
-Places reject a time more than 5 minutes off, a reused nonce, an expired certificate, or a certificate whose identity key does not match the TIP-ID's current key from a read replica.
+`aud` names the service the request is for (a place id, `audit` or `keylog`), so one place cannot replay a request at another. Places, the audit service and the key log reject a time more than 5 minutes off, a reused nonce, an expired certificate, or a certificate whose identity key does not match the TIP-ID's current key from a read replica. Places check the time and signature headers before reading a body, cap requests in flight per address, and charge audit-service copies to the owner's allowance.
 
 ## 11. Key directory and checkpoints
 
-An append-only log (RFC 6962 hashing, RFC 9162 proofs) holds vault key entries, storage operator entries and library states. The log signs checkpoints `{ size, root, at }`; at least one witness outside The AI Lab verifies consistency with the previous checkpoint and cosigns. Clients pin the newest checkpoint they have seen, reject older ones, check their own key history at every unlock, and check a recipient's key against a fresh checkpoint before every share.
+An append-only log (RFC 6962 hashing, RFC 9162 proofs) holds vault key entries, storage operator entries and library states. The log signs checkpoints `{ size, root, at }`; at least one witness outside The AI Lab verifies consistency with the previous checkpoint and cosigns. The log re-signs its current tree every few hours. Clients pin the newest checkpoint they have seen, reject older ones and ones more than 7 days old, count distinct witnesses (a repeated signature counts once), check their own key at every unlock and publish a new version if the log holds another, and check a recipient's key against a fresh checkpoint before every share. The log accepts a vault key entry only if it was made within 5 minutes and any device certificate on it is valid now. A witness handles one checkpoint at a time.
 
 ## 12. Deletion
 
-A delete is an owner-signed tombstone. Places stop serving at once, purge after the delay (default 7 days), and keep tombstones forever. A tombstone always beats a pending repair. A legal hold blocks the purge and overrides the tombstone until released.
+A delete is an owner-signed tombstone. A place accepts one only for a file it holds and only from that file's owner. Places stop serving at once, purge after the delay (default 7 days), and keep tombstones forever. Places answer audits for a deleted file with the tombstone; the audit service verifies it, stops repair for good and sends it to every other copy, so a deletion that reached any one place reaches all of them. A tombstone always beats a pending repair. A legal hold blocks the purge and overrides the tombstone until released.
+
+## 13. Known limits (alpha)
+
+- The browser vault page receives the TIP-ID identity secret key from the existing key helper to sign the device certificate, as a hex string that cannot be wiped. The spec's target is that the identity side (plugin or app) signs the certificate from the fixed template and the vault page never sees the identity key.
+- The vault passkey's relying party is the VP host during the alpha, not a dedicated vault host.
+- The master key is held as raw bytes in the page, not as a non-extractable WebCrypto key.
+- After the owner changes their TIP-ID key, recipients see older shared files as "sender not verified" until key history is served to the page.
+- The library is the union of what every place lists; signed library states with counters are logged but not yet enforced by the page.
