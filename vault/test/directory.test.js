@@ -89,3 +89,15 @@ test("library states are logged with counters that only go up", async () => {
   const got = await (await fetch(url + "/v1/dir/library/" + encodeURIComponent(ben.tipId))).json();
   assert.equal(got.item.entry.state.body.counter, 3);
 });
+
+test("a vault key entry signed by the session's device key (one fingerprint) is accepted through the certificate chain", async () => {
+  const carl = await person(book, "tip://id/US-c200000000000003");
+  const e = await K.vaultKeyEntry({ tipId: carl.tipId, identityPub: carl.id.publicKey, deviceSk: carl.dev.secretKey, cert: carl.cert, kemPub: carl.session.shareIdentity.pub, version: 1, now: Date.now() });
+  const r = await fetch(url + "/v1/dir/keys", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ entry: e }) });
+  assert.equal(r.status, 200);
+  const c = createDirectoryClient({ url, logPub: logKey.publicKey, witnessPubs: [wKey.publicKey] });
+  assert.ok(equal((await c.vaultKeyOf(carl.tipId, carl.id.publicKey)).kemPub, carl.session.shareIdentity.pub));
+  // the same entry with someone else's certificate is refused
+  const bad = { ...e, cert: ben.cert };
+  assert.ok(!(await K.verifyVaultKeyEntry(bad, carl.id.publicKey)));
+});

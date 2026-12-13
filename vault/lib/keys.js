@@ -104,7 +104,7 @@ export async function replaceRecoveryCode(record, amk, newRaw) {
 export const DEVICE_CERT_MAX_MS = 12 * 3600 * 1000;
 export function deviceCertBody({ tipId, devicePub, identityPub, now, ttlMs = DEVICE_CERT_MAX_MS }) {
   if (ttlMs > DEVICE_CERT_MAX_MS) throw new Error("a device certificate lasts at most 12 hours");
-  return { t: "tip-vault-device-cert", v: 1, tip_id: tipId, device_pub: b64(devicePub), identity_pub_sha256: null, not_before: now, not_after: now + ttlMs, scope: ["requests", "receipts", "grants", "library", "tombstones", "headers"], _identity_pub: identityPub };
+  return { t: "tip-vault-device-cert", v: 1, tip_id: tipId, device_pub: b64(devicePub), identity_pub_sha256: null, not_before: now, not_after: now + ttlMs, scope: ["requests", "receipts", "grants", "library", "tombstones", "headers", "vault-key"], _identity_pub: identityPub };
 }
 export async function finalizeDeviceCertBody(body) {
   const b = { ...body, identity_pub_sha256: b64(await sha256(body._identity_pub)) }; delete b._identity_pub; return b;
@@ -123,12 +123,21 @@ export async function verifyDeviceCert(cert, identityPub, now) {
 }
 
 // ---- Vault public key entry for the key directory, bound to the full ML-DSA public key.
-export async function vaultKeyEntry({ tipId, identityPub, identitySk, kemPub, version, now }) {
+// Signed either by the identity key directly, or (one fingerprint per session) by the
+// device key, with the device certificate attached so the chain reaches the identity key.
+export async function vaultKeyEntry({ tipId, identityPub, identitySk, deviceSk, cert, kemPub, version, now }) {
   const body = { t: "tip-vault-key", v: 1, tip_id: tipId, identity_pub_sha256: b64(await sha256(identityPub)), kem_pub: b64(kemPub), version, created_at: now };
+  if (deviceSk) return { body, sig: b64(sig.sign(te.encode(canon(body)), deviceSk, CTX.vaultKey)), cert };
   return { body, sig: b64(sig.sign(te.encode(canon(body)), identitySk, CTX.vaultKey)) };
 }
 export async function verifyVaultKeyEntry(e, identityPub) {
   if (e?.body?.t !== "tip-vault-key") return false;
   if (!equal(unb64(e.body.identity_pub_sha256), await sha256(identityPub))) return false;
-  return sig.verify(unb64(e.sig), te.encode(canon(e.body)), identityPub, CTX.vaultKey);
+  let signer = identityPub;
+  if (e.cert) {
+    const v = await verifyDeviceCert(e.cert, identityPub, e.body.created_at);
+    if (!v.ok || v.tipId !== e.body.tip_id || !v.scope.includes("vault-key")) return false;
+    signer = v.devicePub;
+  }
+  return sig.verify(unb64(e.sig), te.encode(canon(e.body)), signer, CTX.vaultKey);
 }
