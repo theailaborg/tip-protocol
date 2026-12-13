@@ -41,6 +41,7 @@ function loadTree(repo) {
   return {
     name: repo,
     crypto: require(path.join(SHARED, "crypto")),
+    time: require(path.join(SHARED, "time")),
     C: require(path.join(SHARED, "constants")),
     initDAG: require(path.join(SRC, "dag")).initDAG,
     initScoring: require(path.join(SRC, "scoring")).initScoring,
@@ -120,7 +121,7 @@ async function main() {
   const B = OPENS - 1_000_000;
   const A = OPENS + 1_000;
 
-  console.log(`old: ${OLD_REPO}\nnew: ${path.resolve(__dirname, "../../..")}\nactivation: ${new Date(OPENS).toISOString()}\n`);
+  console.log(`old: ${OLD_REPO}\nnew: ${path.resolve(__dirname, "../../..")}\nactivation: ${NEW.time.toIso(OPENS)}\n`);
 
   // Each case runs on a fresh old/new pair, so no case is decided by the
   // seat or invite limits a previous case used up.
