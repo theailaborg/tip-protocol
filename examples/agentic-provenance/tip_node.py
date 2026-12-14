@@ -136,12 +136,20 @@ class TipNodeDirectory(ta.IdentityDirectory):
         self._followed: dict[str, str | None] = {}
         self._histories: dict[str, list[list[dict]]] = {}  # per TIP-ID, one history per node read
         self._tip_revoked: dict[str, int] = {}
+        self._inactive: set[str] = set()        # TIP-IDs confirmed inactive
+        # Item 6 (1.12): a refusal one node reports alone, and that this site
+        # cannot verify, still stops the chain and is kept here, naming the
+        # node, until the operator removes that node from `nodes`.
+        self._dissent: dict[tuple, dict] = {}
+        self._open_disputes: set[tuple] = set()  # disputes in the latest read; these stop chains
         self.last_sync_error: str | None = None
         # One {"operator", "kind"} per node that could not be read on the last
         # sync: "unavailable", "rate_limited" or "api_key_refused". All three
         # fail closed the same way; the kind tells the operator what to fix.
         self.last_sync_failures: list[dict] = []
         self.last_sync_operators: list[str] = []
+        self.last_sync_at: int | None = None   # when the last successful read was made
+        self.last_ledger_tx: int | None = None  # smallest dag_tx_count the nodes reported then
         # What the last sync could check: operators read, and whether this
         # directory is configured with one operator only (see registry_check).
         self.last_sync_result: dict = {}
@@ -189,8 +197,9 @@ class TipNodeDirectory(ta.IdentityDirectory):
                                   + (f" ({code})" if code else ""))
         return answer["data"]
 
-    def _read_node(self, base: str, now: int) -> tuple[dict, dict]:
-        """One node's key histories and revocations for the followed TIP-IDs."""
+    def _read_node(self, base: str, now: int) -> tuple[dict, dict, dict]:
+        """One node's key histories, revocations (time and transaction id) and
+        statuses for the followed TIP-IDs."""
         histories, statuses = {}, {}
         for tip in self._followed:
             quoted = urllib.parse.quote(tip, safe="")
@@ -223,13 +232,14 @@ class TipNodeDirectory(ta.IdentityDirectory):
             tip = item.get("tip_id")
             if isinstance(tip, str):
                 at = _iso_ms(item.get("timestamp"))
-                revoked[tip] = min(at, revoked.get(tip, at))
+                if tip not in revoked or at < revoked[tip][0]:
+                    revoked[tip] = (at, item.get("tx_id"))
         for tip, status in statuses.items():
             # A revoked status with no dated revocation cannot be placed
             # in time, so nothing can be shown valid: treat as unavailable.
             if status == "revoked" and tip not in revoked:
                 raise NodeUnavailable(f"{tip} is revoked but the revocation is not listed")
-        return histories, revoked
+        return histories, revoked, statuses
 
     def sync(self) -> bool:
         """Take a fresh copy from the nodes. True on success. On failure the
@@ -241,12 +251,12 @@ class TipNodeDirectory(ta.IdentityDirectory):
         reads, errors, failures = [], [], []
         for node in self.nodes:
             try:
-                reads.append((node["operator"], *self._read_node(node["url"], now)))
+                reads.append((node["operator"], node["url"], *self._read_node(node["url"], now)))
             except NodeUnavailable as exc:
                 errors.append(f"{node['operator']}: {exc}")
                 failures.append({"operator": node["operator"], "kind": exc.kind})
         self.last_sync_failures = failures
-        read_operators = sorted({op for op, _, _ in reads})
+        read_operators = sorted({r[0] for r in reads})
         if len(read_operators) < needed:
             self.last_sync_error = ("; ".join(errors) or "no node answered") + (
                 f" (read {len(read_operators)} of the {needed} operators required)")
@@ -257,14 +267,11 @@ class TipNodeDirectory(ta.IdentityDirectory):
             self.registry_available = False
             return False
         merged_hist: dict[str, list[list[dict]]] = {tip: [] for tip in self._followed}
-        merged_revoked: dict[str, int] = {}
-        for _, histories, revoked in reads:
+        for _, _, histories, _, _ in reads:
             for tip, rows in histories.items():
                 merged_hist[tip].append(rows)
-            for tip, at in revoked.items():
-                merged_revoked[tip] = min(at, merged_revoked.get(tip, at))
         self._histories = merged_hist
-        self._tip_revoked = merged_revoked
+        self._tip_revoked, self._inactive = self._settle_reports(reads, operators)
         for tip in self._followed:
             role = self._followed[tip]
             if role is not None and tip not in self._roles:
@@ -276,12 +283,233 @@ class TipNodeDirectory(ta.IdentityDirectory):
                 self._keys.pop(tip, None)
         self.last_sync_error = "; ".join(errors) or None
         self.last_sync_operators = read_operators
+        self.last_sync_at = now
+        counts = []
+        for node in self.nodes:
+            try:
+                info = self._fetch(node["url"], "/v1/node/info")
+                counts.append(int((info.get("data") or info)["dag_tx_count"]))
+            except Exception:  # informational only: ledger_tx is left out
+                pass
+        self.last_ledger_tx = min(counts) if counts else None
         self.last_sync_result = {"ok": True, "operators_read": read_operators,
                                  "operators_configured": len(operators),
                                  "single_operator": len(operators) == 1,
                                  "warning": SINGLE_OPERATOR_WARNING if len(operators) == 1 else None}
         self.registry_available = True
         return True
+
+    # -- item 6 (1.12): reports that refuse ---------------------------------
+
+    def _settle_reports(self, reads, operators) -> tuple[dict, set]:
+        """Decide revocations, inactive TIP-IDs and key changes from the nodes
+        read. A refusal counts as confirmed where nodes of two operators give
+        it, where it carries a signed transaction this site verifies, or where
+        only one operator is configured at all. Otherwise it still stops the
+        chain: the TIP-ID is disputed and the node is kept in dissent. A node
+        is never set aside for being the only one to report a refusal."""
+        multi = len(operators) >= 2
+        self._open_disputes = set()
+        revoked: dict[str, int] = {}
+        for tip in sorted({t for r in reads for t in r[3] if t in self._followed}):
+            reports = [(op, url, r_rev[tip]) for op, url, _, r_rev, _ in reads if tip in r_rev]
+            at = min(rep[2][0] for rep in reports)
+            if not multi or len({op for op, _, _ in reports}) >= 2:
+                revoked[tip] = at
+            elif any(self._verify_revocation(url, tip, tx) for _, url, (_, tx) in reports):
+                revoked[tip] = at
+            else:
+                for op, url, _ in reports:
+                    self._dispute(url, op, "revocation", tip,
+                                  "lists a revocation that only this operator reports and that could not be verified")
+        inactive: set[str] = set()
+        for tip in self._followed:
+            says = [(op, url, st[tip]) for op, url, _, _, st in reads
+                    if st.get(tip) not in (None, "active", "revoked")]
+            if not says:
+                continue
+            if not multi or len({op for op, _, _ in says}) >= 2:
+                inactive.add(tip)
+            else:
+                for op, url, status in says:
+                    self._dispute(url, op, "inactive", tip, f"alone reports the TIP-ID as {status}")
+        if multi:
+            # A key change a node reports alone: a key the others do not list,
+            # or an end for a key another operator still lists as current.
+            # Differences in timing alone are handled by the merge in
+            # key_valid_at (latest start, earliest end) and are not dissent.
+            for tip in self._followed:
+                views = [(op, url, {r["key"] for r in h[tip]}, {r["key"] for r in h[tip] if r["until"] is not None})
+                         for op, url, h, _, _ in reads if tip in h]
+                for op, url, keys, ended in views:
+                    others = [v for v in views if v[0] != op]
+                    if not others:
+                        continue
+                    new = any(k not in o[2] for o in others for k in keys)
+                    ends = any(k in o[2] and k not in o[3] for o in others for k in ended)
+                    if not (new or ends):
+                        continue
+                    backed = any(o[2] == keys and o[3] == ended for o in others)
+                    if not backed:
+                        self._dispute(url, op, "key_change", tip,
+                                      "alone reports a key change the other operators do not list")
+        configured = {n["url"] for n in self.nodes}
+        for k in [k for k in self._dissent if k[0] not in configured]:
+            del self._dissent[k]       # the operator removed that node
+        return revoked, inactive
+
+    def _dispute(self, url: str, operator: str, kind: str, subject: str, detail: str) -> None:
+        key = (url, kind, subject)
+        self._open_disputes.add(key)
+        if key not in self._dissent:
+            self._dissent[key] = {"node": url, "operator": operator, "kind": kind,
+                                  "subject": subject, "detail": detail, "since": self._clock()}
+
+    def _verify_revocation(self, url: str, tip: str, tx_id) -> bool:
+        """Verify the signed transaction a node gives for its revocation: a
+        REVOKE transaction for this TIP-ID, signed by the issuing Verification
+        Provider under the key every configured node serves for it, while that
+        provider is active."""
+        if not isinstance(tx_id, str) or not tx_id:
+            return False
+        try:
+            tx = self._fetch(url, f"/v1/dag/tx/{urllib.parse.quote(tx_id, safe='')}")
+        except Exception:
+            return False
+        tx = tx.get("data", tx) if isinstance(tx, dict) else None
+        data = (tx or {}).get("data") or {}
+        if (not str((tx or {}).get("tx_type", "")).startswith("REVOKE") or data.get("tip_id") != tip
+                or data.get("tx_type") != tx.get("tx_type") or not isinstance(tx.get("signature"), str)):
+            return False
+        vp_id = data.get("issuing_vp_id")
+        if not isinstance(vp_id, str):
+            return False
+        keys = set()
+        for node in self.nodes:
+            try:
+                vp = self._get(node["url"], f"/v1/vp/{urllib.parse.quote(vp_id, safe='')}")
+            except Exception:
+                return False                      # every node must serve the same provider key
+            if vp.get("status") != "active" or not isinstance(vp.get("public_key"), str):
+                return False
+            keys.add(vp["public_key"])
+        if len(keys) != 1:
+            return False
+        payload = {f: data[f] for f in ("tx_type", "tip_id", "issuing_vp_id", "reason_code", "evidence_hash")
+                   if data.get(f) is not None}
+        digest = ta.shake256(ta.canonical_json(payload))
+        return ta._verify_mldsa65(keys.pop(), digest.encode("ascii"), tx["signature"])
+
+    def disputed(self, tip_identity: str) -> list[dict]:
+        """Unverified refusals about this TIP-ID in the latest read. Each one
+        stops the TIP-ID's chains while a node still reports it."""
+        return [dict(self._dissent[k]) for k in sorted(self._open_disputes) if k[2] == tip_identity]
+
+    def dissent(self) -> list[dict]:
+        """Every node this site holds in dissent, for status_seen.dissent. The
+        record stays, naming the node, until the operator removes that node
+        from `nodes`; `open` says whether the node still reports it."""
+        return [{**d, "open": k in self._open_disputes} for k, d in self._dissent.items()]
+
+    def content_withdrawn(self, ctid: str) -> str | None:
+        """Item 6 (1.12) for an interim record: "withdrawn" where nodes of two
+        operators report the content record retracted (or only one operator is
+        configured), "disputed" where one operator alone reports it, else None.
+        The node does not point a content record at its retraction transaction,
+        so a lone report cannot be verified here; it stops the chain with
+        status_unavailable and the node is kept in dissent."""
+        reporting = []
+        for node in self.nodes:
+            try:
+                reply = self._fetch(node["url"], "/v1/content/" + urllib.parse.quote(ctid, safe=""))
+            except Exception:
+                continue
+            data = reply.get("data", reply) if isinstance(reply, dict) else {}
+            if isinstance(data, dict) and data.get("status") == "retracted":
+                reporting.append(node)
+        seen = self._settle_lone(reporting, "record_withdrawn", ctid, "alone reports the interim record retracted")
+        return {"confirmed": "withdrawn", "disputed": "disputed"}.get(seen)
+
+    def _settle_lone(self, reporting: list[dict], kind: str, subject: str, detail: str) -> str | None:
+        """Item 6 for one subject: "confirmed" where nodes of two operators
+        report it (or one operator is configured), "disputed" where one
+        operator alone does (the nodes are kept in dissent), else None."""
+        if not reporting:
+            return None
+        if len({n["operator"] for n in self.nodes}) < 2 or len({n["operator"] for n in reporting}) >= 2:
+            return "confirmed"
+        for node in reporting:
+            self._dispute(node["url"], node["operator"], kind, subject, detail)
+        return "disputed"
+
+    def digest_retracted(self, owner: str, record_digest: str) -> str | None:
+        """Item 18 (1.12): a device record whose digest the ledger shows
+        registered and then retracted never counts again, under any later
+        registration of the same bytes. Each node's retracted registrations by
+        `owner` (GET /v1/content?author=&status=retracted) are searched for the
+        digest. Returns "withdrawn", "disputed" (one operator alone) or None."""
+        want = ta.shake256(record_digest)          # the node hashes the registered text
+        reporting = []
+        for node in self.nodes:
+            cursor, found, pages = None, False, 0
+            try:
+                while not found and pages < 20:
+                    q = {"author": owner, "status": "retracted", "limit": 100}
+                    if cursor:
+                        q["cursor"] = cursor
+                    page = self._fetch(node["url"], "/v1/content?" + urllib.parse.urlencode(q))
+                    page = page.get("data", page) if isinstance(page, dict) else {}
+                    for item in page.get("items", []):
+                        rec = self._fetch(node["url"], "/v1/content/" + urllib.parse.quote(item["ctid"], safe=""))
+                        rec = rec.get("data", rec) if isinstance(rec, dict) else {}
+                        if rec.get("content_hash") == want and rec.get("status") == "retracted":
+                            found = True
+                            break
+                    cursor, pages = page.get("next_cursor"), pages + 1
+                    if not cursor:
+                        break
+            except Exception:
+                continue
+            if found:
+                reporting.append(node)
+        seen = self._settle_lone(reporting, "record_withdrawn", record_digest,
+                                 "alone reports the device record retracted")
+        return {"confirmed": "withdrawn", "disputed": "disputed"}.get(seen)
+
+    def vp_record(self, vp_id) -> tuple[str, str | None]:
+        """Item 18 (1.12): the Verification Provider's record, read from every
+        node under item 6. ("active", key) only where every node read serves
+        it active with the same key; ("inactive", key) where two operators say
+        so; ("disputed", None) where one operator alone reports it inactive or
+        the nodes serve different keys; ("unavailable", None) otherwise."""
+        if not isinstance(vp_id, str) or not vp_id:
+            return "unavailable", None
+        reads = []
+        for node in self.nodes:
+            try:
+                vp = self._get(node["url"], f"/v1/vp/{urllib.parse.quote(vp_id, safe='')}")
+            except Exception:
+                continue
+            vp = vp.get("data", vp)
+            reads.append((node, vp.get("status"), vp.get("public_key")))
+        if len({n["operator"] for n, _, _ in reads}) < min(2, len({n["operator"] for n in self.nodes})):
+            return "unavailable", None
+        keys = {k for _, _, k in reads}
+        if len(keys) != 1 or not isinstance(next(iter(keys)), str):
+            for node, _, _ in reads:
+                self._dispute(node["url"], node["operator"], "vp_key", vp_id, "serves a different provider key")
+            return "disputed", None
+        key = keys.pop()
+        inactive = [n for n, status, _ in reads if status != "active"]
+        seen = self._settle_lone(inactive, "vp_inactive", vp_id, "alone reports the provider inactive")
+        if seen == "confirmed":
+            return "inactive", key
+        if seen == "disputed":
+            return "disputed", None
+        return "active", key
+
+    def identity_inactive(self, tip_identity: str) -> bool:
+        return tip_identity in self._inactive
 
     def registry_check(self) -> dict | None:
         """What the copy behind a decision rests on, for the receipt evidence:

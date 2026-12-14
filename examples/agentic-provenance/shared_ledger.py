@@ -18,8 +18,9 @@ unsettled stays held, because the ledger cannot know what the site spent
 (EMILIA keeps unknown outcomes consumed for the same reason).
 
 `LedgerLink` is one site's connection to the ledger; setting `online = False`
-models a partition. This is an in-memory, single-process model, not a
-replicated or durable store. Synthetic data only.
+models a partition. This is an in-memory, single-process model; the same
+rules kept in a database that survives crashes and is shared by several
+processes are in durable_ledger.py. Synthetic data only.
 
 License: TIPCL-1.0 (see ../../LICENSE.txt).
 """

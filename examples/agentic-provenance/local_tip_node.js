@@ -47,6 +47,8 @@ const { createApp } = require(path.join(SRC, "api"));
 const keyRotatedSchema = require(path.join(SRC, "schemas", "key-rotated"));
 const { REVOKE_CONTRACT } = require(path.join(SRC, "schemas", "_registry"));
 const { signPayload } = require(path.join(SRC, "schemas", "_common"));
+const contentRegisterSchema = require(path.join(SRC, "schemas", "content-register"));
+const { tipNormalize } = require(path.join(SHARED, "crypto"));
 
 const NODE_ID = "tip://node/n_local_adoption";
 const VP_ID = "tip://vp/v_local_adoption";
@@ -136,6 +138,54 @@ async function main() {
   harness.post("/sign-revocation", (req, res) => {
     const data = { tx_type: "REVOKE_VOLUNTARY", tip_id: req.body.tip_id, issuing_vp_id: VP_ID, reason_code: "user_request" };
     res.json({ ...data, signature: signPayload(REVOKE_CONTRACT.buildSigningPayload(data), vpKp.privateKey) });
+  });
+
+  // The signer's TIP client: sign a REGISTER_CONTENT body with the node's
+  // own CNA-2.2 schema (as the node's tests do). The body is then sent to
+  // the public POST /v1/content/register, the path a real client uses.
+  harness.post("/sign-content", (req, res) => {
+    const { tip_id, seed_hex, content, origin_code } = req.body;
+    const fields = {
+      origin_code, registered_urls: [], extras: {},
+      authors: [{ key_mode: "attribution", role: "byline", signed: false, tip_id, tip_id_type: "personal" }],
+      signer_tip_id: tip_id, attribution_mode: "self",
+    };
+    const payload = contentRegisterSchema.buildSigningPayload(fields, shake256(tipNormalize(content)));
+    const signature = contentRegisterSchema.sign(payload, fromSeed(seed_hex).privateKey);
+    res.json({ ...fields, cna_version: contentRegisterSchema.CURRENT_CNA_VERSION, content, content_type: "text", signature });
+  });
+
+  // A committed domain binding, as BIND_DOMAIN with its DNS or well-known
+  // proof would leave it (the node's own tests seed bindings the same way).
+  harness.post("/bind-domain", (req, res) => {
+    const { domain, tip_id } = req.body;
+    const at = nowMs();
+    dag.saveDomainBinding({ domain, tip_id, binding_state: "verified", method: "dns", claimed_at: at,
+      verified_at: at, expires_at: at + 30 * 24 * 3600 * 1000, consecutive_failures: 0, node_id: NODE_ID,
+      claim_signature: null, binding_signature: null, tx_id: null });
+    res.json({ domain, tip_id });
+  });
+
+  // A hostile or faulty node for the item 6 tests: it lists a revocation
+  // with no signed transaction behind it, or reports a TIP-ID as inactive.
+  // Only this node is changed; the other nodes keep the true state.
+  harness.post("/fake-revocation", (req, res) => {
+    const at = nowMs();
+    dag.addRevocation(req.body.tip_id, "REVOKE_VOLUNTARY", at, req.body.tx_id || null);
+    res.json({ tip_id: req.body.tip_id, timestamp: at });
+  });
+
+  harness.post("/set-status", (req, res) => {
+    const rec = dag.getIdentity(req.body.tip_id);
+    dag.saveIdentity({ ...rec, status: req.body.status });
+    res.json({ tip_id: req.body.tip_id, status: req.body.status });
+  });
+
+  // The Verification Provider's status, as a governance decision would set it.
+  harness.post("/set-vp-status", (req, res) => {
+    const vp = dag.getVP(req.body.vp_id || VP_ID);
+    dag.saveVP({ ...vp, status: req.body.status });
+    res.json({ vp_id: vp.vp_id, status: req.body.status });
   });
 
   harness.post("/commit", (req, res) => {

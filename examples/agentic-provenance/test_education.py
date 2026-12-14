@@ -8,7 +8,6 @@ in the README's Education section.
 License: TIPCL-1.0 (see ../../LICENSE.txt).
 """
 
-import json
 
 import pytest
 
