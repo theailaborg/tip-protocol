@@ -18,6 +18,7 @@ const http = require("http");
 const SHARED = path.resolve(__dirname, "../../shared");
 const { initCrypto, generateMLDSAKeypair } = require(path.join(SHARED, "crypto"));
 const { generatePhrase } = require(path.join(SHARED, "key-file"));
+const { nowMs } = require(path.join(SHARED, "time"));
 const { verifyPayload } = require(path.resolve(__dirname, "../src/schemas/_common"));
 const handover = require(path.resolve(__dirname, "../../scripts/vp-recovery-handover"));
 
@@ -60,12 +61,12 @@ describe("signed body", () => {
   });
 
   test("requested_at defaults to now in epoch ms", () => {
-    const before = Date.now();
+    const before = nowMs();
     const body = handover.buildHandover({
       vpId: VP_ID, orgTipId: ORG_TIP_ID, orgName: "Example Media Inc", keyFileText: KEY_FILE_TEXT, words,
     }, vpKp.privateKey);
     expect(body.requested_at).toBeGreaterThanOrEqual(before - 1000);
-    expect(body.requested_at).toBeLessThanOrEqual(Date.now() + 1000);
+    expect(body.requested_at).toBeLessThanOrEqual(nowMs() + 1000);
   });
 
   test("the words go out as 12 lowercase words with single spaces", () => {
