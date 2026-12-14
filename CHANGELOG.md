@@ -9,6 +9,26 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+**Node 2.9.27: a review no reviewer decided closes with no penalty** (new tx type, gated
+on `PRESCAN_REVIEW_CAP.CLOSE_ACTIVATION_MS` = 2026-12-21 12:00 UTC; every node, partners
+included, on 2.9.27 before it)
+- `PRESCAN_REVIEW_CLOSED`, node-signed, closes a review as "no reviewer decided". From
+  activation it replaces the no-show cap's auto-confirm: the post stays `registered` with
+  its label, with no score change, no creator window and no auto dispute. Anyone can still
+  file an ordinary dispute, which gets a jury as usual.
+- The same tx closes cap auto-confirms made before activation: one still in the creator
+  window, and one escalated to an auto dispute that never got a jury (posts stuck as
+  disputed). The post goes back to `registered`, leftover `confirmed` cap slots close, and
+  no score changes. A dispute with a jury seated, a verdict or a person as disputer is
+  never closed this way.
+- The review_id derives from the ctid, so the copies several nodes propose collide and
+  one commits. New review state `closed_no_decision`.
+- From activation, commit refuses the cap auto-confirm and an auto dispute from a cap slot.
+- Dispute views show `closed_no_decision` (duplicate auto disputes included); the
+  oversight view counts the case as resolved.
+
 ### Added
 
 **Node 2.9.26: an organization changes a team member's roles** (new tx type, gated on

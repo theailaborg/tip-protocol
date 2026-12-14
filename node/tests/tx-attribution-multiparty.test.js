@@ -150,6 +150,7 @@ describe("subjectTipIds — completeness guard (every tx_type classified)", () =
     [TX_TYPES.PRESCAN_REVIEW_CONFIRMED]: ["reviewer_tip_id", "creator_tip_id"],
     [TX_TYPES.PRESCAN_REVIEW_RECUSED]: ["reviewer_tip_id", "creator_tip_id"],
     [TX_TYPES.PRESCAN_REVIEW_CLAIMED]: ["reviewer_tip_id", "previous_reviewer_tip_id", "creator_tip_id"],
+    [TX_TYPES.PRESCAN_REVIEW_CLOSED]: ["creator_tip_id"],
     // Multi-party — disputes & appeals (#40)
     [TX_TYPES.CONTENT_DISPUTED]: ["disputer_tip_id", "author_tip_id"],
     [TX_TYPES.ADJUDICATION_RESULT]: ["author_tip_id", "disputer_tip_id"],

@@ -305,6 +305,7 @@ function createOversightService({ dag, scoring, config, reviewService }) {
     const adjudications = groupByCtid(dag.getTxsByType(TX_TYPES.ADJUDICATION_RESULT) || []);
     const appealsFiled = groupByCtid(dag.getTxsByType(TX_TYPES.APPEAL_FILED) || []);
     const appealResults = groupByCtid(dag.getTxsByType(TX_TYPES.APPEAL_RESULT) || []);
+    const reviewCloses = groupByCtid(dag.getTxsByType(TX_TYPES.PRESCAN_REVIEW_CLOSED) || []);
 
     const stageOf = (list, isAppeal) => (list || []).filter(t => !!t.data?.is_appeal === isAppeal);
 
@@ -425,15 +426,19 @@ function createOversightService({ dag, scoring, config, reviewService }) {
     const panels = [];
     let resolved30d = 0;
     const since30d = now - 30 * 24 * HOUR;
-    for (const ctid of disputes.keys()) {
+    for (const [ctid, filings] of disputes) {
       const adj = (adjudications.get(ctid) || [])[0];
       const filed = (appealsFiled.get(ctid) || [])[0];
       const appealResult = (appealResults.get(ctid) || [])[0];
+      const lastFiled = toMs(filings[filings.length - 1].timestamp) ?? 0;
+      const close = (reviewCloses.get(ctid) || []).find(c => (toMs(c.timestamp) ?? 0) >= lastFiled);
       if (adj) tallyMisses(ctid, false);
       if (appealResult) tallyMisses(ctid, true);
       if (appealResult) { if (toMs(appealResult.timestamp) >= since30d) resolved30d++; continue; }
       if (filed) { panels.push(buildCase(ctid, true, filed)); continue; }
       if (adj) { if (toMs(adj.timestamp) >= since30d) resolved30d++; continue; }
+      // No reviewer decided: the network closed the case with no jury.
+      if (close) { if (toMs(close.timestamp) >= since30d) resolved30d++; continue; }
       juries.push(buildCase(ctid, false, null));
     }
     const byDeadline = (a, b) => (a.next_deadline_ms ?? Infinity) - (b.next_deadline_ms ?? Infinity) || (a.filed_at_ms ?? 0) - (b.filed_at_ms ?? 0);
