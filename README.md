@@ -254,8 +254,10 @@ curl -s http://localhost:$PORT/health | jq -r '.data.p2p.bootstrap_addr'
 # → "/ip4/<your-ip>/tcp/4001/p2p/12D3Koo..."
 ```
 
-The `bootstrap_addr` is what every other node will use as
-`TIP_BOOTSTRAP_PEERS` when it joins.
+The `bootstrap_addr`, without its `/p2p/12D3Koo...` part, is what every
+other node will use as `TIP_BOOTSTRAP_PEERS` when it joins (for example
+`/ip4/<your-ip>/tcp/4001`). The handshake proves which node answers, so the
+entry stays valid if the node later changes its network key.
 
 Production nodes join the network through a guided process with The AI Lab
 team (on-chain registration, key delivery, setup and upgrades); see
@@ -405,7 +407,7 @@ live in `scripts/README.md`.
 | `Node tip://node/... not in registry` at handshake | `TIP_NODE_ID` / credentials file edited or regenerated. Restore the delivered `.tip.json` + `.env` exactly, OR re-run `register-node.js` for that node. |
 | `TIP_NODE_CREDENTIALS_FILE ... unreadable` at boot | The `.tip.json` is missing from `genesis-data/backups/` (or not mounted into the container). Copy it back / check the compose volume. |
 | `Genesis hash mismatch` at handshake | Wrong network / forked federation. The peer's `genesis.js` differs from yours. |
-| `No bootstrap peers configured — discovery via mDNS only` | `TIP_BOOTSTRAP_PEERS` is empty. Founding nodes leave this empty intentionally; everyone else needs the founding node's `bootstrap_addr` here. |
+| `No bootstrap peers configured — discovery via mDNS only` | `TIP_BOOTSTRAP_PEERS` is empty. Founding nodes leave this empty intentionally; everyone else needs the founding node's address here (its `bootstrap_addr` without the `/p2p/` part). |
 | `joinState` stuck at `syncing` or `catching_up` | Bootstrap peer unreachable, or it is itself behind — check firewall, DNS, and the upstream peer's `/health`. |
 | `DB connection error` (Postgres / MariaDB / Oracle) | For Docker, set `DB_HOST` to the **service name** (`postgres`, `mariadb`, `oracle`) not `localhost`. For native runs on the host, `localhost` is correct. |
 | Logs never reach the host or Loki | `TIP_LOG_DIR` is set to a **relative** path. Under Docker that resolves against `WORKDIR=/app`, so `./logs/node-1` becomes `/app/logs/node-1`, which is not the mount. Comment the line out and restart; unset resolves to `/app/node/logs`, which is. |
@@ -419,7 +421,7 @@ live in `scripts/README.md`.
 |---|---|
 | `TIP_NODE_ID` (founding identity) | `TIP_NODE_ID` (registered identity, written by script) |
 | `TIP_NODE_CREDENTIALS_FILE=genesis-data/backups/<id>.tip.json` | `TIP_NODE_CREDENTIALS_FILE=generated_nodes/<slug>/<id>.tip.json` |
-| `TIP_BOOTSTRAP_PEERS` empty (node1) or node1's multiaddr | `TIP_BOOTSTRAP_PEERS=<a healthy node's bootstrap_addr>` |
+| `TIP_BOOTSTRAP_PEERS` empty (node1) or node1's address | `TIP_BOOTSTRAP_PEERS=<a healthy node's address, no /p2p/ part>` |
 | `PORT=4000`, `TIP_P2P_PORT=4001` | `PORT=<assigned>`, `TIP_P2P_PORT=<assigned>` |
 | `TIP_DATA_DIR=./data`, `TIP_LOG_DIR` unset | per-node `./generated_nodes/<slug>/data`; `TIP_LOG_DIR` unset (host mount separates them) |
 | Operator-set: `TIP_PUBLIC_IP`, `TIP_PUBLIC_URL`, `TIP_CORS_ORIGINS`, `DB_DRIVER` + DB credentials | Same |

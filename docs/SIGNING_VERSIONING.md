@@ -56,6 +56,12 @@ optional field contributes zero bytes, so adding one never changes the bytes of 
 tx that does not carry it. This is the same model Protocol Buffers uses for
 additive evolution.
 
+Example: `REGISTER_IDENTITY` gained `org_id_basis` (organizations registered with a
+Lab-issued org ID, see [ORGANIZATION_IDS.md](./ORGANIZATION_IDS.md)) as an optional
+field. Every registration without it signs byte-for-byte as before; the vectors
+`REGISTER_IDENTITY:org_registry` and `REGISTER_IDENTITY:org_lab_issued` pin both
+sides.
+
 ## How a recipe may evolve
 
 | Change | Mechanism | Effect on old txs |

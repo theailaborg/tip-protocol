@@ -67,6 +67,14 @@ const shortDisputeId = (disputeTxId) => disputeTxId.slice(0, DISPUTE_SHORT_ID_LE
 // ids are always at least DISPUTE_SHORT_ID_LEN hex chars."
 const DISPUTE_ID_RE = new RegExp(`^[0-9a-f]{${DISPUTE_SHORT_ID_LEN},}$`, "i");
 
+
+// Tx timestamps are epoch ms (bigint column, numbers in memory). Sort them as
+// numbers, with tx_id as a stable tie-break; String.localeCompare on a number
+// throws as soon as a list has two rows.
+function _byTimeDesc(a, b) {
+  return (Number(b.timestamp) - Number(a.timestamp)) || (a.tx_id < b.tx_id ? -1 : a.tx_id > b.tx_id ? 1 : 0);
+}
+
 function createDisputeService({ dag, scoring, config, submitTx, submitBatch, disputeDetailsService }) {
   const _urlTakeovers = createUrlTakeovers({ dag });
   const _registeredAgain = createRegisteredAgain({ dag });
@@ -692,7 +700,7 @@ function createDisputeService({ dag, scoring, config, submitTx, submitBatch, dis
       const rec = dag.getContent(ctid);
       if (!rec) continue;
       const ctidDisputes = dag.getTxsByTypeAndCtid(TX_TYPES.CONTENT_DISPUTED, ctid)
-        .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+        .sort(_byTimeDesc);
       const latestDispute = ctidDisputes[0];
       const disputerTipId = latestDispute?.data?.disputer_tip_id;
       const isAuthor = rec.author_tip_id === tipId;
@@ -919,7 +927,7 @@ function createDisputeService({ dag, scoring, config, submitTx, submitBatch, dis
       if (!rec) continue;
 
       const ctidDisputes = dag.getTxsByTypeAndCtid(TX_TYPES.CONTENT_DISPUTED, ctid)
-        .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+        .sort(_byTimeDesc);
       const latestDispute = ctidDisputes[0];
       const disputerTipId = latestDispute?.data?.disputer_tip_id;
       const isAuthor = rec.author_tip_id === tipId;
@@ -1045,7 +1053,7 @@ function createDisputeService({ dag, scoring, config, submitTx, submitBatch, dis
 
         const role = isAppeal ? "expert" : "juror";
         const ctidDisputes = dag.getTxsByTypeAndCtid(TX_TYPES.CONTENT_DISPUTED, ctid)
-          .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+          .sort(_byTimeDesc);
         const disputeId = ctidDisputes[0] ? shortDisputeId(ctidDisputes[0].tx_id) : null;
 
         const summaryParts = [`${_ctidLabel(ctid)} ${verdict}.`];
@@ -1439,7 +1447,7 @@ function createDisputeService({ dag, scoring, config, submitTx, submitBatch, dis
     const rows = [];
     const summonsForMe = dag.getTxsByType(TX_TYPES.JURY_SUMMONS)
       .filter(s => s.data?.juror_tip_id === tipId)
-      .sort((a, b) => b.timestamp.localeCompare(a.timestamp));   // newest first
+      .sort(_byTimeDesc);   // newest first
 
     for (const s of summonsForMe) {
       const ctid = s.data?.ctid;
@@ -1474,7 +1482,7 @@ function createDisputeService({ dag, scoring, config, submitTx, submitBatch, dis
         : { outcome: null, scoreImpact: null };   // pre-verdict — outcome unknown
 
       const ctidDisputes = dag.getTxsByTypeAndCtid(TX_TYPES.CONTENT_DISPUTED, ctid)
-        .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+        .sort(_byTimeDesc);
       const latestDispute = ctidDisputes[0];
       const disputeId = latestDispute ? shortDisputeId(latestDispute.tx_id) : null;
 

@@ -155,3 +155,116 @@ describe("the validator and the ZK encoder agree", () => {
     }
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// "US" plus any two letters used to pass, so US-AI-123 posed as a state number.
+describe("resolveIdScheme , US state numbers need a real state code", () => {
+  test.each(["US-AI-1234567", "US-XX-1234567", "USZZ1234567"])("%s is refused", (v) => {
+    expect(() => resolveIdScheme("US", v)).toThrow(/not a valid registration number for US/);
+  });
+
+  test.each(["US-MI-800123456", "US-DC-1234", "US-PR-5678"])("%s is accepted", (v) => {
+    expect(resolveIdScheme("US", v).key).toBe("state");
+  });
+
+  test("the returned scheme carries no internal predicate", () => {
+    expect(resolveIdScheme("US", "US-MI-800123456").check).toBeUndefined();
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Lab-issued IDs stand in for a registry number the organization does not have
+// yet. Only their dedup hash reaches the chain, so a mistyped ID would mint a
+// different, permanent identity: the check digits must refuse every typo.
+describe("Lab-issued org IDs", () => {
+  const { generateLabOrgId, parseLabOrgId, ORG_ID_SCHEMES } = require(path.join(SHARED, "org-id-schemes"));
+  const { LAB_ORG_ID } = require(path.join(SHARED, "constants"));
+  const { encodeGovId } = require(path.join(SHARED, "zk"));
+  const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+  test("generated IDs have the display shape and parse back", () => {
+    const id = generateLabOrgId("US");
+    expect(id).toMatch(/^TIPORG-US-[0-9A-HJKMNP-TV-Z]{12}-\d{2}$/);
+    const parsed = parseLabOrgId(id, "US");
+    expect(parsed.key).toBe("lab");
+    expect(parsed.display).toBe(id);
+    expect(parsed.normalized).toBe(id.replace(/-/g, ""));
+  });
+
+  // The VP issues these IDs from its own (Python) code; both sides must agree on these.
+  test.each([
+    ["TIPORG-US-3MKXNR63CBQX-64", "US"],
+    ["TIPORG-GB-0000000000Z0-27", "GB"],
+    ["TIPORG-IN-ZZZZZZZZZZZZ-90", "IN"],
+  ])("golden vector %s validates", (id, cc) => {
+    expect(parseLabOrgId(id, cc).display).toBe(id);
+  });
+
+  test("the canonical form fits the hash input and hashes like its display form", () => {
+    const id = generateLabOrgId("GB");
+    const { normalized } = parseLabOrgId(id, "GB");
+    expect(normalized.length).toBeLessThanOrEqual(GOV_ID_MAX_CHARS);
+    expect(encodeGovId(id)).toBe(encodeGovId(normalized));
+  });
+
+  test("IDs do not repeat", () => {
+    const ids = new Set(Array.from({ length: 2000 }, () => generateLabOrgId("US")));
+    expect(ids.size).toBe(2000);
+  });
+
+  test("lowercase and spaced input is accepted as the same ID", () => {
+    const id = generateLabOrgId("IN");
+    const messy = ` ${id.toLowerCase().replace(/-/g, " ")} `;
+    expect(parseLabOrgId(messy, "in").normalized).toBe(parseLabOrgId(id, "IN").normalized);
+  });
+
+  test("every single-character substitution is refused", () => {
+    for (let k = 0; k < 25; k++) {
+      const n = generateLabOrgId("US").replace(/-/g, "");
+      for (let i = 6; i < n.length; i++) {
+        const pool = i < 8 ? LETTERS : i < 20 ? LAB_ORG_ID.ALPHABET : "0123456789";
+        for (const c of pool) {
+          if (c === n[i]) continue;
+          expect(() => parseLabOrgId(n.slice(0, i) + c + n.slice(i + 1), "US")).toThrow();
+        }
+      }
+    }
+  });
+
+  test("every adjacent transposition is refused", () => {
+    for (let k = 0; k < 100; k++) {
+      const n = generateLabOrgId("US").replace(/-/g, "");
+      for (let i = 8; i < n.length - 1; i++) {
+        if (n[i] === n[i + 1]) continue;
+        expect(() => parseLabOrgId(n.slice(0, i) + n[i + 1] + n[i] + n.slice(i + 2), "US")).toThrow();
+      }
+    }
+  });
+
+  test.each(["I", "L", "O", "U"])("look-alike letter %s is refused, not folded to a digit", (c) => {
+    const [prefix, cc, random, check] = generateLabOrgId("US").split("-");
+    const typo = `${prefix}-${cc}-${c}${random.slice(1)}-${check}`;
+    expect(() => parseLabOrgId(typo, "US")).toThrow(/not a Lab-issued org ID/);
+  });
+
+  test("an ID issued for one country is refused for another", () => {
+    expect(() => parseLabOrgId(generateLabOrgId("US"), "GB")).toThrow(/issued for US, not GB/);
+  });
+
+  test("a country outside ISO 3166 is refused", () => {
+    expect(() => generateLabOrgId("ZZ")).toThrow(/ISO 3166/);
+    expect(() => parseLabOrgId(generateLabOrgId("US"), "ZZ")).toThrow(/ISO 3166/);
+  });
+
+  test("a Lab-issued ID is never accepted as a registry number", () => {
+    for (const country of Object.keys(ORG_ID_SCHEMES)) {
+      expect(() => resolveIdScheme(country, generateLabOrgId(country))).toThrow(/Lab-issued org ID/);
+    }
+  });
+
+  test("no registry scheme shape can be mistaken for a Lab-issued ID", () => {
+    for (const v of ["320727201", "US-MI-800123456", "U72900MH2021PTC362851", "01234567"]) {
+      expect(() => parseLabOrgId(v, "US")).toThrow(/not a Lab-issued org ID/);
+    }
+  });
+});

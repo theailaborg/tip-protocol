@@ -35,7 +35,7 @@ const { requeueActive } = require("./sealed-requeue-gate");
 const {
   createBatch, verifyBatch,
   createBatchAck, verifyBatchAck,
-  createCertificate, verifyCertificate,
+  createCertificate,
   computeQuorum, bftHaltThreshold,
 } = require("./certificate");
 const {
@@ -43,6 +43,7 @@ const {
   serializeCertificate, deserializeCertificate,
 } = require("./certificate-codec");
 const { encode, decode, bytesToHex, hexToBytes } = require("../network/proto");
+const { createCertGate } = require("./cert-gate");
 const { getLogger } = require("../logger");
 
 const log = getLogger("tip.narwhal");
@@ -87,8 +88,10 @@ const SEALED_REQUEUE_MAX_ATTEMPTS = 3;
  * @param {Function} options.onCommit     (certificates, round) => called when round commits
  * @returns {Object} Narwhal instance
  */
-function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount, getCommittee, onCommit, onCertSaved, isPeerDivergent, peerJoinState, divergentPeers, cryptoPool, preVerifyTxs }) {
+function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount, getCommittee, onCommit, onCertSaved, isPeerDivergent, peerJoinState, divergentPeers, cryptoPool, preVerifyTxs, certGate }) {
   const _getCommittee = typeof getCommittee === "function" ? getCommittee : () => [];
+  // One certificate check for gossip, sync and snapshot (cert-gate.js).
+  const _certGate = certGate || createCertGate({ getCommittee: _getCommittee, getNodeKey, cryptoPool });
   const _onCertSaved = typeof onCertSaved === "function" ? onCertSaved : () => { };
   let _currentRound;
   try { _currentRound = dag.getLatestRound() + 1; } catch { _currentRound = 1; }
@@ -126,8 +129,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
 
   // Own certificates that carried txs and are not yet committed. Checked on
   // every round advance; txs still uncommitted after _requeueAfterRounds() go
-  // back to the front of the mempool (see the constants above). Memory only:
-  // after a restart the cert GC sweep still records any tx that never commits.
+  // back to the front of the mempool (see the constants above). Rebuilt from
+  // the stored certificates at start, so a restart does not forget them.
   const _sealedAwaiting = new Map();                // certHash → { round, txs }
   const _requeueAttempts = new Map();               // txId → requeues so far
 
@@ -188,6 +191,9 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // no user traffic, so its batches are always empty, and failing to certify
     // them is exactly what keeps it out of the committee.
     my_batches_uncertified: 0,
+    my_batches_superseded: 0,
+    // Own uncommitted certificates found again at start (restart recovery).
+    sealed_rehydrated: 0,
 
     // Rounds where we did seal our own certificate. With rounds_advanced this
     // gives the seal rate, the single number that says whether a registered
@@ -255,6 +261,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     _lastRoundAdvanceAt = nowMs();
 
     log.notice(`Narwhal started at round ${_currentRound} (committee: ${_getCommittee().length}, registered: ${getNodeCount()}, quorum: ${_getQuorum()})`);
+    _rehydrateSealedAwaiting();
 
     if (_joinState === "ready") _scheduleNextRound(0);
   }
@@ -491,6 +498,16 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     }
   }
 
+  // Re-insert in reverse so the batch's first tx ends up at the mempool head.
+  function _requeueTxs(txs) {
+    let requeued = 0;
+    for (let k = txs.length - 1; k >= 0; k--) {
+      const r = mempool.addFront(txs[k], nowMs());
+      if (r && r.added) requeued++;
+    }
+    return requeued;
+  }
+
   function _resetRoundState() {
     // #64: if our own batch never formed a cert at this round, return
     // its txs to the FRONT of the mempool so they get re-batched at
@@ -507,14 +524,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       const orphanedTxs = _myBatch.txs || [];
       _metrics.my_batches_uncertified++;
       if (orphanedTxs.length > 0) {
-        let requeued = 0;
-        // Re-insert in REVERSE order so the first tx of the original
-        // batch ends up at the front of the queue (each addFront
-        // prepends — last addFront becomes the new head).
-        for (let i = orphanedTxs.length - 1; i >= 0; i--) {
-          const r = mempool.addFront(orphanedTxs[i], nowMs());
-          if (r && r.added) requeued++;
-        }
+        const requeued = _requeueTxs(orphanedTxs);
         _metrics.my_batches_orphaned++;
         log.warn(`Round ${_myBatch.round} advanced without certifying my own batch — front-requeued ${requeued}/${orphanedTxs.length} txs to mempool`);
       }
@@ -581,6 +591,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       log.warn(`Round ${_currentRound}: rejected invalid batch from ${batch.author_node_id}: ${result.error}`);
       return;
     }
+    _certGate.noteVerifiedBatch(batch);
 
     // During sync — ignore batches, our round is stale and will be resynced.
     if (_joinState === "syncing") {
@@ -936,6 +947,17 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // one and re-broadcast to shake off any GossipSub loss.
     const existingOwn = dag.getCertificateByAuthorRound(nodeId, _currentRound);
     if (existingOwn) {
+      // A cert sealed after advancing carries an earlier batch under this round's label; the batch
+      // cut for this round can then never seal, so its txs go back to the mempool instead of vanishing.
+      if (existingOwn.batch?.hash !== _myBatch.hash) {
+        const sealed = new Set((existingOwn.batch?.txs || []).map(t => t.tx_id));
+        const orphaned = (_myBatch.txs || []).filter(t => !sealed.has(t.tx_id));
+        _metrics.my_batches_superseded++;
+        if (orphaned.length > 0) {
+          const requeued = _requeueTxs(orphaned);
+          log.warn(`Round ${_currentRound}: own cert already sealed an earlier batch, front-requeued ${requeued}/${orphaned.length} txs to mempool`);
+        }
+      }
       log.info(`Round ${_currentRound}: own cert exists from prior session — reusing instead of re-signing`);
       _roundCertificates.set(nodeId, existingOwn);
       _myCertificateCreated = true;
@@ -1009,6 +1031,36 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     if (txs.length > 0 && !_sealedAwaiting.has(cert.hash)) {
       _sealedAwaiting.set(cert.hash, { round: cert.round, txs });
     }
+  }
+
+  // Rounds looked back at start: every requeue attempt fits in the window;
+  // anything older is left to the cert GC sweep, which records it.
+  function _rehydrateWindowRounds() { return _requeueAfterRounds() * (SEALED_REQUEUE_MAX_ATTEMPTS + 1); }
+
+  /**
+   * At start, find this node's own stored certificates from recent rounds whose
+   * txs are not settled and track them again. One indexed lookup per round.
+   */
+  function _rehydrateSealedAwaiting() {
+    if (!nodeId || typeof dag.getCertificateByAuthorRound !== "function") return;
+    const from = Math.max(1, _currentRound - _rehydrateWindowRounds());
+    let found = 0;
+    try {
+      for (let r = from; r < _currentRound; r++) {
+        const cert = dag.getCertificateByAuthorRound(nodeId, r);
+        if (!cert || _sealedAwaiting.has(cert.hash)) continue;
+        const txs = (cert.batch && cert.batch.txs) || [];
+        if (txs.some(t => t && t.tx_id && !_txSettled(t.tx_id))) {
+          _sealedAwaiting.set(cert.hash, { round: cert.round, txs });
+          found++;
+        }
+      }
+    } catch (err) {
+      log.warn(`Sealed recovery: could not read own certificates at start: ${err.message}`);
+      return;
+    }
+    _metrics.sealed_rehydrated += found;
+    if (found > 0) log.info(`Sealed recovery: tracking ${found} own certificate(s) from rounds ${from}..${_currentRound - 1} with uncommitted txs`);
   }
 
   /** A tx is settled once it is committed or explicitly rejected. */
@@ -1115,17 +1167,11 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // Committee is wave-stable, so cert.round maps to the cert's wave's
     // committee. Every node computes the same value from the same DAG, so
     // ack-count validation matches what the author used when signing.
-    const committeeAtCertRound = _getCommittee(cert.round);
-    const quorum = computeQuorum(committeeAtCertRound.length);
-    // Resolve author + acker pubkeys here (the worker has no DAG), then verify on
-    // the pool so a catch-up burst can't block the loop.
-    const pubkeyMap = {};
-    const _addPk = (id) => { if (id && !(id in pubkeyMap)) pubkeyMap[id] = getNodeKey(id); };
-    _addPk(cert.author_node_id);
-    for (const ack of (cert.acknowledgments || [])) _addPk(ack.acker_node_id);
-    const result = cryptoPool
-      ? await cryptoPool.verifyCert(cert, pubkeyMap, quorum)
-      : verifyCertificate(cert, getNodeKey, quorum);
+    // The gate resolves author and acker keys here (the worker has no DAG) and
+    // verifies on the pool so a catch-up burst can't block the loop.
+    const result = await _certGate.verify(cert);
+    const committeeAtCertRound = result.committee;
+    const quorum = result.quorum;
     // A concurrent handler may have persisted this cert while we awaited verify.
     if (dag.getCertificate(cert.hash)) return;
     if (!result.valid) {
@@ -1252,7 +1298,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
    */
   function _parkPendingCert(cert, missingParents) {
     const missingSet = new Set(missingParents);
-    _pendingCerts.set(cert.hash, { cert, missing: missingSet });
+    _pendingCerts.set(cert.hash, { cert, missing: missingSet, parkedAt: nowMs() });
     for (const parentHash of missingSet) {
       if (!_pendingByParent.has(parentHash)) _pendingByParent.set(parentHash, new Set());
       _pendingByParent.get(parentHash).add(cert.hash);
@@ -1311,6 +1357,32 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
         _processVerifiedCertificate(entry.cert);
       }
     }
+  }
+
+  /**
+   * Parents can land without passing through this module (catch-up sync and
+   * the restart back-fill store certificates directly). Flush every waiter
+   * whose missing parent is now stored. Returns how many were unblocked.
+   */
+  function recheckPendingCerts() {
+    if (_pendingByParent.size === 0) return 0;
+    const before = _metrics.certs_unblocked;
+    for (const parentHash of [..._pendingByParent.keys()]) {
+      let present = false;
+      try { present = !!dag.getCertificate(parentHash); } catch { present = false; }
+      if (present) _flushPendingForParent(parentHash);
+    }
+    return _metrics.certs_unblocked - before;
+  }
+
+  /** Oldest parked certificate: { round, ageMs } of the lowest round, or null. */
+  function oldestPendingCert() {
+    let best = null;
+    const now = nowMs();
+    for (const { cert, parkedAt } of _pendingCerts.values()) {
+      if (!best || cert.round < best.round) best = { round: cert.round, ageMs: now - (parkedAt || now) };
+    }
+    return best;
   }
 
   // ── Round advancement ────────────────────────────────────────────────────
@@ -1636,6 +1708,10 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
 
     /** Count of currently-parked cert waiters (ops diagnostic). */
     pendingCertCount: () => _pendingCerts.size,
+
+    /** Restart back-fill hooks: re-check parked certificates, oldest parked one. */
+    recheckPendingCerts,
+    oldestPendingCert,
 
     /** Test hooks: drive the sealed-but-never-committed recovery directly. */
     _noteOwnCertSealed: (cert) => _noteOwnCertSealed(cert),

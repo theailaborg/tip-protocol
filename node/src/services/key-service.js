@@ -114,9 +114,20 @@ function createKeyService({ dag, submitTx }) {
     if (!originalDedupHash) {
       throw schemaError(412, "original dedup_hash unavailable for tip_id", "dedup_hash_unresolvable");
     }
-    const proofValid = await verifyDedupProof(originalDedupHash, normalised.zk_proof);
+    // An org whose registry number was attached later holds a second hash; the
+    // caller may prove either. Not signed: it only selects what the proof binds to.
+    let boundHash = originalDedupHash;
+    if (normalised.dedup_hash !== undefined && normalised.dedup_hash !== originalDedupHash) {
+      const reg = dag.getDedupRegistration(normalised.dedup_hash);
+      if (!reg || reg.tip_id !== normalised.tip_id) {
+        throw schemaError(403, "dedup_hash is not registered to this tip_id", "dedup_hash_not_owned");
+      }
+      boundHash = normalised.dedup_hash;
+    }
+    const proofValid = await verifyDedupProof(boundHash, normalised.zk_proof);
     if (!proofValid) {
-      throw schemaError(403, "zk_proof does not bind to original dedup_hash", "zk_proof_invalid");
+      const which = boundHash === originalDedupHash ? "original" : "selected";
+      throw schemaError(403, `zk_proof does not bind to ${which} dedup_hash`, "zk_proof_invalid");
     }
 
     const canonicalPayload = keyRecoverySchema.buildSigningPayload(normalised);

@@ -41,13 +41,17 @@ function createBootstrapReconnect({ node, bootstrapPeers, authorizedPeers, log, 
   if (!Array.isArray(bootstrapPeers) || bootstrapPeers.length === 0) {
     // No bootstrap peers configured (e.g. founding node) — return no-op shim
     // so callers don't need null checks.
-    return { start: () => { }, stop: () => { }, onPeerDisconnect: () => { }, ensureRunning: () => { } };
+    return { start: () => { }, stop: () => { }, onPeerDisconnect: () => { }, ensureRunning: () => 0, missingCount: () => 0 };
   }
 
   const _retries = new Map();   // multiaddr → pending Timeout
   // A dial in progress has no pending timer, so without this the backstop
   // below would see "nothing scheduled" and start a second parallel dial.
   const _dialing = new Set();
+  // Address-only entries (no /p2p/<id>) learn their peer id from the dial, so
+  // a peer may change its network key without every peer list changing.
+  const _resolved = new Map();   // multiaddr -> peerId it last answered as
+  const _peerOf = (addr) => peerIdFromAddr(addr) || _resolved.get(addr) || null;
 
   function _schedule(addr, delayMs) {
     const existing = _retries.get(addr);
@@ -59,11 +63,12 @@ function createBootstrapReconnect({ node, bootstrapPeers, authorizedPeers, log, 
       try {
         // If the peer authorized via some other path (incoming dial,
         // peer-discovery, peer-announce), the chain's job is done.
-        const expectedPeerId = peerIdFromAddr(addr);
+        const expectedPeerId = _peerOf(addr);
         if (expectedPeerId && authorizedPeers.has(expectedPeerId)) return;
 
         try {
-          await node.dial(await toMultiaddr(addr));
+          const conn = await node.dial(await toMultiaddr(addr));
+          if (conn && conn.remotePeer && !peerIdFromAddr(addr)) _resolved.set(addr, conn.remotePeer.toString());
           log.info(`Bootstrap connected: ${addr}`);
           // Success , don't reschedule. peer:disconnect will restart.
         } catch (err) {
@@ -100,7 +105,7 @@ function createBootstrapReconnect({ node, bootstrapPeers, authorizedPeers, log, 
    */
   function onPeerDisconnect(peerId) {
     for (const addr of bootstrapPeers) {
-      if (peerIdFromAddr(addr) === peerId) {
+      if (_peerOf(addr) === peerId) {
         log.debug(`Bootstrap peer ${peerId.slice(0, 12)} dropped , scheduling reconnect`);
         _schedule(addr, intervalMs);
         break;
@@ -109,19 +114,35 @@ function createBootstrapReconnect({ node, bootstrapPeers, authorizedPeers, log, 
   }
 
   // Safety net for the event-driven chains. A peer:disconnect that never fires
-  // (half-open transport, authorized map cleared without an event) leaves the
-  // node isolated with no timers pending and nothing to restart them. Caller
-  // polls this when peer count is zero.
+  // (half-open transport, authorized map cleared without an event, a peer that
+  // came back under a new peer id) leaves a bootstrap peer missing with no
+  // timer pending. Caller polls this on every peer-health tick while fewer
+  // peers are connected than are configured, not only when none are: a node
+  // holding some peers must still win back the missing ones.
   function ensureRunning() {
     let armed = 0;
     for (const addr of bootstrapPeers) {
-      if (!_retries.has(addr) && !_dialing.has(addr)) { _schedule(addr, 0); armed++; }
+      if (_retries.has(addr) || _dialing.has(addr)) continue;
+      const pid = _peerOf(addr);
+      if (pid && authorizedPeers.has(pid)) continue;
+      _schedule(addr, 0);
+      armed++;
     }
     if (armed > 0) log.warn(`Bootstrap reconnect re-armed for ${armed}/${bootstrapPeers.length} peers after finding no pending retry`);
     return armed;
   }
 
-  return { start, stop, onPeerDisconnect, ensureRunning };
+  /** Bootstrap entries whose peer is not connected and authorized right now. */
+  function missingCount() {
+    let n = 0;
+    for (const addr of bootstrapPeers) {
+      const pid = _peerOf(addr);
+      if (!pid || !authorizedPeers.has(pid)) n++;
+    }
+    return n;
+  }
+
+  return { start, stop, onPeerDisconnect, ensureRunning, missingCount };
 }
 
 module.exports = { createBootstrapReconnect };

@@ -102,7 +102,7 @@ describe("org posts with a member byline: read model", () => {
     const orgPost = post(ctx, ORG, [ORG, ALICE], "employed");
     const d = await ctx.contentService.resolve(orgPost);
     expect(d.author_tip_id).toBe(ORG);
-    expect(d.publisher).toEqual({ tip_id: ORG, name: "The AI Lab", tip_id_type: "organization" });
+    expect(d.publisher).toEqual({ tip_id: ORG, name: "The AI Lab", tip_id_type: "organization", org_id_basis: "registry" });
     expect(d.authors_resolved).toEqual([
       expect.objectContaining({ tip_id: ORG, name: "The AI Lab", tip_id_type: "organization", relationship: "signer", revoked: false }),
       expect.objectContaining({ tip_id: ALICE, name: "Alice Example", tip_id_type: "personal", relationship: "member", role: "author", member_role: "author", revoked: false }),
@@ -115,6 +115,24 @@ describe("org posts with a member byline: read model", () => {
     expect(s.authors_resolved.map(a => a.relationship)).toEqual(["signer", "listed"]);
     expect(s.authors_resolved.map(a => a.member_role)).toEqual([null, null]);
     expect(d.authors_resolved[0].member_role).toBeNull();
+  });
+
+  // Pages that already have authors_resolved make no identity call, so the label rides here.
+  test("publisher and authors_resolved carry org_id_basis: lab_issued, registry, null for persons", async () => {
+    const ctx = setup();
+    joined(ctx, ORG, ALICE);
+    const { public_key, algorithm, ...attrs } = ctx.dag.getIdentity(ORG);
+    ctx.dag.saveIdentity({ ...attrs, org_id_basis: "lab_issued" });
+    const d = await ctx.contentService.resolve(post(ctx, ORG, [ORG, ALICE], "employed"));
+    expect(d.publisher.org_id_basis).toBe("lab_issued");
+    expect(d.authors_resolved.map(a => a.org_id_basis)).toEqual(["lab_issued", null]);
+    expect(ctx.identityService.resolve(ORG).org_id_basis).toBe("lab_issued");
+
+    ctx.dag.saveIdentity({ ...attrs, org_id_basis: "registry" });
+    const r = await ctx.contentService.resolve(post(ctx, ORG, [ORG, ALICE], "employed"));
+    expect(r.publisher.org_id_basis).toBe("registry");
+    const solo = await ctx.contentService.resolve(post(ctx, ALICE, [ALICE], "self"));
+    expect(solo.publisher.org_id_basis).toBeNull();
   });
 
   test("list?bylined= returns org posts crediting the person, never their own; list rows carry the publisher", () => {

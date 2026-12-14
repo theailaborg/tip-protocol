@@ -72,6 +72,8 @@ const linkPlatformSchema = require(path.join(SRC, "schemas", "link-platform"));
 const unlinkPlatformSchema = require(path.join(SRC, "schemas", "unlink-platform"));
 const interestRegisteredSchema = require(path.join(SRC, "schemas", "interest-registered"));
 const keyRotatedSchema = require(path.join(SRC, "schemas", "key-rotated"));
+const keyRecoverySchema = require(path.join(SRC, "schemas", "key-recovery"));
+const attachSchema = require(path.join(SRC, "schemas", "org-registry-attached"));
 const { REVOKE_CONTRACT, TX_SIGNATURE_REGISTRY } = require(path.join(SRC, "schemas", "_registry"));
 const { signPayload } = require(path.join(SRC, "schemas", "_common"));
 const { withTxId } = require(path.join(SRC, "services", "helpers"));
@@ -96,6 +98,35 @@ async function makeDedup(seed) {
 
 function makeTipId(seed) {
   return `tip://id/US-${shake256(seed).slice(0, 16)}`;
+}
+
+// A VP-signed registration body for an organization with a Lab-issued ID.
+async function labOrgBody(h, kp, seed) {
+  const { dedup_hash, zk_proof } = await makeDedup(seed);
+  const idFields = {
+    public_key: kp.publicKey, dedup_hash, zk_proof, vp_id: VP_ID, region: "US",
+    verification_tier: "T1", tip_id_type: "organization", creator_name: "IETE PAC USA", org_id_basis: "lab_issued",
+  };
+  const vp_signature = registerIdentitySchema.sign(registerIdentitySchema.buildSigningPayload(idFields), h.vpKp.privateKey);
+  return { ...idFields, vp_signature };
+}
+
+// Register a lab_issued org through the service, commit, and attach a registry number.
+async function attachedOrg(h, seed) {
+  h.config.labIssuedOrgsActivationMs = 0;
+  const orgKp = generateMLDSAKeypair();
+  const lab = await makeDedup(`lab-${seed}`);
+  const reg = await h.services.identity.register(await labOrgBody(h, orgKp, `lab-${seed}`));
+  expect(h.commit().committed).toBe(1);
+  const registry = await makeDedup(`registry-${seed}`);
+  const fields = { tip_id: reg.tip_id, dedup_hash: registry.dedup_hash, zk_proof: registry.zk_proof, vp_id: VP_ID };
+  const payload = attachSchema.buildSigningPayload(fields);
+  const body = {
+    ...fields,
+    vp_signature: attachSchema.sign(payload, h.vpKp.privateKey),
+    org_signature: attachSchema.sign(payload, orgKp.privateKey),
+  };
+  return { tipId: reg.tip_id, orgKp, lab, registry, body };
 }
 
 // Domain verifier stub: simulates the DNS/HTTP probe the node would run so the
@@ -343,6 +374,40 @@ const CASES = [
     // proves the classification is "stored elsewhere", not a silent drop.
     extraAsserts: (h, _ctx, tx) => {
       expect(h.dag.getDedupRegistration(tx.data.dedup_hash)).toMatchObject({ tip_id: tx.data.tip_id });
+      expect(h.services.identity.resolve(tx.data.tip_id).org_id_basis).toBeNull();
+    },
+  },
+
+  {
+    txType: "REGISTER_IDENTITY",
+    name: "lab_issued organization persists org_id_basis and resolves with it",
+    schema: registerIdentitySchema,
+    notPersisted: ["dedup_hash", "zk_proof", "algorithm"],
+    setup: async (h) => {
+      h.config.labIssuedOrgsActivationMs = 0;
+      return { body: await labOrgBody(h, generateMLDSAKeypair(), "lab-org-a") };
+    },
+    submit: (h, ctx) => h.services.identity.register(ctx.body),
+    readBack: (h, _ctx, tx) => h.dag.getIdentity(tx.data.tip_id),
+    extraAsserts: (h, _ctx, tx) => {
+      expect(h.services.identity.resolve(tx.data.tip_id).org_id_basis).toBe("lab_issued");
+    },
+  },
+
+  // ── ORG_REGISTRY_ATTACHED ──────────────────────────────────────────────────
+  {
+    txType: "ORG_REGISTRY_ATTACHED",
+    name: "a registry number attaches to the same TIP-ID",
+    schema: attachSchema,
+    // Verification inputs; the hash lands in the dedup registry, checked below.
+    notPersisted: ["dedup_hash", "zk_proof"],
+    setup: async (h) => attachedOrg(h, "org-b"),
+    submit: (h, ctx) => h.services.identity.attachRegistry(ctx.tipId, ctx.body),
+    readBack: (h, _ctx, tx) => h.dag.getIdentity(tx.data.tip_id),
+    extraAsserts: (h, ctx, tx) => {
+      expect(h.dag.getDedupRegistration(tx.data.dedup_hash)).toMatchObject({ tip_id: ctx.tipId });
+      expect(h.dag.getDedupRegistration(ctx.lab.dedup_hash)).toMatchObject({ tip_id: ctx.tipId });
+      expect(h.services.identity.resolve(ctx.tipId).org_id_basis).toBe("registry");
     },
   },
 
@@ -760,4 +825,71 @@ const CASES = [
 
 describe("consensus-path round-trip: every signed field persists", () => {
   for (const c of CASES) runRoundTrip(c);
+});
+
+// Recovery proves the identity's dedup inputs. After an attach the org holds two
+// hashes; either one recovers, a hash owned by someone else never does.
+describe("key recovery for an organization with an attached registry number", () => {
+  function recoveryBody(h, tipId, orgKp, zk_proof, dedupHash) {
+    const newKp = generateMLDSAKeypair();
+    const fields = {
+      algorithm: "ml-dsa-65", new_public_key: newKp.publicKey, recovery_evidence_hash: "e".repeat(64),
+      replaces_pubkey: orgKp.publicKey, tip_id: tipId, vp_id: VP_ID, zk_proof,
+    };
+    const payload = keyRecoverySchema.buildSigningPayload(fields);
+    return {
+      ...fields,
+      ...(dedupHash ? { dedup_hash: dedupHash } : {}),
+      signature: keyRecoverySchema.sign(payload, h.vpKp.privateKey),
+      new_key_signature: keyRecoverySchema.sign(payload, newKp.privateKey),
+    };
+  }
+
+  async function attachedAndCommitted(h, seed) {
+    const o = await attachedOrg(h, seed);
+    await h.services.identity.attachRegistry(o.tipId, o.body);
+    expect(h.commit().committed).toBe(1);
+    return o;
+  }
+
+  test("a proof for the attached registry hash recovers the key", async () => {
+    const h = makeHarness();
+    const o = await attachedAndCommitted(h, "rec-a");
+    await h.services.key.recoverKey(recoveryBody(h, o.tipId, o.orgKp, o.registry.zk_proof, o.registry.dedup_hash));
+    expect(h.submitted.some((t) => t.tx_type === "KEY_RECOVERY" && t.data.tip_id === o.tipId)).toBe(true);
+  });
+
+  test("the original Lab-issued proof still recovers without naming a hash", async () => {
+    const h = makeHarness();
+    const o = await attachedAndCommitted(h, "rec-b");
+    await h.services.key.recoverKey(recoveryBody(h, o.tipId, o.orgKp, o.lab.zk_proof));
+    expect(h.submitted.some((t) => t.tx_type === "KEY_RECOVERY" && t.data.tip_id === o.tipId)).toBe(true);
+  });
+
+  test("a hash that belongs to another identity is refused", async () => {
+    const h = makeHarness();
+    const o = await attachedAndCommitted(h, "rec-c");
+    const other = await attachedAndCommitted(h, "rec-d");
+    await expect(h.services.key.recoverKey(
+      recoveryBody(h, o.tipId, o.orgKp, other.registry.zk_proof, other.registry.dedup_hash),
+    )).rejects.toMatchObject({ code: "dedup_hash_not_owned" });
+  });
+
+  test("a dedup_hash that is not a canonical decimal string is a 400, never a store error", async () => {
+    const h = makeHarness();
+    const o = await attachedAndCommitted(h, "rec-f");
+    for (const bad of [{ a: 1 }, `0${o.registry.dedup_hash}`]) {
+      await expect(h.services.key.recoverKey(
+        recoveryBody(h, o.tipId, o.orgKp, o.registry.zk_proof, bad),
+      )).rejects.toMatchObject({ status: 400, code: "dedup_hash_invalid" });
+    }
+  });
+
+  test("a proof for the other hash than the one named is refused", async () => {
+    const h = makeHarness();
+    const o = await attachedAndCommitted(h, "rec-e");
+    await expect(h.services.key.recoverKey(
+      recoveryBody(h, o.tipId, o.orgKp, o.lab.zk_proof, o.registry.dedup_hash),
+    )).rejects.toMatchObject({ code: "zk_proof_invalid" });
+  });
 });
