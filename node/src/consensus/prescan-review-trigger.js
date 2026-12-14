@@ -41,7 +41,9 @@
 
 const { shake256, computeTxId, signTransaction } = require("../../../shared/crypto");
 const { nowMs } = require("../../../shared/time");
-const { TX_TYPES, PRESCAN_REVIEW_STATES, RECUSAL_REASONS, PRESCAN_REVIEW_CAP, CONTENT_STATUS } = require("../../../shared/constants");
+const {
+  TX_TYPES, PRESCAN_REVIEW_STATES, RECUSAL_REASONS, PRESCAN_REVIEW_CAP, CONTENT_STATUS, DISPUTE_REASON,
+} = require("../../../shared/constants");
 const { selectReviewer } = require("../reviewer-selection");
 const { countNoShows } = require("../schemas/prescan-review-confirmed");
 const { closeReviewId, isCapSlot, resolveClose } = require("../schemas/prescan-review-closed");
@@ -312,7 +314,7 @@ function createPrescanReviewTrigger({ dag, scoring, config, submitTx, getCommitt
       timestamp: nowMs(),
       data: {
         ctid,
-        reason: "creator_decision_window_expired",
+        reason: DISPUTE_REASON.CREATOR_WINDOW_EXPIRED,
         auto: true,
         node_id: _myNodeId,
         source_review_id: reviewId,

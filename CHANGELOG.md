@@ -25,7 +25,8 @@ included, on 2.9.27 before it)
   never closed this way.
 - The review_id derives from the ctid, so the copies several nodes propose collide and
   one commits. New review state `closed_no_decision`.
-- From activation, commit refuses the cap auto-confirm and an auto dispute from a cap slot.
+- From activation, commit refuses the cap auto-confirm and an auto dispute from a cap slot
+  in any state, so one built before activation cannot reopen a post the close ended.
 - Dispute views show `closed_no_decision` (duplicate auto disputes included); the
   oversight view counts the case as resolved.
 

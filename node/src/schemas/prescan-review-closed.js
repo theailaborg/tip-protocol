@@ -22,7 +22,7 @@
 const { schemaError } = require("./_common");
 const { shake256 } = require("../../../shared/crypto");
 const {
-  TX_TYPES, ORIGIN, CONTENT_STATUS, PRESCAN_REVIEW_STATES, PRESCAN_REVIEW_CAP,
+  TX_TYPES, ORIGIN, CONTENT_STATUS, PRESCAN_REVIEW_STATES, PRESCAN_REVIEW_CAP, DISPUTE_REASON,
   SIGNATURE_SCOPE, SIGNED_BY_KIND,
 } = require("../../../shared/constants");
 const { countNoShows } = require("./prescan-review-confirmed");
@@ -31,16 +31,19 @@ const TX_TYPE = TX_TYPES.PRESCAN_REVIEW_CLOSED;
 const SIGNATURE_SCOPE_VALUE = SIGNATURE_SCOPE.ENVELOPE;
 const SIGNED_BY = SIGNED_BY_KIND.NODE;
 
-const WINDOW_EXPIRED_REASON = "creator_decision_window_expired";
-
 function closeReviewId(ctid) {
   return `pr_${shake256(`prescan_review_close:${ctid}`).slice(0, 32)}`;
 }
 
-/** A slot the no-show cap auto-confirmed (no reviewer), still open or escalated. */
-function isCapSlot(review) {
+/** A review row the no-show cap made (no reviewer), in any state. */
+function isCapReview(review) {
   return !!review && !review.assigned_reviewer
-    && review.decision_note === PRESCAN_REVIEW_CAP.AUTO_DECISION_NOTE
+    && review.decision_note === PRESCAN_REVIEW_CAP.AUTO_DECISION_NOTE;
+}
+
+/** A slot the no-show cap auto-confirmed, still open or escalated. */
+function isCapSlot(review) {
+  return isCapReview(review)
     && (review.state === PRESCAN_REVIEW_STATES.CONFIRMED
       || review.state === PRESCAN_REVIEW_STATES.ESCALATED_TO_DISPUTE);
 }
@@ -72,15 +75,18 @@ function _windowCase(content, dag) {
   return "window";
 }
 
+function _notCapDispute(ctid) {
+  return schemaError(409, `The dispute on ${ctid} is not a no-show cap auto dispute`, "dispute_not_cap");
+}
+
 function _disputeCase(content, reviews, dag) {
   const slotIds = new Set(reviews.filter(isCapSlot).map(r => r.review_id));
+  if (slotIds.size === 0) throw _notCapDispute(content.ctid);
   const disputes = [...(dag.getTxsByTypeAndCtid(TX_TYPES.CONTENT_DISPUTED, content.ctid) || [])].sort(_byTime);
   const capDisputes = disputes.filter(t => t.data?.auto
-    && t.data.reason === WINDOW_EXPIRED_REASON && slotIds.has(t.data.source_review_id));
+    && t.data.reason === DISPUTE_REASON.CREATOR_WINDOW_EXPIRED && slotIds.has(t.data.source_review_id));
   const latest = disputes[disputes.length - 1];
-  if (!latest || !capDisputes.includes(latest)) {
-    throw schemaError(409, `The dispute on ${content.ctid} is not a no-show cap auto dispute`, "dispute_not_cap");
-  }
+  if (!latest || !capDisputes.includes(latest)) throw _notCapDispute(content.ctid);
   // Duplicate auto disputes for one cap case land seconds apart; the case
   // starts at the first. A jury seated or a verdict since then means it is moving.
   const since = capDisputes[0].timestamp;
@@ -159,8 +165,8 @@ function verifyTx(tx, dag) {
 
 module.exports = {
   TX_TYPE,
-  WINDOW_EXPIRED_REASON,
   closeReviewId,
+  isCapReview,
   isCapSlot,
   resolveClose,
   verifyTx,

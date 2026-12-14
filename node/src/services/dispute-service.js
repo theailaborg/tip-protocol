@@ -15,7 +15,6 @@ const rules = require("../validators/business-rules");
 const { createUrlTakeovers } = require("./url-takeovers");
 const { createRegisteredAgain } = require("./registered-again");
 const { selectJury, selectExperts } = require("../jury");
-const { WINDOW_EXPIRED_REASON } = require("../schemas/prescan-review-closed");
 const { withTxId, nodeSignedAuto, preScanContent } = require("./helpers");
 const { validate } = require("../middleware/validate");
 const { getLogger } = require("../logger");
@@ -525,7 +524,7 @@ function createDisputeService({ dag, scoring, config, submitTx, submitBatch, dis
     }
     // A no-reviewer close ends every auto dispute of its no-show cap case,
     // the duplicate copies included, so it ignores the episode end.
-    if (disputeTx.data?.auto && disputeTx.data.reason === WINDOW_EXPIRED_REASON) {
+    if (disputeTx.data?.auto && disputeTx.data.reason === DISPUTE_REASON.CREATOR_WINDOW_EXPIRED) {
       for (const t of dag.getTxsByTypeAndCtid(TX_TYPES.PRESCAN_REVIEW_CLOSED, ctid)) {
         if (t.timestamp >= startTs) events.push(t);
       }

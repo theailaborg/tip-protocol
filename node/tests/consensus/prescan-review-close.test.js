@@ -258,6 +258,24 @@ describe.each([["memory", false], ["sqlite", true]])("review close, no reviewer 
     expect(fx2.dag.getContent(CTID).status).toBe(CONTENT_STATUS.PENDING_REVIEW);
   });
 
+  test("an auto dispute built before activation but committed after the close is refused: the close stays final", () => {
+    const fx = _setup({ sqlite });
+    fx.trigger.checkPending(CAP_ACTIVATION, 200);
+    const confirms = fx.take(fx.submitted, TX_TYPES.PRESCAN_REVIEW_CONFIRMED);
+    expect(fx.commit(confirms, CLOSE_ACTIVATION - REVIEWER.CREATOR_DECISION_WINDOW_MS - 60_000).committed).toBe(1);
+
+    fx.trigger.checkPending(CLOSE_ACTIVATION - 1000, 300);
+    const [late] = fx.take(fx.submitted, TX_TYPES.CONTENT_DISPUTED);
+    expect(late.data.source_review_id).toBe(confirms[0].data.review_id);
+
+    fx.trigger2.checkPending(CLOSE_ACTIVATION, 301);
+    const closes = fx.take(fx.submitted2, TX_TYPES.PRESCAN_REVIEW_CLOSED);
+    expect(fx.commit(closes, CLOSE_ACTIVATION + 1000).committed).toBe(1);
+
+    expect(fx.commit([late], CLOSE_ACTIVATION + 2000)).toMatchObject({ committed: 0, dropped: 1 });
+    expect(fx.dag.getContent(CTID).status).toBe(CONTENT_STATUS.REGISTERED);
+  });
+
   test("commit refuses a close before activation, with a foreign review_id, or on a case that is moving", () => {
     const fx = _setup({ sqlite });
     fx.trigger.checkPending(CLOSE_ACTIVATION, 500);

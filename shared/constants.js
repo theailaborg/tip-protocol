@@ -315,8 +315,11 @@ const RECUSAL_REASONS = Object.freeze({
 // classification.
 const DISPUTE_REASON = Object.freeze({
   ORIGIN_MISMATCH: "origin_mismatch",
+  // Node-filed only: a confirmed review's creator decision window ran out.
+  CREATOR_WINDOW_EXPIRED: "creator_decision_window_expired",
 });
-const DISPUTE_REASONS = Object.freeze(Object.values(DISPUTE_REASON));
+// The reasons a person may file a dispute under.
+const DISPUTE_REASONS = Object.freeze([DISPUTE_REASON.ORIGIN_MISMATCH]);
 
 // ─── Canonical signing schema versions ────────────────────────────────────────
 // One entry per signing schema in node/src/signing/. Bump on any

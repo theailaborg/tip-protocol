@@ -19,7 +19,7 @@
 
 const { nowMs, fromIso } = require("../../../shared/time");
 const {
-  TX_TYPES, TIP_ID_TYPES, PRESCAN_REVIEW_STATES, PRESCAN_REVIEW_CAP, PRESCAN_REVIEW_DESK, VOTE,
+  TX_TYPES, TIP_ID_TYPES, PRESCAN_REVIEW_STATES, PRESCAN_REVIEW_CAP, PRESCAN_REVIEW_DESK, VOTE, DISPUTE_REASON,
 } = require("../../../shared/constants");
 const { JURY, APPEAL, REVIEWER, CONTENT_GRACE } = require("../../../shared/protocol-constants");
 const { getGenesisOrg } = require("../genesis");
@@ -361,7 +361,7 @@ function createOversightService({ dag, scoring, config, reviewService }) {
 
       const deadline = phase === "commit" ? commitDeadline : phase === "reveal" ? revealDeadline : null;
       const dispute = (disputes.get(ctid) || [])[0];
-      const autoEscalation = !!(dispute?.data?.auto && dispute?.data?.reason === "creator_decision_window_expired");
+      const autoEscalation = !!(dispute?.data?.auto && dispute?.data?.reason === DISPUTE_REASON.CREATOR_WINDOW_EXPIRED);
       const flags = [];
       if (!seats.length) flags.push(autoEscalation ? "auto_escalation_without_jury" : (isAppeal ? "no_panel_seated" : "no_jury_seated"));
       else if (seats.length < size) flags.push("seats_short");

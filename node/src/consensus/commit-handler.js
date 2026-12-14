@@ -1360,8 +1360,9 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         // the disputer-score / state predicates because the issuer is the node
         // itself, not a TIP-ID with a score. They still pass through dedup.
         if (d.auto) {
+          // Any state: a slot the close already ended must not reopen the post.
           if (d.source_review_id && _reviewCloseActive(certTimestamp)
-            && prescanReviewClosedSchema.isCapSlot(dag.getPrescanReview(d.source_review_id))) {
+            && prescanReviewClosedSchema.isCapReview(dag.getPrescanReview(d.source_review_id))) {
             return { valid: false, error: `auto dispute of a no-show cap review for ${d.ctid} after the review close activation` };
           }
           const a = rules.canAutoDispute(dag, { ctid: d.ctid }, { at_ms: _siteAt(now, certTimestamp) });
