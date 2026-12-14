@@ -202,7 +202,7 @@ function createOversightService({ dag, scoring, config, reviewService }) {
     // ── Review desk ───────────────────────────────────────────────────────
     const deskOrg = getGenesisOrg();
     const deskMembers = deskOrg
-      ? roster.activeMembers(dag, deskOrg).filter(m => m.role === PRESCAN_REVIEW_DESK.ROLE)
+      ? roster.activeMembers(dag, deskOrg).filter(m => roster.rolesOf(m).includes(PRESCAN_REVIEW_DESK.ROLE))
       : [];
     const deskIds = new Set(deskMembers.map(m => m.member_tip_id));
 

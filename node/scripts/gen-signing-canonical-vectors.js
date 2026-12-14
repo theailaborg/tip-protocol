@@ -93,6 +93,8 @@ const CASES = [
   ["ORG_MEMBER_INVITE_CANCELLED", "base", { org_tip_id: "tip://id/GB-org", member_tip_id: "tip://id/IN-member", invite_tx_id: "invite-deadbeef", claimed_at: 1767225600000, signer_tip_id: "tip://id/IN-member" }],
   ["ORG_MEMBER_ADDED", "base", { org_tip_id: "tip://id/GB-org", member_tip_id: "tip://id/IN-member", invite_tx_id: "invite-deadbeef", accepted_at: 1767225600000 }],
   ["ORG_MEMBER_REMOVED", "base", { org_tip_id: "tip://id/GB-org", member_tip_id: "tip://id/IN-member", add_tx_id: "add-deadbeef", claimed_at: 1767225600000, signer_tip_id: "tip://id/GB-org" }],
+  ["ORG_MEMBER_ROLES_CHANGED", "base", { org_tip_id: "tip://id/GB-org", member_tip_id: "tip://id/IN-member", add_tx_id: "add-deadbeef", role: "editor", changed_at: 1767225600000 }],
+  ["ORG_MEMBER_ROLES_CHANGED", "with_extra_roles", { org_tip_id: "tip://id/GB-org", member_tip_id: "tip://id/IN-member", add_tx_id: "add-deadbeef", role: "editor", extra_roles: ["reviewer", "correspondent"], changed_at: 1767225600000 }],
 ];
 
 function buildCanonical(txType, data) {

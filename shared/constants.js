@@ -736,6 +736,9 @@ const TX_TYPES = Object.freeze({
   ORG_MEMBER_INVITE_CANCELLED: "ORG_MEMBER_INVITE_CANCELLED",
   ORG_MEMBER_ADDED: "ORG_MEMBER_ADDED",
   ORG_MEMBER_REMOVED: "ORG_MEMBER_REMOVED",
+  // The organization alone changes an active member's roster roles
+  // (node 2.9.26, gated on ORG_MEMBER_ROLES_CHANGE.ACTIVATION_MS).
+  ORG_MEMBER_ROLES_CHANGED: "ORG_MEMBER_ROLES_CHANGED",
   // A lab_issued org's real registry number, attached to the same TIP-ID.
   // VP-signed, org-cosigned; see schemas/org-registry-attached.js.
   ORG_REGISTRY_ATTACHED: "ORG_REGISTRY_ATTACHED",
@@ -1327,6 +1330,13 @@ const ORG_MEMBER_EXTRA_ROLES = Object.freeze({
   MAX: 4,
   ACTIVATION_MS: 1797192000000, // 2026-12-13 20:00:00 UTC mainnet activation
 });
+// The organization changes an active member's roles with ORG_MEMBER_ROLES_CHANGED,
+// signed by the organization alone (founder, 2026-12-13). New tx type, so a
+// node without this code rejects it; before ACTIVATION_MS every node rejects
+// it too, so a mixed fleet agrees until all nodes run 2.9.26.
+const ORG_MEMBER_ROLES_CHANGE = Object.freeze({
+  ACTIVATION_MS: 1797364800000, // 2026-12-15 20:00:00 UTC mainnet activation
+});
 // A person's further roles on one post, next to `role`: optional signed
 // `authors[].extra_roles`, absent when there are none (strip rule). Each role
 // appears once, in ORG_MEMBER_ROLES order. New commit rule, so epoch-gated.
@@ -1451,6 +1461,7 @@ module.exports = {
   SEALED_REQUEUE_ACTIVATION_MS,
   ORG_MEMBER_ROLES,
   ORG_MEMBER_EXTRA_ROLES,
+  ORG_MEMBER_ROLES_CHANGE,
   AUTHOR_EXTRA_ROLES,
   ORG_MEMBER_STATUS,
   PARENT_URL_LOOKUP,
