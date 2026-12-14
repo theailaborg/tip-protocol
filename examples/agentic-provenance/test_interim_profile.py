@@ -316,7 +316,7 @@ def test_item_16_delete_needs_a_tip_approval_from_a_second_device_registered_fir
     req = delete_request(c, m)
     ap, ctid = c.approve(req)
     other = delete_request(c, m, DOCS + "note-2")
-    assert "another request" in decided(c.act([m], "delete", request=other, approval=ap, anchor_ctid=ctid)[1])[1]
+    assert "another action" in decided(c.act([m], "delete", request=other, approval=ap, anchor_ctid=ctid)[1])[1]
     # The approval from the same browser profile class is refused.
     req = delete_request(c, m)
     ap, ctid = c.approve(req)

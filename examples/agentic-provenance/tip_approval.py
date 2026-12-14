@@ -150,6 +150,18 @@ def challenge_digest(challenge: dict) -> bytes:
     return bytes.fromhex(ta.record_id(challenge))
 
 
+action_binding = ta.action_binding
+
+
+def _for_this_action(challenge_body: dict, approval: dict, request: dict) -> bool:
+    """A challenge with a binding matches any request for the same action; an
+    older challenge without one matches only the exact request it named."""
+    if "binding" in challenge_body:
+        return challenge_body["binding"] == action_binding(request)
+    rid = ta.record_id(request)
+    return challenge_body.get("request") == rid and approval.get("request") == rid
+
+
 class ApprovalDesk:
     """The site's side of TIP Approval: issues challenges, checks approvals."""
 
@@ -192,6 +204,7 @@ class ApprovalDesk:
         cid = secrets.token_hex(16)
         ch = self.site_signer.sign_body({
             "typ": "tip-challenge/1", "v": 1, "challenge_id": cid, "request": ta.record_id(request),
+            "binding": action_binding(request),
             "display": {"action": b["action"], "resource": b["resource"]},
             "receipt_key_id": ta.shake256(bytes.fromhex(self.site_signer.public_key_hex)),
             "receipt_key": self.site_signer.public_key_hex, "issued_at": now, "expires_at": now + CHALLENGE_TTL_MS})
@@ -206,18 +219,17 @@ class ApprovalDesk:
             return "approval_required: no tip-approval/1 was sent", {}
         if approval.get("approver") != root["body"]["issuer"]:
             return "approval_required: only the root mandate's issuer may approve", {}
-        if approval.get("request") != ta.record_id(request):
-            return "approval_required: the approval is for another request", {}
         ch = approval.get("challenge")
         cb = ch.get("body", {}) if isinstance(ch, dict) else {}
+        if not _for_this_action(cb, approval, request):
+            return "approval_required: the approval is for another action", {}
         cid = cb.get("challenge_id")
         if cid in self._used:
             return "approval_required: this challenge was already used", {}
         if self._open.get(cid) != ch or not ta._verify_record(ch, "receipt_key") \
                 or cb.get("receipt_key") != self.site_signer.public_key_hex:
             return "approval_required: the challenge is not one this site issued", {}
-        if cb["request"] != ta.record_id(request) or cb["display"] != {"action": request["body"]["action"],
-                                                                        "resource": request["body"]["resource"]}:
+        if cb["display"] != {"action": request["body"]["action"], "resource": request["body"]["resource"]}:
             return "approval_required: the challenge does not show this action", {}
         now = self.clock()
         if now > cb["expires_at"]:
@@ -290,11 +302,11 @@ def verify_recorded(approval: dict, request: dict, receipt: dict, principal: str
     decided_at less the allowed skew."""
     if approval_digest(approval) != receipt.get("approval"):
         return "approval differs from the one the Receipt names", []
-    if approval.get("approver") != principal or approval.get("request") != ta.record_id(request):
-        return "the approval is not the root issuer's approval of this request", []
     ch = approval.get("challenge") or {}
-    if not ta._verify_record(ch, "receipt_key") or ch["body"].get("receipt_key") != receipt.get("site_key") \
-            or ch["body"].get("request") != ta.record_id(request):
+    if approval.get("approver") != principal or not isinstance(ch.get("body"), dict) \
+            or not _for_this_action(ch["body"], approval, request):
+        return "the approval is not the root issuer's approval of this action", []
+    if not ta._verify_record(ch, "receipt_key") or ch["body"].get("receipt_key") != receipt.get("site_key"):
         return "the approval's challenge was not signed by this site for this request", []
     if not receipt.get("anchor_ctid") or receipt.get("anchor_ledger_time") is None:
         return "the approval was not anchored before the action", []

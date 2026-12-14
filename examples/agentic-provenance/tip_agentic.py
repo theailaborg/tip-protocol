@@ -886,6 +886,20 @@ def issue_stop_all(principal: Signer, principal_identity: str, declared_at: int)
         "issuer_key": principal.public_key_hex, "declared_at": declared_at, "nonce": secrets.token_hex(16)})
 
 
+def action_binding(request: dict) -> str:
+    """What a TIP Approval and an idempotency key lock: the action, not the
+    signed request. The site (audience), action, resource, body hash, the
+    Mandate chain, the purpose and the text the person saw. The nonce, issue
+    time and the agent's signature are not part of it, so a retry after a
+    refusal before the final step can carry a new nonce and signature."""
+    b = request.get("body", {}) if isinstance(request, dict) else {}
+    return shake256(canonical_json({
+        "audience": b.get("audience"), "action": b.get("action"), "resource": b.get("resource"),
+        "content_hash": b.get("content_hash"), "chain": list(b.get("chain") or []),
+        "purpose": b.get("purpose"),
+        "display": {"action": b.get("action"), "resource": b.get("resource")}}))
+
+
 def make_request(
     agent: Signer,
     chain: list[str],
@@ -908,6 +922,7 @@ def make_request(
     claimed_at: int | None = None,
     reissue_of: str | None = None,
     run_ref: dict | None = None,
+    idempotency_key: str | None = None,
 ) -> dict:
     """Sign an Action Request committing to the exact intended action.
 
@@ -925,6 +940,7 @@ def make_request(
         **({"audience": audience} if audience is not None else {}),
         **({"purpose": purpose} if purpose is not None else {}),
         **({"run_ref": copy.deepcopy(run_ref)} if run_ref is not None else {}),
+        **({"idempotency_key": idempotency_key} if idempotency_key is not None else {}),
         "chain": list(chain),
         "action": action,
         "resource": resource,
@@ -1616,6 +1632,10 @@ class SiteGateway:
         # Replay keys with their request time. Entries older than twice the
         # skew window are pruned: such requests are refused as stale anyway.
         self._seen: dict[tuple[str, str], int] = {}
+        # Idempotency: (agent, idempotency_key) -> (action binding, the
+        # committed outcome). A retry of an action that already went through
+        # gets that Receipt back, never a second action.
+        self._done: dict[tuple[str, str], tuple[str, dict]] = {}
         self._budget_spend: dict[tuple[str, str], int] = {}
         self._budget_limits: dict[tuple[str, str], tuple[str, int]] = {}
         # Which stored resources belong to which data subject (for example a
@@ -2029,6 +2049,15 @@ class SiteGateway:
             return decide("rejected", "malformed request")
         if abs(now - issued_at) > self.max_skew_ms:
             return decide("rejected", "request is stale or future-dated")
+        idem = body.get("idempotency_key")
+        if idem is not None:
+            if not isinstance(idem, str) or not 0 < len(idem) <= 128:
+                return decide("rejected", "malformed idempotency_key")
+            done = self._done.get((body["agent"], idem))
+            if done is not None:
+                if done[0] != action_binding(request):
+                    return decide("rejected", "idempotency_key was already used for another action")
+                return copy.deepcopy(done[1])  # a repeat Receipt, not a second action
         audience = body.get("audience")
         if audience is not None and audience != self.site_identity:
             return decide("rejected", "request is addressed to a different site")
@@ -2078,6 +2107,7 @@ class SiteGateway:
         if self.directory.identity_inactive(auth.principal):
             return decide("rejected", "issuer_inactive: the root issuer's TIP-ID is not active")
         if self.profile == "interim":
+            synced_before = getattr(self.directory, "last_sync_at", None)
             why = self._interim_checks(request, body, by_id, approval, anchor_ctid, now, extra)
             if why is not None:
                 if why.startswith("approval_required: no tip-approval/1"):
@@ -2085,6 +2115,20 @@ class SiteGateway:
                     # with its TIP Approval (MCP input_required, second round).
                     self._seen.pop(reserved_replay_key, None)
                 return decide("rejected", why)
+            # The status read above may have just learned of a revocation, a
+            # key change, a suspension or a disputed status. Authority is
+            # decided again on what it learned, so this request cannot go
+            # ahead on the state from before the read.
+            if getattr(self.directory, "last_sync_at", None) != synced_before:
+                if isinstance(root_issuer, str) and self.directory.disputed(root_issuer):
+                    extra.setdefault("status_seen", {})["dissent"] = copy.deepcopy(self.directory.dissent())
+                    return decide("rejected", "status_unavailable: a node reports a refusal for the root issuer "
+                                              "that could not be verified; see status_seen.dissent")
+                auth = check_authority(body, by_id, revocations, self.directory, now)
+                if auth.status != VALID:
+                    return decide("rejected", auth.reason)
+                if self.directory.identity_inactive(auth.principal):
+                    return decide("rejected", "issuer_inactive: the root issuer's TIP-ID is not active")
         # TIP for AI Agents 1.11, Section 23.2 item 7: the site's stop list
         # (tip-stop/1 notices it accepted) is checked inside check 12.
         if self.stop_desk is not None:
@@ -2300,6 +2344,8 @@ class SiteGateway:
                                       **({"lease": h["lease"]["id"]} if h["mode"] == "lease" else {})}
                                      for h in held]
         outcome = decide("committed", "")
+        if isinstance(body.get("idempotency_key"), str):
+            self._done[(body["agent"], body["idempotency_key"])] = (action_binding(request), copy.deepcopy(outcome))
         self._commit_shared(held)
         if action in WRITE_ACTIONS:
             self.store[resource] = content
