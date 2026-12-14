@@ -164,8 +164,14 @@ function loadConfig() {
     // above: identical on every node, or an isolated test cluster only.
     orgMembersActivationMs: _epochMsOverride("TIP_ORG_MEMBERS_ACTIVATION_MS"),
     keyRetirementActivationMs: _epochMsOverride("TIP_KEY_RETIREMENT_ACTIVATION_MS"),
+    scoreCauseCheckActivationMs: _epochMsOverride("TIP_SCORE_CAUSE_CHECK_ACTIVATION_MS"),
     prescanReviewCapActivationMs: _epochMsOverride("TIP_PRESCAN_REVIEW_CAP_ACTIVATION_MS"),
     authorExtraRolesActivationMs: _epochMsOverride("TIP_AUTHOR_EXTRA_ROLES_ACTIVATION_MS"),
+    // Read again by schemas/_org-members.js, since the signature check has no config.
+    orgMemberExtraRolesActivationMs: _epochMsOverride("TIP_ORG_MEMBER_EXTRA_ROLES_ACTIVATION_MS"),
+    // Read again by schemas/_org-members.js, since the signature check has no config.
+    orgMemberRolesChangeActivationMs: _epochMsOverride("TIP_ORG_MEMBER_ROLES_CHANGE_ACTIVATION_MS"),
+    labIssuedOrgsActivationMs: _epochMsOverride("TIP_LAB_ISSUED_ORGS_ACTIVATION_MS"),
 
     // ── Pre-scan (v2 FIX-03) ──────────────────────────────────────────────────
     preScanEnabled: true,
@@ -250,6 +256,9 @@ function loadConfig() {
     // When set, GET /metrics requires `Authorization: Bearer <token>` so the
     // endpoint can ride the public API port and still be scrape-only.
     metricsToken: process.env.TIP_METRICS_TOKEN || null,
+    // GET /v1/oversight (the operator's view of every review, jury and expert
+    // panel seat) answers only with this bearer token; unset = 403.
+    oversightToken: process.env.TIP_OVERSIGHT_TOKEN || null,
 
     // ── Logging ───────────────────────────────────────────────────────────────
     logLevel: process.env.TIP_LOG_LEVEL || "info",

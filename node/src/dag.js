@@ -113,6 +113,8 @@ function _canonIdentity(r) {
     // rolling upgrade — old-vs-new nodes agree on every pre-existing identity, and
     // only identities that actually carry a commit contribute it to the root.
     biometric_commit: r.biometric_commit || undefined,
+    // Same strip rule: only lab_issued / registry orgs carry it, every older leaf is unchanged.
+    org_id_basis: r.org_id_basis || undefined,
     tx_id: r.tx_id || null,
   };
 }
@@ -301,14 +303,20 @@ const SQL_TITLE = "coalesce(CASE WHEN json_valid(extras) THEN CASE WHEN json_typ
 // Org members: every column participates in state_merkle_root. One row per
 // invite (pk = invite_tx_id); status walks invited -> active -> removed, or
 // invited -> cancelled (removed_* then hold the cancel). Signatures are
-// reachable through the tx ids, not duplicated here. invited_claim is
-// strip-when-absent so rows written before the column keep their hash.
+// reachable through the tx ids, not duplicated here. invited_claim and
+// extra_roles are strip-when-absent so rows written before each column (and
+// every one-role row) keep their hash. extra_roles is the stored form from
+// _org-members.encodeExtraRoles: roles joined by ",". roles_claim (2.9.26) is
+// the signed changed_at of the last ORG_MEMBER_ROLES_CHANGED applied to the
+// row, also strip-when-absent, so a row never changed keeps its hash.
 function _canonOrgMember(r) {
   return {
     invite_tx_id: r.invite_tx_id,
     org_tip_id: r.org_tip_id,
     member_tip_id: r.member_tip_id,
     role: r.role,
+    ...(r.extra_roles != null ? { extra_roles: r.extra_roles } : {}),
+    ...(r.roles_claim != null ? { roles_claim: Number(r.roles_claim) } : {}),
     status: r.status,
     invited_at: r.invited_at,
     ...(r.invited_claim != null ? { invited_claim: r.invited_claim } : {}),
@@ -1683,6 +1691,12 @@ class MemoryStore {
       .filter(c => c.round >= fromRound)
       .sort((a, b) => a.round - b.round);
   }
+  getCommitsInRoundRange(fromRound, toRound, limit) {
+    return [...this._commits.values()]
+      .filter(c => c.round >= fromRound && c.round <= toRound)
+      .sort((a, b) => a.round - b.round)
+      .slice(0, limit);
+  }
   getLatestConsensusIndex() {
     let max = 0;
     for (const c of this._commits.values()) { if (c.consensus_index > max) max = c.consensus_index; }
@@ -2848,6 +2862,9 @@ class SQLiteStore {
     if (!idCols.includes("biometric_commit")) {
       this.db.exec("ALTER TABLE identities ADD COLUMN biometric_commit TEXT");
     }
+    if (!idCols.includes("org_id_basis")) {
+      this.db.exec("ALTER TABLE identities ADD COLUMN org_id_basis TEXT");
+    }
     // #50: backfill anchor_batch_hash column for pre-existing commits tables.
     // Older rows (written before #50) have NULL — snapshot serving still
     // tries the cert lookup as a fallback for them, which fails if the
@@ -3042,8 +3059,8 @@ class SQLiteStore {
             reviewer_consent,juror_consent,expert_consent,
             interests,
             registered_at,creator_name,tx_id,
-            org_type,biometric_commit)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+            org_type,biometric_commit,org_id_basis)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
       ),
       // GH #60 — JOIN with active entity_keys row so existing callers
       // of getIdentity(id).public_key keep working. valid_to_ts IS NULL
@@ -3180,9 +3197,9 @@ class SQLiteStore {
 
       saveOrgMember: this.db.prepare(
         `INSERT OR REPLACE INTO org_members
-         (invite_tx_id, org_tip_id, member_tip_id, role, status, invited_at, invited_claim,
+         (invite_tx_id, org_tip_id, member_tip_id, role, extra_roles, roles_claim, status, invited_at, invited_claim,
           accepted_at, add_tx_id, removed_at, remove_tx_id, removed_by)
-         VALUES (@invite_tx_id, @org_tip_id, @member_tip_id, @role, @status, @invited_at, @invited_claim,
+         VALUES (@invite_tx_id, @org_tip_id, @member_tip_id, @role, @extra_roles, @roles_claim, @status, @invited_at, @invited_claim,
                  @accepted_at, @add_tx_id, @removed_at, @remove_tx_id, @removed_by)`
       ),
       getOrgMember: this.db.prepare("SELECT * FROM org_members WHERE invite_tx_id=?"),
@@ -3309,6 +3326,9 @@ class SQLiteStore {
       getCommit: this.db.prepare("SELECT * FROM commits WHERE round=?"),
       getCommitsFromRound: this.db.prepare(
         "SELECT * FROM commits WHERE round>=? ORDER BY round ASC"
+      ),
+      getCommitsInRoundRange: this.db.prepare(
+        "SELECT * FROM commits WHERE round>=? AND round<=? ORDER BY round ASC LIMIT ?"
       ),
       getLatestCommit: this.db.prepare(
         "SELECT * FROM commits ORDER BY round DESC LIMIT 1"
@@ -3834,7 +3854,7 @@ class SQLiteStore {
       rec.expert_consent ? 1 : 0,
       JSON.stringify(Array.isArray(rec.interests) ? rec.interests : []),
       rec.registered_at, rec.creator_name || null, rec.tx_id || null,
-      rec.org_type || null, rec.biometric_commit || null
+      rec.org_type || null, rec.biometric_commit || null, rec.org_id_basis || null
     );
   }
   getIdentity(id) {
@@ -4160,7 +4180,7 @@ class SQLiteStore {
   }
 
   // ── Org members (canonical) ──────────────────────────────────────────────
-  saveOrgMember(rec) { this._stmts.saveOrgMember.run({ invited_claim: null, ..._canonOrgMember(rec) }); }
+  saveOrgMember(rec) { this._stmts.saveOrgMember.run({ invited_claim: null, extra_roles: null, roles_claim: null, ..._canonOrgMember(rec) }); }
   getOrgMember(inviteTxId) { return this._stmts.getOrgMember.get(inviteTxId) || null; }
   getOrgMemberByAddTxId(addTxId) { return this._stmts.getOrgMemberByAddTxId.get(addTxId) || null; }
   getOrgMembersByOrg(orgTipId) { return this._stmts.getOrgMembersByOrg.all(orgTipId); }
@@ -4378,6 +4398,9 @@ class SQLiteStore {
   }
   getCommitsFromRound(fromRound) {
     return this._stmts.getCommitsFromRound.all(fromRound).map(r => this._parseCommit(r));
+  }
+  getCommitsInRoundRange(fromRound, toRound, limit) {
+    return this._stmts.getCommitsInRoundRange.all(fromRound, toRound, limit).map(r => this._parseCommit(r));
   }
   getLatestConsensusIndex() {
     return this._stmts.getLatestConsensusIndex.get().idx || 0;
@@ -5497,6 +5520,7 @@ function _buildDagHandle(store, config) {
     getCommit: (round) => store.getCommit(round),
     getLatestCommit: () => store.getLatestCommit(),
     getCommitsFromRound: (fromRound) => store.getCommitsFromRound(fromRound),
+    getCommitsInRoundRange: (fromRound, toRound, limit) => store.getCommitsInRoundRange(fromRound, toRound, limit),
     getLatestConsensusIndex: () => store.getLatestConsensusIndex(),
     // #44 — consensus_meta singleton kv. setConsensusMeta replaces (not
     // appends) the row for `key`. getConsensusMeta returns null when the

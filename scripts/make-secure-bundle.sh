@@ -3,7 +3,7 @@
 #
 #   ./make-secure-bundle.sh generated/<partner> [OrgFolderName]
 # Accepts either a generated/<partner>/ dir (org/ + node/ auto-staged into
-# delivery names, genesis added from the repo) or a pre-assembled flat dir.
+# delivery names, plus genesis.json if the folder holds one) or a pre-assembled flat dir.
 #
 # One encrypted zip (AES-256) holding the whole partner folder. Attach the zip,
 # send the password over a separate channel. node.env carries live credentials
@@ -58,8 +58,9 @@ if [ -d "$PARTNER/org" ] || [ -d "$PARTNER/node" ]; then
   [ -n "$nkey" ] && cp "$nkey" "$STAGE/$ORG/NODE-KEY__$(basename "$nkey")" || missing="$missing node-key"
   [ -n "$okey" ] && cp "$okey" "$STAGE/$ORG/ORG-IDENTITY__$(basename "$okey")" || missing="$missing org-identity"
   [ -f "$PARTNER/README.md" ] && cp "$PARTNER/README.md" "$STAGE/$ORG/README.md"
-  # No genesis in the bundle: the repo the partner clones already carries the
-  # mainnet genesis; shipping a copy is redundant and one more thing to drift.
+  # Mainnet bundles carry no genesis: the partner's clone already has it. A test
+  # bundle ships the test genesis that staff place in the partner folder.
+  [ -f "$PARTNER/genesis.json" ] && cp "$PARTNER/genesis.json" "$STAGE/$ORG/genesis.json" && echo "  genesis.json included (test bundle)"
   [ -n "$missing" ] && echo "  WARNING: not in this bundle:$missing" >&2
   # nothing sensitive at all -> refuse, an empty bundle helps nobody
   [ -z "$envf$nkey$okey" ] && { echo "no credentials found under $PARTNER/{org,node}" >&2; exit 1; }

@@ -25,9 +25,9 @@ const { getLogger } = require("../logger");
 
 const log = getLogger("tip.crypto-pool");
 
-function _syncVerify(cert, pubkeyMap, quorum) {
+function _syncVerify(cert, pubkeyMap, quorum, opts) {
   const getKey = (id) => pubkeyMap[id] || null;
-  return verifyCertificate(cert, getKey, quorum);
+  return verifyCertificate(cert, getKey, quorum, opts);
 }
 
 function _syncVerifyRaw(items) {
@@ -74,14 +74,15 @@ function createCryptoPool({ size, enabled = true } = {}) {
 
   // Sync-verifies inline when disabled or when a worker dropped the task, so a
   // pool failure can never stall consensus.
-  function verifyCert(cert, pubkeyMap, quorum) {
-    if (N === 0) return Promise.resolve(_syncVerify(cert, pubkeyMap, quorum));
+  function verifyCert(cert, pubkeyMap, quorum, { batchVerified = false } = {}) {
+    const opts = { batchVerified: batchVerified === true };
+    if (N === 0) return Promise.resolve(_syncVerify(cert, pubkeyMap, quorum, opts));
     const id = nextId++;
     const w = workers[rr++ % N];
     return new Promise((resolve) => {
       pending.set(id, { resolve });
-      w.postMessage({ id, type: "verifyCert", cert, pubkeyMap, quorum });
-    }).then((result) => result || _syncVerify(cert, pubkeyMap, quorum));
+      w.postMessage({ id, type: "verifyCert", cert, pubkeyMap, quorum, batchVerified: opts.batchVerified });
+    }).then((result) => result || _syncVerify(cert, pubkeyMap, quorum, opts));
   }
 
   // Raw pre-resolved signature tuples (tx pre-verification). null from a dead

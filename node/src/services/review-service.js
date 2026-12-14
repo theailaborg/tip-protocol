@@ -75,6 +75,14 @@ function _matchesReview(historyEntry, review, winStartMs, winEndMs, isEscalated)
   return ts >= winStartMs && ts < winEndMs;
 }
 
+
+// Tx timestamps are epoch ms (bigint column, numbers in memory). Sort them as
+// numbers, with tx_id as a stable tie-break; String.localeCompare on a number
+// throws as soon as a list has two rows.
+function _byTimeAsc(a, b) {
+  return (Number(a.timestamp) - Number(b.timestamp)) || (a.tx_id < b.tx_id ? -1 : a.tx_id > b.tx_id ? 1 : 0);
+}
+
 function createReviewService({ dag, scoring, submitTx, submitBatch, config }) {
 
   function _refuse(r) {
@@ -601,15 +609,15 @@ function createReviewService({ dag, scoring, submitTx, submitBatch, config }) {
         const ts = t.timestamp;
         return ts >= winStartMs && ts < winEndMs;
       })
-      .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+      .sort(_byTimeAsc);
     const disputeTx = disputeTxs[0];
     if (!disputeTx) return null;
 
     const after = (tx) => tx.timestamp > disputeTx.timestamp && tx.timestamp < winEndMs;
     const adjudication = dag.getTxsByTypeAndCtid(TX_TYPES.ADJUDICATION_RESULT, review.ctid)
-      .filter(after).sort((a, b) => a.timestamp.localeCompare(b.timestamp))[0];
+      .filter(after).sort(_byTimeAsc)[0];
     const appeal = dag.getTxsByTypeAndCtid(TX_TYPES.APPEAL_RESULT, review.ctid)
-      .filter(after).sort((a, b) => a.timestamp.localeCompare(b.timestamp))[0];
+      .filter(after).sort(_byTimeAsc)[0];
 
     return {
       dispute_tx_id: disputeTx.tx_id,

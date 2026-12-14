@@ -94,7 +94,9 @@ function createCleanRecordTrigger({ dag, scoring, config, submitBatch, getCommit
 
     if (!_isMyDay(today)) return;
 
-    const cutoffMs = certTimestamp - REPUTATION.CLEAN_PERIOD_DAYS * MS_PER_DAY;
+    // From the start of the UTC day, so the commit check can derive the same
+    // cutoff from the date in the reason.
+    const cutoffMs = (today - REPUTATION.CLEAN_PERIOD_DAYS) * MS_PER_DAY;
 
     let eligible;
     try {

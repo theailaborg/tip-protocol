@@ -76,6 +76,17 @@ function verifyBatch(batch, publicKey) {
   return { valid: true };
 }
 
+function _verifyBatchHash(batch) {
+  if (!batch || !batch.hash || !batch.signature) {
+    return { valid: false, error: "Batch missing hash or signature" };
+  }
+  const txIds = (batch.txs || []).filter(t => t && t.tx_id).map(t => t.tx_id).sort().join(",");
+  if (shake256(`batch:${batch.round}:${batch.author_node_id}:${txIds}`) !== batch.hash) {
+    return { valid: false, error: "Batch hash mismatch" };
+  }
+  return { valid: true };
+}
+
 // ─── BatchAck ────────────────────────────────────────────────────────────────
 
 /**
@@ -211,9 +222,13 @@ function createCertificate(round, authorNodeId, batch, acknowledgments, parentHa
  * @param {Object}   cert          The certificate
  * @param {Function} getNodeKey    (nodeId) => publicKey from registry
  * @param {number}   quorum        Minimum acks required (2/3 of total nodes)
+ * @param {Object}   [opts]
+ * @param {boolean}  [opts.batchVerified]  The batch signature was already
+ *   checked by this node on arrival; recompute the batch hash but skip the
+ *   second signature check.
  * @returns {{ valid: boolean, error?: string }}
  */
-function verifyCertificate(cert, getNodeKey, quorum) {
+function verifyCertificate(cert, getNodeKey, quorum, { batchVerified = false } = {}) {
   if (!cert || !cert.hash || !cert.signature || !cert.batch) {
     return { valid: false, error: "Certificate missing required fields" };
   }
@@ -244,8 +259,9 @@ function verifyCertificate(cert, getNodeKey, quorum) {
     return { valid: false, error: "Certificate signature invalid" };
   }
 
-  // Verify batch
-  const batchResult = verifyBatch(cert.batch, authorKey);
+  // Verify batch (signature skipped only when this node already checked this
+  // exact batch on arrival; the hash is always recomputed).
+  const batchResult = batchVerified ? _verifyBatchHash(cert.batch) : verifyBatch(cert.batch, authorKey);
   if (!batchResult.valid) {
     return { valid: false, error: `Batch invalid: ${batchResult.error}` };
   }

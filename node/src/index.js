@@ -187,9 +187,13 @@ async function main() {
     .then(r => { if (r.resumed > 0) log.notice(`Chunked upload finalize resumed: ${r.resumed} sessions`); })
     .catch(err => log.error(`Chunked upload finalize resume failed: ${err?.stack || err}`));
 
-  // 8c. One-shot api_endpoint reconcile — announces TIP_API_ENDPOINT on
-  // chain when the nodes row disagrees. No-op when unconfigured.
-  initEndpointAnnounce({ dag, config, governanceService: app.locals.governanceService });
+  // 8c. api_endpoint reconcile: once the node is ready, announces
+  // TIP_API_ENDPOINT on chain and retries until the nodes row shows it.
+  // No-op when unconfigured.
+  initEndpointAnnounce({
+    dag, config, governanceService: app.locals.governanceService,
+    isReady: () => !consensus || typeof consensus.joinState !== "function" || consensus.joinState() === "ready",
+  });
 
   // 9. Start listening
   server.listen(config.port, () => {

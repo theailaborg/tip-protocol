@@ -300,3 +300,54 @@ def test_actions_taken_before_a_key_change_still_verify_after_it(w):
     assert ta.verify_evidence(w.bundle(req, out), w.directory).status == ta.VALID
     # New actions under the Mandate signed with the retired key stop.
     assert w.submit(w.edit())["receipt"]["body"]["decision"] == "rejected"
+
+
+# --- Proof Mandates for an agent's revocation must still be in force ---------
+
+def test_agent_revocation_refused_when_its_proof_mandate_has_expired(w):
+    own = ta.issue_revocation(w.agent, w.agent_id, w.child_id, T0 + HOUR)
+    # The root and child Mandates run from T0 - HOUR to T0 + HOUR.
+    assert w.directory.publish_revocation(own, T0 + HOUR, [w.root, w.child]) is None
+    assert w.directory.publish_revocation(own, T0 + HOUR - 1, [w.root, w.child]) is not None
+
+
+def test_agent_revocation_refused_before_its_proof_mandate_starts(w):
+    own = ta.issue_revocation(w.agent, w.agent_id, w.child_id, T0 - 2 * HOUR)
+    assert w.directory.publish_revocation(own, T0 - 2 * HOUR, [w.root, w.child]) is None
+
+
+def test_agent_revocation_refused_when_its_proof_mandate_was_revoked(w):
+    cut = ta.issue_revocation(w.principal, w.principal_id, w.root_id, T0 - 10)
+    assert w.directory.publish_revocation(cut, T0 - 10) is not None
+    own = ta.issue_revocation(w.agent, w.agent_id, w.child_id, T0)
+    assert w.directory.publish_revocation(own, T0, [w.root, w.child]) is None
+
+
+def test_revocation_of_the_proof_takes_effect_from_its_own_time(w):
+    cut = ta.issue_revocation(w.principal, w.principal_id, w.root_id, T0 + 100)
+    assert w.directory.publish_revocation(cut, T0 + 100) is not None
+    before = ta.issue_revocation(w.agent, w.agent_id, w.child_id, T0)
+    assert w.directory.publish_revocation(before, T0, [w.root, w.child]) is not None
+    after = ta.issue_revocation(w.agent, w.agent_id, "a" * 64, T0 + 200)
+    assert w.directory.publish_revocation(after, T0 + 200, [w.root, w.child]) is None
+
+
+def test_agent_revocation_refused_after_the_principal_stops_all(w):
+    stop = ta.issue_stop_all(w.principal, w.principal_id, T0 - 10)
+    assert w.directory.publish_stop(stop, T0 - 10) is not None
+    own = ta.issue_revocation(w.agent, w.agent_id, w.child_id, T0)
+    assert w.directory.publish_revocation(own, T0, [w.root, w.child]) is None
+
+
+def test_a_revocation_from_a_stranger_does_not_end_the_proof(w):
+    stranger = ta.issue_revocation(w.impostor, w.impostor_id, w.root_id, T0 - 10)
+    assert w.directory.publish_revocation(stranger, T0 - 10) is not None
+    own = ta.issue_revocation(w.agent, w.agent_id, w.child_id, T0)
+    assert w.directory.publish_revocation(own, T0, [w.root, w.child]) is not None
+
+
+def test_agent_revocation_refused_when_the_principal_tip_id_is_revoked(w, monkeypatch):
+    monkeypatch.setattr(w.directory, "identity_revoked_at",
+                        lambda identity: T0 - 10 if identity == w.principal_id else None)
+    own = ta.issue_revocation(w.agent, w.agent_id, w.child_id, T0)
+    assert w.directory.publish_revocation(own, T0, [w.root, w.child]) is None

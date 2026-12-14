@@ -6,6 +6,7 @@ const invitedSchema = require("../schemas/org-member-invited");
 const cancelledSchema = require("../schemas/org-member-invite-cancelled");
 const addedSchema = require("../schemas/org-member-added");
 const removedSchema = require("../schemas/org-member-removed");
+const rolesChangedSchema = require("../schemas/org-member-roles-changed");
 const roster = require("../schemas/_org-members");
 const { schemaError } = require("../schemas/_common");
 const { validateTransaction } = require("../validators/tx-validator");
@@ -19,6 +20,8 @@ function _view(row) {
     org_tip_id: row.org_tip_id,
     member_tip_id: row.member_tip_id,
     role: row.role,
+    extra_roles: roster.decodeExtraRoles(row.extra_roles),
+    roles: roster.rolesOf(row),
     status: row.status,
     invited_at: row.invited_at,
     accepted_at: row.accepted_at ?? null,
@@ -26,11 +29,16 @@ function _view(row) {
     removed_at: row.removed_at ?? null,
     remove_tx_id: row.remove_tx_id ?? null,
     removed_by: row.removed_by ?? null,
+    roles_changed_at: row.roles_claim != null ? Number(row.roles_claim) : null,
   };
 }
 
 function createOrgMemberService({ dag, config, submitTx, seatAllowance }) {
-  const deps = () => ({ dag, activationMs: config && config.orgMembersActivationMs });
+  const deps = () => ({
+    dag,
+    activationMs: config && config.orgMembersActivationMs,
+    rolesChangeActivationMs: config && config.orgMemberRolesChangeActivationMs,
+  });
 
   // Seats the org may fill right now: the operator's allowance (free limit
   // without a plan or a billing service), never above the consensus ceiling.
@@ -121,12 +129,16 @@ function createOrgMemberService({ dag, config, submitTx, seatAllowance }) {
       org_tip_id: body.org_tip_id,
       member_tip_id: body.member_tip_id,
       role: body.role,
+      // Absent, never [], when there is one role (strip rule).
+      ...(body.extra_roles != null ? { extra_roles: [...body.extra_roles] } : {}),
       invited_at: body.invited_at,
     }, body.signature);
     _hold(body.org_tip_id, "inv", body.member_tip_id);
-    log.info(`Org member invited: ${body.org_tip_id} -> ${body.member_tip_id} (${body.role})`);
+    const roles = [body.role, ...(body.extra_roles || [])];
+    log.info(`Org member invited: ${body.org_tip_id} -> ${body.member_tip_id} (${roles.join(", ")})`);
     return {
       org_tip_id: body.org_tip_id, member_tip_id: body.member_tip_id, role: body.role,
+      extra_roles: body.extra_roles ? [...body.extra_roles] : [], roles,
       invite_tx_id: tx.tx_id, invited_at: body.invited_at, proposed_at: tx.timestamp, confirmation: "proposed",
     };
   }
@@ -186,6 +198,27 @@ function createOrgMemberService({ dag, config, submitTx, seatAllowance }) {
     };
   }
 
+  // The organization alone changes an active member's roles (2.9.26).
+  function changeRoles({ urlTipId, body }) {
+    rolesChangedSchema.validateRequest(body, { ...deps(), urlTipId });
+    const tx = _submit(TX_TYPES.ORG_MEMBER_ROLES_CHANGED, {
+      org_tip_id: body.org_tip_id,
+      member_tip_id: body.member_tip_id,
+      add_tx_id: body.add_tx_id,
+      role: body.role,
+      // Absent, never [], when there is one role (strip rule).
+      ...(body.extra_roles != null ? { extra_roles: [...body.extra_roles] } : {}),
+      changed_at: body.changed_at,
+    }, body.signature);
+    const roles = [body.role, ...(body.extra_roles || [])];
+    log.info(`Org member roles changed: ${body.member_tip_id} in ${body.org_tip_id} -> ${roles.join(", ")}`);
+    return {
+      org_tip_id: body.org_tip_id, member_tip_id: body.member_tip_id, add_tx_id: body.add_tx_id,
+      role: body.role, extra_roles: body.extra_roles ? [...body.extra_roles] : [], roles,
+      roles_tx_id: tx.tx_id, changed_at: body.changed_at, proposed_at: tx.timestamp, confirmation: "proposed",
+    };
+  }
+
   const PAGE_MAX = 500;
   // Optional ?limit=1..PAGE_MAX&offset=0..: each list comes back as that window,
   // with totals in `page`. Without limit the whole roster comes back, as before.
@@ -214,7 +247,11 @@ function createOrgMemberService({ dag, config, submitTx, seatAllowance }) {
         cancelled: rows.filter(r => r.status === ORG_MEMBER_STATUS.CANCELLED),
       } : {}),
     };
-    const out = { org_tip_id: orgTipId, ...(await _seatsView(orgTipId)), roles: ORG_MEMBER_ROLES };
+    const out = {
+      org_tip_id: orgTipId, ...(await _seatsView(orgTipId)), roles: ORG_MEMBER_ROLES,
+      // From this time an organization may change a member's roles (2.9.26).
+      roles_change_from_ms: roster.rolesChangeActivationMs(deps()),
+    };
     const totals = {};
     for (const [key, list] of Object.entries(lists)) {
       totals[`${key}_total`] = list.length;
@@ -247,7 +284,7 @@ function createOrgMemberService({ dag, config, submitTx, seatAllowance }) {
     };
   }
 
-  return { invite, cancelInvite, accept, remove, listMembers, listInvites, listMemberships };
+  return { invite, cancelInvite, accept, remove, changeRoles, listMembers, listInvites, listMemberships };
 }
 
 module.exports = { createOrgMemberService };

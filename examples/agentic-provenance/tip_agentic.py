@@ -406,23 +406,66 @@ class IdentityDirectory:
 
     def _delegated_keys(self, mandates: Iterable[dict], at_ms: int) -> set[str]:
         """Agent keys that a registered TIP-ID delegated to, directly or down a
-        chain of signed Mandates. Self-made keys with self-signed Mandates are
-        not included, so a fresh key cannot vouch for itself."""
+        chain of signed Mandates, as of `at_ms`. Self-made keys with
+        self-signed Mandates are not included, so a fresh key cannot vouch
+        for itself.
+
+        A Mandate counts as proof only while it is in force at `at_ms`: inside
+        its not_before/expires_at window, not revoked by a published
+        revocation signed by its issuer or by an issuer above it, not ended by
+        its principal's Stop All, and with the principal's TIP-ID not revoked.
+        An expired, revoked or stopped Mandate cannot be used to publish
+        revocations.
+        """
         signed = [m for m in mandates if isinstance(m, dict) and isinstance(m.get("body"), dict)
+                  and m["body"].get("schema") == SCHEMA and m["body"].get("type") == "delegation"
                   and isinstance(m["body"].get("issuer_key"), str)
-                  and isinstance(m["body"].get("subject_key"), str) and _verify_record(m, "issuer_key")]
-        keys = {m["body"]["subject_key"] for m in signed
-                if str(m["body"].get("issuer", "")).startswith("tip://id/")
-                and self.key_valid_at(m["body"]["issuer"], m["body"]["issuer_key"], at_ms) is True}
+                  and isinstance(m["body"].get("subject_key"), str)
+                  and _amount(m["body"].get("not_before")) and _amount(m["body"].get("expires_at"))
+                  and m["body"]["not_before"] <= at_ms < m["body"]["expires_at"]
+                  and _verify_record(m, "issuer_key")]
+        # Published revocations in effect at at_ms: target -> signing keys.
+        revoked_by: dict[str, set[str]] = {}
+        for record, published_at in self._revocations.values():
+            r = record["body"]
+            if _amount(r.get("revoked_at")) and max(r["revoked_at"], published_at) <= at_ms:
+                revoked_by.setdefault(r.get("target"), set()).add(r.get("issuer_key"))
+
+        def revoked(m: dict, above: set[str]) -> bool:
+            return bool(revoked_by.get(record_id(m), set()) & above)
+
+        # Each delegated key remembers the keys above it, so a revocation by
+        # any issuer up the chain ends the links below it.
+        above_of: dict[str, set[str]] = {}
+        for m in signed:
+            b = m["body"]
+            issuer = str(b.get("issuer", ""))
+            if not issuer.startswith("tip://id/"):
+                continue
+            if self.key_valid_at(issuer, b["issuer_key"], at_ms) is not True:
+                continue
+            gone = self.identity_revoked_at(issuer)
+            if gone is not None and gone <= at_ms:
+                continue
+            issued = b.get("issued_at", b["not_before"])
+            if self.stop_in_effect(issuer, at_ms, issued if _amount(issued) else None) is not None:
+                continue
+            above = {b["issuer_key"]}
+            if revoked(m, above):
+                continue
+            above_of.setdefault(b["subject_key"], above)
         grew = True
         while grew:
             grew = False
             for m in signed:
                 b = m["body"]
-                if b["issuer_key"] in keys and b["subject_key"] not in keys:
-                    keys.add(b["subject_key"])
+                if b["issuer_key"] in above_of and b["subject_key"] not in above_of:
+                    above = above_of[b["issuer_key"]] | {b["issuer_key"]}
+                    if revoked(m, above):
+                        continue
+                    above_of[b["subject_key"]] = above
                     grew = True
-        return keys
+        return set(above_of)
 
     def publish_stop(self, record: dict, at_ms: int) -> str | None:
         """Accept a principal's signed Stop All record.

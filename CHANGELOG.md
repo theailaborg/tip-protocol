@@ -9,6 +9,263 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+**Node 2.9.26: an organization changes a team member's roles** (new tx type, gated on
+`ORG_MEMBER_ROLES_CHANGE.ACTIVATION_MS` = 2026-12-15 20:00 UTC; every node, partners
+included, on 2.9.26 before it)
+- `ORG_MEMBER_ROLES_CHANGED`, signed by the organization alone (founder, 2026-12-13),
+  sets an active member's `role` and optional `extra_roles` with the same rules as an
+  invite (`ORG_MEMBER_ROLES` order, each once, at most four extras). Signed payload:
+  `add_tx_id`, `changed_at`, `extra_roles` (when present), `member_tip_id`,
+  `org_tip_id`, `role`. `POST /v1/identity/:org/members/roles`.
+- Refused: before activation (`roles_change_not_open`, exactly as a node without this
+  code refuses an unknown tx type), a membership that is not active, a signature not
+  by the organization, the same roles (`roles_unchanged`), a `changed_at` older than
+  15 minutes or not later than the last change applied (`roles_change_stale`), and a
+  second change or a change after a removal of the same membership in one batch.
+- `org_members.roles_claim` (migration 029) holds the last applied `changed_at`. It is
+  strip-when-absent in the canonical row, so every row never changed hashes as before.
+- `GET /v1/identity/:org/members` adds `roles_change_from_ms`; each row adds
+  `roles_changed_at`. The oversight desk list reads all of a member's roles.
+
+**Organization key files: 12 recovery words and a VP handover** (scripts only; no
+consensus, schema or validation change, nodes never read these files)
+- `register-org.js` locks the organization key file with 12 random BIP39 words
+  (`tip-key-export-v3`, the same PBKDF2-SHA256 200k and AES-256-GCM as v2, only the
+  password differs) instead of the date of incorporation or founding. The file never
+  carries that date: no `incorporated` field, and a guard in `scripts/org-key-file.js`
+  refuses a date field, a value equal to the date, or a warning that names it. The
+  date is still used for the dedup proof and the Lab ledger.
+- By default the script hands the written file and its 12 words to the VP
+  (`scripts/vp-recovery-handover.js`, `POST <vp-url>/api/recovery/handover`, signed
+  with the approving VP key like the Lab ledger calls), prints the handover link and
+  its expiry for the organization's registered approver, deletes the local key file
+  and does not print the words. `--vp-url` is required unless `--no-handover`, which
+  keeps the file and prints the words once. If the handover fails, the file stays and
+  the words are printed once.
+- `readKeyFile` opens v3 files with the words and still opens v2 files with the date.
+  `register-node.js --operator-key-phrase`, `generate-link-claim.js --key-phrase` and
+  `attach-org-registry.js --org-key-phrase` take the words; the date options remain
+  for older files. `lab-org-id.js --confirm` also accepts `--lab-id`, `--tip-id` and
+  `--dedup-hash`, so a lost confirmation can be re-sent after the key file is gone.
+
+**Node 2.9.25: several roster roles for one team member** (commit rule, gated on
+`ORG_MEMBER_EXTRA_ROLES.ACTIVATION_MS` = 2026-12-13 20:00 UTC; every node, partners
+included, on 2.9.25 before it)
+- `ORG_MEMBER_INVITED` may carry an optional signed `extra_roles` next to `role`, for
+  example `"role": "author", "extra_roles": ["editor", "reviewer"]`. It is bound into
+  the signed payload only when present and only for a tx stamped at or after the
+  activation time, so every one-role invite and every existing signature is unchanged
+  (the `ORG_MEMBER_INVITED:base` vector still holds).
+- Before the activation time a node ignores the field everywhere (signature, checks,
+  storage), exactly as 2.9.24 does, so a fleet mixing 2.9.24 and 2.9.25 commits the
+  same rows and the same state root through the whole rollout. Checked by
+  `tests/sim/roster-extra-roles-mixed-sim.js` against the 2.9.24 code. From the
+  activation time a 2.9.24 node would refuse an invite with extra roles, so the
+  upgrade must finish first.
+- Rules: 1 to 4 roster roles other than `role`, each once, in roster order
+  (`400 extra_roles_invalid`). Before the activation time the API answers
+  `409 extra_roles_not_open`. `TIP_ORG_MEMBER_EXTRA_ROLES_ACTIVATION_MS` overrides it
+  on an isolated cluster.
+- Storage: `org_members.extra_roles` (migration 028), the roles joined by ",", in the
+  canonical row only when present, so every existing row keeps its hash.
+- API: roster rows (`/members`, `/invites`, `/memberships`) gain `extra_roles` (`[]`
+  when none) and `roles` (main role first); `authors_resolved[]` gains `member_roles`.
+  The review desk accepts a member whose roles include `reviewer`.
+
+### Changed
+
+**Node 2.9.24: a restarted node fetches the certificates it missed**
+(no commit-rule change, no activation date, no new message type; nodes may
+upgrade one at a time and mix 2.9.23 and 2.9.24)
+- A node that was down for a few seconds missed the certificates made
+  meanwhile; later certificates naming them were parked and an anchor reaching
+  them waited, then was skipped on that node only. Nothing fetched them.
+- Now, every 5 seconds, a certificate parked for a missing parent for more than
+  3 seconds, or an anchor waiting for missing certificates, makes the node pull
+  certificates from just below the gap from one peer (rotating), through the
+  ordinary catch-up sync request and the shared certificate check. Parked
+  certificates and the parked anchor then resume. Counted under `backfill` in
+  the consensus stats.
+
+**Node 2.9.23: shared certificate checks, no lost records on restart, peer redial, history audit**
+(no commit-rule change, no activation date, no change to messages between
+nodes; nodes may upgrade one at a time and mix 2.9.22 and 2.9.23)
+- Every path that stores a certificate (gossip, catch-up sync, snapshot
+  install) now applies the same certificate checks. Refusals are logged and
+  counted (`certs_rejected` in sync and snapshot stats). A batch a node already
+  checked on arrival is not signature-checked again inside its certificate.
+- When a node re-adopts its own certificate for a round, transactions of the
+  batch it had cut for that round go back to the mempool instead of being
+  dropped (#371).
+- A restarted node finds its own recent certificates whose transactions never
+  committed and keeps requeueing them (#363).
+- A node redials every configured peer it is not connected to, on every
+  peer-health tick, not only when it has no peers at all.
+- A node with `TIP_API_ENDPOINT` announces it once it is ready and retries
+  (1 minute, doubling to 10 minutes) until the chain shows it (#350).
+- `GET /v1/debug/history-digest?from=&to=` fingerprints a node's committed
+  history over a round range; `node/scripts/compare-history.js` compares
+  several nodes and finds the first round where they differ.
+- A read-only shadow of the next commit rule runs beside the current one and
+  never orders, writes or sends anything. Its decisions and their agreement
+  with the current rule are under `bullshark.shadow` in the stats, and
+  `GET /v1/debug/shadow-digest?from_wave=&to_wave=` fingerprints them for
+  comparing nodes. `TIP_SHADOW_DECIDE=0` turns it off.
+
+**Node 2.9.22: the score change check starts on 2026-12-16**
+(commit-rule change, activation `SCORE_CAUSE_CHECK_ACTIVATION_MS` = 2026-12-16
+15:00 UTC on the round's certificate time, moved from 2027-01-06; every node
+must run 2.9.22 before 2026-12-16 15:00 UTC)
+- Only the start date of the 2.9.20 check changes. Every mainnet node has run
+  the check in count-only mode since 2.9.20, and it counted no mismatches, so it
+  starts three weeks earlier.
+- Do not run any node on 2.9.20 or 2.9.21 between 2026-12-16 15:00 UTC and
+  2027-01-06 15:00 UTC: those releases would judge score changes in that window
+  by the old start date.
+
+**Node 2.9.21: consensus messages cross missing links, handshake v2, optional secret network key**
+(network change, no commit-rule change, no activation date; every node should
+run it before the rollout steps below)
+- A node accepts consensus messages that an authenticated neighbor forwards,
+  so a node with a missing direct link to another node still reaches quorum.
+  Forwarding happens only where a direct link is missing and adds no traffic.
+  Counted in `tip_network_gossip_relayed_total`.
+- Peers authenticate with a challenge-response handshake (v2,
+  `/tip/handshake/2.0.0`), and every reconnect runs the full handshake. Trust
+  belongs to the connection that completed it. Nodes still speak the older
+  handshake to nodes that have not upgraded until `TIP_HANDSHAKE_REQUIRE_V2=true`.
+- Optional secret network key per node, `TIP_P2P_KEY_MODE=secret` (default
+  `derived`, as before; key file `<data dir>/p2p-ed25519.key`, override
+  `TIP_P2P_KEY_FILE`). Nodes announce their network identity in a signed
+  message, so peers recognize it across the network. `TIP_BOOTSTRAP_PEERS`
+  entries may be addresses without a `/p2p/` part.
+- Rollout order: (1) every node on 2.9.21; (2) once
+  `tip_network_handshakes_v1_completed_total` stays 0, `TIP_HANDSHAKE_REQUIRE_V2=true`
+  on every node; (3) address-only `TIP_BOOTSTRAP_PEERS`; (4) secret keys one
+  node at a time. A secret-key node uses handshake v2 only. To undo step 4,
+  set `derived` again on 2.9.21; do not go back to an earlier release.
+- New metrics: `tip_network_handshakes_v2_completed_total`,
+  `tip_network_handshakes_v1_completed_total`, `tip_network_handshakes_v1_refused_total`,
+  `tip_network_handshake_busy_replies_total`, `tip_network_p2p_key_secret`,
+  `tip_network_p2p_bindings_known`, `tip_network_gossipsub_internals_ok`,
+  `tip_network_gossip_stream_gate` and others in `/metrics`.
+- `register-node.js` writes `TIP_BOOTSTRAP_PEERS` entries as addresses without
+  the `/p2p/` part, so they stay valid when a node changes its network key.
+- Grafana TIP Networking dashboard: new section for handshake versions,
+  relayed messages, ignored gossip, connection guards and network keys, to
+  follow the rollout.
+- `@chainsafe/libp2p-gossipsub` is pinned to 14.1.2.
+- `/v1/debug/committee` no longer fails with a server error.
+
+**Node 2.9.20: Score changes are checked against the record that caused them**
+(commit-rule change, activation `SCORE_CAUSE_CHECK_ACTIVATION_MS` = 2027-01-06
+15:00 UTC on the round's certificate time, env `TIP_SCORE_CAUSE_CHECK_ACTIVATION_MS`;
+every node must run the release before the activation)
+- From the activation a `SCORE_UPDATE` commits only when it matches the record
+  that caused it. Before the activation nothing is refused: a mismatch is
+  logged and counted in `tip_commit_score_cause_mismatches_total`, so operators
+  can see it ahead of time. Refusals after the activation are counted in
+  `tip_commit_score_cause_rejected_total`. History replays unchanged.
+- The clean-record bonus measures its window from the start of the UTC day.
+
+**register-node.js writes every founding node into `TIP_BOOTSTRAP_PEERS`**
+(registration script only, no node change)
+- The generated env used to list only the node named by `--node-url`, so a new
+  node depended on that one peer to join and staff added the others by hand.
+  It now lists every active founding node: the target first, then the rest
+  from `/v1/nodes`, each address read from that node's `/health`. A founding
+  node that does not answer within 15 s is named in the output for the
+  operator to add; if `/v1/nodes` cannot be read, the target alone is written,
+  as before.
+
+### Fixed
+
+**Test bundles carry the test genesis** (bundle script only, no node change)
+- `make-secure-bundle.sh` dropped a `genesis.json` placed in a
+  `generated/<partner>/` folder, so a test partner's deploy stopped at the
+  genesis check. It now ships it when present; mainnet folders hold none, so
+  mainnet bundles are unchanged. The partner README no longer says
+  "production" in a test bundle and names the files as they appear in the zip.
+
+**Node 2.9.18: Oversight no longer counts an escalated review as waiting on
+the creator** (oversight view only, no consensus change, mixed versions are
+safe)
+- A review can stay `confirmed` after its dispute is filed. On mainnet two
+  such reviews showed as "the creator window ended but the dispute was not
+  opened" and as waiting on the creator, though their disputes were open.
+  `GET /v1/oversight` now skips a confirmed review whose post already has a
+  `CONTENT_DISPUTED`, the same check the escalation trigger makes.
+
+### Added
+
+**Node 2.9.19: Lab-issued organizations** (commit-rule change, activation
+`LAB_ISSUED_ORGS.ACTIVATION_MS` = 2026-12-09 17:00 UTC, env `TIP_LAB_ISSUED_ORGS_ACTIVATION_MS`;
+migration 027; every node must run the release before a Lab-issued registration is sent)
+- An organization with no registry number yet registers with a Lab-issued ID
+  (`TIPORG-<CC>-<12>-<2>`). `register-org.js --lab-issued --vp-url …`
+  generates it, reserves it in the VP's ledger (signed with the VP key; an
+  unreachable or refusing VP stops the run), registers, waits for the identity to
+  commit, and only then confirms the TIP-ID to the VP. Only the dedup hash reaches
+  the chain, and the identity carries the signed, optional
+  `org_id_basis: "lab_issued"`. `scripts/lab-org-id.js` checks an ID, re-sends a
+  confirmation once the identity is on chain, or voids a reservation that never
+  reached the chain (the void carries `founded_on`, so the VP can refuse a typed
+  date that differs from the reservation). Reference: `docs/ORGANIZATION_IDS.md`.
+- `ORG_REGISTRY_ATTACHED` adds the real registry number's dedup hash to the
+  same TIP-ID once the organization has one, and sets `org_id_basis` to
+  `registry`. Signed by the VP that registered the org, cosigned by the org
+  (`POST /v1/identity/:tipId/registry`, `scripts/attach-org-registry.js`).
+- `GET /v1/identity/:tipId` returns `org_id_basis` for organizations, and
+  `GET /v1/content/:ctid` carries it on `publisher` and each `authors_resolved`
+  entry. Key recovery takes an optional, canonical `dedup_hash` so an attached org
+  can prove either hash.
+- Migration 027 adds the nullable `identities.org_id_basis`, hashed only when
+  set, so existing identities keep their state-root leaf and signed bytes.
+- The US state-number scheme now requires a real state code (`US-AI-…` no longer passes).
+- From the same activation a dedup hash must be canonical (no leading zero, below
+  the BN254 field order). A padded copy of a registered hash passed its proof and
+  missed the dedup check, so it could have minted a second identity.
+
+**Node 2.9.17: oversight view for the operator** (read only, no consensus change and no
+activation; mixed versions are safe)
+- `GET /v1/oversight`, always behind `TIP_OVERSIGHT_TOKEN` (403 when unset,
+  401 without the bearer). One snapshot of every open content review (reviewer,
+  age, when the 48h SLA hands it back, no-shows on the post, earlier
+  reviewers), posts waiting or coming up, reviews waiting on the creator, every
+  open jury and expert panel with each seat's commit and reveal state, whether
+  a verdict is still reachable, per-person workload and missed deadlines,
+  opted-in pool sizes, the review desk roster, and an attention list. It reads
+  committed state with the protocol's own helpers and constants and emits
+  nothing.
+- Flags two ways a case can stall today: a dispute with no jury summoned (too
+  few opted-in jurors, or the 24h auto-escalation, which files the dispute
+  without drawing a jury), and a reveal deadline well past with no verdict.
+- `TIP_OVERSIGHT_TOKEN` added to `.env.example` and to the credentials the
+  node env generator never writes.
+- Bounded cost, since the node is single-threaded and consensus shares the
+  thread: one snapshot per 30s however many tabs ask; pool counts at most
+  every 10 minutes and only up to 5,000 identities (listing every identity
+  costs the square of the count); "can a reviewer be drawn" stops at the
+  first match. Measured: 2 ms at mainnet size, about 20 ms at 190,000 txs and
+  5,000 identities, about 130 ms at 200,000 and 20,000 (5.6 s before the
+  bounds).
+
+### Fixed
+
+**Node 2.9.17: Jury History, the Inbox dashboard and the dispute list no longer crash on a
+second row** (API reads only, no consensus change, mixed versions are safe)
+- Eight read paths sorted transactions with `timestamp.localeCompare`, but tx
+  timestamps are epoch ms numbers, so any list with two rows threw. Jury
+  History failed for anyone summoned to a second case. Because the dashboard
+  and the dispute list's appeal offers walk every verdict of the last 48 hours,
+  one verdict on a post with two disputes broke `/v1/users/:tip_id/dashboard`
+  and `/v1/disputes?tip_id=` for every user. A reviewer who disputed twice in
+  one review window lost their review history.
+- They now sort numerically (newest or oldest first as before) with `tx_id`
+  as a stable tie-break. Covered by `tests/services/dispute-sort-numeric.test.js`.
+
 ### Changed
 
 **Node 2.9.16: lookups by TIP-ID and CTID read per-owner lists** (API time

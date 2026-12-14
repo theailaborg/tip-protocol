@@ -20,7 +20,7 @@ const rules = require("../validators/business-rules");
 const { createUrlTakeovers } = require("./url-takeovers");
 const { subjectTipIds } = require("../tx-attribution");
 const { createRegisteredAgain, isNeverACopy } = require("./registered-again");
-const { withTxId, buildPrescanDescriptor } = require("./helpers");
+const { withTxId, buildPrescanDescriptor, orgIdBasisOf } = require("./helpers");
 const contentType = require("./content-type");
 // Imported via the module reference (not destructured) so tests can
 // jest.spyOn(helpers, "preScanContent") to drive specific tier scenarios.
@@ -887,6 +887,7 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
       tip_id: tipId,
       name: id ? (id.creator_name || null) : null,
       tip_id_type: id ? (id.tip_id_type || TIP_ID_TYPES.PERSONAL) : null,
+      org_id_basis: orgIdBasisOf(id),
     };
   }
 
@@ -912,8 +913,10 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
         extra_roles: Array.isArray(a.extra_roles) ? a.extra_roles : [],
         // Roster role on the signer org (editor, author, ...) when the author is an active member.
         member_role: membership ? membership.role : null,
+        member_roles: membership ? roster.rolesOf(membership) : [],
         tier: sc ? sc.tier.name : null,
         revoked: dag.isRevoked(a.tip_id),
+        org_id_basis: orgIdBasisOf(id),
         relationship,
       };
     });

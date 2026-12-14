@@ -24,7 +24,7 @@ const T0 = 1791266254000;
 
 function inviteRow(id, member, over = {}) {
   return {
-    invite_tx_id: id, org_tip_id: ORG, member_tip_id: member, role: "editor", status: "invited",
+    invite_tx_id: id, org_tip_id: ORG, member_tip_id: member, role: "editor", extra_roles: null, roles_claim: null, status: "invited",
     invited_at: T0, invited_claim: T0 - 500, accepted_at: null, add_tx_id: null,
     removed_at: null, remove_tx_id: null, removed_by: null, ...over,
   };
@@ -108,5 +108,50 @@ describe("org_members on the KnexAdapter", () => {
     await a.flush();
     expect(await a.knex("org_members").count({ n: "*" }).first().then(r => Number(r.n))).toBe(0);
     expect(a.getOrgMembersByOrg(ORG)).toEqual([]);
+  });
+
+  test("a member with several roles keeps them and the state root across a restart", async () => {
+    a.saveOrgMember(inviteRow("inv-3", ALICE, { extra_roles: "author,reviewer" }));
+    await a.flush();
+    const rootBefore = computeStateMerkleRoot(a);
+    a.close();
+    const b = new KnexAdapter("better-sqlite3", { dbName: dbFile }, logStub);
+    await b.migrate();
+    try {
+      expect(b.getOrgMember("inv-3").extra_roles).toBe("author,reviewer");
+      expect(computeStateMerkleRoot(b)).toBe(rootBefore);
+    } finally {
+      b.close();
+    }
+    a = new KnexAdapter("better-sqlite3", { dbName: dbFile }, logStub);
+    await a.migrate();
+  });
+
+  test("a role change (roles_claim) keeps its roles and the state root across a restart", async () => {
+    // Its own database file, so it never shares a connection with the
+    // restart test above.
+    const file = path.join(tmpDir, "roles-change.db");
+    const x = new KnexAdapter("better-sqlite3", { dbName: file }, logStub);
+    await x.migrate();
+    x.saveOrgMember(inviteRow("inv-4", ALICE, {
+      role: "reviewer", extra_roles: "correspondent", roles_claim: T0 + 9_000,
+      status: "active", accepted_at: T0 + 1_000, add_tx_id: "add-4",
+    }));
+    await x.flush();
+    const rootBefore = computeStateMerkleRoot(x);
+    await x.knex.destroy();
+    const y = new KnexAdapter("better-sqlite3", { dbName: file }, logStub);
+    await y.migrate();
+    try {
+      const row = y.getOrgMember("inv-4");
+      expect(row.role).toBe("reviewer");
+      expect(row.extra_roles).toBe("correspondent");
+      expect(Number(row.roles_claim)).toBe(T0 + 9_000);
+      expect(computeStateMerkleRoot(y)).toBe(rootBefore);
+    } finally {
+      clearInterval(x._ffWatchdog); clearInterval(x._parityTimer);
+      clearInterval(y._ffWatchdog); clearInterval(y._parityTimer);
+      await y.knex.destroy();
+    }
   });
 });
