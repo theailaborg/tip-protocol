@@ -290,7 +290,12 @@ that principal and was issued at or before the stop, with a signed refusal
 Receipt; other principals are unaffected. There is no resume record. People
 press a stop when a key or device may be stolen, and the same key could sign a
 resume, so a stop ends every earlier Mandate for good and the principal signs
-new ones afterward (TIP for AI Agents 1.11, Section 23.2, item 17). The stop
+new ones afterward (TIP for AI Agents 1.11, Section 23.2, item 17). A stop
+does not change the key: a new Mandate signed after the stop with the same key
+works. If the key itself may be stolen, the person should change it along with
+the stop, so a thief holding the old key cannot sign a fresh Mandate (Version
+1.12 lets a stop change the principal's key; here that is a separate key
+rotation on the TIP-ID). The stop
 uses the revocation rule: effective time is the later of the declared time and
 first publication, so a back-dated stop cannot turn earlier Receipts invalid.
 A Mandate that claims an issue time at or before the stop stays ended, so it
