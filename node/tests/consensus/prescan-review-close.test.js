@@ -6,6 +6,9 @@
  * auto-confirms made before it: one still in the creator window, and one
  * escalated to an auto dispute that never got a jury (the stuck mainnet
  * shape: duplicate confirm slots and duplicate auto disputes included).
+ * Also: an older finished jury, copies from two nodes at different rounds,
+ * a close aimed at a reviewer's own confirm, and the creator's hand
+ * escalation of a cap review, which has no reviewer to dispute.
  * Runs on the memory store and on SQLite.
  *
  * © 2026 The AI Lab Intelligence Unobscured, Inc.
@@ -53,6 +56,7 @@ const tmpDirs = [];
 afterAll(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 
 function _setup({ sqlite = false } = {}) {
+  const creatorKp = generateMLDSAKeypair();
   let dbPath = ":memory:";
   if (sqlite) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tip-review-close-"));
@@ -66,7 +70,7 @@ function _setup({ sqlite = false } = {}) {
   dag.saveNode({ node_id: NODE_2, name: "n2", public_key: kp2.publicKey, status: "active", registered_at: REG });
   dag.saveVP({ vp_id: VP_ID, name: "VP", jurisdiction: "US", jurisdiction_tier: "green", public_key: "00", status: "active", registered_at: REG });
   dag.saveIdentity({
-    tip_id: CREATOR, region: "US", public_key: "00", root_public_key: "00",
+    tip_id: CREATOR, region: "US", public_key: creatorKp.publicKey, root_public_key: "00",
     vp_id: VP_ID, verification_tier: "T1", founding: false, status: "active", reviewer_consent: false,
     registered_at: REG, tx_id: seedAnchorTx(dag, "REGISTER_IDENTITY", { tip_id: CREATOR }),
   });
@@ -141,7 +145,7 @@ function _setup({ sqlite = false } = {}) {
     return { d1, d2, escalateAt };
   }
 
-  return { dag, scoring, commit, take, submitted, submitted2, trigger, trigger2, stuckInDispute };
+  return { dag, scoring, commit, take, submitted, submitted2, trigger, trigger2, stuckInDispute, creatorKp, config1 };
 }
 
 describe.each([["memory", false], ["sqlite", true]])("review close, no reviewer decided (%s store)", (_label, sqlite) => {
@@ -330,5 +334,108 @@ describe.each([["memory", false], ["sqlite", true]])("review close, no reviewer 
     const against = disputes.listDisputesForTipId(CREATOR).against_me;
     expect(against).toHaveLength(2);
     expect(against.map(d => d.status)).toEqual(["closed_no_decision", "closed_no_decision"]);
+  });
+});
+
+// ── Older juries, copies from two nodes, reviewer slots, and the creator's
+//    hand escalation of a cap review (no reviewer to dispute) ──────────────
+const { createReviewService } = require(path.join(SRC, "services", "review-service"));
+const { signBody } = require(path.join(SHARED, "crypto"));
+
+describe.each([["memory", false], ["sqlite", true]])("review close: more cases (%s)", (_l, sqlite) => {
+  function capWindow(fx, confirmedAt) {
+    fx.trigger.checkPending(CAP_ACTIVATION, 200);
+    const confirms = fx.take(fx.submitted, TX_TYPES.PRESCAN_REVIEW_CONFIRMED);
+    expect(fx.commit(confirms, confirmedAt).committed).toBe(1);
+    return confirms[0].data.review_id;
+  }
+
+  function creatorEscalates(fx, reviewId) {
+    let batch = null;
+    const svc = createReviewService({ dag: fx.dag, scoring: fx.scoring, config: fx.config1,
+      submitTx: () => {}, submitBatch: (b) => { batch = b; } });
+    const sig = signBody({ author_tip_id: CREATOR, ctid: CTID, review_id: reviewId }, fx.creatorKp.privateKey);
+    let error = null;
+    try { svc.dispute(reviewId, { author_tip_id: CREATOR, ctid: CTID, review_id: reviewId, signature: sig }); }
+    catch (e) { error = e; }
+    return { batch, error };
+  }
+
+  test("an older jury from a finished earlier dispute does not block the close", () => {
+    const fx = _setup({ sqlite });
+    const { d1 } = fx.stuckInDispute();
+    seedAnchorTx(fx.dag, TX_TYPES.JURY_SUMMONS, { ctid: CTID, juror_tip_id: REVIEWER_1, is_appeal: false }, d1.timestamp - 10 * DAY);
+    fx.trigger.checkPending(CLOSE_ACTIVATION, 601);
+    const closes = fx.take(fx.submitted, TX_TYPES.PRESCAN_REVIEW_CLOSED);
+    expect(closes).toHaveLength(1);
+    expect(fx.commit(closes, CLOSE_ACTIVATION + 1000).committed).toBe(1);
+  });
+
+  test("two nodes at different rounds and times propose the same close; only one commits across batches", () => {
+    const fx = _setup({ sqlite });
+    fx.trigger.checkPending(CLOSE_ACTIVATION, 500);
+    fx.trigger2.checkPending(CLOSE_ACTIVATION + 7000, 509);
+    const [a] = fx.take(fx.submitted, TX_TYPES.PRESCAN_REVIEW_CLOSED);
+    const [b] = fx.take(fx.submitted2, TX_TYPES.PRESCAN_REVIEW_CLOSED);
+    expect(a.data.review_id).toBe(b.data.review_id);
+    expect(fx.commit([b], CLOSE_ACTIVATION + 8000).committed).toBe(1);
+    expect(fx.commit([a], CLOSE_ACTIVATION + 9000)).toMatchObject({ committed: 0, dropped: 1 });
+  });
+
+  test("a close aimed at a reviewer's own confirm in its window is refused", () => {
+    const fx = _setup({ sqlite });
+    fx.trigger.checkPending(CLOSE_ACTIVATION, 500);
+    const [tx] = fx.take(fx.submitted, TX_TYPES.PRESCAN_REVIEW_CLOSED);
+    fx.dag.savePrescanReview({
+      review_id: "pr_rev", ctid: CTID, creator_tip_id: CREATOR, assigned_reviewer: REVIEWER_1,
+      triggered_at_round: 50, triggered_at_ms: CLOSE_ACTIVATION, state: PRESCAN_REVIEW_STATES.CONFIRMED,
+      confirmed_at_round: 51, confirmed_at_ms: CLOSE_ACTIVATION, suggested_origin: "AG",
+      decision_note: PRESCAN_REVIEW_CAP.AUTO_DECISION_NOTE,
+    });
+    fx.dag.updateContentStatus(CTID, CONTENT_STATUS.PENDING_REVIEW);
+    expect(closedSchema.verifyTx(tx, fx.dag)).toMatchObject({ ok: false, code: "review_not_cap" });
+  });
+
+  test("the creator cannot escalate a cap auto-confirm by hand: there is no reviewer to dispute", () => {
+    const fx = _setup({ sqlite });
+    const slot = capWindow(fx, CLOSE_ACTIVATION - 3600_000);
+    const { batch, error } = creatorEscalates(fx, slot);
+    expect(batch).toBeNull();
+    expect(error).toMatchObject({ code: "review_has_no_reviewer" });
+  });
+
+  // The shape a node before this rule could commit: the creator's hand
+  // escalation of a cap slot, no disputer, no jury.
+  function seedCreatorEscalation(fx, slot, at) {
+    fx.dag.updateContentStatus(CTID, CONTENT_STATUS.DISPUTED);
+    fx.dag.savePrescanReview({ ...fx.dag.getPrescanReview(slot), state: PRESCAN_REVIEW_STATES.ESCALATED_TO_DISPUTE });
+    return seedAnchorTx(fx.dag, TX_TYPES.CONTENT_DISPUTED, {
+      ctid: CTID, auto: true, reason: "creator_disagrees_with_reviewer", disputer_tip_id: null,
+      source_review_id: slot, escalated_by_tip_id: CREATOR, author_tip_id: CREATOR,
+    }, at);
+  }
+
+  test("a creator's hand escalation of a cap slot that never got a jury closes at activation", () => {
+    const fx = _setup({ sqlite });
+    const slot = capWindow(fx, CLOSE_ACTIVATION - 3600_000);
+    seedCreatorEscalation(fx, slot, CLOSE_ACTIVATION - 1800_000);
+    fx.trigger.checkPending(CLOSE_ACTIVATION, 700);
+    const closes = fx.take(fx.submitted, TX_TYPES.PRESCAN_REVIEW_CLOSED);
+    expect(closes).toHaveLength(1);
+    expect(fx.commit(closes, CLOSE_ACTIVATION + 1000).committed).toBe(1);
+    expect(fx.dag.getContent(CTID).status).toBe(CONTENT_STATUS.REGISTERED);
+  });
+
+  test("the same hand escalation with a jury seated is left to the jury", () => {
+    const fx = _setup({ sqlite });
+    const slot = capWindow(fx, CLOSE_ACTIVATION - 3600_000);
+    const at = CLOSE_ACTIVATION - 1800_000;
+    seedCreatorEscalation(fx, slot, at);
+    seedAnchorTx(fx.dag, TX_TYPES.JURY_SUMMONS, { ctid: CTID, juror_tip_id: REVIEWER_1, is_appeal: false }, at + 1);
+    fx.trigger.checkPending(CLOSE_ACTIVATION, 700);
+    expect(fx.submitted).toEqual([]);
+    const tx = { tx_type: TX_TYPES.PRESCAN_REVIEW_CLOSED, data: {
+      review_id: closedSchema.closeReviewId(CTID), ctid: CTID, creator_tip_id: CREATOR, node_id: NODE_1 } };
+    expect(closedSchema.verifyTx(tx, fx.dag)).toMatchObject({ ok: false });
   });
 });
