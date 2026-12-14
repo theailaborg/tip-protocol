@@ -11,6 +11,24 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+**Node 2.9.26: an organization changes a team member's roles** (new tx type, gated on
+`ORG_MEMBER_ROLES_CHANGE.ACTIVATION_MS` = 2026-12-15 20:00 UTC; every node, partners
+included, on 2.9.26 before it)
+- `ORG_MEMBER_ROLES_CHANGED`, signed by the organization alone (founder, 2026-12-13),
+  sets an active member's `role` and optional `extra_roles` with the same rules as an
+  invite (`ORG_MEMBER_ROLES` order, each once, at most four extras). Signed payload:
+  `add_tx_id`, `changed_at`, `extra_roles` (when present), `member_tip_id`,
+  `org_tip_id`, `role`. `POST /v1/identity/:org/members/roles`.
+- Refused: before activation (`roles_change_not_open`, exactly as a node without this
+  code refuses an unknown tx type), a membership that is not active, a signature not
+  by the organization, the same roles (`roles_unchanged`), a `changed_at` older than
+  15 minutes or not later than the last change applied (`roles_change_stale`), and a
+  second change or a change after a removal of the same membership in one batch.
+- `org_members.roles_claim` (migration 029) holds the last applied `changed_at`. It is
+  strip-when-absent in the canonical row, so every row never changed hashes as before.
+- `GET /v1/identity/:org/members` adds `roles_change_from_ms`; each row adds
+  `roles_changed_at`. The oversight desk list reads all of a member's roles.
+
 **Organization key files: 12 recovery words and a VP handover** (scripts only; no
 consensus, schema or validation change, nodes never read these files)
 - `register-org.js` locks the organization key file with 12 random BIP39 words

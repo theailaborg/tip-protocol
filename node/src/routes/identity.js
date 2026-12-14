@@ -170,6 +170,12 @@ function createRouter({ identityService, profileService, keyService, orgMemberSe
     res.status(202).json(orgMemberService.remove({ urlTipId: tipId, body: req.body }));
   }));
 
+  // 2.9.26: the organization changes an active member's roles.
+  router.post("/identity/:tipId/members/roles", asyncHandler((req, res) => {
+    const tipId = decodeURIComponent(req.params.tipId);
+    res.status(202).json(orgMemberService.changeRoles({ urlTipId: tipId, body: req.body }));
+  }));
+
   router.get("/identity/:tipId/invites", asyncHandler((req, res) => {
     const tipId = decodeURIComponent(req.params.tipId);
     res.json(orgMemberService.listInvites(tipId));

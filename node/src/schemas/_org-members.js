@@ -22,7 +22,7 @@
 const { schemaError, assertBounded } = require("./_common");
 const { nowMs } = require("../../../shared/time");
 const {
-  ORG_MEMBERS, ORG_MEMBER_ROLES, ORG_MEMBER_EXTRA_ROLES, ORG_MEMBER_STATUS, TIP_ID_TYPES, CLAIM_MAX_AGE_MS,
+  ORG_MEMBERS, ORG_MEMBER_ROLES, ORG_MEMBER_EXTRA_ROLES, ORG_MEMBER_ROLES_CHANGE, ORG_MEMBER_STATUS, TIP_ID_TYPES, CLAIM_MAX_AGE_MS,
 } = require("../../../shared/constants");
 
 const ROLE_SPEC = Object.freeze({
@@ -64,6 +64,22 @@ function extraRolesActivationMs(opts) {
 
 function extraRolesOpen(atMs, opts) {
   return Number.isFinite(atMs) && atMs >= extraRolesActivationMs(opts);
+}
+
+/**
+ * ORG_MEMBER_ROLES_CHANGED gate, read the same way as the extra-roles gate:
+ * `opts.rolesChangeActivationMs` for tests, then the environment (same
+ * variable as config.orgMemberRolesChangeActivationMs), then the constant.
+ */
+function rolesChangeActivationMs(opts) {
+  if (opts && Number.isFinite(opts.rolesChangeActivationMs)) return opts.rolesChangeActivationMs;
+  const raw = process.env.TIP_ORG_MEMBER_ROLES_CHANGE_ACTIVATION_MS;
+  if (raw !== undefined && raw !== "" && /^\d+$/.test(raw.trim())) return parseInt(raw, 10);
+  return ORG_MEMBER_ROLES_CHANGE.ACTIVATION_MS;
+}
+
+function rolesChangeOpen(atMs, opts) {
+  return Number.isFinite(atMs) && atMs >= rolesChangeActivationMs(opts);
 }
 
 /**
@@ -241,6 +257,8 @@ module.exports = {
   assertRole,
   extraRolesActivationMs,
   extraRolesOpen,
+  rolesChangeActivationMs,
+  rolesChangeOpen,
   assertExtraRoles,
   encodeExtraRoles,
   decodeExtraRoles,

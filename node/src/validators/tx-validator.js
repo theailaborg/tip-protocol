@@ -115,6 +115,13 @@ const SCHEMA = {
       claimed_at: "number", signer_tip_id: "string",
     },
   },
+  [TX_TYPES.ORG_MEMBER_ROLES_CHANGED]: {
+    required: ["org_tip_id", "member_tip_id", "add_tx_id", "role", "changed_at"],
+    types: {
+      org_tip_id: "string", member_tip_id: "string", add_tx_id: "string",
+      role: "string", changed_at: "number",
+    },
+  },
   [TX_TYPES.ORG_REGISTRY_ATTACHED]: {
     required: ["tip_id", "dedup_hash", "zk_proof", "vp_id", "cosignatures"],
     types: { tip_id: "string", dedup_hash: "string", vp_id: "string" },
@@ -594,7 +601,8 @@ function validateBusinessRules(tx, dag = null) {
     case TX_TYPES.ORG_MEMBER_INVITED:
     case TX_TYPES.ORG_MEMBER_INVITE_CANCELLED:
     case TX_TYPES.ORG_MEMBER_ADDED:
-    case TX_TYPES.ORG_MEMBER_REMOVED: {
+    case TX_TYPES.ORG_MEMBER_REMOVED:
+    case TX_TYPES.ORG_MEMBER_ROLES_CHANGED: {
       // Shape only: the schema's buildSigningPayload rejects a malformed
       // body with the same codes the API returns. Roster state (open
       // invite, seat limit, party check) lives in the schema's verifyTx.
@@ -778,7 +786,8 @@ function validateState(tx, dag) {
       break;
     }
 
-    case TX_TYPES.ORG_MEMBER_INVITED: {
+    case TX_TYPES.ORG_MEMBER_INVITED:
+    case TX_TYPES.ORG_MEMBER_ROLES_CHANGED: {
       if (d.org_tip_id && dag.isRevoked(d.org_tip_id)) errors.push(`TIP-ID is revoked: ${d.org_tip_id}`);
       break;
     }
