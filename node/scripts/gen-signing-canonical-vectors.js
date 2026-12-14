@@ -118,6 +118,8 @@ const CASES = [
     template_hash: "b".repeat(64), profile: "cf-web-2", pack_hash: "d".repeat(64),
     captured_at: 1767225600000, signer_tip_id: "tip://id/US-owner", origin_code: "OH",
   }],
+  ["ORG_MEMBER_ROLES_CHANGED", "base", { org_tip_id: "tip://id/GB-org", member_tip_id: "tip://id/IN-member", add_tx_id: "add-deadbeef", role: "editor", changed_at: 1767225600000 }],
+  ["ORG_MEMBER_ROLES_CHANGED", "with_extra_roles", { org_tip_id: "tip://id/GB-org", member_tip_id: "tip://id/IN-member", add_tx_id: "add-deadbeef", role: "editor", extra_roles: ["reviewer", "correspondent"], changed_at: 1767225600000 }],
 ];
 
 function buildCanonical(txType, data) {

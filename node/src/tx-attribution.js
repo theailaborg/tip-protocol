@@ -73,6 +73,7 @@ function subjectTipIds(tx) {
     // ── Multi-party: organization roster ────────────────────────────────
     // Both the org and the person see every step; the remover first.
     case TX_TYPES.ORG_MEMBER_INVITED:
+    case TX_TYPES.ORG_MEMBER_ROLES_CHANGED:
       return _clean([d.org_tip_id, d.member_tip_id]);
     case TX_TYPES.ORG_MEMBER_ADDED:
       return _clean([d.member_tip_id, d.org_tip_id]);

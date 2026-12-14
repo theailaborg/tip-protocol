@@ -167,6 +167,10 @@ function loadConfig() {
     scoreCauseCheckActivationMs: _epochMsOverride("TIP_SCORE_CAUSE_CHECK_ACTIVATION_MS"),
     prescanReviewCapActivationMs: _epochMsOverride("TIP_PRESCAN_REVIEW_CAP_ACTIVATION_MS"),
     authorExtraRolesActivationMs: _epochMsOverride("TIP_AUTHOR_EXTRA_ROLES_ACTIVATION_MS"),
+    // Read again by schemas/_org-members.js, since the signature check has no config.
+    orgMemberExtraRolesActivationMs: _epochMsOverride("TIP_ORG_MEMBER_EXTRA_ROLES_ACTIVATION_MS"),
+    // Read again by schemas/_org-members.js, since the signature check has no config.
+    orgMemberRolesChangeActivationMs: _epochMsOverride("TIP_ORG_MEMBER_ROLES_CHANGE_ACTIVATION_MS"),
     labIssuedOrgsActivationMs: _epochMsOverride("TIP_LAB_ISSUED_ORGS_ACTIVATION_MS"),
 
     // ── Pre-scan (v2 FIX-03) ──────────────────────────────────────────────────

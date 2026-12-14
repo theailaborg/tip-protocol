@@ -442,8 +442,12 @@ const DOCUMENT_MATCH = Object.freeze({
 // Locked .tip.json key file export: the VP app's "tip-key-export-v2" download.
 // Byte layout and KDF parameters must stay identical on both sides or a file
 // written here will not import there (and vice versa).
+// v2 is locked with a date. v3 uses the same layout, locked with a 12-word
+// recovery phrase instead.
 const KEY_FILE_EXPORT = Object.freeze({
   VERSION: "tip-key-export-v2",
+  PHRASE_VERSION: "tip-key-export-v3",
+  PHRASE_LOCK: "recovery-phrase",
   ALGORITHM: "AES-256-GCM-PBKDF2-200k",
   SIG_ALGORITHM: "ML-DSA-65",
   PBKDF2_ITERATIONS: 200_000,
@@ -741,6 +745,9 @@ const TX_TYPES = Object.freeze({
   ORG_MEMBER_INVITE_CANCELLED: "ORG_MEMBER_INVITE_CANCELLED",
   ORG_MEMBER_ADDED: "ORG_MEMBER_ADDED",
   ORG_MEMBER_REMOVED: "ORG_MEMBER_REMOVED",
+  // The organization alone changes an active member's roster roles
+  // (node 2.9.26, gated on ORG_MEMBER_ROLES_CHANGE.ACTIVATION_MS).
+  ORG_MEMBER_ROLES_CHANGED: "ORG_MEMBER_ROLES_CHANGED",
   // A lab_issued org's real registry number, attached to the same TIP-ID.
   // VP-signed, org-cosigned; see schemas/org-registry-attached.js.
   ORG_REGISTRY_ATTACHED: "ORG_REGISTRY_ATTACHED",
@@ -1412,6 +1419,23 @@ const ORG_MEMBERS = Object.freeze({
 // Roster roles are labels only (no permission is attached yet); locked so the
 // chain never carries variants of the same word.
 const ORG_MEMBER_ROLES = Object.freeze(["author", "editor", "contributor", "reviewer", "correspondent"]);
+// A team member's further roles on the roster, next to `role`: optional
+// signed `extra_roles` on ORG_MEMBER_INVITED, absent when there are none
+// (strip rule, so a one-role invite signs and hashes as before). Each role
+// appears once, in ORG_MEMBER_ROLES order, never repeating `role`. Before
+// ACTIVATION_MS every node ignores the field exactly as nodes without this
+// code do, so a mixed fleet agrees; from it the field is signed and stored.
+const ORG_MEMBER_EXTRA_ROLES = Object.freeze({
+  MAX: 4,
+  ACTIVATION_MS: 1797192000000, // 2026-12-13 20:00:00 UTC mainnet activation
+});
+// The organization changes an active member's roles with ORG_MEMBER_ROLES_CHANGED,
+// signed by the organization alone (founder, 2026-12-13). New tx type, so a
+// node without this code rejects it; before ACTIVATION_MS every node rejects
+// it too, so a mixed fleet agrees until all nodes run 2.9.26.
+const ORG_MEMBER_ROLES_CHANGE = Object.freeze({
+  ACTIVATION_MS: 1797364800000, // 2026-12-15 20:00:00 UTC mainnet activation
+});
 // A person's further roles on one post, next to `role`: optional signed
 // `authors[].extra_roles`, absent when there are none (strip rule). Each role
 // appears once, in ORG_MEMBER_ROLES order. New commit rule, so epoch-gated.
@@ -1432,9 +1456,18 @@ const KEY_RETIREMENT_ACTIVATION_MS = 1791504000000; // 2026-10-09 00:00:00 UTC m
 // the current key could otherwise keep its window open past the owner's
 // recovery. API-enforced always; commit-enforced from the activation above.
 const KEY_ROTATION_MAX_LEAD_MS = 24 * 60 * 60 * 1000;
+// Restart back-fill: a certificate parked for a missing parent longer than
+// BACKFILL_AFTER_MS makes the node pull certificates from a peer from just
+// below the gap (the catch-up sync request), checked every BACKFILL_INTERVAL_MS.
+const BACKFILL_AFTER_MS = 3000;
+const BACKFILL_INTERVAL_MS = 5000;
+// A node with TIP_API_ENDPOINT announces it on chain once it is ready, retrying
+// until the chain shows it: first after a minute, doubling up to every 10 minutes.
+const ENDPOINT_ANNOUNCE_RETRY_FIRST_MS = 60 * 1000;
+const ENDPOINT_ANNOUNCE_RETRY_MAX_MS = 10 * 60 * 1000;
 // Score changes must match the record that caused them. Before this instant
 // (judged on the round's certificate time) mismatches are only counted.
-const SCORE_CAUSE_CHECK_ACTIVATION_MS = 1799247600000; // 2027-01-06 15:00:00 UTC mainnet activation
+const SCORE_CAUSE_CHECK_ACTIVATION_MS = 1797433200000; // 2026-12-16 15:00:00 UTC mainnet activation (was 2027-01-06, moved in 2.9.22)
 // An email record's origin is never scanned and nobody else can see the email, so
 // nothing public may hang off it: no links, no verify, no dispute. New reject rules.
 const EMAIL_PRIVATE_ACTIVATION_MS = 1793963700000; // 2026-11-06 11:15:00 UTC mainnet activation
@@ -1539,11 +1572,17 @@ module.exports = {
   KEY_RETIREMENT_GRACE_MS,
   KEY_RETIREMENT_ACTIVATION_MS,
   SCORE_CAUSE_CHECK_ACTIVATION_MS,
+  BACKFILL_AFTER_MS,
+  BACKFILL_INTERVAL_MS,
+  ENDPOINT_ANNOUNCE_RETRY_FIRST_MS,
+  ENDPOINT_ANNOUNCE_RETRY_MAX_MS,
   KEY_ROTATION_MAX_LEAD_MS,
   EMAIL_PRIVATE_ACTIVATION_MS,
   EMAIL_SEALS_REQUIRED_ACTIVATION_MS,
   SEALED_REQUEUE_ACTIVATION_MS,
   ORG_MEMBER_ROLES,
+  ORG_MEMBER_EXTRA_ROLES,
+  ORG_MEMBER_ROLES_CHANGE,
   AUTHOR_EXTRA_ROLES,
   ORG_MEMBER_STATUS,
   PARENT_URL_LOOKUP,

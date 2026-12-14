@@ -1674,6 +1674,8 @@ class KnexAdapter {
       org_tip_id: rec.org_tip_id,
       member_tip_id: rec.member_tip_id,
       role: rec.role,
+      extra_roles: rec.extra_roles ?? null,
+      roles_claim: rec.roles_claim ?? null,
       status: rec.status,
       invited_at: rec.invited_at,
       invited_claim: rec.invited_claim ?? null,
@@ -1969,6 +1971,7 @@ class KnexAdapter {
   getCommit(round) { return this.mirror.getCommit(round); }
   getLatestCommit() { return this.mirror.getLatestCommit(); }
   getCommitsFromRound(from) { return this.mirror.getCommitsFromRound(from); }
+  getCommitsInRoundRange(from, to, limit) { return this.mirror.getCommitsInRoundRange(from, to, limit); }
   getLatestConsensusIndex() { return this.mirror.getLatestConsensusIndex(); }
 
   setConsensusMeta(key, value) {

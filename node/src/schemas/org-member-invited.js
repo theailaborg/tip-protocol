@@ -15,6 +15,12 @@
  *   org_tip_id     string  tip://id/... the inviting organization (signer)
  *   role           string  roster role token (e.g. "author")
  *
+ * From ORG_MEMBER_EXTRA_ROLES.ACTIVATION_MS (on the frozen tx.timestamp) a
+ * fifth field is signed when present, and only then:
+ *   extra_roles    string[] further roster roles, ORG_MEMBER_ROLES order
+ * Before that time it is ignored everywhere (signature, checks, storage),
+ * exactly as on a node without this code, so a mixed fleet cannot disagree.
+ *
  * © 2026 The AI Lab Intelligence Unobscured, Inc.
  * License: TIPCL-1.0
  */
@@ -37,7 +43,14 @@ const SUBJECT_TIP_ID_FIELD = TIP_ID_FIELDS.ORG_TIP_ID;
  * State predicate shared by the API gate and consensus replay. `atMs` is
  * the API clock at submit and the frozen tx.timestamp at commit.
  */
-function checkInvite(d, dag, atMs) {
+function checkInvite(d, dag, atMs, opts) {
+  if (d.extra_roles != null && roster.extraRolesOpen(atMs, opts)) {
+    try {
+      roster.assertExtraRoles(d.role, d.extra_roles);
+    } catch (err) {
+      return roster.fail(err.status || 400, err.error || err.message, err.code || "extra_roles_invalid");
+    }
+  }
   // The signed invited_at may be used once per pair, or a cancelled invite
   // could be resubmitted by anyone from the public chain data.
   const fresh = roster.checkClaimFresh(d.invited_at, atMs, "Invite");
@@ -74,6 +87,7 @@ function checkInvite(d, dag, atMs) {
  *
  * Body shape (snake_case):
  *   org_tip_id, member_tip_id, role, invited_at, signature   required
+ *   extra_roles                                             optional, from activation
  *
  * deps: { dag, urlTipId?, now?, activationMs? }
  */
@@ -90,15 +104,21 @@ function validateRequest(body, deps) {
   if (typeof body.signature !== "string" || body.signature.length === 0) {
     throw schemaError(400, "signature is required", "signature_required");
   }
-  buildSigningPayload(body);
-
   const now = deps && typeof deps.now === "number" ? deps.now : nowMs();
+  // A client that asks for extra roles early is told so rather than having
+  // them dropped: the person would otherwise join with one role only.
+  const withExtra = body.extra_roles != null;
+  if (withExtra && !roster.extraRolesOpen(now, deps)) {
+    throw schemaError(409, "More than one role per team member is not accepted yet", "extra_roles_not_open");
+  }
+  buildSigningPayload(body, { withExtraRoles: withExtra });
+
   roster.throwIfFailed(roster.checkActive(now, deps));
   roster.throwIfFailed(roster.checkClaimFresh(body.invited_at, now, "Invite"));
 
   if (!deps || !deps.dag) return;
   const { dag } = deps;
-  roster.throwIfFailed(checkInvite(body, dag, now));
+  roster.throwIfFailed(checkInvite(body, dag, now, deps));
 
   // Mempool guard: a second invite for the same pair while the first is
   // still pending would otherwise both pass the committed-state check.
@@ -111,12 +131,17 @@ function validateRequest(body, deps) {
   }
 
   const identity = dag.getIdentity(body.org_tip_id);
-  if (!verifyPayload(buildSigningPayload(body), body.signature, identity.public_key)) {
+  if (!verifyPayload(buildSigningPayload(body, { withExtraRoles: withExtra }), body.signature, identity.public_key)) {
     throw schemaError(403, "Signature verification failed", "signature_invalid");
   }
 }
 
-function buildSigningPayload(input) {
+/**
+ * `opts.withExtraRoles` adds the signed `extra_roles` when the input has it.
+ * Without it the payload is the original four fields, which is what every
+ * node signs and checks for a tx stamped before the activation time.
+ */
+function buildSigningPayload(input, opts) {
   if (!input || typeof input !== "object") {
     throw schemaError(400, "input must be an object", "input_invalid");
   }
@@ -130,11 +155,32 @@ function buildSigningPayload(input) {
   if (!isValidMs(input.invited_at)) {
     throw schemaError(400, "invited_at must be a valid epoch ms timestamp", "invited_at_invalid");
   }
-  return {
+  const payload = {
     invited_at: input.invited_at,
     member_tip_id: input.member_tip_id,
     org_tip_id: input.org_tip_id,
     role: input.role,
+  };
+  if (opts && opts.withExtraRoles && input.extra_roles != null) {
+    roster.assertExtraRoles(input.role, input.extra_roles);
+    payload.extra_roles = [...input.extra_roles];
+  }
+  return payload;
+}
+
+/**
+ * Per-tx signature contract: the signed body includes `extra_roles` only
+ * for a tx stamped at or after activation. Before it the field is outside
+ * the signature, as on a node without this code; from it an unsigned or
+ * altered `extra_roles` fails the signature check.
+ */
+function getSignatureContract(tx) {
+  const open = roster.extraRolesOpen(tx && tx.timestamp);
+  return {
+    SIGNATURE_SCOPE: SIGNATURE_SCOPE_VALUE,
+    SIGNED_BY,
+    SUBJECT_TIP_ID_FIELD,
+    buildSigningPayload: (data) => buildSigningPayload(data, { withExtraRoles: open }),
   };
 }
 
@@ -156,18 +202,19 @@ function verifyTx(tx, dag, opts) {
   const active = roster.checkActive(tx.timestamp, opts);
   if (!active.ok) return active;
   try {
-    buildSigningPayload(d);
+    buildSigningPayload(d, { withExtraRoles: roster.extraRolesOpen(tx.timestamp, opts) });
   } catch (err) {
     if (err && err.status) return roster.fail(err.status, err.error || err.message, err.code);
     throw err;
   }
-  return checkInvite(d, dag, tx.timestamp);
+  return checkInvite(d, dag, tx.timestamp, opts);
 }
 
 module.exports = {
   TX_TYPE,
   validateRequest,
   buildSigningPayload,
+  getSignatureContract,
   checkInvite,
   sign,
   verifySignature,

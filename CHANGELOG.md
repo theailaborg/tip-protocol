@@ -9,7 +9,121 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+**Node 2.9.26: an organization changes a team member's roles** (new tx type, gated on
+`ORG_MEMBER_ROLES_CHANGE.ACTIVATION_MS` = 2026-12-15 20:00 UTC; every node, partners
+included, on 2.9.26 before it)
+- `ORG_MEMBER_ROLES_CHANGED`, signed by the organization alone (founder, 2026-12-13),
+  sets an active member's `role` and optional `extra_roles` with the same rules as an
+  invite (`ORG_MEMBER_ROLES` order, each once, at most four extras). Signed payload:
+  `add_tx_id`, `changed_at`, `extra_roles` (when present), `member_tip_id`,
+  `org_tip_id`, `role`. `POST /v1/identity/:org/members/roles`.
+- Refused: before activation (`roles_change_not_open`, exactly as a node without this
+  code refuses an unknown tx type), a membership that is not active, a signature not
+  by the organization, the same roles (`roles_unchanged`), a `changed_at` older than
+  15 minutes or not later than the last change applied (`roles_change_stale`), and a
+  second change or a change after a removal of the same membership in one batch.
+- `org_members.roles_claim` (migration 029) holds the last applied `changed_at`. It is
+  strip-when-absent in the canonical row, so every row never changed hashes as before.
+- `GET /v1/identity/:org/members` adds `roles_change_from_ms`; each row adds
+  `roles_changed_at`. The oversight desk list reads all of a member's roles.
+
+**Organization key files: 12 recovery words and a VP handover** (scripts only; no
+consensus, schema or validation change, nodes never read these files)
+- `register-org.js` locks the organization key file with 12 random BIP39 words
+  (`tip-key-export-v3`, the same PBKDF2-SHA256 200k and AES-256-GCM as v2, only the
+  password differs) instead of the date of incorporation or founding. The file never
+  carries that date: no `incorporated` field, and a guard in `scripts/org-key-file.js`
+  refuses a date field, a value equal to the date, or a warning that names it. The
+  date is still used for the dedup proof and the Lab ledger.
+- By default the script hands the written file and its 12 words to the VP
+  (`scripts/vp-recovery-handover.js`, `POST <vp-url>/api/recovery/handover`, signed
+  with the approving VP key like the Lab ledger calls), prints the handover link and
+  its expiry for the organization's registered approver, deletes the local key file
+  and does not print the words. `--vp-url` is required unless `--no-handover`, which
+  keeps the file and prints the words once. If the handover fails, the file stays and
+  the words are printed once.
+- `readKeyFile` opens v3 files with the words and still opens v2 files with the date.
+  `register-node.js --operator-key-phrase`, `generate-link-claim.js --key-phrase` and
+  `attach-org-registry.js --org-key-phrase` take the words; the date options remain
+  for older files. `lab-org-id.js --confirm` also accepts `--lab-id`, `--tip-id` and
+  `--dedup-hash`, so a lost confirmation can be re-sent after the key file is gone.
+
+**Node 2.9.25: several roster roles for one team member** (commit rule, gated on
+`ORG_MEMBER_EXTRA_ROLES.ACTIVATION_MS` = 2026-12-13 20:00 UTC; every node, partners
+included, on 2.9.25 before it)
+- `ORG_MEMBER_INVITED` may carry an optional signed `extra_roles` next to `role`, for
+  example `"role": "author", "extra_roles": ["editor", "reviewer"]`. It is bound into
+  the signed payload only when present and only for a tx stamped at or after the
+  activation time, so every one-role invite and every existing signature is unchanged
+  (the `ORG_MEMBER_INVITED:base` vector still holds).
+- Before the activation time a node ignores the field everywhere (signature, checks,
+  storage), exactly as 2.9.24 does, so a fleet mixing 2.9.24 and 2.9.25 commits the
+  same rows and the same state root through the whole rollout. Checked by
+  `tests/sim/roster-extra-roles-mixed-sim.js` against the 2.9.24 code. From the
+  activation time a 2.9.24 node would refuse an invite with extra roles, so the
+  upgrade must finish first.
+- Rules: 1 to 4 roster roles other than `role`, each once, in roster order
+  (`400 extra_roles_invalid`). Before the activation time the API answers
+  `409 extra_roles_not_open`. `TIP_ORG_MEMBER_EXTRA_ROLES_ACTIVATION_MS` overrides it
+  on an isolated cluster.
+- Storage: `org_members.extra_roles` (migration 028), the roles joined by ",", in the
+  canonical row only when present, so every existing row keeps its hash.
+- API: roster rows (`/members`, `/invites`, `/memberships`) gain `extra_roles` (`[]`
+  when none) and `roles` (main role first); `authors_resolved[]` gains `member_roles`.
+  The review desk accepts a member whose roles include `reviewer`.
+
 ### Changed
+
+**Node 2.9.24: a restarted node fetches the certificates it missed**
+(no commit-rule change, no activation date, no new message type; nodes may
+upgrade one at a time and mix 2.9.23 and 2.9.24)
+- A node that was down for a few seconds missed the certificates made
+  meanwhile; later certificates naming them were parked and an anchor reaching
+  them waited, then was skipped on that node only. Nothing fetched them.
+- Now, every 5 seconds, a certificate parked for a missing parent for more than
+  3 seconds, or an anchor waiting for missing certificates, makes the node pull
+  certificates from just below the gap from one peer (rotating), through the
+  ordinary catch-up sync request and the shared certificate check. Parked
+  certificates and the parked anchor then resume. Counted under `backfill` in
+  the consensus stats.
+
+**Node 2.9.23: shared certificate checks, no lost records on restart, peer redial, history audit**
+(no commit-rule change, no activation date, no change to messages between
+nodes; nodes may upgrade one at a time and mix 2.9.22 and 2.9.23)
+- Every path that stores a certificate (gossip, catch-up sync, snapshot
+  install) now applies the same certificate checks. Refusals are logged and
+  counted (`certs_rejected` in sync and snapshot stats). A batch a node already
+  checked on arrival is not signature-checked again inside its certificate.
+- When a node re-adopts its own certificate for a round, transactions of the
+  batch it had cut for that round go back to the mempool instead of being
+  dropped (#371).
+- A restarted node finds its own recent certificates whose transactions never
+  committed and keeps requeueing them (#363).
+- A node redials every configured peer it is not connected to, on every
+  peer-health tick, not only when it has no peers at all.
+- A node with `TIP_API_ENDPOINT` announces it once it is ready and retries
+  (1 minute, doubling to 10 minutes) until the chain shows it (#350).
+- `GET /v1/debug/history-digest?from=&to=` fingerprints a node's committed
+  history over a round range; `node/scripts/compare-history.js` compares
+  several nodes and finds the first round where they differ.
+- A read-only shadow of the next commit rule runs beside the current one and
+  never orders, writes or sends anything. Its decisions and their agreement
+  with the current rule are under `bullshark.shadow` in the stats, and
+  `GET /v1/debug/shadow-digest?from_wave=&to_wave=` fingerprints them for
+  comparing nodes. `TIP_SHADOW_DECIDE=0` turns it off.
+
+**Node 2.9.22: the score change check starts on 2026-12-16**
+(commit-rule change, activation `SCORE_CAUSE_CHECK_ACTIVATION_MS` = 2026-12-16
+15:00 UTC on the round's certificate time, moved from 2027-01-06; every node
+must run 2.9.22 before 2026-12-16 15:00 UTC)
+- Only the start date of the 2.9.20 check changes. Every mainnet node has run
+  the check in count-only mode since 2.9.20, and it counted no mismatches, so it
+  starts three weeks earlier.
+- Do not run any node on 2.9.20 or 2.9.21 between 2026-12-16 15:00 UTC and
+  2027-01-06 15:00 UTC: those releases would judge score changes in that window
+  by the old start date.
 
 **Node 2.9.21: consensus messages cross missing links, handshake v2, optional secret network key**
 (network change, no commit-rule change, no activation date; every node should

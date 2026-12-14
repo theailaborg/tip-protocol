@@ -30,7 +30,11 @@
  *   --lab-issued              No registry number yet: generate a Lab-issued org ID, reserve
  *                             it in the VP's ledger, register as lab_issued, confirm the
  *                             TIP-ID to the VP. Needs --vp-url
- *   --vp-url URL              The VP whose ledger keeps the Lab ID (e.g. https://vp.theailab.org)
+ *   --vp-url URL              The VP that receives the key file handover and, with
+ *                             --lab-issued, keeps the Lab ID (e.g. https://vp.theailab.org).
+ *                             Required unless --no-handover
+ *   --no-handover             Keep the key file here and print the 12 words once instead of
+ *                             handing both to the VP (the older way, for local tests)
  *   --incorporated YYYY-MM-DD Date of incorporation, or of founding for a --lab-issued org (required)
  *   --region GB               ISO-3166-1 alpha-2 country of incorporation (default GB)
  *   --node-url URL            API to register against (default http://localhost:4000)
@@ -43,14 +47,23 @@
  *
  * Output:
  *   generated/<partner>/org/
- *     └── <tip-id>.tip.json   VP-app export (tip-key-export-v2) + org metadata (mode 0600)
+ *     └── <tip-id>.tip.json   Key file (tip-key-export-v3) + org metadata (mode 0600)
  *
- * The private key is written locally and never transmitted: registration sends
- * only the public key. The file is locked with the incorporation date exactly
- * as the VP app locks a personal download with the date of birth, so it
- * imports into the VP app and is not usable as-is if it leaks. The date is
- * public record, so this is one layer, not the delivery channel. Deliver the file to the organization over a secure
- * channel and have them store it at mode 0600.
+ * Registration sends only the public key. The key file is locked with a fresh
+ * 12-word recovery phrase and never carries the date of incorporation or
+ * founding; that date is used only for the dedup proof and the Lab ledger.
+ *
+ * Handover (the default). Once the file is written and proven to open with the
+ * words, the script sends the file and the words, signed with the VP key, to
+ * the VP (POST <vp-url>/api/recovery/handover). The VP answers with a handover
+ * link and its expiry. Send that link only to the organization's registered
+ * approver. The script then deletes its local copy of the key file and does not
+ * print the words.
+ *
+ * If the handover fails, the file stays here and the words are printed once.
+ * With --no-handover the same happens on purpose. In both cases deliver the file
+ * over a secure channel, hand the words over separately, never in the same
+ * message, bundle or folder, and have the organization store the file at mode 0600.
  *
  * © 2026 The AI Lab Intelligence Unobscured, Inc.
  */
@@ -76,8 +89,10 @@ const labLedger = require("./vp-lab-ledger");
 const registerIdentitySchema = require("../node/src/schemas/register-identity");
 const { loadVpBackup } = require("./genesis-backups");
 const { writePartnerReadme } = require("./partner-readme");
-const { KEY_FILE_EXPORT, ORG_ID_BASIS } = require("../shared/constants");
-const { datePassword, encryptPrivateKey, readKeyFile } = require("../shared/key-file");
+const { ORG_ID_BASIS } = require("../shared/constants");
+const { generatePhrase, readKeyFile } = require("../shared/key-file");
+const { buildOrgKeyFile } = require("./org-key-file");
+const recoveryHandover = require("./vp-recovery-handover");
 
 // ─── Terminal colors ──────────────────────────────────────────────────────────
 const T = {
@@ -103,6 +118,7 @@ const orgName = getArg("--name", null);
 const regNumber = getArg("--reg-number", null);
 const labIssuedFlag = args.includes("--lab-issued");
 const vpUrl = getArg("--vp-url", null);
+const handover = !args.includes("--no-handover");
 const incorporated = getArg("--incorporated", null);
 const region = (getArg("--region", "GB") || "GB").toUpperCase();
 // Legal form as the jurisdiction names it (private-limited-company, llc, gmbh).
@@ -161,6 +177,7 @@ async function main() {
   if (!orgName) missing.push("--name");
   if (!regNumber && !labIssuedFlag) missing.push("--reg-number (or --lab-issued)");
   if (labIssuedFlag && !vpUrl) missing.push("--vp-url");
+  else if (handover && !vpUrl) missing.push("--vp-url (for the key file handover, or pass --no-handover)");
   if (!incorporated) missing.push("--incorporated");
   if (missing.length) {
     fail(`missing required: ${missing.join(", ")}`);
@@ -178,6 +195,14 @@ async function main() {
   if (!/^[A-Z]{2}$/.test(region)) {
     fail(`--region must be a 2-letter ISO country code, got: ${region}`);
     process.exit(1);
+  }
+  if (handover) {
+    try {
+      recoveryHandover.assertSafeTransport(vpUrl);
+    } catch (err) {
+      fail(err.message);
+      process.exit(1);
+    }
   }
 
   // Jurisdiction gate. Runs before any keypair or proof work so a wrong
@@ -236,6 +261,18 @@ async function main() {
   const vpSignature = registerIdentitySchema.sign(canonicalPayload, vp.private_key);
   ok("VP attestation signed");
 
+  // Build a throwaway key file now, so the guard that keeps the date out of it
+  // fails here, before anything is registered, and not after (losing the key).
+  try {
+    buildOrgKeyFile({
+      tipId, keypair, phrase: generatePhrase(), incorporated, vpId: vp.vp_id, orgName, region,
+      scheme, regNumber, labIssued, vpUrl, dedupHash, registeredAt: nowMs(), registeredOn: nodeUrl, exportedAt: nowIso(),
+    });
+  } catch (err) {
+    fail(`Key file check failed, nothing registered: ${err.message}`);
+    process.exit(1);
+  }
+
   console.log("");
   label("Organization", orgName);
   label("TIP-ID", tipId);
@@ -244,6 +281,7 @@ async function main() {
   label(labIssued ? "Founded" : "Incorporated", incorporated);
   if (labIssued) label("On-chain flag", ORG_ID_BASIS.LAB_ISSUED);
   if (labIssued) label("VP ledger", `${vpUrl} (reserve, then confirm the TIP-ID)`);
+  label("Key file handover", handover ? `${vpUrl}${recoveryHandover.HANDOVER_PATH}` : "off (--no-handover): file kept here, words printed once");
   label("Org type", orgType || "(none)");
   label("Target", nodeUrl);
   console.log("");
@@ -303,45 +341,40 @@ async function main() {
   const fileName = String(result.tip_id || tipId)
     .replace(/^tip:\/\//, "").replace(/[^a-zA-Z0-9-]/g, "-").replace(/-+/g, "-") + ".tip.json";
   const finalTipId = result.tip_id || tipId;
-  // Same envelope as the VP app's download, locked with the incorporation
-  // date, so the organization imports it there the way a person imports theirs.
-  const tipJson = JSON.stringify({
-    version: KEY_FILE_EXPORT.VERSION,
+  // Same envelope as the VP app's download, locked with a recovery phrase
+  // instead of a date. The phrase is never written to disk, and the date of
+  // incorporation or founding never goes into the file.
+  const phrase = generatePhrase();
+  const { keyFileText } = buildOrgKeyFile({
     tipId: finalTipId,
-    publicKey: keypair.publicKey,
-    encrypted: encryptPrivateKey(keypair.privateKey, datePassword(incorporated)),
-    algorithm: KEY_FILE_EXPORT.ALGORITHM,
-    sigAlgorithm: KEY_FILE_EXPORT.SIG_ALGORITHM,
-    tip_id_type: "organization",
-    vp_id: vp.vp_id,
-    display_name: orgName,
-    region,
-    // Recorded so the dedup inputs stay auditable: they cannot be recovered
-    // from the hash, and re-deriving them wrongly would mint a second identity.
-    // The canonical value is what was hashed; the as-provided form is kept so a
-    // later audit can read it back against the certificate it was copied from.
-    registration_number: scheme.normalized,
-    registration_number_as_provided: labIssued ? scheme.display : regNumber,
-    registration_scheme: scheme.name,
-    ...(labIssued ? { org_id_basis: ORG_ID_BASIS.LAB_ISSUED, lab_org_id: scheme.display, vp_ledger: vpUrl } : {}),
+    keypair,
+    phrase,
     incorporated,
-    dedup_hash: dedupHash,
-    registered_at: result.registered_at || nowMs(),
-    registered_on: nodeUrl,
+    vpId: vp.vp_id,
+    orgName,
+    region,
+    scheme,
+    regNumber,
+    labIssued,
+    vpUrl,
+    dedupHash,
+    registeredAt: result.registered_at || nowMs(),
+    registeredOn: nodeUrl,
     exportedAt: nowIso(),
-    warning: "Locked with the date of incorporation (MM/DD/YYYY, as registered). There is no recovery if it is lost.",
-  }, null, 2);
+  });
   const credPath = path.join(outDir, fileName);
-  fs.writeFileSync(credPath, tipJson, { mode: 0o600 });
+  fs.writeFileSync(credPath, keyFileText, { mode: 0o600 });
 
-  // Prove the file on disk opens with the date before anyone relies on it.
-  const reread = readKeyFile(credPath, datePassword(incorporated));
+  // Prove the file on disk opens with the phrase before anyone relies on it.
+  const reread = readKeyFile(credPath, phrase);
   if (reread.private_key !== keypair.privateKey || reread.public_key !== keypair.publicKey || reread.tip_id !== finalTipId) {
     throw new Error(`${credPath} did not decrypt back to the generated keypair`);
   }
+  const writtenText = fs.readFileSync(credPath, "utf8");
 
   if (labIssued) {
-    const retry = `node scripts/lab-org-id.js --confirm --key-file ${credPath} --vp-file <VP_KEY_FILE> --vp-url ${vpUrl} --node-url ${nodeUrl}`;
+    // Needs no key file, so it still works after the handover deletes it.
+    const retry = `node scripts/lab-org-id.js --confirm --lab-id ${scheme.display} --tip-id ${finalTipId} --dedup-hash ${dedupHash} --vp-file <VP_KEY_FILE> --vp-url ${vpUrl} --node-url ${nodeUrl}`;
     info("Waiting for the registration to commit before confirming it to the VP...");
     let onChain = false;
     try {
@@ -368,9 +401,53 @@ async function main() {
 
   console.log("");
   ok(`Credential: ${credPath}`);
-  ok(`Verified: decrypts with the incorporation date (${incorporated}), imports into the VP app as ${finalTipId}`);
-  warn("Contains the PRIVATE key, locked only with a public date. Deliver over a secure channel, never chat or email.");
-  warn("Recipient should store it at mode 0600; anyone holding it and the date can sign as this organization.");
+  ok(`Verified: opens with its 12 recovery words as ${finalTipId}`);
+
+  // 8. Handover: the VP keeps the file and the words behind a link for the
+  //    organization's registered approver, and the local copy is deleted.
+  let handedOver = null;
+  if (handover) {
+    info("Handing the key file and its recovery words to the VP...");
+    try {
+      handedOver = await recoveryHandover.send(vpUrl, recoveryHandover.buildHandover({
+        vpId: vp.vp_id, orgTipId: finalTipId, orgName, keyFileText: writtenText, words: phrase,
+      }, vp.private_key));
+    } catch (err) {
+      fail(`Handover did not happen: ${err.message}`);
+      if (err.data) console.error("  ", JSON.stringify(err.data, null, 2));
+    }
+  }
+
+  if (handedOver) {
+    console.log("");
+    ok("Handed over to the VP");
+    label("Handover link", handedOver.url);
+    label("Link expires", `${new Date(handedOver.expires_at * 1000).toISOString()} (UTC)`);
+    warn("Send this link only to the organization's registered approver, and to no one else.");
+    warn("The link opens the key file and the 12 words. Anyone with both can sign as this organization.");
+    try {
+      fs.unlinkSync(credPath);
+      ok(`Local key file deleted: ${credPath}`);
+    } catch (err) {
+      fail(`Could not delete ${credPath}: ${err.message}`);
+      warn("Delete it by hand now. The VP holds the only copy the organization needs.");
+    }
+    console.log("");
+    return;
+  }
+
+  if (handover) {
+    warn("The handover did not happen, so the key file stays here and the words are shown below once.");
+    warn("Deliver the file and the words yourself, over two separate secure channels.");
+  }
+  console.log("");
+  console.log(`${T.bold}  Recovery phrase. Shown once, saved nowhere.${T.reset}`);
+  phrase.split(" ").forEach((w, i) => console.log(`    ${String(i + 1).padStart(2)}. ${w}`));
+  console.log("");
+  warn("Write these 12 words down now. Without them the file can never be opened.");
+  warn("The AI Lab hands the words to the organization separately from the file.");
+  warn("Never send them in the same message, bundle or folder, and never save them next to the file.");
+  warn("Anyone holding the file and the words can sign as this organization.");
   console.log("");
 }
 

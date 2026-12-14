@@ -54,6 +54,7 @@ const orgMemberInvitedSchema = require("../schemas/org-member-invited");
 const orgMemberInviteCancelledSchema = require("../schemas/org-member-invite-cancelled");
 const orgMemberAddedSchema = require("../schemas/org-member-added");
 const orgMemberRemovedSchema = require("../schemas/org-member-removed");
+const orgMemberRolesChangedSchema = require("../schemas/org-member-roles-changed");
 const orgRegistryAttachedSchema = require("../schemas/org-registry-attached");
 const orgRoster = require("../schemas/_org-members");
 const { verifyTxSignature: unifiedVerifyTxSignature, verifyCosignatures, checkSignerKeysCurrent } = require("../schemas/_common");
@@ -188,6 +189,7 @@ function _actorTipId(tx) {
       return d.tip_id ?? null;
     // Org roster: the signing party.
     case TX_TYPES.ORG_MEMBER_INVITED:
+    case TX_TYPES.ORG_MEMBER_ROLES_CHANGED:
       return d.org_tip_id ?? null;
     case TX_TYPES.ORG_MEMBER_ADDED:
       return d.member_tip_id ?? null;
@@ -812,6 +814,18 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         const inBatch = validated.find(t =>
           t.tx_type === TX_TYPES.ORG_MEMBER_REMOVED && t.data?.add_tx_id === d.add_tx_id);
         if (inBatch) return { valid: false, error: `duplicate ORG_MEMBER_REMOVED in batch for ${d.add_tx_id}` };
+        return { valid: true };
+      }
+
+      case TX_TYPES.ORG_MEMBER_ROLES_CHANGED: {
+        // One change per membership per batch, and none after that
+        // membership's removal earlier in the batch: both were checked
+        // against the same committed row.
+        if (!d.add_tx_id) return { valid: true };
+        const clash = validated.find(t =>
+          (t.tx_type === TX_TYPES.ORG_MEMBER_ROLES_CHANGED || t.tx_type === TX_TYPES.ORG_MEMBER_REMOVED)
+          && t.data?.add_tx_id === d.add_tx_id);
+        if (clash) return { valid: false, error: `${clash.tx_type} already in batch for ${d.add_tx_id}` };
         return { valid: true };
       }
 
@@ -1543,6 +1557,11 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         return r.ok ? { valid: true } : { valid: false, error: r.error };
       }
 
+      case TX_TYPES.ORG_MEMBER_ROLES_CHANGED: {
+        const r = orgMemberRolesChangedSchema.verifyTx(tx, dag, _orgMemberOpts());
+        return r.ok ? { valid: true } : { valid: false, error: r.error };
+      }
+
       case TX_TYPES.ORG_REGISTRY_ATTACHED: {
         const r = orgRegistryAttachedSchema.verifyTx(tx, dag, {
           atMs: certTimestamp > 0 ? certTimestamp : now,
@@ -1628,7 +1647,10 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
   }
 
   function _orgMemberOpts() {
-    return { activationMs: config ? config.orgMembersActivationMs : undefined };
+    return {
+      activationMs: config ? config.orgMembersActivationMs : undefined,
+      rolesChangeActivationMs: config ? config.orgMemberRolesChangeActivationMs : undefined,
+    };
   }
 
   // Quorum rule: record this node's attestation; the binding (or its renewal)
@@ -2141,6 +2163,10 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
           org_tip_id: d.org_tip_id,
           member_tip_id: d.member_tip_id,
           role: d.role,
+          // Only from activation, on the frozen tx.timestamp; before it the
+          // field is ignored, exactly as on a node without this code.
+          extra_roles: orgRoster.extraRolesOpen(tx.timestamp) && Array.isArray(d.extra_roles)
+            ? orgRoster.encodeExtraRoles(d.extra_roles) : null,
           status: ORG_MEMBER_STATUS.INVITED,
           invited_at: tx.timestamp,
           invited_claim: d.invited_at,
@@ -2206,6 +2232,20 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
           dag.saveOrgMember({
             ...row, status: ORG_MEMBER_STATUS.REMOVED,
             removed_at: tx.timestamp, remove_tx_id: tx.tx_id, removed_by: d.signer_tip_id,
+          });
+        }
+        break;
+      }
+
+      case TX_TYPES.ORG_MEMBER_ROLES_CHANGED: {
+        const row = dag.getOrgMemberByAddTxId(d.add_tx_id);
+        if (row) {
+          dag.saveOrgMember({
+            ...row,
+            role: d.role,
+            extra_roles: Array.isArray(d.extra_roles) && d.extra_roles.length
+              ? orgRoster.encodeExtraRoles(d.extra_roles) : null,
+            roles_claim: d.changed_at,
           });
         }
         break;
