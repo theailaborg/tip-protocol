@@ -77,7 +77,7 @@ const path = require("path");
 const http = require("http");
 const https = require("https");
 
-const { nowIso, nowMs } = require("../shared/time");
+const { nowIso, nowMs, toIso } = require("../shared/time");
 const {
   initCrypto,
   generateMLDSAKeypair,
@@ -422,7 +422,7 @@ async function main() {
     console.log("");
     ok("Handed over to the VP");
     label("Handover link", handedOver.url);
-    label("Link expires", `${new Date(handedOver.expires_at * 1000).toISOString()} (UTC)`);
+    label("Link expires", `${toIso(handedOver.expires_at * 1000)} (UTC)`);
     warn("Send this link only to the organization's registered approver, and to no one else.");
     warn("The link opens the key file and the 12 words. Anyone with both can sign as this organization.");
     try {
