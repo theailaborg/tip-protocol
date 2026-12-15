@@ -52,6 +52,14 @@ function evilPlace({ stored, only = null, editMeta = null }) {
 }
 const anaVia = (fetchImpl) => createClient({ tipId: ana.tipId, deviceSk: ana.dev.secretKey, cert: ana.cert, fetchImpl, keyOf });
 
+test("CR-A-2: the sealed file record does not reveal the name's length", async () => {
+  const { ctx } = await F.createFile(10, [await F.ownerRecipient(randomBytes(32))]);
+  const a = await F.sealRecord(ctx, { name: "a" }), b = await F.sealRecord(ctx, { name: "x".repeat(300), mime: "image/jpeg", size: 123456 });
+  assert.equal(unb64(a.ct).length, unb64(b.ct).length);
+  assert.deepEqual(await F.openRecord(ctx, b), { name: "x".repeat(300), mime: "image/jpeg", size: 123456 });
+  F.wipeContext(ctx);
+});
+
 test("CR-A-8: a lock whose IV is not 12 bytes is refused", async () => {
   const ownerKey = randomBytes(32), me = await F.ownerRecipient(ownerKey);
   const { header, ctx } = await F.createFile(10, [me]);

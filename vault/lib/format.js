@@ -199,14 +199,24 @@ export async function rewriteStanzas(ctx, { add = [], removeKids = [] }) {
 }
 
 // Encrypted file record (name, type, exact size, tags). Thumbnails are a separate object.
+// v2: the record is padded to a fixed bucket, so its size does not give away the length of
+// the file name (review A, CR-A-2). body = u32(len) || canon(meta) || zero padding.
+export const RECORD_BUCKETS = [1024, 4096, 16384, 65536, 262144, 524288];
 export async function sealRecord(ctx, meta) {
+  const json = te.encode(canon(meta));
+  const bucket = RECORD_BUCKETS.find((b) => json.length + 4 <= b); if (!bucket) throw new Error("file record too large");
+  const body = new Uint8Array(bucket); new DataView(body.buffer).setUint32(0, json.length); body.set(json, 4);
   const iv = randomBytes(12);
-  const k = await hkdf(ctx.fk, ctx.salt, "tip-vault record v1");
-  return { iv: b64(iv), ct: b64(await gcmSeal(k, iv, te.encode(canon(meta)), te.encode("record|" + ctx.header.fid))) };
+  const k = await hkdf(ctx.fk, ctx.salt, "tip-vault record v2");
+  return { iv: b64(iv), ct: b64(await gcmSeal(k, iv, body, te.encode("record|" + ctx.header.fid))) };
 }
 export async function openRecord(ctx, rec) {
-  const k = await hkdf(ctx.fk, ctx.salt, "tip-vault record v1");
-  return JSON.parse(new TextDecoder().decode(await gcmOpen(k, unb64(rec.iv), unb64(rec.ct), te.encode("record|" + ctx.header.fid))));
+  const k = await hkdf(ctx.fk, ctx.salt, "tip-vault record v2");
+  const body = await gcmOpen(k, unb64(rec.iv), unb64(rec.ct), te.encode("record|" + ctx.header.fid));
+  if (!RECORD_BUCKETS.includes(body.length)) throw new Error("bad file record");
+  const len = new DataView(body.buffer, body.byteOffset).getUint32(0);
+  if (len > body.length - 4 || body.subarray(4 + len).some((x) => x !== 0)) throw new Error("bad file record");
+  return JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + len)));
 }
 
 // Thumbnail: padded to 16 KiB or 64 KiB so its size says little.

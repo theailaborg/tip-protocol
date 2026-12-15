@@ -45,6 +45,16 @@ nonce_i   = 11-byte big-endian i || (0x01 if i == n-1 else 0x00)
 
 Readers reject: a non-final segment whose ciphertext is not seg + 16 bytes; a final segment under 17 bytes or over seg + 16; a length prefix with `Padme(L + 8) != |body|`; any non-zero padding byte. Retries resend identical ciphertext; a changed plaintext is a new version with a new file key.
 
+File record (name, type, exact size, tags), sealed once per version and stored beside the header:
+
+```
+rk     = HKDF(fk, salt, "tip-vault record v2", 32)
+body   = u32(len) || canon(meta) || zero padding,  |body| in {1 KiB, 4 KiB, 16 KiB, 64 KiB, 256 KiB, 512 KiB}, the smallest that fits
+record = { iv: b64(12 random bytes), ct: b64(AES-GCM(rk, iv, body, "record|" || fid)) }
+```
+
+Readers refuse a body of any other size, a length past the body, or a non-zero padding byte. The bucket hides the length of the file name; a thumbnail is padded the same way to 16 KiB or 64 KiB (`tip-vault thumb v1`).
+
 Padme(L): for L < 2 return L; E = floor(log2 L); S = floor(log2 E) + 1; unit = 2^(E - S); return ceil(L / unit) * unit.
 
 ## 4. Account keys
