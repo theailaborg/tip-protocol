@@ -226,18 +226,23 @@ export async function fetchAccount(placeUrl, tipId, fetchImpl = fetch) {
   return (await r.json()).record;
 }
 
-// Wrap the per-slot seal keys to the audit service's X-Wing key.
-export async function wrapSealKeysForAudit(sealKeys, auditKemPub) {
+// Wrap the per-slot seal keys to the audit service's X-Wing key. v2: the wrap is bound to one
+// object id and its creator (HKDF info and AEAD data), so a wrap made for one file can never
+// be presented for another (review A, CR-A-7).
+const auditWrapLabel = (objectId, owner) => { if (typeof objectId !== "string" || !objectId || typeof owner !== "string" || !owner) throw new Error("object id and owner are required"); return "tip-vault audit seal keys v2|" + objectId + "|" + owner; };
+export async function wrapSealKeysForAudit(sealKeys, auditKemPub, objectId, owner) {
+  const label = auditWrapLabel(objectId, owner);
   const { ct, ss } = kem.encapsulate(auditKemPub);
   const { hkdf, gcmSeal, randomBytes } = await import("./util.js");
-  const k = await hkdf(ss, new Uint8Array(32), "tip-vault audit seal keys v1"); const iv = randomBytes(12);
-  return { kem: b64(ct), iv: b64(iv), ct: b64(await gcmSeal(k, iv, te.encode(JSON.stringify(sealKeys)), te.encode("audit"))) };
+  const k = await hkdf(ss, new Uint8Array(32), label + "|" + b64(await sha256(ct))); const iv = randomBytes(12);
+  return { kem: b64(ct), iv: b64(iv), ct: b64(await gcmSeal(k, iv, te.encode(JSON.stringify(sealKeys)), te.encode(label))) };
 }
-export async function unwrapSealKeysForAudit(w, auditKemSk) {
+export async function unwrapSealKeysForAudit(w, auditKemSk, objectId, owner) {
+  const label = auditWrapLabel(objectId, owner);
   const { hkdf, gcmOpen } = await import("./util.js");
-  const ss = kem.decapsulate(unb64(w.kem), auditKemSk);
-  const k = await hkdf(ss, new Uint8Array(32), "tip-vault audit seal keys v1");
-  return JSON.parse(new TextDecoder().decode(await gcmOpen(k, unb64(w.iv), unb64(w.ct), te.encode("audit"))));
+  const ct = unb64(w.kem); const ss = kem.decapsulate(ct, auditKemSk);
+  const k = await hkdf(ss, new Uint8Array(32), label + "|" + b64(await sha256(ct)));
+  return JSON.parse(new TextDecoder().decode(await gcmOpen(k, unb64(w.iv), unb64(w.ct), te.encode(label))));
 }
 
 // For a file someone else made: did the creator really store it, and was every change that

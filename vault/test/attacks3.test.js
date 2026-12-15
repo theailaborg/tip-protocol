@@ -39,7 +39,7 @@ const mal = await person(book, "tip://id/US-f500000000000006");
 const both = (p) => [p.session.owner, p.session.shareIdentity];
 async function store(p, data, want = 3) {
   const up = await p.client.upload({ place: net.places[0], slot: 0, length: data.length, readData: rd(data), recipients: [p.session.owner] });
-  const r = await p.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-0", slot: 0 }, want, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey) });
+  const r = await p.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-0", slot: 0 }, want, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey, up.object_id, p.tipId) });
   return { up, r, places: r.copies.map((c) => placeOf(c.place_id)), id: up.object_id };
 }
 const add = (by, f, who) => by.client.addOwner({ coord: C, places: f.places, id: f.id, identity: both(by), ownerTipId: who.tipId, ownerKemPub: who.session.shareIdentity.pub });

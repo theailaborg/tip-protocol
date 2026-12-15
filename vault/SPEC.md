@@ -113,6 +113,15 @@ stored_i      = AES-CTR(sealKey(slot), ctr = 0x00 || 11-byte i || 0x00000000, se
 
 Anyone who can open the file can unseal any copy, so one copy restores without any service. Places never receive seal keys. The audit service receives them wrapped to its own X-Wing key and uses them only for audits and repair.
 
+```
+label = "tip-vault audit seal keys v2|" || object_id || "|" || creator TIP-ID
+(ct, ss) = X-Wing.Encaps(audit_xwing_pub)
+k    = HKDF(ss, 32 zero bytes, label || "|" || b64(SHA-256(ct)))
+wrap = { kem: b64(ct), iv: b64(12 random bytes), ct: b64(AES-GCM(k, iv, JSON(sealKeys), label)) }
+```
+
+The wrap is bound to one file and its creator, so a wrap made for one file cannot be presented for another.
+
 ## 7. Audit tree
 
 A stored copy is cut into 64 KiB blocks across segment edges (the last block may be short).

@@ -54,7 +54,7 @@ const both = (p) => [p.session.owner, p.session.shareIdentity];
 async function store(p, data, { want = 3, primary = 0, residency = null } = {}) {
   const P = net.places[primary];
   const up = await p.client.upload({ place: P, slot: 0, length: data.length, readData: rd(data), recipients: [p.session.owner] });
-  const r = await p.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: P.id, slot: 0 }, want, residency, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey) });
+  const r = await p.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: P.id, slot: 0 }, want, residency, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey, up.object_id, p.tipId) });
   return { up, r, places: r.copies.map((c) => placeOf(c.place_id)) };
 }
 const status = (p, id) => p.client.status(C, id);

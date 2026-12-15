@@ -60,6 +60,14 @@ test("CR-A-2: the sealed file record does not reveal the name's length", async (
   F.wipeContext(ctx);
 });
 
+test("CR-A-7: seal keys wrapped for the audit service are bound to one object and owner", async () => {
+  const k = kem.keygen(); const keys = { 0: b64(randomBytes(32)) };
+  const w = await wrapSealKeysForAudit(keys, k.publicKey, "object-A", "tip://id/US-a000000000000001");
+  assert.deepEqual(await unwrapSealKeysForAudit(w, k.secretKey, "object-A", "tip://id/US-a000000000000001"), keys);
+  await assert.rejects(unwrapSealKeysForAudit(w, k.secretKey, "object-B", "tip://id/US-a000000000000001"));
+  await assert.rejects(unwrapSealKeysForAudit(w, k.secretKey, "object-A", "tip://id/US-b000000000000002"));
+});
+
 test("CR-A-8: a lock whose IV is not 12 bytes is refused", async () => {
   const ownerKey = randomBytes(32), me = await F.ownerRecipient(ownerKey);
   const { header, ctx } = await F.createFile(10, [me]);

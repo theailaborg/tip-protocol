@@ -35,7 +35,7 @@ const segDir = (placeIdx, id) => join(net.places[placeIdx].gw.store ? "" : "", "
 async function storeAndRegister(data, { residency = null, primary = 0, want = 3 } = {}) {
   const P = net.places[primary];
   const up = await ana.client.upload({ place: P, slot: 0, length: data.length, readData: rd(data), recipients: [ana.session.owner], meta: { name: "x.bin" } });
-  const r = await ana.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: P.id, slot: 0 }, residency, want, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey) });
+  const r = await ana.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: P.id, slot: 0 }, residency, want, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey, up.object_id, ana.tipId) });
   return { up, r };
 }
 

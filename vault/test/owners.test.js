@@ -42,7 +42,7 @@ const placeOf = (id) => net.places.find((p) => p.id === id);
 
 async function store(p, data, want = 3) {
   const up = await p.client.upload({ place: net.places[0], slot: 0, length: data.length, readData: rd(data), recipients: [p.session.owner], meta: { name: "deed.pdf" } });
-  const r = await p.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-0", slot: 0 }, want, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey) });
+  const r = await p.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-0", slot: 0 }, want, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey, up.object_id, p.tipId) });
   return { up, r, places: r.copies.map((c) => placeOf(c.place_id)) };
 }
 const add = (by, places, id, who, kind = "person") => by.client.addOwner({ coord: C, places, id, identity: [by.session.owner, by.session.shareIdentity], ownerTipId: who.tipId, kind, ownerKemPub: who.session.shareIdentity.pub });
@@ -60,7 +60,7 @@ test("one place is allowed only where that place keeps a qualifying backup", asy
   assert.equal(r.want, 1); assert.equal(r.copies.length, 1); assert.equal(r.protected, "one-place-backed-up");
   // A file asked to live in one place elsewhere (no backup) gets a second copy.
   const up = await ana.client.upload({ place: net.places[1], slot: 0, length: 9, readData: rd(randomBytes(9)), recipients: [ana.session.owner] });
-  const r2 = await ana.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-1", slot: 0 }, want: 1, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey) });
+  const r2 = await ana.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-1", slot: 0 }, want: 1, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey, up.object_id, ana.tipId) });
   assert.equal(r2.want, 2); assert.equal(r2.copies.length, 2);
 });
 

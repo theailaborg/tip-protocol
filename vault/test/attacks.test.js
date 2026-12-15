@@ -43,7 +43,7 @@ const placeOf = (id) => net.places.find((p) => p.id === id);
 async function store(p, data, { primary = 0, want = 3, keys } = {}) {
   const P = net.places[primary];
   const up = await p.client.upload({ place: P, slot: 0, length: data.length, readData: rd(data), recipients: [p.session.owner], meta: { name: "x.bin" } });
-  const r = await p.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: P.id, slot: 0 }, want, seal_keys: await wrapSealKeysForAudit(keys ?? up.sealKeys, auditKem.publicKey) });
+  const r = await p.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: P.id, slot: 0 }, want, seal_keys: await wrapSealKeysForAudit(keys ?? up.sealKeys, auditKem.publicKey, up.object_id, p.tipId) });
   return { up, r };
 }
 
@@ -99,10 +99,10 @@ test("H3: nobody can register someone else's file, and wrong seal keys are caugh
   const data = randomBytes(150_000);
   const up = await ana.client.upload({ place: net.places[0], slot: 0, length: data.length, readData: rd(data), recipients: [ana.session.owner] });
   const junk = {}; for (let s = 0; s < 8; s++) junk[s] = b64(randomBytes(32));
-  await assert.rejects(ben.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-0", slot: 0 }, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey) }), /your own stored files/);
-  await assert.rejects(ana.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-0", slot: 0 }, seal_keys: await wrapSealKeysForAudit(junk, auditKem.publicKey) }), /do not match the owner's receipt/);
+  await assert.rejects(ben.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-0", slot: 0 }, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey, up.object_id, ben.tipId) }), /your own stored files/);
+  await assert.rejects(ana.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-0", slot: 0 }, seal_keys: await wrapSealKeysForAudit(junk, auditKem.publicKey, up.object_id, ana.tipId) }), /do not match the owner's receipt/);
   // The real registration still works afterwards, with copies the owner can open.
-  const r = await ana.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-0", slot: 0 }, want: 9, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey) });
+  const r = await ana.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-0", slot: 0 }, want: 9, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey, up.object_id, ana.tipId) });
   assert.equal(r.want, 3, "copies are capped (review M13)");
   assert.equal(r.copies.length, 3);
   for (const c of r.copies) assert.ok(equal((await ana.client.download({ place: placeOf(c.place_id), id: up.object_id, identity: ana.session.owner })).data, data));
@@ -132,7 +132,7 @@ test("H5: strangers cannot plant deletions, so repair still fills every copy", a
   const t = TOMB.sign({ t: "tip-vault-tombstone", v: 1, object_id: up.object_id, owner: ana.tipId, at: Date.now() }, ben.dev.secretKey);
   for (const p of net.places.slice(1)) await assert.rejects(ben.client.call(p, "DELETE", `/v1/vault/objects/${up.object_id}`, { tombstone: t }), /No such file/);
   await assert.rejects(ben.client.call(net.places[0], "DELETE", `/v1/vault/objects/${up.object_id}`, { tombstone: t }), /No such file|signature|owner/);
-  const r = await ana.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-0", slot: 0 }, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey) });
+  const r = await ana.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-0", slot: 0 }, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey, up.object_id, ana.tipId) });
   assert.equal(r.copies.length, 3);
 });
 
@@ -244,7 +244,7 @@ test("M10: a file a place made itself cannot pass as shared by someone else", as
   const data = randomBytes(30_000);
   const P = net.places[0];
   const up = await ana.client.upload({ place: P, length: data.length, readData: rd(data), recipients: [ana.session.owner] });
-  await ana.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: P.id, slot: 0 }, want: 1, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey) });
+  await ana.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: P.id, slot: 0 }, want: 1, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey, up.object_id, ana.tipId) });
   await ana.client.share({ coord: C, places: [P], id: up.object_id, identity: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
   const keyOf = async (t) => book.keys.get(t).publicKey;
   const real = await ben.client.meta(P, up.object_id);
@@ -254,7 +254,7 @@ test("M10: a file a place made itself cannot pass as shared by someone else", as
   // A place relabels a file Mallory stored as coming from Ana.
   const mallory = await person(book, "tip://id/US-d900000000000005");
   const fake = await mallory.client.upload({ place: P, length: data.length, readData: rd(data), recipients: [mallory.session.owner] });
-  await mallory.client.call(C, "POST", "/v1/coord/objects", { object_id: fake.object_id, primary: { place_id: P.id, slot: 0 }, want: 1, seal_keys: await wrapSealKeysForAudit(fake.sealKeys, auditKem.publicKey) });
+  await mallory.client.call(C, "POST", "/v1/coord/objects", { object_id: fake.object_id, primary: { place_id: P.id, slot: 0 }, want: 1, seal_keys: await wrapSealKeysForAudit(fake.sealKeys, auditKem.publicKey, fake.object_id, mallory.tipId) });
   await mallory.client.share({ coord: C, places: [P], id: fake.object_id, identity: mallory.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
   const forged = { ...(await ben.client.meta(P, fake.object_id)), owner: ana.tipId };
   assert.equal(await checkSharedFile(forged, keyOf, ben.tipId, auditSig.publicKey), false);

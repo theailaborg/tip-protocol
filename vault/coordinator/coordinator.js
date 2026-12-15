@@ -159,7 +159,7 @@ export async function createCoordinator(cfg) {
     if (mt.owner !== owner || mt.state !== "stored" || mt.slot !== primary.slot) throw HTTPError(403, "You can only protect your own stored files.");
     const rc = mt.receipt; const cv = await verifyDeviceCert(mt.owner_cert, await keyAt(owner, rc?.body?.created_at), rc?.body?.created_at);
     if (!cv.ok || cv.tipId !== owner || !RECEIPT.verify(rc, cv.devicePub) || rc.body.owner !== owner || rc.body.object_id !== object_id) throw HTTPError(400, "The owner's receipt does not verify.");
-    const sealKeys = await unwrapSealKeysForAudit(seal_keys, cfg.kemSk);
+    const sealKeys = await unwrapSealKeysForAudit(seal_keys, cfg.kemSk, object_id, owner).catch(() => { throw HTTPError(400, "The seal keys were not wrapped for this file."); });
     // One copy only where that place keeps a qualifying separate backup (lib/places.js).
     const w = copiesWanted(want, pl, maxWant, now());
     const hist = await svc.call(pl, "GET", `/v1/vault/objects/${object_id}/history`);
