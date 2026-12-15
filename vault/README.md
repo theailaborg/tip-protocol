@@ -39,9 +39,9 @@ Step 5. Run the restore drill before inviting anyone: store a file, switch off t
 
 ## Storage backends
 
-A place keeps its bytes on local disk (default), on Amazon S3 or on Azure Blob Storage. `server/store.js` picks one from `VAULT_STORE`; the gateway and the audit service work the same on all three. Plan for the TIP node machines (founder, 2026-12-14): the vault runs in its own container; copy 1 on S3 Standard in the node's region, copy 2 (switchable) on a cool tier, Azure Blob Cold or Cool, or S3 Glacier Instant Retrieval or Standard-IA. Each copy is its own place with its own account.
+A place keeps its bytes on local disk (default), on Amazon S3 or on Azure Blob Storage. `server/store.js` picks one from `VAULT_STORE`; the gateway and the audit service work the same on all three. The plan for the TIP node machines (founder, 2026-12-14) runs the vault in its own container. Copy 1 goes on S3 Standard in the node's region. Copy 2, which can be switched off, goes on a cool tier, either Azure Blob Cold or Cool, or S3 Glacier Instant Retrieval or Standard-IA. Each copy is its own place with its own account.
 
-How a file is laid out (SPEC section 14a). While a file uploads, its segments, table and thumbnail wait on the place's own disk (the staging folder). When it completes, all sealed segments go to the bucket as ONE data object (`data/<id>`, written by multipart upload on S3 or a block list on Azure), the table, thumbnail and audit leaves go into ONE small packed object (`aux/<id>`), and the record that changes (history, shares, deletion) is `meta/<id>.json`. Downloads and audits read the data object with HTTP Range requests. Only the data object uses the cool tier; the small objects stay on the hot tier, and a data object under `*_HOT_BELOW_BYTES` (default 128 KiB) stays hot too, so nothing pays the 128 KB minimum or cool-tier write fees for small items.
+The layout is in SPEC section 14a. While a file uploads, its segments, table and thumbnail wait on the place's own disk (the staging folder). When it completes, all sealed segments go to the bucket as ONE data object (`data/<id>`, written by multipart upload on S3 or a block list on Azure), the table, thumbnail and audit leaves go into ONE small packed object (`aux/<id>`), and the record that changes (history, shares, deletion) is `meta/<id>.json`. Downloads and audits read the data object with HTTP Range requests. Only the data object uses the cool tier; the small objects stay on the hot tier, and a data object under `*_HOT_BELOW_BYTES` (default 128 KiB) stays hot too, so nothing pays the 128 KB minimum or cool-tier write fees for small items.
 
 | Variable | Backend | Default | Meaning |
 |---|---|---|---|
@@ -59,11 +59,11 @@ How a file is laid out (SPEC section 14a). While a file uploads, its segments, t
 | `VAULT_S3_PART_BYTES` | s3 | 33554432 | Multipart part size, at least 5 MiB; grows by itself so a file never needs more than 9,000 parts. Memory use is about 2 parts per upload being completed |
 | `VAULT_S3_LOCK_MODE` | s3 | unset | `GOVERNANCE` or `COMPLIANCE`: puts Object Lock retention on data and aux objects |
 | `VAULT_S3_LOCK_DAYS` | s3 | 0 | Retention days, 7 or more for a backup that qualifies (lib/places.js) |
-| `VAULT_S3_ENDPOINT` | s3 | unset | Only for an S3-compatible service or an emulator |
+| `VAULT_S3_ENDPOINT` | s3 | unset | Only for an S3-compatible service or an emulator. Must be `https`; plain `http` is refused except on 127.0.0.1 |
 | `VAULT_S3_FORCE_PATH_STYLE` | s3 | unset | `1` for emulators and some S3-compatible services |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | s3 | unset | Standard AWS SDK chain. Prefer an instance role so no key is stored; never put keys in a compose file |
 | `VAULT_AZURE_CONTAINER` | azure | required | Container name |
-| `VAULT_AZURE_CONNECTION_STRING` | azure | unset | A secret. Give it through the environment or a secret file, never in a compose file |
+| `VAULT_AZURE_CONNECTION_STRING` | azure | unset | A secret. Give it through the environment or a secret file, never in a compose file. Must use `DefaultEndpointsProtocol=https` (plain http only for Azurite on 127.0.0.1) |
 | `VAULT_AZURE_ACCOUNT_URL` | azure | unset | `https://<account>.blob.core.windows.net`, used with a managed identity instead of a connection string (needs the optional `@azure/identity` package in the image) |
 | `VAULT_AZURE_PREFIX` | azure | `vault/{place}/` | Blob name prefix, same tokens as S3 |
 | `VAULT_AZURE_TIER` | azure | `Cool` | Tier of the data blobs: `Hot`, `Cool` or `Cold` |
@@ -72,13 +72,37 @@ How a file is laid out (SPEC section 14a). While a file uploads, its segments, t
 | `VAULT_AZURE_BLOCK_BYTES` | azure | 33554432 | Block size (1 to 4000 MiB); a file that fits in one block is one Put Blob |
 | `VAULT_AZURE_IMMUTABLE_DAYS` | azure | 0 | Version-level WORM: an unlocked immutability policy this many days long on data and aux blobs. The account or container must have version-level immutability support enabled; lock the policy in the portal after the restore drill |
 
-Bucket and container setup (done once by the operator, not by the gateway):
+The operator sets up each bucket or container once. The gateway never does it.
 
 1. One bucket or container per place, in its own cloud account, with versioning on. For the 7-day lock, create the S3 bucket with Object Lock enabled, or enable version-level immutability on the Azure container.
 2. A lifecycle rule that aborts incomplete multipart uploads after 1 day (S3), and one that removes noncurrent versions after the lock has passed (S3 and Azure). Records are rewritten on every change, so their old versions pile up without it.
 3. Give the gateway only get, put, delete and list on its prefix. No permission to change the lock, the lifecycle or the bucket.
 4. Cool tiers have minimum storage times (Azure Cool 30 days, Cold 90 days; S3 Standard-IA 30 days, Glacier Instant Retrieval 90 days). A file deleted earlier is billed to that minimum, after the 7-day purge delay.
 5. A completed upload is written to the bucket inside the `complete` request, so very large files (tens of GB) need a proxy timeout long enough for that upload.
+6. HTTPS only. The gateway refuses a plain `http` endpoint (an emulator on 127.0.0.1 is the one exception, for tests). On S3, also add the bucket policy below, which refuses any request that does not use TLS, and leave default encryption at SSE-S3. On Azure, set the storage account to require secure transfer and a minimum TLS version of 1.2.
+
+```
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Sid": "DenyPlainHttp",
+    "Effect": "Deny",
+    "Principal": "*",
+    "Action": "s3:*",
+    "Resource": ["arn:aws:s3:::BUCKET", "arn:aws:s3:::BUCKET/*"],
+    "Condition": { "Bool": { "aws:SecureTransport": "false" } }
+  }]
+}
+```
+
+For Azure, the same through the CLI is `az storage account update --name ACCOUNT --resource-group GROUP --https-only true --min-tls-version TLS1_2`.
+
+## Encryption layers
+
+1. Every file is encrypted with AES-256-GCM on the owner's device before it is uploaded. Its keys never leave the owner's devices, and a place only ever holds ciphertext (SPEC sections 2 to 6).
+2. The cloud's own encryption at rest is a second layer under that. On S3 each write asks for SSE-S3 (`ServerSideEncryption` set to `AES256`) on every PutObject and CreateMultipartUpload, so the objects are encrypted at rest even if the bucket default changes. Azure Storage Service Encryption is always on for every blob and cannot be switched off.
+3. Cloud key managers are not used for file keys. AWS KMS and Azure Key Vault never hold a vault file key, a seal key or an account key, and the connectors do not ask for SSE-KMS or customer-managed keys.
+4. Traffic to the cloud uses HTTPS only, as set out in step 6 above. Whether a cloud's HTTPS endpoints offer hybrid ML-KEM key exchange is not relied on and not claimed. The post-quantum protection of a file comes from step 1, which is done before any byte leaves the device.
 
 ## Tests
 

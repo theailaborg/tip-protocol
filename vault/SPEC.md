@@ -244,11 +244,11 @@ A place can be approved-only. It then keeps vaults and files only for TIP-IDs it
 
 ## 14a. Places on object storage, and what they cost
 
-A place may keep its bytes on Amazon S3 or Azure Blob Storage instead of its own disk (`server/store-s3.js`, `server/store-azure.js`, shared logic in `server/store-object.js`). Nothing above changes: the place answers the same requests with the same bytes. Plan for TIP node machines (2026-12-14): copy 1 on S3 Standard in the node's region; copy 2, which can be switched off, on a cool tier (Azure Blob Cold or Cool, or S3 Glacier Instant Retrieval or Standard-IA).
+A place may keep its bytes on Amazon S3 or Azure Blob Storage instead of its own disk (`server/store-s3.js`, `server/store-azure.js`, shared logic in `server/store-object.js`). Nothing above changes, and the place answers the same requests with the same bytes. On TIP node machines (plan of 2026-12-14), copy 1 is on S3 Standard in the node's region, and copy 2, which can be switched off, is on a cool tier (Azure Blob Cold or Cool, or S3 Glacier Instant Retrieval or Standard-IA).
 
 Two prices set the layout. Azure Cold bills USD 0.18 per 10,000 write operations and a 90-day minimum. S3 Standard-IA and Glacier Instant Retrieval bill any object under 128 KB as 128 KB. A copy stored as one object per 1 or 4 MiB segment would pay a write per segment and turn every small part into a 128 KB object, so a place never does that.
 
-Objects per stored file, whatever its size:
+Each stored file is three objects, whatever its size.
 
 | Object | Holds | Tier | Written |
 |---|---|---|---|
@@ -258,7 +258,7 @@ Objects per stored file, whatever its size:
 
 Account records (`acct/`) and tombstones (`tomb/`) are small hot objects too. While a file uploads, its segments, table and thumbnail wait on the place's own disk and cost no cloud request.
 
-Requests, for a file of S bytes with part (or block) size P (default 32 MiB):
+The table below counts requests for a file of S bytes with part (or block) size P (default 32 MiB).
 
 | Action | Cool tier | Hot tier |
 |---|---|---|
@@ -268,9 +268,11 @@ Requests, for a file of S bytes with part (or block) size P (default 32 MiB):
 | Change to history or shares | none | 1 write |
 | Purge after deletion | 1 delete | 2 deletes |
 
-So a 1 GiB file is 1 cool object and 34 write requests on S3 (32 parts) or 33 on Azure, instead of 1,024 objects and 1,024 writes. On Azure Cold that is 33 x 0.18 / 10,000 = USD 0.0006 for the whole file. Daily audits at the default k = 32 read 2 MiB per copy per day; the read and retrieval prices of each tier are not fixed here and must be filled in (as named variables: price per 10,000 cool reads, price per GB retrieved) before any cost model uses them.
+So a 1 GiB file is 1 cool object and 34 write requests on S3 (32 parts) or 33 on Azure, instead of 1,024 objects and 1,024 writes. On Azure Cold that is 33 x 0.18 / 10,000 = USD 0.0006 for the whole file. Daily audits at the default k = 32 read 2 MiB per copy per day; the read and retrieval prices of each tier are not fixed here and must be filled in (as named variables, the price per 10,000 cool reads and the price per GB retrieved) before any cost model uses them.
 
-Rules that follow: one gateway owns a prefix; versioning and a lifecycle rule for old versions are required, because records are rewritten on every change; the 7-day deletion lock (section 14) is S3 Object Lock retention or Azure version-level immutability on `data/` and `aux/`, and the bucket keeps a locked version after a purge until its date; deleting a cool object before its minimum storage time (Azure Cool 30 days, Cold 90; S3 Standard-IA 30, Glacier IR 90) is billed to that minimum.
+Several rules follow. One gateway owns a prefix; versioning and a lifecycle rule for old versions are required, because records are rewritten on every change; the 7-day deletion lock (section 14) is S3 Object Lock retention or Azure version-level immutability on `data/` and `aux/`, and the bucket keeps a locked version after a purge until its date; deleting a cool object before its minimum storage time (Azure Cool 30 days, Cold 90; S3 Standard-IA 30, Glacier IR 90) is billed to that minimum.
+
+Encryption at rest in the cloud is a second layer only. Bytes reach a place already sealed with AES-256-GCM on the owner's device (sections 2 to 6). S3 writes ask for SSE-S3 explicitly; Azure Storage Service Encryption is always on. No cloud key manager (AWS KMS, Azure Key Vault) holds any vault key. Connectors refuse plain-HTTP endpoints, and buckets deny requests without TLS. Hybrid ML-KEM on a cloud's HTTPS endpoints is not relied on.
 
 ## 15. Known limits (alpha)
 
