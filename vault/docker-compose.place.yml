@@ -1,5 +1,6 @@
-# One TIP Vault storage place. Run on its own machine (not a validator host), with its own
-# disk and its own admin keys. Put HTTPS (Cloudflare or a reverse proxy) in front.
+# One TIP Vault storage place, in its own container, with its own disk or bucket and its own
+# admin keys. On a TIP node machine use deploy/docker-compose.node-place.yml instead (its
+# limits). Put HTTPS (Cloudflare or a reverse proxy) in front.
 # Storage: local disk by default. To keep the bytes on S3 or Azure Blob, set VAULT_STORE and
 # the matching variables below (README "Storage backends"). Secrets (AWS keys, the Azure
 # connection string) come from the shell or an env file kept off git, never from this file;

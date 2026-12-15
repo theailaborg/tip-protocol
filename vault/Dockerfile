@@ -1,6 +1,8 @@
 # TIP Vault services (gateway, audit service, key log, witness). One image, the command
 # picks the role. Runs as a non-root user with a read-only root filesystem in Compose.
-# Never run on the same machine as a TIP validator (measured: +11% slowest-round gap).
+# Each service runs in its own container. On a TIP node machine, run it only through deploy/
+# (founder decision, 2026-12-14): hard CPU, memory, process and disk caps, a lower CPU weight
+# than the node, its own network and data folder (uncapped it measured +11% slowest-round gap).
 ARG NODE_IMAGE=node:20-alpine
 FROM ${NODE_IMAGE}
 WORKDIR /app

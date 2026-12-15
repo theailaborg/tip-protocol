@@ -6,22 +6,22 @@ Keep signed files locked on the owner's device, in places the owner chooses, wit
 
 | Service | What it does | Holds | Where it runs |
 |---|---|---|---|
-| Gateway (`server/gateway.js`) | One storage place. Stores sealed bytes, answers audits, enforces each account's allowance, the place's storage budget, deletion and the upload brake | Sealed bytes, encrypted account records, signed statements. Never a file key | Its own machine per place, never a validator host |
-| Audit service (`coordinator/coordinator.js`) | Copies files between places, resealed per place; signs each copy's root; audits a rotating daily sample (every copy at least once in 30 days); rebuilds lost copies inside the owner's regions; deletion beats repair | Per-place seal keys, wrapped to its own X-Wing key. Never a file key | A control machine, separate from places and validators |
+| Gateway (`server/gateway.js`) | One storage place. Stores sealed bytes, answers audits, enforces each account's allowance, the place's storage budget, deletion and the upload brake | Sealed bytes, encrypted account records, signed statements. Never a file key | Its own container, with the deploy kit's limits on a TIP node machine |
+| Audit service (`coordinator/coordinator.js`) | Copies files between places, resealed per place; signs each copy's root; audits a rotating daily sample (every copy at least once in 30 days); rebuilds lost copies inside the owner's regions; deletion beats repair | Per-place seal keys, wrapped to its own X-Wing key. Never a file key | Its own container on one control machine (a TIP node machine with the deploy kit) |
 | Key log (`directory/directory.js`) | Append-only log of vault public keys and library states, with witnessed checkpoints | Public data only | The control machine |
 | Witness (`directory/witness-server.js`) | Cosigns a checkpoint only when the log grew append-only | Its own signing key and the last checkpoint it saw | Outside The AI Lab (a partner or a university) |
 | VP page (`tip-vp-with-mobile-web-app/public/vault.html`) | Setup, library, add, open, share, delete | Keys in the tab's memory only | The VP, later its own host `vault.theailab.org` |
 
 ## Rules that keep the network safe
 
-1. A vault service never runs on a machine that runs a TIP validator. Measured on a local 3-node network, storage on the same machine made the slowest 1% of round gaps about 11% longer, even when capped.
+1. Every vault service runs in its own container. On a TIP node machine it runs only through the deploy kit ([deploy/RUNBOOK.md](deploy/RUNBOOK.md)), with its hard caps on CPU, memory, processes and disk throughput, a lower CPU weight than the node, its own network and data folder, and nothing of the node mounted (founder decision, 2026-12-14). Uncapped, storage on the same machine made the slowest 1% of round gaps about 11% longer on a local 3-node network; with the kit's caps the test network kept the same round rate (1.88 rounds a second before and after).
 2. Each place has its own disk or bucket, its own admin keys and its own cloud account. No single login may be able to delete every copy.
 3. Library reads use a read replica (`VAULT_IDENTITY_URL`), never a validator API.
 4. The upload brake reacts only to the place's own disk, memory and event loop, never to consensus speed.
 
 ## On a TIP node machine
 
-The founder decided on 2026-12-14 that the vault runs on the same machines as the TIP node, each service in its own capped container, with a second copy that can be switched on and off. For those machines this replaces rule 1 above. The kit, its limits and the steps are in [deploy/RUNBOOK.md](deploy/RUNBOOK.md).
+The founder decided on 2026-12-14 that the vault runs on the same machines as the TIP node, each service in its own capped container, with a second copy that can be switched on and off (`deploy/switch-copy2.sh`, which also flips the audit service's operations switch). Copy 1 goes on S3 Standard, copy 2 on a cool tier (Azure Blob Cold or S3 Glacier Instant Retrieval). The kit, its limits and the steps are in [deploy/RUNBOOK.md](deploy/RUNBOOK.md).
 
 ## First deployment (closed test)
 

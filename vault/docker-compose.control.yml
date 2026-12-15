@@ -1,4 +1,5 @@
-# The audit service and the key log. Separate machine from places and validators.
+# The audit service and the key log, each in its own container. On a TIP node machine use
+# deploy/docker-compose.node-control.yml instead (its limits).
 # Keys come from files made by scripts/keygen.js, mounted read-only.
 services:
   vault-audit:
