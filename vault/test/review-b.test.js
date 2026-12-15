@@ -5,7 +5,10 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { identityBook, startPlaces, person } from "./helpers.js";
+import { identityBook, startPlaces, person, signInAgain } from "./helpers.js";
+import { createDirectory, createWitness } from "../directory/directory.js";
+import { createDirectoryClient } from "../lib/directory-client.js";
+import * as K from "../lib/keys.js";
 import { createCoordinator } from "../coordinator/coordinator.js";
 import { wrapSealKeysForAudit } from "../lib/client.js";
 import * as S from "../lib/state.js";
@@ -91,4 +94,49 @@ test("CR-B-6: places and the audit service count history the same way; removals 
   const copy = (await ana.client.status(C, f.id)).copies[0];
   assert.ok(copy.lagging, "the lagging place is flagged");
   assert.ok(copy.seq < (await ana.client.status(C, f.id)).seq);
+});
+
+// ---------- key log (CR-B-4, CR-B-5, CR-B-8)
+const logKey = sig.keygen(), wKey = sig.keygen(), w2Key = sig.keygen();
+let clock = Date.now();
+const witness = createWitness({ sk: wKey.secretKey, logPub: logKey.publicKey });
+const dirDir = await mkdtemp(join(tmpdir(), "tip-vault-review-b-dir-"));
+const D = await createDirectory({ dataDir: dirDir, logSk: logKey.secretKey, identity: book.resolver, witnesses: [witness], quiet: true, now: () => clock, maxKeysPerTip: 3 });
+cleanup.push(async () => { await D.close(); await rm(dirDir, { recursive: true, force: true }); });
+const dirUrl = `http://127.0.0.1:${D.port}`;
+const post = async (entry) => (await fetch(dirUrl + "/v1/dir/keys", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ entry }) })).status;
+const vic = await person(book, "tip://id/US-a810000000000001");
+
+test("CR-B-4: a stolen device session cannot pin a vault key; the owner can always replace it and sees a warning", async () => {
+  clock = Date.now();
+  assert.equal(await post(await K.vaultKeyEntry({ tipId: vic.tipId, identityPub: vic.id.publicKey, deviceSk: vic.dev.secretKey, cert: vic.cert, kemPub: vic.session.shareIdentity.pub, version: 1, now: clock })), 200);
+  const stolen = await signInAgain(book, vic); const evil = kem.keygen();
+  const evilEntry = (v) => K.vaultKeyEntry({ tipId: vic.tipId, identityPub: vic.id.publicKey, deviceSk: stolen.dev.secretKey, cert: stolen.cert, kemPub: evil.publicKey, version: v, now: clock });
+  assert.equal(await post(await evilEntry(2 ** 31)), 409, "a version far ahead is refused");
+  assert.equal(await post(await evilEntry(2)), 200);
+  assert.equal(await post(await evilEntry(3)), 200); // the cap for device entries (3) is now reached
+  // The owner signs with the TIP-ID key itself: taken even at the cap, and it is the current key.
+  assert.equal(await post(await K.vaultKeyEntry({ tipId: vic.tipId, identityPub: vic.id.publicKey, identitySk: vic.id.secretKey, kemPub: vic.session.shareIdentity.pub, version: 4, now: clock })), 200);
+  const c = createDirectoryClient({ url: dirUrl, logPub: logKey.publicKey, witnessPubs: [wKey.publicKey], now: () => clock });
+  const k = await c.vaultKeyOf(vic.tipId, vic.id.publicKey, { mine: vic.session.shareIdentity.pub });
+  assert.ok(equal(k.kemPub, vic.session.shareIdentity.pub));
+  assert.equal(k.signed_by, "identity"); assert.equal(k.current_is_mine, true);
+  assert.equal(k.warning, true); assert.deepEqual(k.foreign.map((x) => x.version), [2, 3]);
+});
+
+test("CR-B-5: a client pinned before the log trimmed its checkpoints can still move forward", async () => {
+  const c = createDirectoryClient({ url: dirUrl, logPub: logKey.publicKey, witnessPubs: [wKey.publicKey], now: () => clock });
+  await c.acceptCheckpoint(await D.latest());
+  for (let i = 0; i < 1001; i++) await D.append({ kind: "library", state: { body: { owner: "tip://id/US-ff00000000000000", counter: i } } });
+  clock += 7 * 3600e3; // the log re-signs and keeps only its last 1000 checkpoints
+  const pin = await c.acceptCheckpoint(await D.fresh());
+  assert.equal(pin.size, (await D.latest()).checkpoint.body.size);
+});
+
+test("CR-B-8: by default a checkpoint needs a majority of the configured witnesses", async () => {
+  const cp = await D.fresh();
+  const one = createDirectoryClient({ url: dirUrl, logPub: logKey.publicKey, witnessPubs: [wKey.publicKey, w2Key.publicKey], now: () => clock });
+  await assert.rejects(one.acceptCheckpoint(cp), /witness/);
+  const solo = createDirectoryClient({ url: dirUrl, logPub: logKey.publicKey, witnessPubs: [wKey.publicKey], now: () => clock });
+  await solo.acceptCheckpoint(cp);
 });

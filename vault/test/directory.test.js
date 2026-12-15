@@ -74,10 +74,11 @@ test("after a TIP-ID key change, only entries signed by the current key count", 
   const newId = book.rotate(ana.tipId);
   const c = createDirectoryClient({ url, logPub: logKey.publicKey, witnessPubs: [wKey.publicKey] });
   await assert.rejects(c.vaultKeyOf(ana.tipId, newId.publicKey), /no vault key/);
-  const e = await K.vaultKeyEntry({ tipId: ana.tipId, identityPub: newId.publicKey, identitySk: newId.secretKey, kemPub: ana.session.shareIdentity.pub, version: 2, now: Date.now() });
+  const e = await K.vaultKeyEntry({ tipId: ana.tipId, identityPub: newId.publicKey, identitySk: newId.secretKey, kemPub: ana.session.shareIdentity.pub, version: 1, now: Date.now() });
+  // Versions count again from 1 under the new key: entries made with the old key do not count.
   const r = await fetch(url + "/v1/dir/keys", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ entry: e }) });
   assert.equal(r.status, 200);
-  assert.equal((await c.vaultKeyOf(ana.tipId, newId.publicKey)).version, 2);
+  assert.equal((await c.vaultKeyOf(ana.tipId, newId.publicKey)).version, 1);
 });
 
 test("library states are logged with counters that only go up", async () => {

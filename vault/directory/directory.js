@@ -89,9 +89,11 @@ export async function createDirectory(cfg) {
       if (req.method === "GET" && url.pathname === "/v1/dir/consistency") {
         const m = Number(url.searchParams.get("from")), n = Number(url.searchParams.get("to"));
         if (!(m >= 1 && n >= m && n <= leaves.length)) throw HTTPError(400, "Bad range.");
+        // From any earlier size (a client may have pinned a checkpoint that has since been
+        // trimmed, review B, CR-B-5) to a published checkpoint or the size being cosigned now.
         const sizes = new Set(st.checkpoints.map((c) => c.checkpoint.body.size));
         sizes.add(leaves.length); // the size a witness is being asked to cosign right now
-        if (!sizes.has(m) || !sizes.has(n)) throw HTTPError(400, "Proofs are served only between published checkpoints.");
+        if (!Number.isSafeInteger(m) || !Number.isSafeInteger(n) || !sizes.has(n)) throw HTTPError(400, "Proofs are served only up to a published checkpoint.");
         return send(200, { from: m, to: n, proof: await consistency(m, n) });
       }
       if (req.method === "GET" && seg[2] === "keys" && seg[3]) {
@@ -119,10 +121,15 @@ export async function createDirectory(cfg) {
         if (entry.cert && !(await verifyDeviceCert(entry.cert, pub, now())).ok) throw HTTPError(400, "The device certificate is not valid now.");
         // Only entries made with the TIP-ID's current key count, so an entry made with a key
         // that was later rotated out cannot block the owner (round 2, low).
+        // An entry signed by the identity key itself is always taken (never blocked by the cap),
+        // so the owner can always replace entries a stolen device session made (review B, CR-B-4).
         const mine = (byTip.get("vault-key|" + entry.body.tip_id) ?? []).map((i) => st.entries[i]);
-        if (mine.length >= (cfg.maxKeysPerTip ?? 64)) throw HTTPError(429, "This TIP-ID has published too many vault keys.");
+        if (entry.cert && mine.length >= (cfg.maxKeysPerTip ?? 64)) throw HTTPError(429, "This TIP-ID has published too many vault keys.");
+        if (!entry.cert && mine.length >= (cfg.maxKeysPerTip ?? 64) * 4) throw HTTPError(429, "This TIP-ID has published too many vault keys.");
         const current = []; for (const e of mine) if (await verifyVaultKeyEntry(e.entry, pub)) current.push(e);
-        if (current.some((e) => e.entry.body.version >= ver)) throw HTTPError(409, "Versions only go up.");
+        // Versions go up one at a time, so nobody can jump to a version the owner can never pass.
+        const top = current.reduce((m, e) => Math.max(m, e.entry.body.version), 0);
+        if (ver !== top + 1) throw HTTPError(409, `The next vault key version for this TIP-ID is ${top + 1}.`);
         return send(200, await append({ kind: "vault-key", entry }));
       }
       if (req.method === "POST" && url.pathname === "/v1/dir/library") {
