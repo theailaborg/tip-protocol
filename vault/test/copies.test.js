@@ -1,4 +1,5 @@
-// Two copies by default, and the operations switch for the second copy (founder, 2026-12-14).
+// Two copies by default, the owner's choice of one (founder, 2026-12-15), and the operations
+// switch for the second copy (founder, 2026-12-14).
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -88,6 +89,19 @@ test("copy 2 back on: the audit service re-copies missing files, a limited numbe
   assert.ok(after2.every((o) => o.copies.length === 2 && !o.repair_waiting));
 });
 
+test("the owner may choose one place, with or without a backup, and the second-copy switch never adds a copy to it (founder, 2026-12-15)", async () => {
+  assert.equal(copiesWanted(1, placesCfg[1]), 1, "a place without a backup");
+  assert.equal(copiesWanted(1, placesCfg[0]), 1, "a place with a backup");
+  const one = await store(1, 1);
+  assert.equal(one.want, 1); assert.equal(one.copies.length, 1); assert.equal(one.copies[0].place_id, "place-1");
+  assert.equal(one.copy_state.state, "kept"); assert.equal(one.copy_state.text, "Kept in 1 place");
+  assert.equal(one.protected, "one-place");
+  await ops({ second_copy: true, second_copy_off_for: [] });
+  await coord.auditAll();
+  const after = await coord.load(one.object_id);
+  assert.equal(after.want, 1); assert.equal(after.copies.length, 1, "no second copy the owner did not ask for");
+});
+
 test("places on standby take no new copies", async () => {
   await ops({ standby: ["place-1"] });
   try {
@@ -102,7 +116,8 @@ test("copy status is honest in every state", () => {
   const P = placesCfg;
   assert.equal(copyStatus({ copies: [], target: 2 }).state, "at-risk");
   assert.equal(copyStatus({ copies: [{ state: "late", place: P[1] }], target: 2 }).state, "checking");
-  assert.equal(copyStatus({ copies: [{ state: "healthy", place: P[1] }], target: 1 }).state, "repairing", "one place without a qualifying backup is never shown as kept");
+  assert.deepEqual([copyStatus({ copies: [{ state: "healthy", place: P[1] }], target: 1 }).state, copyStatus({ copies: [{ state: "healthy", place: P[1] }], target: 1 }).text], ["kept", "Kept in 1 place"], "one place the owner chose");
+  assert.equal(copyStatus({ copies: [{ state: "lost", place: P[1] }], target: 1 }).state, "at-risk");
   assert.equal(copyStatus({ copies: [{ state: "healthy", place: P[0] }, { state: "lost", place: P[1] }], target: 2 }).text, "Kept in 1 place, making a second copy");
   assert.equal(copyStatus({ copies: [{ state: "healthy", place: P[0] }], target: 1, secondCopy: false }).text, "Kept in 1 place with a locked backup");
 });

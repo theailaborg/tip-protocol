@@ -48,20 +48,20 @@ async function store(p, data, want = 3) {
 const add = (by, places, id, who, kind = "person") => by.client.addOwner({ coord: C, places, id, identity: [by.session.owner, by.session.shareIdentity], ownerTipId: who.tipId, kind, ownerKemPub: who.session.shareIdentity.pub });
 const status = (p, id) => p.client.status(C, id);
 
-test("one place is allowed only where that place keeps a qualifying backup", async () => {
+test("one place is the owner's choice; a place with a qualifying backup says so (founder, 2026-12-15)", async () => {
   assert.equal(backupQualifies(placesCfg[0]).ok, true);
   assert.equal(backupQualifies(placesCfg[1]).ok, false);
   assert.match(backupQualifies({ ...placesCfg[0], backup: { ...placesCfg[0].backup, region: "us-e" } }).why, /same region/);
   assert.match(backupQualifies({ ...placesCfg[0], backup: { ...placesCfg[0].backup, account: "acct-a" } }).why, /same account/);
   assert.match(backupQualifies({ ...placesCfg[0], backup: { ...placesCfg[0].backup, lock_days: 1 } }).why, /deleted too soon/);
   assert.match(backupQualifies({ ...placesCfg[0], backup: { ...placesCfg[0].backup, restore_tested: "2020-01-01" } }).why, /not been tested/);
-  assert.equal(copiesWanted(1, placesCfg[1]), 2, "without a qualifying backup, one copy becomes two");
+  assert.equal(copiesWanted(1, placesCfg[1]), 1, "one copy is kept as asked, backup or not");
   const { r } = await store(ana, randomBytes(20_000), 1);
   assert.equal(r.want, 1); assert.equal(r.copies.length, 1); assert.equal(r.protected, "one-place-backed-up");
-  // A file asked to live in one place elsewhere (no backup) gets a second copy.
+  // A file asked to live in one place elsewhere (no backup) stays in that one place.
   const up = await ana.client.upload({ place: net.places[1], slot: 0, length: 9, readData: rd(randomBytes(9)), recipients: [ana.session.owner] });
   const r2 = await ana.client.call(C, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-1", slot: 0 }, want: 1, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey, up.object_id, ana.tipId) });
-  assert.equal(r2.want, 2); assert.equal(r2.copies.length, 2);
+  assert.equal(r2.want, 1); assert.equal(r2.copies.length, 1); assert.equal(r2.protected, "one-place"); assert.equal(r2.copy_state.text, "Kept in 1 place");
 });
 
 test("co-owners: any owner opens, shares and adds owners; readers only open; an organization can own", async () => {
