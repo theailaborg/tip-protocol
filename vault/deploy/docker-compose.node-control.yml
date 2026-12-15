@@ -24,7 +24,6 @@ x-vault-control: &vault-control
   # Compose 2.10 ignores oom_score_adj; each command below also raises it itself.
   oom_score_adj: 500
   cpu_shares: ${VAULT_CPU_SHARES:-256}
-  pids_limit: ${VAULT_PIDS:-256}
   stop_grace_period: 30s
   logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
   networks: [vault]
@@ -36,7 +35,7 @@ services:
     hostname: vault-audit
     command: ["sh", "-c", "echo 500 > /proc/self/oom_score_adj && exec node coordinator/coordinator.js"]
     labels: { org.theailab.tip-vault: "1", org.theailab.tip-vault.role: "audit" }
-    deploy: { resources: { limits: { cpus: "${VAULT_CONTROL_CPUS:-0.5}", memory: "${VAULT_CONTROL_MEM:-512m}", pids: "${VAULT_PIDS:-256}" } } }
+    deploy: { resources: { limits: { cpus: "${VAULT_CONTROL_CPUS:-0.5}", memory: "${VAULT_CONTROL_MEM:-512m}", pids: 256 } } }
     mem_limit: ${VAULT_CONTROL_MEM:-512m}
     memswap_limit: ${VAULT_CONTROL_MEM:-512m}
     ports: ["127.0.0.1:7670:7670"]
@@ -88,7 +87,7 @@ services:
     hostname: vault-keylog
     command: ["sh", "-c", "echo 500 > /proc/self/oom_score_adj && exec node directory/directory.js"]
     labels: { org.theailab.tip-vault: "1", org.theailab.tip-vault.role: "keylog" }
-    deploy: { resources: { limits: { cpus: "${VAULT_SMALL_CPUS:-0.25}", memory: "${VAULT_SMALL_MEM:-256m}", pids: "${VAULT_PIDS:-256}" } } }
+    deploy: { resources: { limits: { cpus: "${VAULT_SMALL_CPUS:-0.25}", memory: "${VAULT_SMALL_MEM:-256m}", pids: 256 } } }
     mem_limit: ${VAULT_SMALL_MEM:-256m}
     memswap_limit: ${VAULT_SMALL_MEM:-256m}
     ports: ["127.0.0.1:7680:7680"]
@@ -119,7 +118,7 @@ services:
     hostname: vault-witness
     command: ["sh", "-c", "echo 500 > /proc/self/oom_score_adj && exec node directory/witness-server.js"]
     labels: { org.theailab.tip-vault: "1", org.theailab.tip-vault.role: "witness" }
-    deploy: { resources: { limits: { cpus: "${VAULT_SMALL_CPUS:-0.25}", memory: "${VAULT_SMALL_MEM:-256m}", pids: "${VAULT_PIDS:-256}" } } }
+    deploy: { resources: { limits: { cpus: "${VAULT_SMALL_CPUS:-0.25}", memory: "${VAULT_SMALL_MEM:-256m}", pids: 256 } } }
     mem_limit: ${VAULT_SMALL_MEM:-256m}
     memswap_limit: ${VAULT_SMALL_MEM:-256m}
     ports: ["127.0.0.1:7690:7690"]

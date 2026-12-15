@@ -31,7 +31,6 @@ services:
     cpu_shares: ${VAULT_CPU_SHARES:-256}
     mem_limit: 128m
     memswap_limit: 128m
-    pids_limit: 64
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
     labels: { org.theailab.tip-vault: "1", org.theailab.tip-vault.role: "tunnel" }
     networks: [vault]
