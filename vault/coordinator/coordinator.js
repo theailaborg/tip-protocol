@@ -10,7 +10,7 @@ import { createClient, unwrapSealKeysForAudit } from "../lib/client.js";
 import { placeSealer } from "../lib/format.js";
 import { createLeafBuilder, levelsFromLeaves, rootOf, challenge, verify as verifyBlock, segmentHash, segmentTableHash } from "../lib/merkle.js";
 import { placeRoot as PLACE, tombstone as TOMB, receipt as RECEIPT, change as CHANGE, selfLock as SELF, headerHash } from "../lib/signed.js";
-import { initialState, apply as applyChange, replay, isOwner, canOpen, summary as stateSummary, StateError, MAX_LOG_BYTES, LOG_RESERVE_BYTES, isRemovalOnly } from "../lib/state.js";
+import { initialState, apply as applyChange, replay, isOwner, canOpen, summary as stateSummary, StateError, isRemovalOnly, historyRoom, logBytes, entryBytes } from "../lib/state.js";
 import { makeEntryVerifier, sequence } from "../lib/history.js";
 import { backupQualifies, copiesWanted } from "../lib/places.js";
 import { createMembershipResolver } from "../server/membership.js";
@@ -313,12 +313,14 @@ export async function createCoordinator(cfg) {
       // Limits that keep one owner from freezing a file: a daily count per signer and a size cap
       // on the history. Changes that only remove people are exempt, up to a reserve.
       const removal = isRemovalOnly(o.state, b);
-      const bytes = (o.log_bytes ?? JSON.stringify(o.log).length) + JSON.stringify({ change: ch, header }).length;
-      if (bytes > MAX_LOG_BYTES + (removal ? LOG_RESERVE_BYTES : 0)) throw HTTPError(413, "This file's history is full. Only changes that remove someone can still be made.");
       const day = now() - 86400e3; o.recent = o.recent ?? {}; const mine = (o.recent[b.by] ?? []).filter((t) => t > day);
       if (!removal && mine.length >= MAX_CHANGES_PER_DAY) throw HTTPError(429, "Too many changes to this file today. Try again tomorrow.");
       let r; try { r = await applyChange(o.state, { change: ch, header }, o.header, { isEditor }); } catch (e) { if (e instanceof StateError) throw HTTPError(403, "Change refused: " + e.message + "."); throw e; }
       const entry = { change: ch, cert, seq: await sequence(ch, cfg.sigSk, now()), ...(header ? { header } : {}) };
+      // History size is counted exactly as places count it (lib/state.js logBytes), so a place
+      // never stalls on a change this service accepted (review B, CR-B-6).
+      const bytes = (o.log_bytes ?? logBytes(o.log)) + entryBytes(entry);
+      if (!historyRoom(o.state, b, bytes)) throw HTTPError(413, "This file's history is full. Only changes that remove someone can still be made.");
       o.log.push(entry); o.state = r.state; o.header = r.header; o.log_bytes = bytes;
       o.recent[b.by] = [...mine, now()].slice(-MAX_CHANGES_PER_DAY); for (const k of Object.keys(o.recent)) if (!o.recent[k].some((t) => t > day)) delete o.recent[k];
       if (o.state.deleted && !o.tombstoned) { o.tombstoned = true; o.tombstone = { history_seq: b.seq }; o.events.push({ at: now(), what: "deleted by its owners" }); }
@@ -335,7 +337,12 @@ export async function createCoordinator(cfg) {
     for (const c of o.copies.filter((x) => x.state !== "lost" && (x.seq ?? 0) < o.state.seq)) {
       try {
         for (const p of pages(o.log.slice(c.seq ?? 0))) { const r = await svc.call(places.get(c.place_id), "POST", `/v1/vault/objects/${o.object_id}/changes`, { entries: p }); c.seq = r.seq; }
-      } catch (e) { if (e.status === 404) c.seq = c.seq ?? 0; }
+        if (c.lagging) { o.events.push({ at: now(), what: `${c.place_id} caught up with the history` }); delete c.lagging; }
+      } catch (e) {
+        if (e.status === 404) c.seq = c.seq ?? 0;
+        // A place that refuses or misses changes is flagged, so owners and operators see it lag.
+        else { if (!c.lagging) o.events.push({ at: now(), what: `${c.place_id} is behind the history: ${e.message}` }); c.lagging = { since: c.lagging?.since ?? now(), seq: c.seq ?? 0, error: String(e.message).slice(0, 200) }; }
+      }
     }
     await save(o);
   }
@@ -436,7 +443,7 @@ export async function createCoordinator(cfg) {
       throw HTTPError(404, "Not found.");
     } catch (e) { send(e.status ?? 500, { error: e.status ? e.message : "Audit service error." }); if (!e.status && !cfg.quiet) console.error(e); }
   });
-  function summary(o) { return { object_id: o.object_id, tombstoned: o.tombstoned, want: o.want, want_asked: o.want_asked ?? o.want, residency: o.residency, seq: o.state?.seq ?? 0, head: o.state?.head ?? null, file: o.state ? stateSummary(o.state) : null, copies: o.copies.map((c) => ({ place_id: c.place_id, region: places.get(c.place_id)?.region, domain: places.get(c.place_id)?.domain, state: c.state, last_ok: c.last_ok, signed_root: c.signed })), protected: protectedLabel(o) }; }
+  function summary(o) { return { object_id: o.object_id, tombstoned: o.tombstoned, want: o.want, want_asked: o.want_asked ?? o.want, residency: o.residency, seq: o.state?.seq ?? 0, head: o.state?.head ?? null, file: o.state ? stateSummary(o.state) : null, copies: o.copies.map((c) => ({ place_id: c.place_id, region: places.get(c.place_id)?.region, domain: places.get(c.place_id)?.domain, state: c.state, last_ok: c.last_ok, signed_root: c.signed, seq: c.seq ?? 0, lagging: c.lagging ?? null })), protected: protectedLabel(o) }; }
   function protectedLabel(o) {
     const live = o.copies.filter((c) => c.state === "healthy");
     const doms = new Set(live.map((c) => places.get(c.place_id)?.domain)), orgs = new Set(live.map((c) => places.get(c.place_id)?.org ?? places.get(c.place_id)?.domain));

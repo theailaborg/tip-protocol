@@ -10,7 +10,7 @@ import { objectId, coreHash, coreCanon, checkHeaderShape, TAG, SEG_SMALL, SEG_LA
 import { verifyDeviceCert, verifyAccountRecord } from "../lib/keys.js";
 import { parseCertHeader, verifyRequestSig, precheck, MAX_SKEW_MS } from "../lib/request.js";
 import { receipt as RECEIPT, library as LIB, tombstone as TOMB, selfLock as SELF, headerHash } from "../lib/signed.js";
-import { initialState, apply as applyChange, replay, canOpen, isOwner as ownerIn, isReader, teamLock, summary as stateSummary, StateError, MAX_LOG_BYTES, LOG_RESERVE_BYTES } from "../lib/state.js";
+import { initialState, apply as applyChange, replay, canOpen, isOwner as ownerIn, isReader, teamLock, summary as stateSummary, StateError, isRemovalOnly, historyRoom, logBytes, entryBytes } from "../lib/state.js";
 import { createMembershipResolver } from "./membership.js";
 import { readFile as readFileFs, writeFile as writeFileFs, rename as renameFs } from "node:fs/promises";
 import { join as joinPath } from "node:path";
@@ -360,8 +360,7 @@ export async function createGateway(cfg) {
         const mt = await loadMeta(id); const b = parseJson(body);
         // A new copy may still be uploading while the rest of its history arrives in pages.
         const entries = Array.isArray(b.entries) ? b.entries.slice(0, 64) : [];
-        if (JSON.stringify(mt.log ?? []).length + body.length > MAX_LOG_BYTES + LOG_RESERVE_BYTES) throw HTTPError(413, "This file's history is full.");
-        let st = mt.file_state, header = mt.header, changed = false;
+        let st = mt.file_state, header = mt.header, changed = false, bytes = logBytes(mt.log);
         for (const e of entries) {
           const sq = e?.change?.body?.seq;
           if (Number.isSafeInteger(sq) && sq <= st.seq) {
@@ -369,8 +368,12 @@ export async function createGateway(cfg) {
             continue;
           }
           await verifyEntry(e, st, { notBefore: mt.receipt?.body?.created_at ?? mt.created_at }).catch(asState);
+          // Counted exactly as the audit service counts (review B, CR-B-6). A change that only
+          // removes someone is always taken, so a removal can never be held back by size.
+          const kept = e.header ? { change: e.change, cert: e.cert, seq: e.seq, header: e.header } : { change: e.change, cert: e.cert, seq: e.seq };
+          if (!isRemovalOnly(st, e.change.body) && !historyRoom(st, e.change.body, bytes + entryBytes(kept))) { if (changed) break; throw HTTPError(413, "This file's history is full."); }
           ({ state: st, header } = await applyChange(st, e, header, { isEditor }).catch(asState));
-          mt.log.push(e.header ? e : { change: e.change, cert: e.cert, seq: e.seq }); changed = true;
+          mt.log.push(kept); bytes += entryBytes(kept); changed = true;
         }
         if (changed) {
           mt.file_state = st; mt.header = header; mt.header_hash = await headerHash(header);
