@@ -137,7 +137,7 @@ The vault comes off first, and the node is never restarted to make room for the 
 
 ## Restore drill
 
-A place that holds a file alone must keep a backup that meets every rule in `lib/places.js`. The audit service checks these rules before it lets a file live in one place only.
+A file lives in one place only when its owner chose one place, or when the second copy is switched off and that place keeps a backup that meets every rule in `lib/places.js`. The audit service checks those backup rules before the switch brings a file down to one place.
 
 1. The backup is in another region from the place.
 2. The backup is in another cloud account, so no single login can delete the place and its backup.

@@ -749,6 +749,7 @@ export async function createCoordinator(cfg) {
     if (live.length >= N && orgs.size >= N && regions.size >= N) return "protected";
     if (live.length >= N && regions.size >= N && (N < 3 || doms.size >= 2)) return `kept-${N}-places`;
     if (live.length >= 1 && o.want === 1 && live.some((c) => backupQualifies(places.get(c.place_id), now()).ok)) return "one-place-backed-up";
+    if (live.length >= 1 && o.want === 1) return "one-place";
     if (live.length >= 1) return "partial";
     return "at-risk";
   }
