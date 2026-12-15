@@ -31,6 +31,7 @@ cleanup() {
   docker network rm tip-vault-net >/dev/null 2>&1
   docker image rm -f "$IMG" tip-vault-localtest:rollback >/dev/null 2>&1
   docker volume rm -f tip-vault-iotest >/dev/null 2>&1
+  docker rm -f tip-vault-s3mock-test tip-vault-s3place-test >/dev/null 2>&1
   [ -d "$RUN/node-mnt" ] && hdiutil detach "$RUN/node-mnt" -quiet >/dev/null 2>&1
   rm -rf "$RUN"
   [ "$IOFILE_WAS_THERE" = 1 ] || rm -f "$D/io-limits.generated.yml"
@@ -66,7 +67,8 @@ for kv in "VAULT_IMAGE=$IMG" "VAULT_COPY2_DATA_ROOT=$RUN/vault2/place-2" "TIP_NO
   "VAULT_DISK_BUDGET=1g" "VAULT_IO_DEVICE=/dev/vda" "VAULT_IO_DEVICE_2=/dev/vda" "VAULT_PLACE_ID=test-place-1" "VAULT_REGION=us-e" \
   "VAULT_DOMAIN=lab-cloud-a" "VAULT_IDENTITY_URL=https://identity.invalid" "VAULT_COPY2_PLACE_ID=test-place-2" "VAULT_COPY2_REGION=us-w" \
   "VAULT_COPY2_DOMAIN=lab-cloud-b" "VAULT_SECRETS_DIR=$RUN/secrets" "VAULT_CONFIG_DIR=$RUN/config" \
-  "VAULT_WITNESS_URLS=http://vault-witness:7690" "VAULT_AUDIT_EVERY_MS=0" "VAULT_TEST_DIR=$RUN" "VAULT_TEXTFILE_DIR=$RUN/prom"; do
+  "VAULT_WITNESS_URLS=http://vault-witness:7690" "VAULT_AUDIT_EVERY_MS=0" "VAULT_TEST_DIR=$RUN" "VAULT_TEXTFILE_DIR=$RUN/prom" \
+  "VAULT_STORE=fs" "VAULT_COPY2_STORE=fs" "VAULT_COPY2_AZURE_CONNECTION_STRING="; do
   env_set "${kv%%=*}" "${kv#*=}"
 done
 
@@ -130,6 +132,32 @@ for u in 7600/v1/vault/health 7670/v1/coord/health 7680/v1/dir/checkpoint; do
 done
 wait_healthy "tip-vault-place tip-vault-audit tip-vault-keylog tip-vault-witness" 60 && pass "Docker health: all healthy" || flunk "Docker health"
 
+step "new settings: memory brake from the cgroup, place budget, operations token"
+h="$(curl -s http://127.0.0.1:7600/v1/vault/health)"
+echo "      $(echo "$h" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const h=JSON.parse(s);console.log("brake max_rss", h.brake.max_rss, "storage", JSON.stringify(h.storage))})')"
+mem="$(docker inspect -f '{{.HostConfig.Memory}}' tip-vault-place)"
+[ "$(echo "$h" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(String(JSON.parse(s).brake.max_rss)))')" = "$(( mem * 8 / 10 ))" ] && pass "the place's memory brake is 80% of its cgroup memory cap ($(( mem * 8 / 10 )) bytes)" || flunk "brake from cgroup"
+docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' tip-vault-place tip-vault-audit | grep -q '^VAULT_BRAKE_RSS_BYTES=.' && flunk "a brake override is set" || pass "no brake override in any container"
+[ "$(echo "$h" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(String(JSON.parse(s).storage.budget_bytes)))')" = "$(to_bytes 1g)" ] && pass "install set the fs place's budget to VAULT_DISK_BUDGET" || flunk "place budget"
+[ -n "$(env_get VAULT_OPS_TOKEN)" ] && [ "$(env_get VAULT_OPS_TOKEN_SHA256)" = "$(printf '%s' "$(env_get VAULT_OPS_TOKEN)" | shasum -a 256 | cut -d' ' -f1)" ] && pass "install made the operations token and gave the audit service its hash" || flunk "operations token"
+ops() { curl -s -H "x-tip-vault-ops: $(env_get VAULT_OPS_TOKEN)" http://127.0.0.1:7670/v1/coord/ops; }
+ops | grep -q '"second_copy":true' && pass "the audit service takes the operations token (two copies on)" || flunk "ops endpoint: $(ops)"
+docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' tip-vault-audit | grep -q '^VAULT_COPIES=2$' && pass "the audit service runs with VAULT_COPIES=2" || flunk "VAULT_COPIES"
+
+step "the examples: copy 1 on S3 Standard, copy 2 on a cool tier"
+cp "$VAULT_ENV_FILE" "$RUN/env.cloud"
+grep -E '^VAULT_(COPY2_)?(STORE|S3_[A-Z_]+|AZURE_[A-Z_]+)=' "$D/env.example" | while IFS= read -r l; do ENV_FILE="$RUN/env.cloud" env_set "${l%%=*}" "${l#*=}"; done
+cfg="$(cd "$D" && clean_env docker compose --env-file "$RUN/env.cloud" -f docker-compose.node-place.yml --profile copy2 config --format json 2>/dev/null)"
+want='vault-place VAULT_STORE=s3 VAULT_S3_STORAGE_CLASS=STANDARD vault-place-2 VAULT_STORE=azure VAULT_AZURE_TIER=Cold'
+got="$(echo "$cfg" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const c=JSON.parse(s).services;const e=(n)=>c[n].environment;process.stdout.write(["vault-place","VAULT_STORE="+e("vault-place").VAULT_STORE,"VAULT_S3_STORAGE_CLASS="+e("vault-place").VAULT_S3_STORAGE_CLASS,"vault-place-2","VAULT_STORE="+e("vault-place-2").VAULT_STORE,"VAULT_AZURE_TIER="+e("vault-place-2").VAULT_AZURE_TIER].join(" "))})' 2>&1)"
+[ "$got" = "$want" ] && pass "env.example renders copy 1 on S3 STANDARD and copy 2 on Azure Cold" || flunk "store examples: $got"
+ENV_FILE="$RUN/env.cloud" env_set VAULT_COPY2_STORE s3
+got="$(cd "$D" && clean_env docker compose --env-file "$RUN/env.cloud" -f docker-compose.node-place.yml --profile copy2 config --format json 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).services["vault-place-2"].environment.VAULT_S3_STORAGE_CLASS))')"
+[ "$got" = GLACIER_IR ] && pass "copy 2 on S3 defaults to GLACIER_IR" || flunk "copy 2 S3 class: $got"
+out="$(VAULT_ENV_FILE="$RUN/env.cloud" bash -c ". '$D/lib.sh'; load_env; check_place_store ''" 2>&1)"
+echo "$out" | grep -q "fill VAULT_S3_BUCKET" && pass "install refuses copy 1 on S3 while the bucket is a placeholder" || flunk "S3 placeholder refusal: $out"
+rm -f "$RUN/env.cloud"
+
 step "smoke: store and read a file on copy 1"
 smoke() { docker run --rm -u 10100:10100 --network tip-vault-net -v "$RUN/smoke:/smoke" -v "$T:/app/deploy-test:ro" "$IMG" node deploy-test/smoke.mjs run /smoke "$1" "$2"; }
 out="$(smoke http://vault-place:7600 test-place-1 2>&1)"; echo "$out" | tail -2
@@ -152,13 +180,42 @@ mbps="$(docker run --rm --device-write-bps /dev/vda:40mb -v tip-vault-iotest:/d 
 
 step "copy 2 on, smoke, off"
 if "$D/switch-copy2.sh" on; then pass "copy 2 turned on"; else flunk "copy 2 on"; fi
+o="$(ops)"; echo "$o" | grep -q '"second_copy":true' && ! echo "$o" | grep -q 'test-place' && pass "audit service: copy 2's place takes copies" || flunk "ops after on: $o"
+[ "$(curl -s http://127.0.0.1:7601/v1/vault/health | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(String(JSON.parse(s).storage.budget_bytes)))')" = "$(to_bytes 1g)" ] && pass "copy 2 has its own budget" || flunk "copy 2 budget"
 out="$(smoke http://vault-place-2:7600 test-place-2 2>&1)"; echo "$out" | tail -1
 echo "$out" | grep -q "SMOKE OK" && pass "copy 2 stores and reads back a file" || flunk "smoke copy 2"
 "$D/switch-copy2.sh" off && pass "copy 2 turned off" || flunk "copy 2 off"
+o="$(ops)"; echo "      $o"
+echo "$o" | grep -q '"standby":\["test-place-2"\]' && echo "$o" | grep -q '"second_copy_off_for":\["test-place-1"\]' && pass "audit service: copy 2's place on standby, copy 1's files want one copy" || flunk "ops after off: $o"
+tok="$(env_get VAULT_OPS_TOKEN)"; env_set VAULT_OPS_TOKEN wrong-token
+out="$("$D/switch-copy2.sh" on 2>&1)"; rc=$?
+[ "$rc" != 0 ] && echo "$out" | grep -q "did not take the switch" && pass "a refused switch is reported (exit $rc)" || flunk "refused switch: $out"
+env_set VAULT_OPS_TOKEN "$tok"
+"$D/switch-copy2.sh" off >/dev/null 2>&1 || flunk "copy 2 off again"
 docker inspect tip-vault-place-2 >/dev/null 2>&1 && flunk "copy 2 container still there" || pass "copy 2 container removed"
 [ -n "$(ls -A "$RUN/vault2/place-2" 2>/dev/null)" ] && pass "copy 2 data kept after off" || flunk "copy 2 data"
 "$D/switch-copy2.sh" status
 [ "$(docker inspect -f '{{.State.Health.Status}}' tip-vault-place)" = healthy ] && pass "copy 1 untouched by the switch" || flunk "copy 1 after switch"
+
+step "copy 1 on S3: the image's S3 connector against S3Mock (emulator only)"
+S3IMG="${VAULT_TEST_S3MOCK_IMAGE:-adobe/s3mock:4.7.0}"
+docker run -d --name tip-vault-s3mock-test "$S3IMG" >/dev/null
+# The place shares S3Mock's network namespace, so the emulator is on 127.0.0.1 (the connectors
+# take plain http only on loopback). Emulator-only keys; nothing here is a real credential.
+# Waits for the emulator and makes the bucket (S3Mock takes unsigned requests).
+docker run --rm --network container:tip-vault-s3mock-test "$IMG" node -e 'const go=async(k)=>{for(;k>0;k--){try{const r=await fetch("http://127.0.0.1:9090/tip-vault-kit",{method:"PUT"});if(r.status<500)return;}catch{}await new Promise(r=>setTimeout(r,1000));}process.exit(1)};go(90)' || flunk "S3Mock did not start"
+docker run -d --name tip-vault-s3place-test --network container:tip-vault-s3mock-test -u 10100:10100 --read-only --tmpfs /tmp \
+  --memory 512m --memory-swap 512m --cap-drop ALL -v "$RUN/smoke/ids.json:/config/ids.json:ro" \
+  -e VAULT_PORT=7600 -e VAULT_HOST=127.0.0.1 -e VAULT_DATA_DIR=/tmp/place -e VAULT_PLACE_ID=test-place-s3 -e VAULT_REGION=us-e -e VAULT_DOMAIN=lab-cloud-a \
+  -e VAULT_IDENTITY_FILE=/config/ids.json -e VAULT_PLACE_BUDGET_BYTES=104857600 -e VAULT_STORE=s3 -e VAULT_S3_ENDPOINT=http://127.0.0.1:9090 \
+  -e VAULT_S3_FORCE_PATH_STYLE=1 -e VAULT_S3_REGION=us-east-1 -e VAULT_S3_BUCKET=tip-vault-kit -e VAULT_S3_STORAGE_CLASS=STANDARD \
+  -e AWS_ACCESS_KEY_ID=emulator -e AWS_SECRET_ACCESS_KEY=emulator-secret "$IMG" node server/gateway.js >/dev/null
+out=""; for _ in $(seq 1 30); do out="$(docker run --rm -u 10100:10100 --network container:tip-vault-s3mock-test -v "$RUN/smoke:/smoke" -v "$T:/app/deploy-test:ro" "$IMG" node deploy-test/smoke.mjs run /smoke http://127.0.0.1:7600 test-place-s3 2>&1)" && break; sleep 2; done
+echo "$out" | tail -1
+echo "$out" | grep -q "SMOKE OK" && pass "a place in the vault image stores and reads a file on S3 (S3Mock)" || { flunk "smoke on S3"; docker logs tip-vault-s3place-test 2>&1 | tail -5; }
+n="$(docker run --rm --network container:tip-vault-s3mock-test "$IMG" node -e 'fetch("http://127.0.0.1:9090/tip-vault-kit?list-type=2").then(r=>r.text()).then(t=>process.stdout.write(String((t.match(/<Key>vault\/test-place-s3\/data\//g)||[]).length)))')"
+[ "${n:-0}" -ge 1 ] && pass "the stored file is one data object in the bucket ($n)" || flunk "data objects in the bucket: ${n:-?}"
+docker rm -f tip-vault-s3place-test tip-vault-s3mock-test >/dev/null 2>&1
 
 step "pause and resume (the lever for a slow node)"
 "$D/pause.sh" --throttle | tail -2

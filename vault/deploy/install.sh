@@ -78,6 +78,13 @@ for k in "${need[@]}"; do v="$(env_get "$k")"; case "$v" in ''|*'<'*) missing="$
 if [ "$MAKE_KEYS" = 1 ]; then missing="${missing/ VAULT_AUDIT_PUB/}"; fi
 [ -z "$missing" ] || die "fill these in $ENV_FILE, then run install.sh again:$missing"
 for k in VAULT_DATA_ROOT TIP_NODE_DIR; do case "${!k}" in /*) ;; *) die "$k must be an absolute path" ;; esac; done
+# Where each place keeps its bytes, and its storage budget (filled from VAULT_DISK_BUDGET for fs).
+case ":$COMPOSE_FILE:" in *node-place*)
+  check_place_store ""
+  case ",${COMPOSE_PROFILES:-}," in *,copy2,*) check_place_store COPY2_ ;; esac ;;
+esac
+grep -q '^VAULT_BRAKE_RSS_BYTES=' "$ENV_FILE" && warn "VAULT_BRAKE_RSS_BYTES in $ENV_FILE is not used: the brake follows the container's memory cap"
+load_env
 
 # 3. The vault never touches the node's folders
 DOCKER_ROOT="$($DOCKER info -f '{{.DockerRootDir}}' 2>/dev/null || true)"
@@ -158,6 +165,20 @@ if case ":$COMPOSE_FILE:" in *node-control*) true ;; *) false ;; esac; then
   fi
   [ -f "$VAULT_CONFIG_DIR/places.json" ] || die "write $VAULT_CONFIG_DIR/places.json (see RUNBOOK.md), then rerun"
   ok "control keys and places.json present"
+  # The operations token for the copy 2 switch (POST /v1/coord/ops). The audit service keeps
+  # only its SHA-256; the token stays in .env (mode 600) for switch-copy2.sh.
+  tok="$(env_get VAULT_OPS_TOKEN)"
+  if [ -z "$tok" ] && [ -z "$(env_get VAULT_OPS_TOKEN_SHA256)" ]; then
+    tok="$($DOCKER run --rm --network none "$VAULT_IMAGE" node -e 'process.stdout.write(require("crypto").randomBytes(32).toString("hex"))')"
+    [ ${#tok} = 64 ] || die "could not make the operations token"
+    env_set VAULT_OPS_TOKEN "$tok"
+    ok "made the operations token (VAULT_OPS_TOKEN in $ENV_FILE). Copy it to the other place machines' .env for switch-copy2.sh"
+  fi
+  if [ -n "$tok" ]; then
+    h="$(printf '%s' "$tok" | $DOCKER run --rm -i --network none "$VAULT_IMAGE" node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(require("crypto").createHash("sha256").update(s).digest("hex")))')"
+    [ ${#h} = 64 ] || die "could not hash the operations token"
+    env_set VAULT_OPS_TOKEN_SHA256 "$h"
+  fi
 fi
 case ":$COMPOSE_FILE:" in *node-tunnel*)
   t="$DEPLOY_DIR/cloudflared/tunnel.env"

@@ -214,3 +214,47 @@ service_containers() {
     esac
   done
 }
+
+# Checks one place's storage settings and fills its budget. $1 is "" for copy 1 or "COPY2_".
+# fs: the budget defaults to VAULT_DISK_BUDGET. s3 and azure: bucket or container, and a budget,
+# must be set (the place counts what it keeps in the bucket against it).
+check_place_store() {
+  local p="$1" store bk v k budget_key="VAULT_${1}PLACE_BUDGET_BYTES"
+  store="$(env_get "VAULT_${p}STORE")"; store="${store:-fs}"
+  local need=()
+  case "$store" in
+    fs) ;;
+    s3) need=("VAULT_${p}S3_BUCKET" "VAULT_${p}S3_REGION") ;;
+    azure)
+      need=("VAULT_${p}AZURE_CONTAINER")
+      v="$(env_get "VAULT_${p}AZURE_CONNECTION_STRING")"; case "$v" in ''|*'<'*) v="" ;; esac
+      [ -n "$v" ] || need+=("VAULT_${p}AZURE_ACCOUNT_URL") ;;
+    *) die "VAULT_${p}STORE must be fs, s3 or azure (got $store)" ;;
+  esac
+  for k in ${need[@]+"${need[@]}"}; do v="$(env_get "$k")"; case "$v" in ''|*'<'*) die "VAULT_${p}STORE=$store: fill $k in $ENV_FILE first" ;; esac; done
+  bk="$(env_get "$budget_key")"
+  if [ -z "$bk" ]; then
+    [ "$store" = fs ] || die "VAULT_${p}STORE=$store: set $budget_key in $ENV_FILE (the most this place may keep in its bucket, in bytes)"
+    bk="$(to_bytes "$(env_get VAULT_DISK_BUDGET)")" || die "VAULT_DISK_BUDGET is not a size"
+    env_set "$budget_key" "$bk"
+    ok "$budget_key set to VAULT_DISK_BUDGET ($bk bytes)"
+  fi
+  case "$bk" in ''|*[!0-9]*|0) die "$budget_key must be a whole number of bytes above 0" ;; esac
+  ok "copy $([ -n "$p" ] && echo 2 || echo 1) stores on $store with a budget of $bk bytes"
+}
+
+# The audit service's operations switch for copy 2 (scripts/copy2-switch.js, run in the vault
+# image on the vault network, the token on stdin). $1 is on, off or status. Prints the switch
+# as JSON. Returns 2 when no URL or token is configured, 1 when the call fails.
+ops_url() {
+  local u="${VAULT_OPS_URL:-}"
+  [ -n "$u" ] || case ":${COMPOSE_FILE:-}:" in *node-control*) u=http://vault-audit:7670 ;; esac
+  echo "$u"
+}
+copy2_ops() {
+  local u; u="$(ops_url)"
+  { [ -n "$u" ] && [ -n "${VAULT_OPS_TOKEN:-}" ]; } || return 2
+  printf '%s' "$VAULT_OPS_TOKEN" | $DOCKER run --rm -i --network tip-vault-net --read-only --cap-drop ALL \
+    --security-opt no-new-privileges:true -u "${VAULT_UID:-10100}:${VAULT_GID:-10100}" "$VAULT_IMAGE" \
+    node scripts/copy2-switch.js "$1" "$u" "$VAULT_PLACE_ID" "$VAULT_COPY2_PLACE_ID"
+}

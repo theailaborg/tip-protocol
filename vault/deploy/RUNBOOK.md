@@ -15,7 +15,7 @@ The node always comes first. Every rule below exists so the vault can be turned 
 | `env.example` | Every setting, with placeholders. `install.sh` copies it to `.env` (mode 600, never committed) |
 | `install.sh` | Checks, makes folders, writes `.env`, builds the image, starts, checks again. Safe to rerun |
 | `preflight.sh` | Read-only checks before and after install. Exit 1 on any failure |
-| `switch-copy2.sh` | `on`, `off` or `status` for copy 2. Off keeps the data |
+| `switch-copy2.sh` | `on`, `off` or `status` for copy 2, on this machine and in the audit service's operations switch. Off keeps the data |
 | `pause.sh` | The lever for a slow node. Stops, throttles or resumes the vault only |
 | `uninstall.sh` | Removes the vault containers only. `--purge` deletes vault data after a typed phrase |
 | `disk-alert.sh` | Disk warnings at 70% and critical at 85%, for the vault disk and the node's disks |
@@ -38,9 +38,14 @@ The node always comes first. Every rule below exists so the vault can be turned 
 5. The CPU cap is written as `deploy.resources.limits.cpus`, because Compose 2.10 silently drops a plain `cpus:` key. This was measured on 2026-12-14. The local test reads every cap back from Docker so a silent drop cannot pass unnoticed.
 6. The disk caps sit on the disk under the vault data folder. They stay well under a common cloud disk baseline (about 125 MB/s and 3000 ops/s), so the node keeps most of the disk even when both share it. They need cgroup v2 to cover ordinary buffered writes; preflight says which version the machine has.
 7. Node.js is told to keep its heap at about 60% of the memory cap, so it cleans up before it reaches the cap.
-8. The vault also has its own upload brake (`server/brake.js`). It pauses uploads when its disk falls under 10% free or its event loop lags. That brake is for the vault's own health. The 30% rule for the node's disk is enforced by `install.sh` and watched by `disk-alert.sh`.
+8. The vault also has its own upload brake (`server/brake.js`). It pauses uploads when its disk falls under 10% free, its event loop lags, or its memory passes about 80% of the container's memory cap, which it reads from its own cgroup (about 410 MB at the 512 MB cap). There is no brake setting in `.env`; change `VAULT_PLACE_MEM` and the brake follows. That brake is for the vault's own health. The 30% rule for the node's disk is enforced by `install.sh` and watched by `disk-alert.sh`.
+9. Each place has a storage budget (`VAULT_PLACE_BUDGET_BYTES`, and `VAULT_COPY2_PLACE_BUDGET_BYTES` for copy 2). Past it the place refuses new files and new copies, and the audit service puts them elsewhere; changes and deletions always work. For a place on the local disk `install.sh` sets it once to `VAULT_DISK_BUDGET`; when you change the disk budget later, change this one too. For a place on S3 or Azure it must be set, and it counts what the place keeps in the bucket. The place's health check shows `storage.used_bytes` and `storage.budget_bytes`.
 
 Change any cap in `.env`, then run `./install.sh` again.
+
+## Where the copies keep their bytes
+
+Copy 1 keeps its bytes on S3 Standard in the node's region (`VAULT_STORE=s3`, `VAULT_S3_STORAGE_CLASS=STANDARD`). Copy 2 keeps them on a cool tier in another cloud account, Azure Blob Cold (`VAULT_COPY2_STORE=azure`, `VAULT_COPY2_AZURE_TIER=Cold`) or S3 Glacier Instant Retrieval (`VAULT_COPY2_STORE=s3`, `VAULT_COPY2_S3_STORAGE_CLASS=GLACIER_IR`). `env.example` holds both, with placeholders. Either copy can stay on the vault disk with `fs`. On a cloud backend the vault disk holds only files still uploading, and each stored file is three objects in the bucket (SPEC section 14b). Prefer an instance role or a managed identity; keys and connection strings go only in `.env`, which is mode 600 and never committed.
 
 ## Hardening in every vault container
 
@@ -70,7 +75,7 @@ Step 3. First run. It writes `.env` and stops to ask for the values it cannot wo
 ./install.sh --data-root /mnt/vault-data/tip-vault --node-dir <node checkout> --budget 200g
 ```
 
-Step 4. Fill `.env`. Set the place id, region, domain, the read replica URL and the audit service's public key. Leave nothing in angle brackets for the roles you run.
+Step 4. Fill `.env`. Set the place id, region, domain, the read replica URL, the audit service's public key, and where copy 1 keeps its bytes (bucket and region, or `VAULT_STORE=fs`) with its budget. Leave nothing in angle brackets for the roles you run.
 
 Step 5. Run it again. It runs preflight, checks the disk rule, makes the folders, finds the disk for the caps, builds the image, starts the place and waits for it to be healthy, then runs preflight once more.
 
@@ -86,9 +91,11 @@ Step 6. On the one machine that runs the control services, put `places.json` in 
 
 `--make-keys` makes the audit and key log keys inside the image with no network, prints only the public keys and never overwrites a key. Copy the audit public key into `VAULT_AUDIT_PUB` on every other place machine.
 
+On this machine `install.sh` also makes the operations token for the copy 2 switch (`VAULT_OPS_TOKEN` in `.env`, and its SHA-256 in `VAULT_OPS_TOKEN_SHA256` for the audit service). To let another machine's `switch-copy2.sh` flip the switch, copy `VAULT_OPS_TOKEN` into that machine's `.env` and set `VAULT_OPS_URL` to the audit service's HTTPS address.
+
 Step 7. For HTTPS, copy `cloudflared/tunnel.env.example` to `cloudflared/tunnel.env`, paste the tunnel token, and run `./install.sh --roles place,tunnel` (add `control` where it runs). Point each public hostname at its service name, as in `cloudflared/config.example.yml`.
 
-Step 8. Copy 2, when wanted. Set the `VAULT_COPY2_*` values, list its place id in `places.json`, then run `./switch-copy2.sh on`.
+Step 8. Copy 2, when wanted. Set the `VAULT_COPY2_*` values (its own place id, the cool tier, its budget), list its place id in `places.json`, then run `./switch-copy2.sh on`. It starts the container, waits for health, then tells the audit service: copy 2's place leaves standby and copy 1's files want their second copy again, which the audit service makes at its repair rate. `./switch-copy2.sh off` asks the audit service first (copy 2's place goes on standby and copy 1's files stop wanting a second copy), and stops the container only when the audit service took it. Without `VAULT_OPS_URL` and `VAULT_OPS_TOKEN` only the container is switched, and the script says what to ask the audit operator.
 
 Step 9. Run `./preflight.sh` and keep the output with the change record.
 
@@ -122,7 +129,7 @@ The vault comes off first, and the node is never restarted to make room for the 
 
 | Alert | Meaning | Do this |
 |---|---|---|
-| WARNING vault disk, 70% | The vault is filling its disk | Plan more space within a week, or lower quotas for new accounts |
+| WARNING vault disk, 70% | The vault is filling its disk | Plan more space within a week, or lower the place's `VAULT_PLACE_BUDGET_BYTES` |
 | CRITICAL vault disk, 85% | Close to the vault's own brake at 90% | Add space now. Uploads pause by themselves at 90% |
 | WARNING node disk, 70% | The node's disk is filling, whoever filled it | Find what grew (`du`). If the vault shares this disk, stop new uploads to this place |
 | CRITICAL node disk, 85% | The node is at risk | Run `./pause.sh` now, then free space. The node's needs come before the vault's |
@@ -157,4 +164,4 @@ Step 6. Remove the test machine's copy with `./uninstall.sh --purge` there.
 
 ## Test before a change
 
-On a developer machine with Docker, run `bash vault/deploy/test/local-test.sh`. It builds the image, starts a stand-in node, checks the refusals, installs place and control, reads every limit back from Docker, stores and reads a file on copy 1 and copy 2, probes the memory, process and disk caps, exercises pause, alerts and uninstall, and then removes everything it made.
+On a developer machine with Docker, run `bash vault/deploy/test/local-test.sh`. It builds the image, starts a stand-in node, checks the refusals, installs place and control, reads every limit back from Docker, stores and reads a file on copy 1 and copy 2, checks the brake follows the memory cap and the budget is set, flips the audit service's copy 2 switch, runs copy 1 on S3 (S3Mock), probes the memory, process and disk caps, exercises pause, alerts and uninstall, and then removes everything it made.
