@@ -46,6 +46,7 @@ const Q_MAX = 100;
 // Year 2286 in ms; anything past it is a typo, not a date.
 const TIME_MAX = 9_999_999_999_999;
 const TZ_NAME_MAX = 64;
+const URL_MAX = 2048;
 
 // SQLite lower() folds ASCII only, so every store folds ASCII only and a
 // search gives the same rows on every backend.
@@ -60,6 +61,20 @@ function _time(raw, name) {
     throw schemaError(400, `${name} must be a time in milliseconds`, `${name}_invalid`);
   }
   return n;
+}
+
+// Kept as given: lookups match registered_urls byte for byte, never a canonical form.
+function httpUrl(raw, name) {
+  const s = String(raw);
+  if (s.length > URL_MAX) {
+    throw schemaError(400, `${name} must be ${URL_MAX} characters or fewer`, `${name}_invalid`);
+  }
+  let parsed;
+  try { parsed = new URL(s); } catch { throw schemaError(400, `${name} must be a valid URL`, `${name}_invalid`); }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw schemaError(400, `${name} must be an http(s) URL`, `${name}_invalid`);
+  }
+  return s;
 }
 
 function encodeCursor(row) {
@@ -152,31 +167,13 @@ function validateRequest(query = {}) {
   // duplicate-URL check (read-only): "is this URL already on the DAG?".
   // Matches an entry of the registered_urls array exactly.
   if (query.url !== undefined && query.url !== "") {
-    const s = String(query.url);
-    if (s.length > 2048) {
-      throw schemaError(400, "url must be 2048 characters or fewer", "url_invalid");
-    }
-    let parsed;
-    try { parsed = new URL(s); } catch { throw schemaError(400, "url must be a valid URL", "url_invalid"); }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw schemaError(400, "url must be an http(s) URL", "url_invalid");
-    }
-    out.url = s;
+    out.url = httpUrl(query.url, "url");
   }
   // Parent-context lookup: "what responses point at this post?". Unlike `url`
   // this is a many-to-one match, so content-service.list applies the anti-spam
   // gating before returning rows.
   if (query.parent_url !== undefined && query.parent_url !== "") {
-    const s = String(query.parent_url);
-    if (s.length > 2048) {
-      throw schemaError(400, "parent_url must be 2048 characters or fewer", "parent_url_invalid");
-    }
-    let parsed;
-    try { parsed = new URL(s); } catch { throw schemaError(400, "parent_url must be a valid URL", "parent_url_invalid"); }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw schemaError(400, "parent_url must be an http(s) URL", "parent_url_invalid");
-    }
-    out.parentUrl = s;
+    out.parentUrl = httpUrl(query.parent_url, "parent_url");
   }
   // My Content sections: emails apart from everything else.
   if (query.kind !== undefined && query.kind !== "") {
@@ -227,4 +224,4 @@ function validateRequest(query = {}) {
   return out;
 }
 
-module.exports = { validateRequest, encodeCursor, decodeCursor, asciiLower, LIMIT_MAX, LIMIT_DEFAULT, KINDS };
+module.exports = { validateRequest, encodeCursor, decodeCursor, asciiLower, httpUrl, LIMIT_MAX, LIMIT_DEFAULT, KINDS };

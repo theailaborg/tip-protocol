@@ -115,6 +115,19 @@ const SCHEMA = {
       claimed_at: "number", signer_tip_id: "string",
     },
   },
+  // prev_snapshot_tx is null for seq 1, so the schema's buildSigningPayload
+  // checks it rather than `required` (which refuses null).
+  [TX_TYPES.SITE_SNAPSHOT]: {
+    required: [
+      "domain", "seq", "root", "page_count", "template_hash", "profile",
+      "pack_hash", "captured_at", "signer_tip_id",
+    ],
+    types: {
+      domain: "string", seq: "number", root: "string", page_count: "number", template_hash: "string",
+      profile: "string", wacz_hash: "string", pack_hash: "string", ai_signals_hash: "string",
+      captured_at: "number", signer_tip_id: "string", origin_code: "string",
+    },
+  },
   [TX_TYPES.ORG_MEMBER_ROLES_CHANGED]: {
     required: ["org_tip_id", "member_tip_id", "add_tx_id", "role", "changed_at"],
     types: {
@@ -602,6 +615,7 @@ function validateBusinessRules(tx, dag = null) {
     case TX_TYPES.ORG_MEMBER_INVITE_CANCELLED:
     case TX_TYPES.ORG_MEMBER_ADDED:
     case TX_TYPES.ORG_MEMBER_REMOVED:
+    case TX_TYPES.SITE_SNAPSHOT:
     case TX_TYPES.ORG_MEMBER_ROLES_CHANGED: {
       // Shape only: the schema's buildSigningPayload rejects a malformed
       // body with the same codes the API returns. Roster state (open
@@ -798,7 +812,8 @@ function validateState(tx, dag) {
     }
 
     case TX_TYPES.ORG_MEMBER_INVITE_CANCELLED:
-    case TX_TYPES.ORG_MEMBER_REMOVED: {
+    case TX_TYPES.ORG_MEMBER_REMOVED:
+    case TX_TYPES.SITE_SNAPSHOT: {
       if (d.signer_tip_id && dag.isRevoked(d.signer_tip_id)) errors.push(`TIP-ID is revoked: ${d.signer_tip_id}`);
       break;
     }

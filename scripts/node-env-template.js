@@ -80,6 +80,8 @@ function renderEnvFromExample(overrides, opts = {}) {
 // keys, bucket, DB name) are NOT here: they belong to the caller.
 const FEDERATION_CORS_ORIGINS = "https://theailab.org,https://www.theailab.org,https://vp.theailab.org";
 const FEDERATION_CLASSIFIER_URL = "https://tipclassifier.theailab.org";
+// The VP serves site snapshot packs by hash; unset, a node records snapshots but never indexes their pages.
+const FEDERATION_SITE_ARCHIVE_URLS = "https://vp.theailab.org";
 
 // docker-compose mounts ./data at /app/data with WORKDIR=/app, and the key file
 // read-only at genesis-data/backups.
@@ -105,6 +107,7 @@ function productionEnvDefaults({ credentialsFileName } = {}) {
   return {
     NODE_ENV: "production",
     TIP_CLASSIFIER_URL: FEDERATION_CLASSIFIER_URL,
+    TIP_SITE_ARCHIVE_URLS: FEDERATION_SITE_ARCHIVE_URLS,
     TIP_CORS_ORIGINS: FEDERATION_CORS_ORIGINS,
     // 1 hands out heuristic verdicts when the classifier is unreachable; the
     // fleet turned that off after the breaker served them under load.

@@ -62,6 +62,7 @@ function errorHandler(err, req, res, _next) {
     if (err.details && typeof err.details === "object") {
       errorBody.details = err.details;
     }
+    if (Number.isInteger(err.retryAfterS) && err.retryAfterS > 0) res.set("Retry-After", String(err.retryAfterS));
     res.status(err.status).json({
       ok: false,
       status: err.status,

@@ -43,6 +43,7 @@ const { createDomainService } = require(path.join(SRC, "services", "domain-servi
 const { createContentService } = require(path.join(SRC, "services", "content-service"));
 const { createCommitHandler } = require(path.join(SRC, "consensus", "commit-handler"));
 const { createWebsitePagesClient } = require(path.join(SRC, "services", "website-pages-client"));
+const { createTxSubmitter } = require(path.join(SRC, "services", "helpers"));
 const registerDomainSchema = require(path.join(SRC, "schemas", "register-domain"));
 const contentSchema = require(path.join(SRC, "schemas", "content-register"));
 const { isNonPublicAddress, _publicOnlyLookup, _fetchJson } = require(path.join(SRC, "domain", "verifier"));
@@ -74,7 +75,7 @@ function seedIdentity(dag, tipId, kp, type = TIP_ID_TYPES.PERSONAL) {
   dag.setScore(tipId, 750, 0, 1767225600000);
 }
 
-function setup({ verifier, websitePages, sitesPlan } = {}) {
+function setup({ verifier, websitePages, sitesPlan, assertAdmission = null } = {}) {
   const dag = initDAG({ dbPath: ":memory:" });
   const nodeKp = generateMLDSAKeypair();
   dag.saveNode({ node_id: NODE_ID, name: "n1", public_key: nodeKp.publicKey, status: "active", registered_at: 1767225600000 });
@@ -87,7 +88,7 @@ function setup({ verifier, websitePages, sitesPlan } = {}) {
   const submitTx = (tx) => { submitted.push(tx); };
   const scoring = initScoring(dag, config);
   const domainService = createDomainService({ dag, config, submitTx, verifier: verifier || stubVerifier("ok"), websitePages: sitesPlan });
-  const contentService = createContentService({ dag, scoring, config, submitTx: (tx) => { submitTx(tx); dag.addTx(tx); }, websitePages });
+  const contentService = createContentService({ dag, scoring, config, submitTx: (tx) => { submitTx(tx); dag.addTx(tx); }, assertAdmission, websitePages });
   const commitHandler = createCommitHandler({ dag, nodeId: NODE_ID });
   const commitSubmitted = () => commitHandler.commitOrderedTxs(submitted.splice(0, submitted.length), 1, { certTimestamp: nowMs() });
   const keys = { owner: generateMLDSAKeypair(), other: generateMLDSAKeypair(), org: generateMLDSAKeypair() };
@@ -441,6 +442,18 @@ describe("pages of your own protected site count against your plan", () => {
       .rejects.toMatchObject({ status: 429, code: "website_site_limit" });
   });
 
+  test("a busy node refuses before counting: 503 with its code and retry hint, and nothing is reserved or submitted", async () => {
+    const websitePages = pages({ allowed: true });
+    const { assertAdmission } = createTxSubmitter({ current: { mempool: { refusal: () => "persistence_backpressure" } } });
+    const fx = setup({ websitePages, assertAdmission });
+    bind(fx.dag, "myblog.example", OWNER);
+    await expect(fx.contentService.register(registerBody({ tipId: OWNER, privKey: fx.keys.owner.privateKey,
+      content: "A page while the node is busy", urls: ["https://myblog.example/busy"] })))
+      .rejects.toMatchObject({ status: 503, code: "persistence_backpressure", retryAfterS: 5, details: { retry_after: 5 } });
+    expect(websitePages.reserve).not.toHaveBeenCalled();
+    expect(fx.submitted).toEqual([]);
+  });
+
   test("a page on no protected site is never counted", async () => {
     const websitePages = pages({ allowed: false });
     const fx = setup({ websitePages });
@@ -544,6 +557,24 @@ describe("website-pages client", () => {
     up = false;
     expect(await c.reserve({ owner_tip_id: OWNER })).toEqual(expect.objectContaining({ allowed: false, stale: true }));
     expect(await c.reserve({ owner_tip_id: OTHER })).toBeNull();
+  });
+
+  test("a snapshot check sends kind, pack_hash and seq; a refusal is remembered per kind", async () => {
+    let up = true;
+    const fetch = jest.fn(async (url, init) => {
+      if (!up) throw new Error("down");
+      return ok(JSON.parse(init.body).kind === "capture"
+        ? { allowed: false, reason: "snapshot_not_in_plan", next_allowed_at: Math.floor(nowMs() / 1000) + 3600 }
+        : { allowed: true });
+    });
+    const c = createWebsitePagesClient({ url: "https://vp.test", key: "k", fetch, log: { warn() {} } });
+    const q = { owner_tip_id: OWNER, signer_tip_id: OWNER, domain: "d.example", page_count: 30, pack_hash: "d".repeat(64), seq: 2 };
+    expect((await c.snapshotAllowed({ ...q, kind: "capture" })).allowed).toBe(false);
+    expect(fetch.mock.calls[0][0]).toBe("https://vp.test/api/websites/snapshot");
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ ...q, kind: "capture" });
+    up = false;
+    expect(await c.snapshotAllowed({ ...q, kind: "capture" })).toEqual(expect.objectContaining({ allowed: false, stale: true }));
+    expect(await c.snapshotAllowed({ ...q, kind: "pages" })).toBeNull();
   });
 
   test("a malformed answer counts as unreachable", async () => {

@@ -61,6 +61,9 @@ const { getGenesisCommittee } = require("../genesis");
  * @param {number} [_K]   Unused (kept for API compatibility with pre-#75 callers)
  * @returns {string[]}    Sorted node_ids of the active committee
  */
+// Round for "the committee in force now"; a missing round matches no row on SQLite.
+const LATEST_ROUND = Number.MAX_SAFE_INTEGER;
+
 function getActiveCommittee(dag, round, _K) {
   // Read the active rotation directly from committee_history. This is the
   // BFT-committed authoritative source — same answer on every node.
@@ -207,7 +210,7 @@ function epochIndexOfTime(tsMs) {
   return Math.floor((tsMs - genesis) / duration);
 }
 
-module.exports = {
+module.exports = { LATEST_ROUND,
   getActiveCommittee,
   computeNextRotationCommittee,
   getNodeCount,

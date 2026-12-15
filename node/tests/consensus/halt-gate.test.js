@@ -313,6 +313,14 @@ describe("consensus-gate middleware", () => {
     expect(res.body.error.last_advance_at).toBe(1700000000000);
   });
 
+  test("POST /content/by-urls is a read and stays open during a halt; other content POSTs do not", async () => {
+    const app = buildApp(stubConsensus({ halted: true, reason: "sub_quorum", staleMs: 20000 }));
+    app.post("/content/by-urls", (req, res) => res.json({ ok: true }));
+    app.post("/content/register", (req, res) => res.json({ ok: true }));
+    expect((await request(app).post("/content/by-urls").send({ urls: [] })).status).toBe(200);
+    expect((await request(app).post("/content/register").send({})).status).toBe(503);
+  });
+
   test("PUT and DELETE are gated the same as POST", async () => {
     const app = buildApp(stubConsensus({ halted: true, reason: "sub_quorum", staleMs: 5000 }));
     expect((await request(app).put("/ping").send({})).status).toBe(503);

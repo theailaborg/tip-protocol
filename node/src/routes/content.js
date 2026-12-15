@@ -35,8 +35,13 @@ function createRouter({ contentService, lookupMeter = null }) {
 
   // Explorer list — public, cursor-paginated. Filters: author, origin,
   // status, has_media. Slim rows; follow ctid for the full record.
-  router.get("/content", asyncHandler((req, res) => {
-    res.json(contentService.list(req.query));
+  router.get("/content", asyncHandler(async (req, res) => {
+    res.json(await contentService.listWithSitePage(req.query));
+  }));
+
+  // Many URLs' records at once (the VP's site batch); same rows as ?url= per URL.
+  router.post("/content/by-urls", asyncHandler(async (req, res) => {
+    res.json(await contentService.listByUrls(req.body));
   }));
 
   // Exact matches by normalized content hash, for the before-signing
