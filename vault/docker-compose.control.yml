@@ -11,7 +11,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     ports: ["127.0.0.1:7670:7670"]
     volumes: ["audit-data:/data", "${VAULT_SECRETS_DIR:?}:/secrets:ro", "./places.json:/config/places.json:ro"]
-    environment: { VAULT_PORT: "7670", VAULT_HEALTH_PATH: "/v1/coord/health", VAULT_AUDIT_KEY_FILE: /secrets/vault-audit-key.json, VAULT_PLACES_FILE: /config/places.json, VAULT_IDENTITY_URL: "${VAULT_IDENTITY_URL:?}", VAULT_CORS_ORIGIN: "${VAULT_CORS_ORIGIN:-https://vault.theailab.org}" }
+    environment: { VAULT_PORT: "7670", VAULT_HEALTH_PATH: "/v1/coord/health", VAULT_AUDIT_KEY_FILE: /secrets/vault-audit-key.json, VAULT_PLACES_FILE: /config/places.json, VAULT_IDENTITY_URL: "${VAULT_IDENTITY_URL:?}", VAULT_CORS_ORIGIN: "${VAULT_CORS_ORIGIN:-https://vault.theailab.org}", VAULT_COPIES: "${VAULT_COPIES:-2}", VAULT_SECOND_COPY: "${VAULT_SECOND_COPY:-on}", VAULT_OPS_TOKEN_SHA256: "${VAULT_OPS_TOKEN_SHA256:-}" }
   vault-keylog:
     build: .
     image: tip-vault:0.1.0

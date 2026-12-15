@@ -12,7 +12,7 @@ import { createLeafBuilder, levelsFromLeaves, rootOf, challenge, verify as verif
 import { placeRoot as PLACE, tombstone as TOMB, receipt as RECEIPT, change as CHANGE, selfLock as SELF, headerHash } from "../lib/signed.js";
 import { initialState, apply as applyChange, replay, isOwner, canOpen, summary as stateSummary, StateError, isRemovalOnly, historyRoom, logBytes, entryBytes } from "../lib/state.js";
 import { makeEntryVerifier, sequence } from "../lib/history.js";
-import { backupQualifies, copiesWanted } from "../lib/places.js";
+import { backupQualifies, copiesWanted, copyStatus, DEFAULT_COPIES } from "../lib/places.js";
 import { createMembershipResolver } from "../server/membership.js";
 import { verifyDeviceCert } from "../lib/keys.js";
 import { parseCertHeader, verifyRequestSig, MAX_SKEW_MS } from "../lib/request.js";
@@ -31,7 +31,8 @@ export async function createCoordinator(cfg) {
   const auditBlocks = cfg.auditBlocks ?? 32;
   const now = cfg.now ?? (() => Date.now());
   const log = cfg.log ?? (() => {});
-  const maxWant = cfg.maxWant ?? 3;
+  // Copies kept per file: two by default (founder decision, 2026-12-14).
+  const maxWant = cfg.copies ?? cfg.maxWant ?? DEFAULT_COPIES;
   const identityAt = cfg.identity.at ?? ((t) => cfg.identity(t));
   const keyAt = async (tipId, at) => identityAt(tipId, at);
   // History goes to places in pages that stay well under a place's request size limit
@@ -98,6 +99,35 @@ export async function createCoordinator(cfg) {
     for (const x of targets) shares.received[x] = [...(shares.received[x] ?? []), t].slice(-MAX_SHARES_RECEIVED);
     await writeFile(sharesFile + ".tmp", JSON.stringify(shares)); await rename(sharesFile + ".tmp", sharesFile);
   }
+  // Operations switch (The AI Lab, not owners): the second copy on or off, for every place or
+  // for files whose first copy is in named places, and places on standby (they take no new
+  // copies). Places marked `standby: true` or `enabled: false` in places.json are on standby too.
+  // Kept on disk, so a restart keeps it.
+  const opsFile = join(dir, "ops.json");
+  let ops = { second_copy: true, second_copy_off_for: [], standby: [], ...(cfg.ops ?? {}) };
+  try { ops = { ...ops, ...JSON.parse(await readFile(opsFile, "utf8")) }; } catch {}
+  async function setOps(patch) {
+    const next = { ...ops };
+    if (patch.second_copy != null) { if (typeof patch.second_copy !== "boolean") throw HTTPError(400, "second_copy must be true or false."); next.second_copy = patch.second_copy; }
+    for (const k of ["second_copy_off_for", "standby"]) if (patch[k] != null) {
+      if (!Array.isArray(patch[k]) || patch[k].length > 256 || patch[k].some((x) => !places.has(x))) throw HTTPError(400, `${k} must list known places.`);
+      next[k] = [...new Set(patch[k])];
+    }
+    const wasOff = !ops.second_copy || ops.second_copy_off_for.length;
+    ops = next; await writeFile(opsFile + ".tmp", JSON.stringify(ops)); await rename(opsFile + ".tmp", opsFile);
+    log("operations switch", JSON.stringify(ops));
+    // Switched back on: the next pass re-copies missing files, at the repair rate limit.
+    if (wasOff && ops.second_copy && !ops.second_copy_off_for.length) repairSoon = true;
+    return { ...ops };
+  }
+  let repairSoon = false;
+  const standby = (p) => !p || p.standby === true || p.enabled === false || ops.standby.includes(p.id);
+  const secondCopyOn = (o) => ops.second_copy && !ops.second_copy_off_for.includes(o.copies[0]?.place_id);
+  const wantNow = (o) => copiesWanted(o.want_asked ?? o.want, places.get(o.copies[0]?.place_id), maxWant, now(), { secondCopy: secondCopyOn(o) });
+  // Repair is rate limited per pass (copies and bytes), so switching the second copy back on
+  // cannot flood places or the network; what is left waits for the next pass.
+  const repairBudget = () => ({ copies: cfg.repairCopiesPerPass ?? 200, bytes: cfg.repairBytesPerPass ?? 200 * 2 ** 30 });
+
   async function all() { return (await readdir(join(dir, "objects"))).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)); }
 
   // ---------- placement
@@ -105,7 +135,7 @@ export async function createCoordinator(cfg) {
     const used = new Set(o.copies.map((c) => c.place_id));
     const regions = new Set(o.copies.filter((c) => c.state !== "lost").map((c) => places.get(c.place_id)?.region));
     const domains = new Set(o.copies.filter((c) => c.state !== "lost").map((c) => places.get(c.place_id)?.domain));
-    const ok = [...places.values()].filter((p) => !used.has(p.id) && p.accepting !== false && (!o.residency || o.residency.includes(p.region)));
+    const ok = [...places.values()].filter((p) => !used.has(p.id) && p.accepting !== false && !standby(p) && (!o.residency || o.residency.includes(p.region)));
     // Prefer a new domain first, then a new region, then anything allowed.
     ok.sort((a, b) => (domains.has(a.domain) - domains.has(b.domain)) || (regions.has(a.region) - regions.has(b.region)) || a.id.localeCompare(b.id));
     const out = [];
@@ -179,7 +209,7 @@ export async function createCoordinator(cfg) {
   // ---------- register a new file: owner tells us where the first copy is
   // Only the owner of the first copy can register it, and only with seal keys that turn
   // that copy back into exactly the bytes the owner's signed receipt names (review H3).
-  async function register({ owner, object_id, primary, residency, want = 3, seal_keys }) {
+  async function register({ owner, object_id, primary, residency, want = maxWant, seal_keys }) {
     const existing = await load(object_id);
     if (existing) { if (existing.owner !== owner) throw HTTPError(404, "Unknown file."); return existing; }
     const pl = places.get(primary?.place_id); if (!pl) throw HTTPError(400, "Unknown place.");
@@ -190,12 +220,13 @@ export async function createCoordinator(cfg) {
     const rc = mt.receipt; const cv = await verifyDeviceCert(mt.owner_cert, await keyAt(owner, rc?.body?.created_at), rc?.body?.created_at);
     if (!cv.ok || cv.tipId !== owner || !RECEIPT.verify(rc, cv.devicePub) || rc.body.v !== 2 || rc.body.owner !== owner || rc.body.object_id !== object_id) throw HTTPError(400, "The owner's receipt does not verify.");
     const sealKeys = await unwrapSealKeysForAudit(seal_keys, cfg.kemSk, object_id, owner).catch(() => { throw HTTPError(400, "The seal keys were not wrapped for this file."); });
-    // One copy only where that place keeps a qualifying separate backup (lib/places.js).
-    const w = copiesWanted(want, pl, maxWant, now());
+    // One copy only where that place keeps a qualifying separate backup (lib/places.js), when
+    // the owner asked for one or operations switched the second copy off for this place.
+    const w = copiesWanted(want, pl, maxWant, now(), { secondCopy: ops.second_copy && !ops.second_copy_off_for.includes(pl.id) });
     const hist = await svc.call(pl, "GET", `/v1/vault/objects/${object_id}/history`);
     if (!hist.first_header || rc.body.header_hash !== await headerHash(hist.first_header)) throw HTTPError(400, "The first header is not the one the owner stored.");
     const r = await replay({ objectId: object_id, creator: owner, firstHeader: hist.first_header, log: hist.log ?? [], verifyEntry, notBefore: rc.body.created_at, isEditor }).catch((e) => { throw HTTPError(400, "The file's history does not check out: " + e.message); });
-    const o = { object_id, owner, residency: residency ?? null, want: w, want_asked: Number.isSafeInteger(want) ? want : 3, sealKeys, unsealed_root: rc.body.unsealed_root, stored_at: rc.body.created_at, copies: [], tombstoned: false, created_at: now(), events: [], first_header: hist.first_header, header: r.header, state: r.state, log: hist.log ?? [] };
+    const o = { object_id, owner, residency: residency ?? null, want: w, want_asked: Number.isSafeInteger(want) ? want : maxWant, sealKeys, unsealed_root: rc.body.unsealed_root, stored_at: rc.body.created_at, copies: [], tombstoned: false, created_at: now(), events: [], first_header: hist.first_header, header: r.header, state: r.state, log: hist.log ?? [] };
     const first = { place_id: primary.place_id, slot: primary.slot, state: "healthy", misses: 0, seq: r.state.seq };
     Object.assign(first, await measure(o, first)); first.signed = signRoot(o, first); first.last_ok = now();
     o.copies.push(first);
@@ -204,10 +235,14 @@ export async function createCoordinator(cfg) {
     return o;
   }
 
-  async function fill(o) {
+  async function fill(o, budget = null) {
     if (o.tombstoned) return o;
     const live = o.copies.filter((c) => c.state !== "lost");
-    const need = o.want - live.length; if (need <= 0) return o;
+    const need = o.want - live.length; if (need <= 0) { if (o.repair_waiting) { delete o.repair_waiting; await save(o); } return o; }
+    if (budget && (budget.copies <= 0 || budget.bytes < (o.copies[0]?.n_blocks ?? 0) * 65536)) {
+      if (!o.repair_waiting) { o.repair_waiting = now(); o.events.push({ at: now(), what: "repair waits for the next pass (repair rate limit)" }); await save(o); }
+      return o;
+    }
     const source = live.find((c) => c.state === "healthy") ?? live[0];
     if (!source) { o.events.push({ at: now(), what: "no healthy copy left to repair from" }); await save(o); return o; }
     // Candidates in order of preference; places that have not approved this file's creator are skipped.
@@ -217,9 +252,11 @@ export async function createCoordinator(cfg) {
       let slot;
       try { slot = nextSlot(o); } catch { o.events.push({ at: now(), what: "every copy slot is used; no more repairs for this file" }); break; }
       try {
+        if (budget && (budget.copies <= 0 || budget.bytes <= 0)) { o.repair_waiting = o.repair_waiting ?? now(); break; }
         const r = await copy(o, source, dst, slot);
-        const c = { place_id: dst.id, slot, state: "healthy", misses: 0, last_ok: now(), ...r }; c.signed = signRoot(o, c);
-        o.copies.push(c); o.events.push({ at: now(), what: `copied to ${dst.id}` });
+        if (budget) { budget.copies--; budget.bytes -= r.n_blocks * 65536; }
+        const c = { place_id: dst.id, slot, state: "healthy", misses: 0, last_ok: now(), last_audit: now(), ...r }; c.signed = signRoot(o, c);
+        o.copies.push(c); o.events.push({ at: now(), what: `copied to ${dst.id}` }); delete o.repair_waiting;
       } catch (e) {
         if (e.status === 410 && o.tombstoned) { o.events.push({ at: now(), what: "deleted by owner, repair stopped" }); await save(o); break; }
         o.events.push({ at: now(), what: `copy to ${dst.id} failed: ${e.message}` });
@@ -285,7 +322,7 @@ export async function createCoordinator(cfg) {
   }
 
   async function auditAll({ seedPrefix = b64(randomBytes(16)) } = {}) {
-    const report = [];
+    const report = []; const budget = repairBudget(); repairSoon = false;
     for (const id of await all()) {
       let o = await load(id); if (!o) continue;
       if (o.tombstoned) { if (o.tombstone?.tombstone && o.tombstone_pending?.length) await pushTombstone(o, o.tombstone_pending); if (o.state?.deleted) await pushChanges(o); continue; }
@@ -305,8 +342,10 @@ export async function createCoordinator(cfg) {
       await save(o);
       // The one-place rule is checked on every pass: if the place's backup stops qualifying, the
       // file gets a second copy (security review round 3, finding 7).
-      if (!o.tombstoned) { const prim = places.get(o.copies[0]?.place_id); const w = copiesWanted(o.want_asked ?? o.want, prim, maxWant, now()); if (w !== o.want) { o.events.push({ at: now(), what: `copies wanted now ${w}` }); o.want = w; await save(o); } }
-      if (!o.tombstoned && o.copies.filter((c) => c.state !== "lost").length < o.want) await fill(o);
+      // The operations switch is read here too: copy 2 off keeps one place (where its backup
+      // qualifies), copy 2 back on re-copies missing files at the repair rate limit.
+      if (!o.tombstoned) { const w = wantNow(o); if (w !== o.want) { o.events.push({ at: now(), what: `copies wanted now ${w}` }); o.want = w; await save(o); } }
+      if (!o.tombstoned && o.copies.filter((c) => c.state !== "lost").length < o.want) await fill(o, budget);
     }
     return report;
   }
@@ -432,7 +471,7 @@ export async function createCoordinator(cfg) {
     try {
       const url = new URL(req.url, "http://x"); const seg = url.pathname.split("/").filter(Boolean);
       rateLimit(req.socket.remoteAddress ?? "", cfg.ipPerMinute ?? 600);
-      if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label, backup_ok: backupQualifies(p, now()).ok })), kem_pub: b64(cfg.kemPub), sig_pub: b64(cfg.sigPub) });
+      if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label, backup_ok: backupQualifies(p, now()).ok, standby: standby(p) })), copies: { target: maxWant, second_copy: ops.second_copy, second_copy_off_for: ops.second_copy_off_for }, kem_pub: b64(cfg.kemPub), sig_pub: b64(cfg.sigPub) });
       // The VP server reads a person's notices for their Inbox with its own token (hash
       // configured here, never the token), only after its own sign-in check for that person.
       if (req.method === "GET" && seg[2] === "notices" && seg[3] && req.headers["x-tip-vault-relay"] != null) {
@@ -442,6 +481,14 @@ export async function createCoordinator(cfg) {
         let tip; try { tip = decodeURIComponent(seg[3]); } catch { throw HTTPError(400, "Bad TIP-ID."); }
         if (seg.length !== 4 || !TIP_ID_RE.test(tip)) throw HTTPError(400, "Bad TIP-ID.");
         return send(200, { notices: await notices(tip) });
+      }
+      // Operations switch, with its own token (hash configured here, never the token).
+      if (seg[1] === "coord" && seg[2] === "ops" && seg.length === 3) {
+        const want = cfg.opsTokenSha256 ? Buffer.from(cfg.opsTokenSha256, "hex") : null;
+        const got = createHash("sha256").update(String(req.headers["x-tip-vault-ops"] ?? "")).digest();
+        if (!want || want.length !== got.length || !timingSafeEqual(want, got)) throw HTTPError(401, "Not authorized.");
+        if (req.method === "GET") return send(200, { ...ops });
+        if (req.method === "POST") return send(200, await setOps(parseBody(await readBody(req))));
       }
       const body = req.method === "GET" ? new Uint8Array(0) : await readBody(req);
       const v = await ownerAuth(req, url.pathname + url.search, body);
@@ -467,13 +514,18 @@ export async function createCoordinator(cfg) {
       throw HTTPError(404, "Not found.");
     } catch (e) { send(e.status ?? 500, { error: e.status ? e.message : "Audit service error." }); if (!e.status && !cfg.quiet) console.error(e); }
   });
-  function summary(o) { return { object_id: o.object_id, tombstoned: o.tombstoned, want: o.want, want_asked: o.want_asked ?? o.want, residency: o.residency, seq: o.state?.seq ?? 0, head: o.state?.head ?? null, file: o.state ? stateSummary(o.state) : null, copies: o.copies.map((c) => ({ place_id: c.place_id, region: places.get(c.place_id)?.region, domain: places.get(c.place_id)?.domain, state: c.state, last_ok: c.last_ok, signed_root: c.signed, seq: c.seq ?? 0, lagging: c.lagging ?? null })), protected: protectedLabel(o) }; }
+  function summary(o) { return { object_id: o.object_id, tombstoned: o.tombstoned, want: o.want, want_asked: o.want_asked ?? o.want, residency: o.residency, seq: o.state?.seq ?? 0, head: o.state?.head ?? null, file: o.state ? stateSummary(o.state) : null, copies: o.copies.map((c) => ({ place_id: c.place_id, region: places.get(c.place_id)?.region, domain: places.get(c.place_id)?.domain, state: c.state, last_ok: c.last_ok, signed_root: c.signed, seq: c.seq ?? 0, lagging: c.lagging ?? null })), protected: protectedLabel(o), copy_state: copyState(o), repair_waiting: !!o.repair_waiting }; }
+  // Machine-readable copy state for the vault page (lib/places.js copyStatus), honest whether the
+  // second copy is on or off.
+  function copyState(o) { return copyStatus({ copies: o.copies.map((c) => ({ state: c.state, place: places.get(c.place_id) })), target: o.want, secondCopy: secondCopyOn(o), deleted: !!o.tombstoned, now: now() }); }
+  // "protected": every wanted copy (at least two) answers, each with a different organization in a
+  // different region. "kept-N-places": N copies answer in N regions (three copies also need two clouds).
   function protectedLabel(o) {
-    const live = o.copies.filter((c) => c.state === "healthy");
+    const live = o.copies.filter((c) => c.state === "healthy"); const N = Math.max(2, o.want);
     const doms = new Set(live.map((c) => places.get(c.place_id)?.domain)), orgs = new Set(live.map((c) => places.get(c.place_id)?.org ?? places.get(c.place_id)?.domain));
     const regions = new Set(live.map((c) => places.get(c.place_id)?.region));
-    if (live.length >= 3 && orgs.size >= 3 && regions.size >= 3) return "protected";
-    if (live.length >= 3 && doms.size >= 2 && regions.size >= 3) return "kept-3-places";
+    if (live.length >= N && orgs.size >= N && regions.size >= N) return "protected";
+    if (live.length >= N && regions.size >= N && (N < 3 || doms.size >= 2)) return `kept-${N}-places`;
     if (live.length >= 1 && o.want === 1 && live.some((c) => backupQualifies(places.get(c.place_id), now()).ok)) return "one-place-backed-up";
     if (live.length >= 1) return "partial";
     return "at-risk";
@@ -482,7 +534,7 @@ export async function createCoordinator(cfg) {
   await new Promise((r) => server.listen(cfg.port ?? 0, cfg.host ?? "127.0.0.1", r));
   let timer = null;
   if (cfg.auditEveryMs) { timer = setInterval(() => auditAll().catch((e) => log("audit error", e)), cfg.auditEveryMs); timer.unref?.(); }
-  return { server, port: server.address().port, register, fill, auditAll, auditOne, deleteObject, applyTombstone, learnDeletion, reconcile, change, pushChanges, notices, load, save, summary, choosePlaces, async close() { clearInterval(timer); await new Promise((r) => server.close(r)); } };
+  return { server, port: server.address().port, register, fill, auditAll, auditOne, deleteObject, setOps, get ops() { return { ...ops }; }, copyState, applyTombstone, learnDeletion, reconcile, change, pushChanges, notices, load, save, summary, choosePlaces, async close() { clearInterval(timer); await new Promise((r) => server.close(r)); } };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -490,6 +542,6 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const { createIdentityResolver } = await import("../server/identity.js");
   const env = process.env; const k = JSON.parse(readFileSync(env.VAULT_AUDIT_KEY_FILE, "utf8"));
   const places = JSON.parse(readFileSync(env.VAULT_PLACES_FILE, "utf8"));
-  const c = await createCoordinator({ dataDir: env.VAULT_DATA_DIR ?? "./audit", places, sigSk: unb64(k.sig_sk), sigPub: unb64(k.sig_pub), kemSk: unb64(k.kem_sk), kemPub: unb64(k.kem_pub), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), relayTokenSha256: env.VAULT_RELAY_TOKEN_SHA256, identityUrl: env.VAULT_IDENTITY_URL, port: Number(env.VAULT_PORT ?? 7670), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN, auditEveryMs: Number(env.VAULT_AUDIT_EVERY_MS ?? 24 * 3600 * 1000), auditBlocks: Number(env.VAULT_AUDIT_BLOCKS ?? 32), log: (...a) => console.log("[vault audit]", ...a) });
+  const c = await createCoordinator({ dataDir: env.VAULT_DATA_DIR ?? "./audit", places, sigSk: unb64(k.sig_sk), sigPub: unb64(k.sig_pub), kemSk: unb64(k.kem_sk), kemPub: unb64(k.kem_pub), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), relayTokenSha256: env.VAULT_RELAY_TOKEN_SHA256, identityUrl: env.VAULT_IDENTITY_URL, port: Number(env.VAULT_PORT ?? 7670), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN, auditEveryMs: Number(env.VAULT_AUDIT_EVERY_MS ?? 24 * 3600 * 1000), copies: env.VAULT_COPIES ? Number(env.VAULT_COPIES) : undefined, opsTokenSha256: env.VAULT_OPS_TOKEN_SHA256, ops: env.VAULT_SECOND_COPY === "off" ? { second_copy: false } : undefined, auditBlocks: Number(env.VAULT_AUDIT_BLOCKS ?? 32), log: (...a) => console.log("[vault audit]", ...a) });
   console.log(`[vault audit] listening on ${c.port}, ${places.length} places`);
 }

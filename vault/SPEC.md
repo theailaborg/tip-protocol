@@ -246,7 +246,23 @@ The audit service keeps notices per TIP-ID for the VP Inbox, only for TIP-IDs th
 
 ## 14. Where copies live
 
-A file asks for 1 to 3 copies. One copy is allowed only where that place keeps a separate backup that meets every rule in lib/places.js: another region, another account, deletion locked for at least 7 days, and a restore tested within 92 days. Otherwise the audit service keeps two, and it checks again on every audit pass, so a file gets a second copy when its place's backup stops qualifying. Such a file is labelled "1 place, backed up", never "Protected", which needs three copies with three organizations in three regions.
+A file is kept in two places by default (founder decision, 2026-12-14; the target is the audit service's `copies` setting, `VAULT_COPIES`). An owner may ask for fewer, never more. One copy is allowed only where that place keeps a separate backup that meets every rule in lib/places.js: another region, another account, deletion locked for at least 7 days, and a restore tested within 92 days. Otherwise the audit service keeps two, and it checks again on every audit pass, so a file gets a second copy when its place's backup stops qualifying.
+
+Operations switch. The AI Lab can switch the second copy off, for every place or only for files whose first copy is in named places (`second_copy`, `second_copy_off_for`), and can put places on standby (no new copies; also `standby: true` or `enabled: false` in places.json). It is set with the audit service's operations token (`GET` and `POST /v1/coord/ops`, header `x-tip-vault-ops`, hash in `VAULT_OPS_TOKEN_SHA256`) and kept on disk. With copy 2 off, a new file is kept in one place only where that place's backup qualifies; a file whose place has no qualifying backup still gets two. Copies already made stay and are still audited. When copy 2 is switched back on, every audit pass re-copies files that have fewer copies than wanted, at most `repairCopiesPerPass` copies (default 200) and `repairBytesPerPass` bytes (default 200 GiB) per pass; the rest wait for the next pass (`repair_waiting` on the file).
+
+What owners see. Every file's status (`GET /v1/coord/objects/{id}`) carries `copy_state`, machine-readable for the vault page:
+
+```
+copy_state = { v: 1, state, text, target, healthy, live, regions, organizations, second_copy: "on" | "off", backup_locked }
+state      = "kept"                 text "Kept in N places"                       (N >= 2 copies answered their last check)
+           | "kept-one-backed-up"   text "Kept in 1 place with a locked backup"   (target 1, that place's backup qualifies)
+           | "repairing"            text "Kept in 1 place, making a second copy"  (fewer copies than wanted answer)
+           | "checking"             no copy answered its last check yet, none is lost
+           | "at-risk"              no copy is left
+           | "deleted"
+```
+
+The older `protected` field stays: "protected" needs every wanted copy (at least two) to answer, each with a different organization in a different region; "kept-2-places" two copies in two regions; "one-place-backed-up" one place with a qualifying backup; otherwise "partial" or "at-risk". A one-place file is never labelled "Protected".
 
 A place can be approved-only. It then keeps vaults and files only for TIP-IDs its operator approved, or for members of an organization it approved (from that organization's roster). It refuses everyone else's uploads and account records, and refuses copies the audit service relays for a creator it has not approved. The audit service asks such a place before placing a copy there and never copies to it for a creator it has not approved, even when no other place is left in the chosen regions. Operators approve and remove TIP-IDs with the place's admin token (`POST /v1/vault/admin/access`), and the list is kept on the place's disk. The page asks each approved-only place whether it keeps files for the signed-in TIP-ID and shows the others as needing approval.
 

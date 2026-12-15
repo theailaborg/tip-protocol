@@ -43,7 +43,7 @@ const ADMIN = "admin-token-for-tests";
 const net = await startPlaces(4, book, { cfg: (i) => ({ auditPub: auditSig.publicKey, region: LAYOUT[i].region, domain: LAYOUT[i].domain, membership, adminTokenSha256: createHash("sha256").update(ADMIN).digest("hex"), ...(i === 3 ? { accessMode: "approved", allow: [{ tip_id: ana.tipId, kind: "person" }, { tip_id: org.tipId, kind: "org" }] } : {}) }) });
 const placesCfg = net.places.map((p, i) => ({ id: p.id, url: p.url, ...LAYOUT[i] }));
 const coordDir = await mkdtemp(join(tmpdir(), "tip-vault-teams-"));
-const coord = await createCoordinator({ dataDir: coordDir, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, membership, quiet: true });
+const coord = await createCoordinator({ dataDir: coordDir, copies: 3, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, membership, quiet: true });
 const C = { url: `http://127.0.0.1:${coord.port}`, aud: "audit" };
 const firstGw = net.places[3].gw;
 test.after(async () => { await coord.close(); if (net.places[3].gw !== firstGw) await net.places[3].gw.close(); await net.stop(); await rm(coordDir, { recursive: true, force: true }); });

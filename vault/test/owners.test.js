@@ -28,7 +28,7 @@ const net = await startPlaces(4, book, { cfg: (i) => ({ auditPub: auditSig.publi
 const placesCfg = net.places.map((p, i) => ({ id: p.id, url: p.url, ...LAYOUT[i] }));
 const coordDir = await mkdtemp(join(tmpdir(), "tip-vault-owners-"));
 const RELAY = "relay-token-for-tests";
-const coord = await createCoordinator({ dataDir: coordDir, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, relayTokenSha256: createHash("sha256").update(RELAY).digest("hex") });
+const coord = await createCoordinator({ dataDir: coordDir, copies: 3, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, relayTokenSha256: createHash("sha256").update(RELAY).digest("hex") });
 const C = { url: `http://127.0.0.1:${coord.port}`, aud: "audit" };
 test.after(async () => { await coord.close(); await net.stop(); await rm(coordDir, { recursive: true, force: true }); });
 

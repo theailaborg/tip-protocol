@@ -23,7 +23,7 @@ const auditSig = sig.keygen(), auditKem = kem.keygen();
 const net = await startPlaces(2, book, { cfg: () => ({ auditPub: auditSig.publicKey }) });
 const placesCfg = net.places.map((p, i) => ({ id: p.id, url: p.url, region: ["us-e", "us-w"][i], domain: ["a", "b"][i], org: ["a", "b"][i] }));
 const coordDir = await mkdtemp(join(tmpdir(), "tip-vault-review-b-"));
-const coord = await createCoordinator({ dataDir: coordDir, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, maxChangesPerDay: 20 });
+const coord = await createCoordinator({ dataDir: coordDir, copies: 3, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, maxChangesPerDay: 20 });
 const C = { url: `http://127.0.0.1:${coord.port}`, aud: "audit" };
 const cleanup = [async () => { await coord.close(); await net.stop(); await rm(coordDir, { recursive: true, force: true }); }];
 test.after(async () => { for (const f of cleanup.reverse()) await f(); });
@@ -191,7 +191,7 @@ test("CR-B-7: a client compares a file's history across places and the audit ser
 
 test("CR-B-10: unsolicited shares are capped per recipient and per sender", async () => {
   const dir2 = await mkdtemp(join(tmpdir(), "tip-vault-review-b-c2-"));
-  const c2 = await createCoordinator({ dataDir: dir2, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, maxSharesPerRecipientPerDay: 2, maxSharesPerSenderPerDay: 3 });
+  const c2 = await createCoordinator({ dataDir: dir2, copies: 3, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, maxSharesPerRecipientPerDay: 2, maxSharesPerSenderPerDay: 3 });
   cleanup.push(async () => { await c2.close(); await rm(dir2, { recursive: true, force: true }); });
   const C2 = { url: `http://127.0.0.1:${c2.port}`, aud: "audit" };
   const file = async () => { const data = randomBytes(2000); const up = await h2.client.upload({ place: net.places[0], slot: 0, length: data.length, readData: rd(data), recipients: [h2.session.owner] }); await h2.client.call(C2, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-0", slot: 0 }, want: 1, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey, up.object_id, h2.tipId) }); return up.object_id; };
