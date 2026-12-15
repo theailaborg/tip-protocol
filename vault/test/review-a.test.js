@@ -52,6 +52,58 @@ function evilPlace({ stored, only = null, editMeta = null }) {
 }
 const anaVia = (fetchImpl) => createClient({ tipId: ana.tipId, deviceSk: ana.dev.secretKey, cert: ana.cert, fetchImpl, keyOf });
 
+test("CR-A-1: a reader who kept the file key and controls one place cannot pass off other bytes", async () => {
+  const { up } = await sharedFile(5000);
+  const { stored } = await forgeSegments(up, 5000);
+  await assert.rejects(anaVia(evilPlace({ stored })).download({ place: P, id: up.object_id, identity: ana.session.owner }), /receipt|does not match|segment/i);
+});
+
+test("CR-A-1: a receipt re-signed by someone else, or with a changed root, is refused (owner's own file too)", async () => {
+  const { up } = await sharedFile(5000);
+  const { stored } = await forgeSegments(up, 5000);
+  // The place rewrites the receipt's roots; the creator's signature no longer covers them.
+  const swapRoot = async (mt) => { mt.receipt = structuredClone(mt.receipt); mt.receipt.body.unsealed_root = b64(randomBytes(32)); if ("seg_table" in mt.receipt.body) mt.receipt.body.seg_table = b64(randomBytes(32)); return mt; };
+  await assert.rejects(anaVia(evilPlace({ stored, editMeta: swapRoot })).download({ place: P, id: up.object_id, identity: ana.session.owner }), /receipt/i);
+  // The place re-signs the receipt with another person's device and certificate.
+  const resign = async (mt) => { const body = { ...mt.receipt.body, unsealed_root: b64(randomBytes(32)) }; mt.receipt = RECEIPT.sign(body, bob.dev.secretKey); mt.owner_cert = bob.cert; return mt; };
+  await assert.rejects(anaVia(evilPlace({ stored, editMeta: resign })).download({ place: P, id: up.object_id, identity: ana.session.owner }), /receipt/i);
+  await assert.rejects(anaVia(evilPlace({ stored: [], editMeta: resign })).record(P, up.object_id, ana.session.owner), /receipt/i);
+});
+
+test("CR-A-1: sizes the place reports must be the ones in the receipt", async () => {
+  const { up } = await sharedFile(5000);
+  const grow = async (mt) => ({ ...mt, stored_len: mt.stored_len + 16 });
+  await assert.rejects(anaVia(evilPlace({ stored: [], only: [], editMeta: grow })).download({ place: P, id: up.object_id, identity: ana.session.owner }), /receipt/i);
+});
+
+test("CR-A-1 and CR-A-3: with a sink, no unverified byte is released", async () => {
+  const { data, up } = await sharedFile(1_500_000); // two segments
+  const { stored } = await forgeSegments(up, data.length);
+  for (const only of [[0], [1]]) {
+    const got = [];
+    await assert.rejects(anaVia(evilPlace({ stored, only })).download({ place: P, id: up.object_id, identity: ana.session.owner, sink: async (c) => { got.push(c.slice()); } }));
+    const seen = new Uint8Array(got.reduce((a, c) => a + c.length, 0)); let o = 0; for (const c of got) { seen.set(c, o); o += c.length; }
+    assert.ok(equal(seen, data.subarray(0, seen.length)), `forged segment ${only} leaked bytes into the sink`);
+    if (only[0] === 0) assert.equal(seen.length, 0);
+  }
+  // The genuine file still streams in full.
+  const got = []; await anaVia(fetch).download({ place: P, id: up.object_id, identity: ana.session.owner, sink: async (c) => { got.push(c.slice()); } });
+  assert.equal(got.reduce((a, c) => a + c.length, 0), data.length);
+});
+
+test("CR-A-1 (CR-B-3): a thumbnail swapped by a place that holds the file key is refused", async () => {
+  const data = randomBytes(3000);
+  const bobR = await F.kemRecipient(bob.session.shareIdentity.pub);
+  const up = await ana.client.upload({ place: P, slot: 0, length: data.length, readData: rd(data), recipients: [ana.session.owner, bobR], meta: { name: "a.jpg" }, thumb: te.encode("genuine thumbnail") });
+  const mt = await ana.client.meta(P, up.object_id);
+  const ctx = await F.openHeader(mt.header, bob.session.shareIdentity);
+  const forgedThumb = await F.sealThumb(ctx, te.encode("forged thumbnail")); F.wipeContext(ctx);
+  const evil = async (url, init) => (/\/thumb$/.test(url) ? new Response(forgedThumb, { status: 200 }) : fetch(url, init));
+  await assert.rejects(anaVia(evil).download({ place: P, id: up.object_id, identity: ana.session.owner }), /thumbnail/i);
+  await assert.rejects(anaVia(evil).thumb(P, up.object_id, ana.session.owner), /thumbnail/i);
+  assert.equal(new TextDecoder().decode(await anaVia(fetch).thumb(P, up.object_id, ana.session.owner)), "genuine thumbnail");
+});
+
 test("CR-A-2: the sealed file record does not reveal the name's length", async () => {
   const { ctx } = await F.createFile(10, [await F.ownerRecipient(randomBytes(32))]);
   const a = await F.sealRecord(ctx, { name: "a" }), b = await F.sealRecord(ctx, { name: "x".repeat(300), mime: "image/jpeg", size: 123456 });

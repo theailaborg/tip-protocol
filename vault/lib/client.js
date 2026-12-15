@@ -1,15 +1,18 @@
 // TIP Vault client. Used by the browser vault page, the tests and the audit service.
 // Every call is signed by the device key; file keys never leave the client.
 import * as F from "./format.js";
-import { createLeafBuilder, levelsFromLeaves, rootOf } from "./merkle.js";
+import { createLeafBuilder, levelsFromLeaves, rootOf, segmentHash, segmentTableHash } from "./merkle.js";
 import { signRequest } from "./request.js";
 import { receipt as RECEIPT, library as LIB, tombstone as TOMB, selfLock as SELF, change as CHANGE, seqSig as SEQ, headerHash, libraryRoot } from "./signed.js";
 import { initialState, apply as applyChange, changeHash, canOpen } from "./state.js";
-import { te, b64, unb64, sha256, canon, readU64be, parseStrict } from "./util.js";
+import { te, b64, unb64, sha256, canon, readU64be, parseStrict, concat, equal } from "./util.js";
 import { kem } from "./pq.js";
 import { verifyDeviceCert } from "./keys.js";
 
-export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fetch.bind(globalThis), service = false, timeoutMs = 0 }) {
+// keyOf(tipId, at) returns the TIP-ID's identity public key that was valid at time `at` (from a
+// TIP read replica). Every file a client opens is checked against its creator's signed receipt
+// through the creator's device certificate, so keyOf is required to open files.
+export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fetch.bind(globalThis), service = false, timeoutMs = 0, keyOf = null }) {
   async function call(place, method, path, body, { raw = false, okStatuses = [200, 201] } = {}) {
     const bytes = body == null ? null : body instanceof Uint8Array ? body : te.encode(JSON.stringify(body));
     // aud names the service (the place id, "audit" or "keylog"), so a request cannot be replayed elsewhere.
@@ -32,18 +35,21 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
       await call(place, "POST", "/v1/vault/objects", { object_id: id, header, record, slot, n: p.n, stored_len: p.storedLen, places });
       // One pass: lock, seal for this place, hash, send, drop. Memory stays at one segment
       // plus 32 bytes per 64 KiB, so a 25 GB file never sits in memory.
-      const unsealedLeaves = createLeafBuilder(), storedLeaves = createLeafBuilder();
+      const unsealedLeaves = createLeafBuilder(), storedLeaves = createLeafBuilder(), table = new Uint8Array(32 * p.n);
       for (let i = 0; i < p.n; i++) {
         const ct = await F.sealSegment(ctx, i, p.n, await F.bodySegment(p, i, length, readData));
-        await unsealedLeaves.push(ct);
+        await unsealedLeaves.push(ct); table.set(await segmentHash(i, ct), 32 * i);
         const stored = await sealer(i, ct); await storedLeaves.push(stored);
         await call(place, "PUT", `/v1/vault/objects/${id}/segments/${i}`, stored);
         onProgress?.({ phase: "send", done: i + 1, total: p.n });
       }
       const unsealedRoot = await rootOf(await levelsFromLeaves(await unsealedLeaves.finish()));
       const placeRoot = await rootOf(await levelsFromLeaves(await storedLeaves.finish()));
-      if (thumb) await call(place, "PUT", `/v1/vault/objects/${id}/thumb`, await F.sealThumb(ctx, thumb));
-      const receipt = RECEIPT.sign({ t: "tip-vault-receipt", v: 1, object_id: id, owner: tipId, core_hash: b64(await F.coreHash(header)), suite: header.suite, stored_len: p.storedLen, n: p.n, unsealed_root: b64(unsealedRoot), record_hash: b64(await sha256(canon(record))), header_hash: await headerHash(header), created_at: now }, deviceSk);
+      await call(place, "PUT", `/v1/vault/objects/${id}/table`, table);
+      let thumbHash = null;
+      if (thumb) { const blob = await F.sealThumb(ctx, thumb); thumbHash = b64(await sha256(blob)); await call(place, "PUT", `/v1/vault/objects/${id}/thumb`, blob); }
+      // Receipt v2 binds the segment table and the thumbnail too (review A, CR-A-1; review B, CR-B-3).
+      const receipt = RECEIPT.sign({ t: "tip-vault-receipt", v: 2, object_id: id, owner: tipId, core_hash: b64(await F.coreHash(header)), suite: header.suite, stored_len: p.storedLen, n: p.n, unsealed_root: b64(unsealedRoot), seg_table: await segmentTableHash(p.n, table), record_hash: b64(await sha256(canon(record))), thumb_hash: thumbHash, header_hash: await headerHash(header), created_at: now }, deviceSk);
       await call(place, "POST", `/v1/vault/objects/${id}/complete`, { receipt, place_root: b64(placeRoot) });
       // Seal keys for the audit service, so it can copy and audit without the file key.
       const sealKeys = {}; for (let s = 0; s < 8; s++) sealKeys[s] = b64(await F.placeKeyRaw(ctx, s));
@@ -63,26 +69,51 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     return list.find((x) => extra.some((s) => s.kid === x.kid)) ?? list.find((x) => mt.header.stanzas.some((s) => s.kid === x.kid)) ?? list[0];
   };
   // A place must serve the file it was asked for: the header must give this object id, and the
-  // header and record must be the ones in the creator's signed receipt. Otherwise a place could
-  // serve a file it made itself under someone else's id (security review round 3, finding 4).
+  // header, record and sizes must be the ones in the creator's signed receipt. Otherwise a place
+  // could serve a file it made itself under someone else's id (security review round 3, finding
+  // 4). The receipt's signature is checked through the creator's device certificate for every
+  // file, the person's own included (review A, CR-A-1).
   async function checkMeta(mt, id) {
     if (!mt || mt.object_id !== id || (await F.objectId(mt.header)) !== id) throw new Error("This copy is not the file it claims to be.");
-    const rc = mt.receipt?.body;
-    if (!rc || rc.object_id !== id || rc.core_hash !== b64(await F.coreHash(mt.header)) || rc.record_hash !== b64(await sha256(canon(mt.record)))) throw new Error("This copy does not match its creator's receipt.");
+    const rc = mt.receipt?.body; const stride = mt.header.seg + F.TAG;
+    if (!rc || rc.v !== 2 || rc.object_id !== id || rc.owner !== mt.owner || mt.header.owner !== mt.owner || rc.suite !== mt.header.suite || rc.core_hash !== b64(await F.coreHash(mt.header)) || rc.record_hash !== b64(await sha256(canon(mt.record)))
+      || rc.n !== mt.n || rc.stored_len !== mt.stored_len || !Number.isSafeInteger(rc.n) || rc.n < 1 || !Number.isSafeInteger(rc.stored_len) || rc.stored_len - stride * (rc.n - 1) < F.TAG + 1 || rc.stored_len > stride * rc.n) throw new Error("This copy does not match its creator's receipt.");
+    if (typeof keyOf !== "function") throw new Error("Cannot check the creator's receipt: no TIP-ID key lookup was given.");
+    let pub; try { pub = await keyOf(mt.owner, rc.created_at); } catch { throw new Error("The creator's TIP-ID key could not be looked up, so the receipt cannot be checked."); }
+    const cv = await verifyDeviceCert(mt.owner_cert, pub, rc.created_at);
+    if (!cv.ok || cv.tipId !== mt.owner || !RECEIPT.verify(mt.receipt, cv.devicePub)) throw new Error("The creator's receipt signature does not verify.");
+  }
+  // The thumbnail, checked against the receipt before it is opened. None if the receipt has none.
+  async function thumbOf(place, id, mt, ctx) {
+    if (!mt.has_thumb || !mt.receipt.body.thumb_hash) return null;
+    const blob = await call(place, "GET", `/v1/vault/objects/${id}/thumb`, null, { raw: true });
+    if (b64(await sha256(blob)) !== mt.receipt.body.thumb_hash) throw new Error("The thumbnail does not match its creator's receipt.");
+    return F.openThumb(ctx, blob);
   }
   const openMeta = async (mt, identity, id) => { await checkMeta(mt, id); return F.openHeader(mt.header, pick(mt, identity), { extra: ownLocks(mt) }); };
 
   // sink(bytes) receives the file in order, so a large file can go straight to disk. Without
   // a sink the file is gathered into one buffer of its exact length.
+  // Every segment is checked against the creator's signed segment table before it is opened or
+  // released, so a holder of the file key who controls a place cannot pass off other bytes, and
+  // a sink never receives an unchecked byte (spec section 7a). At the end the root over all the
+  // unsealed segments must equal the receipt's unsealed_root.
   async function download({ place, id, identity, onProgress, sink }) {
     const mt = await meta(place, id);
     const ctx = await openMeta(mt, identity, id);
     try {
+      const rc = mt.receipt.body;
+      const table = await call(place, "GET", `/v1/vault/objects/${id}/table`, null, { raw: true });
+      if (table.length !== 32 * rc.n || (await segmentTableHash(rc.n, table)) !== rc.seg_table) throw new Error("The segment table does not match its creator's receipt.");
       const unseal = await F.placeSealer(await F.placeKeyRaw(ctx, mt.slot));
-      let L = -1, out = null, written = 0, first = null, last = null;
+      const unsealedLeaves = createLeafBuilder();
+      let L = -1, out = null, written = 0, first = null, last = null, total = 0;
       for (let i = 0; i < mt.n; i++) {
         const stored = await call(place, "GET", `/v1/vault/objects/${id}/segments/${i}`, null, { raw: true });
-        const pt = await F.openSegment(ctx, i, mt.n, await unseal(i, stored));
+        const ct = await unseal(i, stored);
+        if (!equal(await segmentHash(i, ct), table.subarray(32 * i, 32 * i + 32))) throw new Error(`Segment ${i} does not match its creator's receipt.`);
+        total += ct.length; await unsealedLeaves.push(ct);
+        const pt = await F.openSegment(ctx, i, mt.n, ct);
         if (i === 0) { first = pt; L = readU64be(pt, 0); if (L > mt.n * ctx.seg) throw new Error("bad length"); if (!sink) out = new Uint8Array(L); }
         if (i === mt.n - 1) last = pt;
         F.checkPadding(i, pt, L, ctx.seg);
@@ -91,17 +122,17 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
         onProgress?.({ done: i + 1, total: mt.n });
       }
       if (F.finish(first, last, mt.n, ctx.seg) !== L || written !== L) throw new Error("length mismatch");
+      if (total !== rc.stored_len || b64(await rootOf(await levelsFromLeaves(await unsealedLeaves.finish()))) !== rc.unsealed_root) throw new Error("The file does not match its creator's receipt.");
       const record = await F.openRecord(ctx, mt.record);
-      let thumb = null; if (mt.has_thumb) thumb = await F.openThumb(ctx, await call(place, "GET", `/v1/vault/objects/${id}/thumb`, null, { raw: true }));
+      const thumb = await thumbOf(place, id, mt, ctx);
       return { data: out, length: L, record, thumb, meta: mt };
     } finally { F.wipeContext(ctx); }
   }
 
   async function thumb(place, id, identity) {
     const mt = await meta(place, id); if (!mt.has_thumb) return null;
-    const blob = await call(place, "GET", `/v1/vault/objects/${id}/thumb`, null, { raw: true });
     const ctx = await openMeta(mt, identity, id);
-    try { return await F.openThumb(ctx, blob); } finally { F.wipeContext(ctx); }
+    try { return await thumbOf(place, id, mt, ctx); } finally { F.wipeContext(ctx); }
   }
 
   async function record(place, id, identity) {

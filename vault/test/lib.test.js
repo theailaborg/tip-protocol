@@ -274,6 +274,9 @@ test("published vectors still match (format has not drifted)", async () => {
     const ctx = await F.openHeader(x.header, me);
     assert.equal(b64(ctx.fk), x.file_key);
     assert.equal(await F.objectId(x.header), x.object_id);
+    assert.deepEqual(await F.openRecord(ctx, x.record_v2), x.record_v2_meta);
+    assert.equal(unb64(x.record_v2.ct).length, 1024 + 16);
   }
+  assert.equal(v.receipt, 2); assert.equal(v.record, 2);
   assert.ok(equal(await K.parseRecoveryCode(v.recovery_code.text), unb64(v.recovery_code.raw)));
 });

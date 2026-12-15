@@ -51,6 +51,8 @@ export function createFsStore(dataDir) {
     async segmentCount(id) { try { return (await readdir(p("objects", safeId(id), "seg"))).filter((f) => /^\d+$/.test(f)).length; } catch { return 0; } },
     async putLeaves(id, buf) { await atomicWrite(p("objects", safeId(id), "leaves"), buf); },
     async getLeaves(id) { try { return new Uint8Array(await readFile(p("objects", safeId(id), "leaves"))); } catch { return null; } },
+    async putTable(id, buf) { await atomicWrite(p("objects", safeId(id), "table"), buf); },
+    async getTable(id) { try { return new Uint8Array(await readFile(p("objects", safeId(id), "table"))); } catch { return null; } },
     async putThumb(id, bytes) { await atomicWrite(p("objects", safeId(id), "thumb"), bytes); },
     async getThumb(id) { try { return new Uint8Array(await readFile(p("objects", safeId(id), "thumb"))); } catch { return null; } },
     async deleteObjectData(id) { await rm(p("objects", safeId(id)), { recursive: true, force: true }); unindex(id); },

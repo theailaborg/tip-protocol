@@ -42,12 +42,12 @@ export async function person(book, tipId, { now = Date.now() } = {}) {
   const s = await K.sessionKeys(record, amk);
   const dev = sig.keygen();
   const cert = await K.certifyDevice({ tipId, devicePub: dev.publicKey, identityPub: id.publicKey, identitySk: id.secretKey, now });
-  const client = createClient({ tipId, deviceSk: dev.secretKey, cert });
+  const client = createClient({ tipId, deviceSk: dev.secretKey, cert, keyOf: book.resolver.at });
   return { tipId, id, passkey, rc, record, session: s, dev, cert, client };
 }
 
 export async function signInAgain(book, p, { identity = book.keys.get(p.tipId), now = Date.now(), ttlMs } = {}) {
   const dev = sig.keygen();
   const cert = await K.certifyDevice({ tipId: p.tipId, devicePub: dev.publicKey, identityPub: identity.publicKey, identitySk: identity.secretKey, now, ttlMs });
-  return { dev, cert, client: createClient({ tipId: p.tipId, deviceSk: dev.secretKey, cert }) };
+  return { dev, cert, client: createClient({ tipId: p.tipId, deviceSk: dev.secretKey, cert, keyOf: book.resolver.at }) };
 }

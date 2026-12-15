@@ -15,7 +15,7 @@ import { createMembershipResolver } from "./membership.js";
 import { readFile as readFileFs, writeFile as writeFileFs, rename as renameFs } from "node:fs/promises";
 import { join as joinPath } from "node:path";
 import { makeEntryVerifier } from "../lib/history.js";
-import { AUDIT_BLOCK, createLeafBuilder, levelsFromLeaves, rootOf, prove } from "../lib/merkle.js";
+import { AUDIT_BLOCK, createLeafBuilder, levelsFromLeaves, rootOf, prove, segmentTableHash } from "../lib/merkle.js";
 
 export const VERSION = "0.4.0";
 const HTTPError = (status, message) => Object.assign(new Error(message), { status });
@@ -226,7 +226,7 @@ export async function createGateway(cfg) {
         const rv = await checkSigned("receipt", receipt, ownerCert, receipt?.body?.created_at);
         const rb = receipt.body; owner = rb.owner;
         if (header.owner !== owner) throw HTTPError(400, "The header names another owner.");
-        if (rv.tipId !== owner || rb.object_id !== id || rb.core_hash !== b64(await coreHash(header)) || rb.stored_len !== stored_len || rb.n !== n || rb.record_hash !== b64(await sha256(canon(record)))) throw HTTPError(400, "The receipt does not match this file.");
+        if (rb.v !== 2 || rv.tipId !== owner || rb.object_id !== id || rb.core_hash !== b64(await coreHash(header)) || rb.stored_len !== stored_len || rb.n !== n || rb.record_hash !== b64(await sha256(canon(record)))) throw HTTPError(400, "The receipt does not match this file.");
         firstHeader = b.first_header ?? header;
         try { checkHeaderShape(firstHeader); } catch { throw HTTPError(400, "Bad first header."); }
         if (coreCanon(firstHeader) !== coreCanon(header) || rb.header_hash !== await headerHash(firstHeader)) throw HTTPError(400, "The first header is not the one the owner stored.");
@@ -277,9 +277,17 @@ export async function createGateway(cfg) {
         await store.putSegment(id, i, body);
         return json(res, 200, { ok: true });
       }
+      // The segment table: one hash per unsealed segment, checked against the receipt at complete.
+      if (m === "PUT" && seg[4] === "table" && seg.length === 5) {
+        const mt = await loadMeta(id);
+        if (!(a.service || isCreator(a, mt)) || mt.state !== "uploading") throw HTTPError(403, "You cannot add to this file.");
+        if (body.length !== 32 * mt.n) throw HTTPError(400, "The segment table has the wrong length.");
+        await store.putTable(id, body); return json(res, 200, { ok: true });
+      }
       if (m === "PUT" && seg[4] === "thumb") {
         const mt = await loadMeta(id); if (!(a.service || isCreator(a, mt))) throw HTTPError(403, "Not yours.");
-        if (mt.state !== "uploading" && (await store.getThumb(id))) throw HTTPError(409, "The thumbnail is already stored.");
+        // The thumbnail is part of the creator's receipt (thumb_hash), so it is set only while uploading.
+        if (mt.state !== "uploading") throw HTTPError(409, "The thumbnail can only be sent with the file.");
         if (![12 + 16384 + 16, 12 + 65536 + 16].includes(body.length)) throw HTTPError(400, "Bad thumbnail size.");
         await store.putThumb(id, body); return json(res, 200, { ok: true });
       }
@@ -293,9 +301,14 @@ export async function createGateway(cfg) {
           const rv = await checkSigned("receipt", rcpt, ownerCert, now());
           const rb = rcpt.body;
           if (!Number.isSafeInteger(rb.created_at) || Math.abs(now() - rb.created_at) > MAX_SKEW_MS) throw HTTPError(400, "The receipt must be dated now.");
-          if (rb.object_id !== id || rb.owner !== mt.owner || rv.tipId !== mt.owner || rb.core_hash !== b64(await coreHash(mt.header)) || rb.stored_len !== mt.stored_len || rb.n !== mt.n || rb.record_hash !== b64(await sha256(canon(mt.record))) || rb.header_hash !== mt.header_hash) throw HTTPError(400, "The receipt does not match this file.");
+          if (rb.v !== 2 || rb.object_id !== id || rb.owner !== mt.owner || rv.tipId !== mt.owner || rb.core_hash !== b64(await coreHash(mt.header)) || rb.stored_len !== mt.stored_len || rb.n !== mt.n || rb.record_hash !== b64(await sha256(canon(mt.record))) || rb.header_hash !== mt.header_hash) throw HTTPError(400, "The receipt does not match this file.");
         }
         if (!isStr(b.place_root, 64) || unb64(b.place_root).length !== 32) throw HTTPError(400, "Bad root.");
+        // The segment table and the thumbnail must be the ones the creator signed for.
+        const table = await store.getTable(id);
+        if (!table || table.length !== 32 * mt.n || (await segmentTableHash(mt.n, table)) !== rcpt?.body?.seg_table) throw HTTPError(422, "The segment table does not match the creator's receipt.");
+        const th = await store.getThumb(id);
+        if ((th ? b64(await sha256(th)) : null) !== (rcpt?.body?.thumb_hash ?? null)) throw HTTPError(422, "The thumbnail does not match the creator's receipt.");
         const lb = createLeafBuilder();
         for (let i = 0; i < mt.n; i++) { const s = await store.getSegment(id, i); if (!s) throw HTTPError(409, `Segment ${i} is missing.`); await lb.push(s); }
         const leaves = await lb.finish();
@@ -321,6 +334,12 @@ export async function createGateway(cfg) {
         if (mt.state !== "stored" && !a.service) throw HTTPError(409, "This file is not ready yet.");
         const s = await store.getSegment(id, Number(seg[5])); if (!s) throw HTTPError(404, "No such segment.");
         return bytes(res, s);
+      }
+      if (m === "GET" && seg[4] === "table" && seg.length === 5) {
+        const mt = await loadMeta(id); await mustRead(a, mt);
+        if (mt.state === "deleted" && !a.service) throw HTTPError(410, "This file was deleted.");
+        if (mt.state !== "stored" && !a.service) throw HTTPError(409, "This file is not ready yet.");
+        const t = await store.getTable(id); if (!t) throw HTTPError(404, "No segment table."); return bytes(res, t);
       }
       if (m === "GET" && seg[4] === "thumb") {
         const mt = await loadMeta(id); await mustRead(a, mt);

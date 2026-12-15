@@ -1,7 +1,16 @@
 // Merkle tree over 64 KiB blocks of a stored copy (spec section 7). Leaf and node hashes are
 // domain separated and the final root binds the block count, so a short or padded copy
 // cannot reuse a valid root.
-import { concat, sha256, u64be, equal } from "./util.js";
+import { concat, sha256, u64be, equal, te, b64 } from "./util.js";
+
+// Segment table (spec section 7a): one hash per unsealed segment, so a reader can check each
+// segment against the creator's signed receipt before it opens or releases a single byte.
+const SEG_PREFIX = te.encode("tip-vault segment v2|"), TABLE_PREFIX = te.encode("tip-vault segment table v2|");
+export async function segmentHash(i, ct) { return sha256(concat(SEG_PREFIX, u64be(i), ct)); }
+export async function segmentTableHash(n, table) {
+  if (!Number.isSafeInteger(n) || n < 1 || !(table instanceof Uint8Array) || table.length !== 32 * n) throw new Error("bad segment table");
+  return b64(await sha256(concat(TABLE_PREFIX, u64be(n), table)));
+}
 
 export const AUDIT_BLOCK = 64 * 1024;
 

@@ -8,7 +8,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import { createClient, unwrapSealKeysForAudit } from "../lib/client.js";
 import { placeSealer } from "../lib/format.js";
-import { createLeafBuilder, levelsFromLeaves, rootOf, challenge, verify as verifyBlock } from "../lib/merkle.js";
+import { createLeafBuilder, levelsFromLeaves, rootOf, challenge, verify as verifyBlock, segmentHash, segmentTableHash } from "../lib/merkle.js";
 import { placeRoot as PLACE, tombstone as TOMB, receipt as RECEIPT, change as CHANGE, selfLock as SELF, headerHash } from "../lib/signed.js";
 import { initialState, apply as applyChange, replay, isOwner, canOpen, summary as stateSummary, StateError, MAX_LOG_BYTES, LOG_RESERVE_BYTES, isRemovalOnly } from "../lib/state.js";
 import { makeEntryVerifier, sequence } from "../lib/history.js";
@@ -16,7 +16,7 @@ import { backupQualifies, copiesWanted } from "../lib/places.js";
 import { createMembershipResolver } from "../server/membership.js";
 import { verifyDeviceCert } from "../lib/keys.js";
 import { parseCertHeader, verifyRequestSig, MAX_SKEW_MS } from "../lib/request.js";
-import { b64, unb64, randomBytes, concat, parseStrict } from "../lib/util.js";
+import { b64, unb64, randomBytes, concat, parseStrict, equal } from "../lib/util.js";
 
 export const STATES = ["healthy", "late", "suspect", "lost"];
 const HTTPError = (status, message) => Object.assign(new Error(message), { status });
@@ -113,10 +113,15 @@ export async function createCoordinator(cfg) {
     await svc.call(dst, "POST", "/v1/vault/objects", { object_id: o.object_id, header: headerAfter(o, first.length), first_header: o.first_header, log: first, self_locks: pg.length > 1 ? {} : hist.self_locks ?? {}, receipt: mt.receipt, owner_cert: mt.owner_cert, record: mt.record, slot, n: mt.n, stored_len: mt.stored_len, places: mt.places }).catch(async (e) => { if (e.status === 410) await learnDeletion(o, dst); throw e; });
     for (const p of pg.slice(1)) await svc.call(dst, "POST", `/v1/vault/objects/${o.object_id}/changes`, { entries: p });
     if (pg.length > 1) for (const [tip, sl] of Object.entries(hist.self_locks ?? {})) await svc.call(dst, "POST", `/v1/vault/objects/${o.object_id}/self-lock`, { lock: sl.lock, cert: sl.cert }).catch(() => {});
+    // The segment table goes with the copy; every segment is checked against it on the way.
+    const table = await svc.call(src, "GET", `/v1/vault/objects/${o.object_id}/table`, null, { raw: true });
+    if (table.length !== 32 * mt.n || (await segmentTableHash(mt.n, table)) !== mt.receipt.body.seg_table) throw HTTPError(409, "source segment table does not match the owner's receipt");
+    await svc.call(dst, "PUT", `/v1/vault/objects/${o.object_id}/table`, table);
     const lb = createLeafBuilder(), unsealed = createLeafBuilder();
     for (let i = 0; i < mt.n; i++) {
       const stored = await svc.call(src, "GET", `/v1/vault/objects/${o.object_id}/segments/${i}`, null, { raw: true });
       const plain = await unseal(i, stored); await unsealed.push(plain);
+      if (!equal(await segmentHash(i, plain), table.subarray(32 * i, 32 * i + 32))) throw HTTPError(409, "source bytes do not match the owner's receipt");
       const resealed = await seal(i, plain);
       await lb.push(resealed);
       await svc.call(dst, "PUT", `/v1/vault/objects/${o.object_id}/segments/${i}`, resealed);
@@ -137,9 +142,15 @@ export async function createCoordinator(cfg) {
     const pl = places.get(c.place_id); const mt = await svc.meta(pl, o.object_id);
     const unseal = await placeSealer(unb64(o.sealKeys[c.slot]));
     const lb = createLeafBuilder(), plain = createLeafBuilder();
-    for (let i = 0; i < mt.n; i++) { const st = await svc.call(pl, "GET", `/v1/vault/objects/${o.object_id}/segments/${i}`, null, { raw: true }); await lb.push(st); await plain.push(await unseal(i, st)); }
+    const table = await svc.call(pl, "GET", `/v1/vault/objects/${o.object_id}/table`, null, { raw: true }).catch(() => new Uint8Array(0));
+    let tableOk = table.length === 32 * mt.n && (await segmentTableHash(mt.n, table)) === mt.receipt?.body?.seg_table;
+    for (let i = 0; i < mt.n; i++) {
+      const st = await svc.call(pl, "GET", `/v1/vault/objects/${o.object_id}/segments/${i}`, null, { raw: true }); await lb.push(st);
+      const ct = await unseal(i, st); await plain.push(ct);
+      if (tableOk && !equal(await segmentHash(i, ct), table.subarray(32 * i, 32 * i + 32))) tableOk = false;
+    }
     const leaves = await lb.finish();
-    if (b64(await rootOf(await levelsFromLeaves(await plain.finish()))) !== o.unsealed_root) throw HTTPError(400, "The seal keys or the stored bytes do not match the owner's receipt.");
+    if (!tableOk || b64(await rootOf(await levelsFromLeaves(await plain.finish()))) !== o.unsealed_root) throw HTTPError(400, "The seal keys or the stored bytes do not match the owner's receipt.");
     return { root: b64(await rootOf(await levelsFromLeaves(leaves))), n_blocks: leaves.length };
   }
   function signRoot(o, c) {
@@ -158,7 +169,7 @@ export async function createCoordinator(cfg) {
     const mt = await svc.meta(pl, object_id);
     if (mt.owner !== owner || mt.state !== "stored" || mt.slot !== primary.slot) throw HTTPError(403, "You can only protect your own stored files.");
     const rc = mt.receipt; const cv = await verifyDeviceCert(mt.owner_cert, await keyAt(owner, rc?.body?.created_at), rc?.body?.created_at);
-    if (!cv.ok || cv.tipId !== owner || !RECEIPT.verify(rc, cv.devicePub) || rc.body.owner !== owner || rc.body.object_id !== object_id) throw HTTPError(400, "The owner's receipt does not verify.");
+    if (!cv.ok || cv.tipId !== owner || !RECEIPT.verify(rc, cv.devicePub) || rc.body.v !== 2 || rc.body.owner !== owner || rc.body.object_id !== object_id) throw HTTPError(400, "The owner's receipt does not verify.");
     const sealKeys = await unwrapSealKeysForAudit(seal_keys, cfg.kemSk, object_id, owner).catch(() => { throw HTTPError(400, "The seal keys were not wrapped for this file."); });
     // One copy only where that place keeps a qualifying separate backup (lib/places.js).
     const w = copiesWanted(want, pl, maxWant, now());

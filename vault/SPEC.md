@@ -134,6 +134,29 @@ root   = SHA-256(0x02 || u64(blockCount) || top)
 
 Audits pick k blocks from SHA-256 of an unpredictable seed and check each block's path against the root that the audit service signed for that place.
 
+The same tree over the unsealed segments (before the place seal) gives `unsealed_root`, which the creator signs in the receipt.
+
+## 7a. Segment table and reading a file
+
+Anyone who can open a file holds its file key and so can make new segments that open correctly under it (a reader, or a reader who was later removed and kept the key). The AEAD alone therefore does not show that bytes are the creator's. The creator signs, in the receipt, a table with one hash per unsealed segment:
+
+```
+t_i       = SHA-256("tip-vault segment v2|" || u64(i) || segment_i)       (segment_i before the place seal)
+table     = t_0 || t_1 || ... || t_(n-1)                                   (32 * n bytes)
+seg_table = b64(SHA-256("tip-vault segment table v2|" || u64(n) || table))
+```
+
+The table is stored beside the copy (`PUT` and `GET /v1/vault/objects/{id}/table`); the audit service copies it with each new copy, and a place refuses to complete a copy whose table or thumbnail does not hash to the receipt's `seg_table` and `thumb_hash`. It is small (32 bytes per 1 or 4 MiB segment, at most 512 KiB for a 64 GiB file).
+
+A reader, for every file including its own:
+
+1. checks the receipt (`v` 2) against the creator's device certificate and the creator's TIP-ID key valid at `created_at`, and that the object id, owner, suite, core hash, record hash, `n` and `stored_len` the place serves are the receipt's;
+2. fetches the table and checks it hashes to `seg_table`;
+3. for each segment: removes the place seal, checks `t_i`, and only then opens it with AES-GCM and releases its bytes;
+4. at the end checks the total length against `stored_len`, the root over the unsealed segments against `unsealed_root`, and the thumbnail (if any) against `thumb_hash` before opening it.
+
+So a stream to disk never receives a byte that was not checked against the creator's signature, and memory stays at one segment. This was chosen over per-block Merkle proofs (which also need data from the place) and over buffering the whole file (which does not fit 25 GB files); it costs one extra small request per download.
+
 ## 8. Signed statements
 
 All signatures are ML-DSA-65 with a FIPS 204 context string. TIP transactions use the empty context, so no vault signature can verify as a TIP transaction.
@@ -154,7 +177,7 @@ All signatures are ML-DSA-65 with a FIPS 204 context string. TIP transactions us
 | checkpoint | key log | `tip-vault-checkpoint-v1` |
 | witness cosignature | outside witness | `tip-vault-witness-v1` |
 
-The receipt binds the object id, `core_hash`, sizes, the record hash, the hash of the first header and the root of the unsealed segments. The creator's TIP-ID is part of the header core, so the object id depends on the creator, and a place accepts a direct upload only from the creator the header names. A receipt sent with a direct upload must be dated now. Statements the audit service relays (own locks, tombstones) must be dated after the creator's receipt and not in the future. Copies made by the audit service carry the creator's receipt, the first header and the whole history, and the receiving place checks every signature against the TIP-ID key that was valid at each statement's own time and replays every change, so a later key change does not break repair and a bad source place cannot pass on a forged header, owner or share.
+The receipt (`v` 2) binds the object id, the creator, `core_hash`, the suite, `n` and `stored_len`, the record hash, the hash of the first header, the root of the unsealed segments (`unsealed_root`), the segment table hash (`seg_table`, section 7a) and the hash of the sealed thumbnail (`thumb_hash`, or null). A thumbnail is accepted only while the file is being stored. The creator's TIP-ID is part of the header core, so the object id depends on the creator, and a place accepts a direct upload only from the creator the header names. A receipt sent with a direct upload must be dated now. Statements the audit service relays (own locks, tombstones) must be dated after the creator's receipt and not in the future. Copies made by the audit service carry the creator's receipt, the first header and the whole history, and the receiving place checks every signature against the TIP-ID key that was valid at each statement's own time and replays every change, so a later key change does not break repair and a bad source place cannot pass on a forged header, owner or share.
 
 Parsing. Every message that carries a signed statement (request bodies, the certificate header, place and audit-service answers, log entries) is parsed strictly, in the same value space as `canon`: a duplicate object key, a number with a fraction or exponent (`1.0`, `1e3`), `-0`, an integer outside the safe range (|n| > 2^53 - 1), a lone surrogate, nesting deeper than 64 or trailing data makes the whole message invalid. Signatures are always checked over `canon` of the parsed value, so a message two parsers could read two ways is refused rather than read one way (lib/util.js `parseStrict`).
 

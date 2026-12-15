@@ -67,9 +67,15 @@ test("the place refuses a wrong root, a wrong segment length and a forged receip
   for (let i = 0; i < p.n; i++) await ana.client.call(P, "PUT", `/v1/vault/objects/${id}/segments/${i}`, randomBytes(i < p.n - 1 ? p.seg + 16 : p.storedLen - (p.seg + 16) * (p.n - 1)));
   const { receipt } = await import("../lib/signed.js"); const { b64, sha256, canon } = await import("../lib/util.js");
   const rec = (await ana.client.meta(P, id)).record;
-  const goodBody = { t: "tip-vault-receipt", v: 1, object_id: id, owner: ana.tipId, core_hash: b64(await F.coreHash(header)), suite: header.suite, stored_len: p.storedLen, n: p.n, unsealed_root: b64(randomBytes(32)), record_hash: b64(await sha256(canon(rec))), header_hash: (await ana.client.meta(P, id)).header_hash, created_at: Date.now() };
+  const table = randomBytes(32 * p.n); const { segmentTableHash } = await import("../lib/merkle.js");
+  await assert.rejects(ana.client.call(P, "PUT", `/v1/vault/objects/${id}/table`, randomBytes(32 * p.n + 1)), /wrong length/);
+  await ana.client.call(P, "PUT", `/v1/vault/objects/${id}/table`, table);
+  const goodBody = { t: "tip-vault-receipt", v: 2, object_id: id, owner: ana.tipId, core_hash: b64(await F.coreHash(header)), suite: header.suite, stored_len: p.storedLen, n: p.n, unsealed_root: b64(randomBytes(32)), seg_table: await segmentTableHash(p.n, table), thumb_hash: null, record_hash: b64(await sha256(canon(rec))), header_hash: (await ana.client.meta(P, id)).header_hash, created_at: Date.now() };
   await assert.rejects(ana.client.call(P, "POST", `/v1/vault/objects/${id}/complete`, { receipt: receipt.sign(goodBody, ana.dev.secretKey), place_root: b64(randomBytes(32)) }), /do not match the expected root/);
   await assert.rejects(ana.client.call(P, "POST", `/v1/vault/objects/${id}/complete`, { receipt: receipt.sign({ ...goodBody, stored_len: 5 }, ana.dev.secretKey), place_root: b64(randomBytes(32)) }), /receipt does not match/);
+  await assert.rejects(ana.client.call(P, "POST", `/v1/vault/objects/${id}/complete`, { receipt: receipt.sign({ ...goodBody, v: 1 }, ana.dev.secretKey), place_root: b64(randomBytes(32)) }), /receipt does not match/);
+  await assert.rejects(ana.client.call(P, "POST", `/v1/vault/objects/${id}/complete`, { receipt: receipt.sign({ ...goodBody, seg_table: b64(randomBytes(32)) }, ana.dev.secretKey), place_root: b64(randomBytes(32)) }), /segment table does not match/);
+  await assert.rejects(ana.client.call(P, "POST", `/v1/vault/objects/${id}/complete`, { receipt: receipt.sign({ ...goodBody, thumb_hash: b64(randomBytes(32)) }, ana.dev.secretKey), place_root: b64(randomBytes(32)) }), /thumbnail does not match/);
   await assert.rejects(ana.client.call(P, "POST", `/v1/vault/objects/${id}/complete`, { receipt: receipt.sign(goodBody, ben.dev.secretKey), place_root: b64(randomBytes(32)) }), /signature does not verify/);
   F.wipeContext(ctx);
 });
