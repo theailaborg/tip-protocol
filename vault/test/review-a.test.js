@@ -147,3 +147,30 @@ test("CR-A-9: signed statements with duplicate keys or non-integer numbers are r
   await assert.rejects(ana.client.call(P, "POST", "/v1/vault/objects", raw('{"slot":5,' + JSON.stringify(body).slice(1))), /JSON|duplicate/i);
   await assert.rejects(ana.client.call(P, "POST", "/v1/vault/objects", raw(JSON.stringify(body).replace('"slot":0', '"slot":0.0'))), /JSON|integer/i);
 });
+
+// ---------- CR-A-5: known-answer tests for the post-quantum primitives in use.
+test("CR-A-5: X-Wing matches draft-connolly-cfrg-xwing-kem-11 test vectors", () => {
+  const v = JSON.parse(readFileSync(new URL("./kat/xwing-draft11.json", import.meta.url)));
+  assert.equal(v.vectors.length, 3);
+  for (const x of v.vectors) {
+    const k = XWing.keygen(unhex(x.seed));
+    assert.equal(hex(k.secretKey), x.sk); assert.equal(hex(k.publicKey), x.pk);
+    assert.equal(hex(kem.publicOf(unhex(x.sk))), x.pk);
+    const e = XWing.encapsulate(unhex(x.pk), unhex(x.eseed));
+    assert.equal(hex(e.cipherText), x.ct); assert.equal(hex(e.sharedSecret), x.ss);
+    assert.equal(hex(kem.decapsulate(unhex(x.ct), unhex(x.sk))), x.ss);
+  }
+});
+
+test("CR-A-5: ML-DSA-65 matches NIST ACVP key generation, signing and verification vectors", () => {
+  const v = JSON.parse(readFileSync(new URL("./kat/mldsa65-acvp.json", import.meta.url)));
+  const H = (s) => unhex(s.toLowerCase()), same = (a, s) => assert.equal(hex(a), s.toLowerCase());
+  for (const t of v.keyGen.tests) { const k = sig.keygen(H(t.seed)); same(k.publicKey, t.pk); same(k.secretKey, t.sk); }
+  for (const t of v.sigGen.tests) same(ml_dsa65.sign(H(t.message), H(t.sk), { context: H(t.context), extraEntropy: false }), t.signature);
+  let pass = 0, fail = 0;
+  for (const t of v.sigVer.tests) {
+    let ok; try { ok = ml_dsa65.verify(H(t.signature), H(t.message), H(t.pk), { context: H(t.context) }); } catch { ok = false; }
+    assert.equal(ok, t.testPassed, `tcId ${t.tcId}: ${t.reason}`); t.testPassed ? pass++ : fail++;
+  }
+  assert.ok(pass >= 1 && fail >= 1);
+});
