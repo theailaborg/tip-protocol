@@ -1,0 +1,404 @@
+# TIP Vault, format and protocol, version 1 (draft for external review)
+
+Status: draft, not frozen. Nothing in this document changes TIP consensus. Vault services run in their own containers; on a TIP node machine only within the deploy kit's limits (founder decision, 2026-12-14).
+
+All encodings are UTF-8. `b64` is base64url without padding. `canon(x)` is canonical JSON: object keys sorted by UTF-16 code unit, no whitespace, only strings, safe integers, booleans, null, arrays and objects. `HKDF` is HKDF-SHA-256. `AES-GCM` uses a 96-bit nonce and a 128-bit tag. `||` is byte concatenation. `u64(n)` is an 8-byte big-endian integer.
+
+## 1. Goals and non-goals
+
+Goals: files encrypted on the owner's device; places that store them learn only padded sizes, timing and the owner's TIP-ID; any single stored copy can be restored with the owner's recovery code plus a signed-in TIP-ID (places serve file bytes only to a request signed by a device the TIP-ID certified, so the code alone is not enough to download); storage can never slow consensus.
+
+Non-goals for v1: hiding that a TIP-ID uses the vault; recalling plaintext a recipient already saved; proving continuous storage between audits (audits prove possession at audit time).
+
+## 2. File key and header
+
+For each file version the client draws a random 32-byte file key `fk`, a 32-byte `salt` and a 16-byte file id `fid`. A file key is never reused for a second version.
+
+```
+kc  = HKDF(fk, salt, "tip-vault commit v1", 32)     key commitment
+pk  = HKDF(fk, salt, "tip-vault payload v1", 32)    segment key
+khd = HKDF(fk, salt, "tip-vault header v1", 32)     header MAC key
+```
+
+Header (JSON):
+
+```
+core    = { v: 1, suite, seg, salt: b64, fid: b64, kc: b64 }
+header  = core + { stanzas: [stanza...], mac: b64 }
+mac     = HMAC-SHA-256(khd, canon(core) || "|" || canon(stanzas))
+aad     = SHA-256("tip-vault core v1|" || canon(core))
+objectId = b64(aad[0..18])
+```
+
+Suites: `tipv1-xwing-aes256gcm-1m` (seg = 1,048,576) and `tipv1-xwing-aes256gcm-4m` (seg = 4,194,304, used when the plaintext is over 1 GiB). Any other pair of suite and seg is rejected.
+
+The core is immutable for a version. Stanzas may change; segments never do.
+
+## 3. Body and segments
+
+```
+body      = u64(L) || plaintext || zero padding,  |body| = Padme(L + 8)
+n         = max(1, ceil(|body| / seg))
+segment i = AES-GCM(pk, nonce_i, body[i*seg .. min((i+1)*seg, |body|)], aad)
+nonce_i   = 11-byte big-endian i || (0x01 if i == n-1 else 0x00)
+```
+
+Readers reject: a non-final segment whose ciphertext is not seg + 16 bytes; a final segment under 17 bytes or over seg + 16; a length prefix with `Padme(L + 8) != |body|`; any non-zero padding byte. Retries resend identical ciphertext; a changed plaintext is a new version with a new file key.
+
+File record (name, type, exact size, tags), sealed once per version and stored beside the header:
+
+```
+rk     = HKDF(fk, salt, "tip-vault record v2", 32)
+body   = u32(len) || canon(meta) || zero padding,  |body| in {1 KiB, 4 KiB, 16 KiB, 64 KiB, 256 KiB, 512 KiB}, the smallest that fits
+record = { iv: b64(12 random bytes), ct: b64(AES-GCM(rk, iv, body, "record|" || fid)) }
+```
+
+Readers refuse a body of any other size, a length past the body, or a non-zero padding byte. The bucket hides the length of the file name; a thumbnail is padded the same way to 16 KiB or 64 KiB (`tip-vault thumb v1`).
+
+Padme(L): for L < 2 return L; E = floor(log2 L); S = floor(log2 E) + 1; unit = 2^(E - S); return ceil(L / unit) * unit.
+
+## 4. Account keys
+
+A random 32-byte account master key `amk` is wrapped once per passkey and once by the recovery code. The record holds a random 32-byte `salt`.
+
+```
+passkey wrap  : AES-GCM(HKDF(prf_output, salt, "tip-vault-key-wrap-v1|" || tipId), iv, amk, "amk|" || tipId || "|" || passkeyId)
+recovery wrap : AES-GCM(HKDF(code_raw,   salt, "tip-vault-recovery-v1|" || tipId), iv, amk, "amk|" || tipId || "|recovery")
+ownerKey      = HKDF(amk, salt, "tip-vault owner key v1|" || tipId)
+identitySeal  = HKDF(amk, salt, "tip-vault identity seal v1|" || tipId)
+kem secret    = AES-GCM(identitySeal, iv, xwing_sk, "kem|" || tipId)
+```
+
+The WebAuthn PRF input is the fixed string `tip-vault-prf-v1`, which no TIP signing flow uses. The passkey's relying party is the dedicated vault host. In browsers the AMK is imported as a non-extractable key except during setup and passkey enrollment.
+
+Recovery code: 32 random bytes shown as 13 groups of 4 Crockford base32 characters (260 bits, the last 4 bits zero) followed by 4 hex digits of SHA-256(raw). Readers fold O to 0 and I, L to 1, and ignore case. Setup asks the person to type back two groups.
+
+No password or passphrase opens the AMK.
+
+The account record is signed with an account key derived from the AMK (`seed = HKDF(amk, salt, "tip-vault account sig v1|" || tipId)`, ML-DSA-65, context `tip-vault-account-v1`); `acct_pub` and an `epoch` sit in the record. A place stores a record only if it verifies under its own `acct_pub`; it replaces a stored record only if `acct_pub` is unchanged and `epoch` is higher. So only a holder of the same AMK can change a vault, a second setup can never overwrite one, and an old record cannot be replayed. Unlocking also checks that `acct_pub` is the account key derived from the unlocked AMK, and the sharing public key is rebuilt from the decrypted X-Wing secret rather than read from the record, so a place cannot serve a copy re-signed with its own key. Clients treat every validly signed record as a candidate, keep the one the vault key opens, and remember its `acct_pub`. Clients offer setup only when every place answers "no vault" (a busy or unreachable place never counts as no vault).
+
+Known limit: replacing the recovery code or removing a passkey keeps the same AMK. Anyone who once held the old code and a copy of the old record still holds the AMK. Moving a vault to a new AMK (new owner key, every owner stanza re-wrapped) is planned and not built.
+
+## 5. Stanzas (who can open a file)
+
+Every stanza `iv` is exactly 12 bytes (96-bit AES-GCM nonce, drawn at random); readers and places refuse a header or own lock with any other length.
+
+Owner stanza, symmetric, no public-key math:
+
+```
+kid  = "sym:" || b64(SHA-256("tip-vault owner kid v1" || ownerKey)[0..16])
+kek  = HKDF(ownerKey, salt, "tip-vault owner wrap v1|" || kid)
+wk   = AES-GCM(kek, iv, fk, kid)
+```
+
+Share stanza, X-Wing (draft-connolly-cfrg-xwing-kem-11):
+
+```
+kid  = "xw:" || b64(SHA-256(recipient_xwing_pub)[0..16])
+(ct, ss) = X-Wing.Encaps(recipient_xwing_pub)
+kek  = HKDF(ss, salt, "tip-vault wrap v1|" || kid || "|" || b64(SHA-256(ct)))
+wk   = AES-GCM(kek, iv, fk, kid)
+```
+
+The shared header (stanza list and MAC) changes only through the file's history (section 13). On first open a co-owner or reader makes its own symmetric stanza and stores it beside the file as a signed "own lock" statement; it never touches the shared header. Openers look for their own lock first, then the header. Every opener recomputes `kc` and the header MAC before using the key. The stanza MAC only proves the writer knew `fk`; who may open a file is decided by its history.
+
+## 6. Per-place outer seal
+
+Each stored copy is sealed for its place slot so copies differ byte for byte and one place cannot answer audits with another's bytes. The seal is not confidentiality.
+
+```
+sealKey(slot) = HKDF(fk, salt, "tip-vault place seal v1|" || slot)
+stored_i      = AES-CTR(sealKey(slot), ctr = 0x00 || 11-byte i || 0x00000000, segment_i)
+```
+
+Anyone who can open the file can unseal any copy, so one copy restores without any service. Places never receive seal keys. The audit service receives them wrapped to its own X-Wing key and uses them only for audits and repair.
+
+```
+label = "tip-vault audit seal keys v2|" || object_id || "|" || creator TIP-ID
+(ct, ss) = X-Wing.Encaps(audit_xwing_pub)
+k    = HKDF(ss, 32 zero bytes, label || "|" || b64(SHA-256(ct)))
+wrap = { kem: b64(ct), iv: b64(12 random bytes), ct: b64(AES-GCM(k, iv, JSON(sealKeys), label)) }
+```
+
+The wrap is bound to one file and its creator, so a wrap made for one file cannot be presented for another.
+
+## 7. Audit tree
+
+A stored copy is cut into 64 KiB blocks across segment edges (the last block may be short).
+
+```
+leaf_i = SHA-256(0x00 || u64(i) || block_i)
+node   = SHA-256(0x01 || left || right)        an odd node is promoted unchanged
+root   = SHA-256(0x02 || u64(blockCount) || top)
+```
+
+Audits pick k blocks from SHA-256 of an unpredictable seed and check each block's path against the root that the audit service signed for that place.
+
+The same tree over the unsealed segments (before the place seal) gives `unsealed_root`, which the creator signs in the receipt.
+
+## 7a. Segment table and reading a file
+
+Anyone who can open a file holds its file key and so can make new segments that open correctly under it (a reader, or a reader who was later removed and kept the key). The AEAD alone therefore does not show that bytes are the creator's. The creator signs, in the receipt, a table with one hash per unsealed segment:
+
+```
+t_i       = SHA-256("tip-vault segment v2|" || u64(i) || segment_i)       (segment_i before the place seal)
+table     = t_0 || t_1 || ... || t_(n-1)                                   (32 * n bytes)
+seg_table = b64(SHA-256("tip-vault segment table v2|" || u64(n) || table))
+```
+
+The table is stored beside the copy (`PUT` and `GET /v1/vault/objects/{id}/table`); the audit service copies it with each new copy, and a place refuses to complete a copy whose table or thumbnail does not hash to the receipt's `seg_table` and `thumb_hash`. It is small (32 bytes per 1 or 4 MiB segment, at most 512 KiB for a 64 GiB file).
+
+A reader, for every file including its own:
+
+1. checks the receipt (`v` 2) against the creator's device certificate and the creator's TIP-ID key valid at `created_at`, and that the object id, owner, suite, core hash, record hash, `n` and `stored_len` the place serves are the receipt's;
+2. fetches the table and checks it hashes to `seg_table`;
+3. for each segment: removes the place seal, checks `t_i`, and only then opens it with AES-GCM and releases its bytes;
+4. at the end checks the total length against `stored_len`, the root over the unsealed segments against `unsealed_root`, and the thumbnail (if any) against `thumb_hash` before opening it.
+
+So a stream to disk never receives a byte that was not checked against the creator's signature, and memory stays at one segment. This was chosen over per-block Merkle proofs (which also need data from the place) and over buffering the whole file (which does not fit 25 GB files); it costs one extra small request per download.
+
+## 8. Signed statements
+
+All signatures are ML-DSA-65 with a FIPS 204 context string. TIP transactions use the empty context, so no vault signature can verify as a TIP transaction.
+
+| Statement | Signer | Context |
+|---|---|---|
+| device certificate | TIP-ID identity key | `tip-vault-device-cert-v1` |
+| vault key entry | TIP-ID identity key | `tip-vault-key-v1` |
+| request | device key | `tip-vault-request-v1` |
+| receipt | device key | `tip-vault-receipt-v1` |
+| change (one step of a file's history) | an owner's device key | `tip-vault-change-v1` |
+| order (puts a change in the history) | audit service | `tip-vault-seq-v1` |
+| library state | device key | `tip-vault-library-v1` |
+| tombstone | device key | `tip-vault-tombstone-v1` |
+| own lock (co-owner or reader) | that person's device key | `tip-vault-self-lock-v1` |
+| account record | account key (from the AMK) | `tip-vault-account-v1` |
+| place root | audit service | `tip-vault-place-v1` |
+| checkpoint | key log | `tip-vault-checkpoint-v1` |
+| witness cosignature | outside witness | `tip-vault-witness-v1` |
+| key rotation | old key and new key of the audit service or the key log | `tip-vault-key-rotation-v1` |
+| allowance statement | audit service | `tip-vault-allowance-v1` |
+| usage batch, month statement | audit service | `tip-vault-usage-v1`, `tip-vault-usage-month-v1` |
+| billing standing, deletion order | VP billing key | `tip-vault-billing-standing-v1`, `tip-vault-billing-delete-v1` |
+| deletion countersignature, deletion receipt | audit service | `tip-vault-service-delete-v1`, `tip-vault-deletion-receipt-v1` |
+
+The receipt (`v` 2) binds the object id, the creator, `core_hash`, the suite, `n` and `stored_len`, the record hash, the hash of the first header, the root of the unsealed segments (`unsealed_root`), the segment table hash (`seg_table`, section 7a) and the hash of the sealed thumbnail (`thumb_hash`, or null). A thumbnail is accepted only while the file is being stored. The creator's TIP-ID is part of the header core, so the object id depends on the creator, and a place accepts a direct upload only from the creator the header names. A receipt sent with a direct upload must be dated now. Statements the audit service relays (own locks, tombstones) must be dated after the creator's receipt and not in the future. Copies made by the audit service carry the creator's receipt, the first header and the whole history, and the receiving place checks every signature against the TIP-ID key that was valid at each statement's own time and replays every change, so a later key change does not break repair and a bad source place cannot pass on a forged header, owner or share.
+
+Parsing. Every message that carries a signed statement (request bodies, the certificate header, place and audit-service answers, log entries) is parsed strictly, in the same value space as `canon`: a duplicate object key, a number with a fraction or exponent (`1.0`, `1e3`), `-0`, an integer outside the safe range (|n| > 2^53 - 1), a lone surrogate, nesting deeper than 64 or trailing data makes the whole message invalid. Signatures are always checked over `canon` of the parsed value, so a message two parsers could read two ways is refused rather than read one way (lib/util.js `parseStrict`). The client library needs `String.prototype.isWellFormed` for that check (Safari 16.4+, Chrome 111+, Firefox 119+); older browsers cannot run the vault page.
+
+The device certificate is built by the identity side (TIP plugin or app) from a fixed template; it accepts only a device public key from the vault page, lasts at most 12 hours, and binds SHA-256 of the full identity public key.
+
+## 8a. Rotating the audit service's and the key log's signing keys
+
+A rotation is one statement, signed by the old key and by the new key (proof of possession), context `tip-vault-key-rotation-v1`:
+
+```
+rotation = { body: { t: "tip-vault-key-rotation", v: 1, service: "audit" | "keylog", old_key, new_pub, at, old_until }, sig, new_sig }
+old_key  = b64(SHA-256(old public key)[0..16])
+sig      = ML-DSA-65(old key, canon(body)),  new_sig = ML-DSA-65(new key, canon(body))
+```
+
+`old_until - at` is more than zero and at most 30 days (the overlap; default 7 days). Every holder keeps a key ring, one entry per key with the time it may sign from and until. A holder takes a rotation only if the old key is in its ring and valid at `at` and now, both signatures verify, and `at` is not in the future; the same rotation again changes nothing. During the overlap both keys are taken; after `old_until` the old key signs nothing new. Statements are checked against the keys that were valid at their own time (an order at its `at`, a checkpoint at its `at` and now, a request now), so history ordered under an old key keeps verifying after the key expires.
+
+Audit service. `rotateKey` (or `VAULT_AUDIT_NEXT_KEY_FILE` at start) signs the rotation with the old key, keeps it in `keys.json`, sends it to every place (`POST /v1/vault/service-key`, signed with the old key) and to the key log (`POST /v1/dir/rotation`, `VAULT_KEYLOG_URL`), then signs everything with the new key. Places and the key log that missed it get it on every audit pass while the old key is valid. Places keep their ring in `audit-keys.json`; the audit service shows its ring and rotations in `GET /v1/coord/health` (`sig_keys`, `rotations`), which the vault page uses to check orders and allowance statements. After the overlap, set `VAULT_AUDIT_KEY_FILE` to the new key and remove the next-key file.
+
+Key log. `rotateKey` (or `VAULT_LOG_NEXT_KEY_FILE` at start) appends the rotation to the log as an entry `{ kind: "rotation", rotation }`, under a checkpoint the old key signs and the witnesses cosign; every later checkpoint is signed by the new key. Checkpoint answers carry `rotations` (every key log rotation with an inclusion proof). A witness or a client whose ring does not verify a checkpoint looks for rotations inside that same checkpoint's tree (inclusion proof against its root), applies them, and accepts the checkpoint only if the extended ring verifies it; a client still needs its witness cosignatures. Witnesses require the old key to be valid now; a client catching up after a long time offline also takes a rotation whose overlap is over, since it sits inside a witnessed tree. Audit service rotations are recorded in the same log and listed with proofs at `GET /v1/dir/rotations?service=audit`.
+
+## 9. Algorithm agility
+
+Every header carries `suite`. A KEM change re-wraps file keys only. A bulk cipher change re-encrypts in the background under a new file key and a new version. Browser ML-KEM and ML-DSA move to native WebCrypto when every target browser ships them; the interface in `lib/pq.js` stays the same.
+
+## 10. Requests
+
+```
+digest = "TIPVAULT-REQ-V2\n" || aud || "\n" || METHOD || "\n" || path || "\n" || b64(SHA-256(body)) || "\n" || ts || "\n" || nonce
+headers: x-tip-vault-cert (b64 canon cert), x-tip-vault-ts, x-tip-vault-nonce, x-tip-vault-sig, x-tip-vault-aud, x-tip-vault-body (b64(SHA-256(body)))
+```
+
+A place checks the certificate and the signature over the headers, using the body hash in `x-tip-vault-body`, before it reads any body; it then reads the body (within the route's size limit) and refuses it unless it has that hash. Places allow 15 seconds for headers and 2 minutes for a whole request. Each service keeps its used nonces in memory, so after a restart it refuses any request signed before it started (a client simply signs again).
+
+`aud` names the service the request is for (a place id, `audit` or `keylog`), so one place cannot replay a request at another. Places, the audit service and the key log reject a time more than 5 minutes off, a reused nonce, an expired certificate, or a certificate whose identity key does not match the TIP-ID's current key from a read replica. Places check the time and signature headers before reading a body, cap requests in flight per address, and charge audit-service copies to the owner's allowance.
+
+## 11. Key directory and checkpoints
+
+An append-only log (RFC 6962 hashing, RFC 9162 proofs) holds vault key entries, storage operator entries and library states. The log signs checkpoints `{ size, root, at }`; at least one witness outside The AI Lab verifies consistency with the previous checkpoint and cosigns. The log re-signs its current tree every few hours. Clients pin the newest checkpoint they have seen, reject older ones and ones more than 7 days old, count distinct witnesses (a repeated signature counts once), check their own key at every unlock and publish a new version if the log holds another, and check a recipient's key against a fresh checkpoint before every share. The log accepts a vault key entry only if it was made within 5 minutes and any device certificate on it is valid now. A witness handles one checkpoint at a time. The log counts reads (default 1,200 a minute per address) and writes (default 60) apart, so a page that reads while it sets up never runs out of writes.
+
+Setup has two steps: the account record goes to places, then the vault's sharing key goes to the key log. If the second step fails, the vault exists but nobody can share with it yet. The page then never offers setup again: `setupStatus` (lib/directory-client.js) reports `none`, `half-done` or `done` from the places' records and the key log, and `publishVaultKey` finishes the key-log step (retrying a busy log and a version race), and does nothing when the log already holds the key. Readers check a shared file with each signer's TIP-ID key valid at that statement's own time (`keyOf(tipId, at)`), so a file shared before a key rotation keeps checking out.
+
+Vault key versions go up one at a time: the log takes version `v` only if the highest version signed under the TIP-ID's current identity key is `v - 1` (they count again from 1 after the identity key changes). So a stolen device session can publish at most the next version, never one the owner cannot pass. An entry signed by the identity key itself is taken even when the TIP-ID has reached its cap of device-signed entries, so the owner can always publish a newer one. Clients take the highest version; when the owner checks its own key at unlock, the client lists every entry for another key (`foreign`, with version, date and whether a device or the identity key signed it) and the page shows a warning.
+
+The log serves consistency proofs from any earlier size to a published checkpoint (or the size being cosigned), so a client pinned at a checkpoint the log has since trimmed from its list can still move forward. Clients require a majority of their configured witnesses by default.
+
+## 12. Deletion
+
+A delete is either a change in the file's history (section 13: the creator alone, or a request by one owner approved by a second owner) or, when the audit service is unreachable, the creator's own signed tombstone sent straight to each place. A place accepts a direct tombstone only for a file it holds, only from its creator, and only while the creator is still an owner. Places stop serving at once, purge a full delay (default 7 days) after they receive the tombstone, never from a date the signer chose, and keep tombstones forever. The audit service keeps a list of places that missed a tombstone and retries them on every pass until each confirms. Places answer audits for a deleted file with the tombstone; the audit service verifies it, stops repair for good and sends it to every other copy, so a deletion that reached any one place reaches all of them. A tombstone always beats a pending repair. A legal hold blocks the purge and overrides the tombstone until released.
+
+## 13. File history: owners, sharing, deletion and CTID links
+
+Each file has one ordered history. A change is signed by one owner's device key:
+
+```
+change = { t: "tip-vault-change", v: 1, object_id, seq, prev, by, at, ops: [op, ...] }   (1 to 8 ops)
+prev   = seq 1: b64(SHA-256("tip-vault change start v1|" || object_id)); else b64(SHA-256("tip-vault change v1|" || canon(previous signed change)))
+order  = { t: "tip-vault-seq", v: 1, object_id, seq, change_hash, at }  signed by the audit service
+```
+
+Owners send changes to the audit service, which accepts one only if it is signed by the device of the TIP-ID it names (the sender), dated within 5 minutes of now, next in order (`seq` and `prev`), and allowed by the rules below. It countersigns it, keeps it, and sends every copy the changes it is missing, in order, retrying unreachable copies on every pass. Places accept changes only from the audit service and only in order, and check again: the owner's signature at the change's own time, the audit service's order, the rules, that the change is not dated before the file was stored, and that it was put in order within 5 minutes of being made. One change at a time per file, so two owners cannot both take the next place; the second is asked to retry.
+
+Limits that keep one owner from freezing a file: a history holds at most 1,024 changes and 8 MiB; past either, only changes that remove people or links (or the creator's own deletion) are taken, up to 256 more changes and 2 MiB, and the last 64 changes and 512 KiB of that reserve are for the creator's own changes, so other owners cannot use it up. A `header` operation counts as a removal only beside an operation that removes someone, and a header change must add or remove at least one lock. History size is counted one way everywhere (lib/state.js `logBytes`): the length of the JSON of every stored entry, change, certificate, order and header together, so a place never refuses a change the audit service accepted. A place always takes a change that only removes someone, whatever the size of the history. The audit service flags a place that refuses or misses changes (`lagging` on the copy, with the place's own `seq`), so owners and operators can see it. The audit service takes at most 200 changes a day from one signer to one file, removals exempt. History reaches places in pages well under their request size limit, a new copy receives it page by page, and a place charges a file's history to its creator's storage.
+
+Clients compare a file's history across its places and the audit service (`compareCopies`): every head must lie on one chain of signed changes. A copy that is behind, or one whose head is on no branch of the others' history (a fork), is shown as a warning. The audit service caps unsolicited access: one sender may share files with, or add as owner, at most 500 people a day, and one person may be sent at most 200 a day.
+
+Clients that open a file check that the header a place serves gives the requested object id and that the header and record are the ones in the creator's receipt; clients that check a shared file also check that the served header is the one the history names as current.
+
+Operations and rules (lib/state.js, the same code in places, the audit service and clients):
+
+- `share {to, kid}` and `unshare {to}`: give or end open-only access for a TIP-ID.
+- `add-owner {to, kind, kid}` (`kind` is `person` or `org`) and `remove-owner {to}`. Owners open, share, add or remove owners, and ask to delete. The last owner cannot be removed. Only the creator can remove the creator. An owner's waiting deletion request ends when that owner is removed.
+- `header {header_hash}` with the new header: the core cannot change; a lock that stays must stay byte for byte as it was (nobody can swap someone's lock for one they cannot open under the same id); a lock may be added only for a person the same change names; the header may hold only locks of current owners and readers; no current owner's or reader's lock may be removed.
+- `delete-request`: from the creator it deletes at once. From any other owner it waits. `delete-approve {request_seq}`: a second owner approves; the approver must not be the asker, must not have brought the asker in or been brought in by them, directly or through someone they added, and the two must share no one who brought them in other than the creator, unless the approver is the creator. So one taken-over account cannot add a helper, or two helpers side by side, and delete. "Brought in" is read from a record of every introduction that is kept forever, so removing someone in the middle never cuts the chain. An approval must be its own change, never together with adding or removing owners, and only an owner who was already an owner when the deletion was asked for may approve it. `delete-cancel`: any owner ends a waiting request.
+- `ctid-unlink {ctid}`: any owner removes a link (the CTID itself stays on the TIP network).
+- `ctid {ctid, media_id}`: link a CTID made for this file; `media_id` is SHAKE-256 (32 bytes) of the file, the fingerprint the CTID's public record holds. Clients show a link as matching only after checking the record holds the file's own fingerprint.
+
+An organization owner is an organization's TIP-ID; whoever holds that TIP-ID opens the file with the organization's own vault. An editor on that organization's Team roster (the TIP roster role `editor`) also manages the file for it: the editor signs the change (`by`) and names the organization (`as`), and every place, the audit service and clients check the roster at the change's own time (accepted and removed times), so a past change by someone who later left still checks out. The organization is the owner that acts: it is recorded as `added_by`, `requested_by` and so on, with the editor as `via`, and however many editors it has it counts as one owner when a deletion needs two. Editors open the file with a team lock of their own:
+
+- `team-lock {org, to, kid}`: any owner gives a lock to a current editor of an owning organization. `team-unlock {to}`: any owner takes it back. An organization removed as owner takes its editors' team locks with it, and their locks leave the header in the same change.
+- Places serve a file to a team-lock holder only while the roster says they are still an editor, so leaving the team ends access at once; the stale lock is cleared with `team-unlock`. Clients that do not hold every header check the history with `{ headers: false }`: every signature, every order and every people rule, so a place cannot label a file it made itself as coming from someone else.
+
+The audit service keeps notices per TIP-ID for the VP Inbox, only for TIP-IDs that exist, one "shared with you" notice per file and sender (a repeat moves it up), and at most 20 from one sender: owners hear when an owner is added or removed and when a deletion is asked for, approved or cancelled; a person hears when a file is shared with them. VP reads them with its own relay token, only for a person signed in to VP.
+
+## 14. Where copies live
+
+A file is kept in two places by default (founder decision, 2026-12-14; the target is the audit service's `copies` setting, `VAULT_COPIES`). An owner may ask for fewer, never more. One copy is allowed only where that place keeps a separate backup that meets every rule in lib/places.js: another region, another account, deletion locked for at least 7 days, and a restore tested within 92 days. Otherwise the audit service keeps two, and it checks again on every audit pass, so a file gets a second copy when its place's backup stops qualifying.
+
+Operations switch. The AI Lab can switch the second copy off, for every place or only for files whose first copy is in named places (`second_copy`, `second_copy_off_for`), and can put places on standby (no new copies; also `standby: true` or `enabled: false` in places.json). It is set with the audit service's operations token (`GET` and `POST /v1/coord/ops`, header `x-tip-vault-ops`, hash in `VAULT_OPS_TOKEN_SHA256`) and kept on disk. With copy 2 off, a new file is kept in one place only where that place's backup qualifies; a file whose place has no qualifying backup still gets two. Copies already made stay and are still audited. When copy 2 is switched back on, every audit pass re-copies files that have fewer copies than wanted, at most `repairCopiesPerPass` copies (default 200) and `repairBytesPerPass` bytes (default 200 GiB) per pass; the rest wait for the next pass (`repair_waiting` on the file).
+
+What owners see. Every file's status (`GET /v1/coord/objects/{id}`) carries `copy_state`, machine-readable for the vault page:
+
+```
+copy_state = { v: 1, state, text, target, healthy, live, regions, organizations, second_copy: "on" | "off", backup_locked }
+state      = "kept"                 text "Kept in N places"                       (N >= 2 copies answered their last check)
+           | "kept-one-backed-up"   text "Kept in 1 place with a locked backup"   (target 1, that place's backup qualifies)
+           | "repairing"            text "Kept in 1 place, making a second copy"  (fewer copies than wanted answer)
+           | "checking"             no copy answered its last check yet, none is lost
+           | "at-risk"              no copy is left
+           | "deleted"
+```
+
+The older `protected` field stays: "protected" needs every wanted copy (at least two) to answer, each with a different organization in a different region; "kept-2-places" two copies in two regions; "one-place-backed-up" one place with a qualifying backup; otherwise "partial" or "at-risk". A one-place file is never labelled "Protected".
+
+A place can be approved-only. It then keeps vaults and files only for TIP-IDs its operator approved, or for members of an organization it approved (from that organization's roster). It refuses everyone else's uploads and account records, and refuses copies the audit service relays for a creator it has not approved. The audit service asks such a place before placing a copy there and never copies to it for a creator it has not approved, even when no other place is left in the chosen regions. Operators approve and remove TIP-IDs with the place's admin token (`POST /v1/vault/admin/access`), and the list is kept on the place's disk. The page asks each approved-only place whether it keeps files for the signed-in TIP-ID and shows the others as needing approval.
+
+## 14a. Audits: a rotating sample, and what they cost
+
+The scheduled daily pass does not read every copy of every file. Each copy falls on one day of an N-day cycle (`auditCycleDays`, default 30) by `SHA-256(object_id || "|" || place_id) mod N`; on top of that a random sample of copies is audited every day (`auditSampleRate`, default 0.01), and a copy is always audited when its last audit failed (late or suspect) or is more than N days old. So every copy is checked at least once every N days, a failing copy every day until it is healthy again or lost. Files are worked on a few at a time (`auditConcurrency`, default 4), and each place has a budget of audit requests per day (`placeAuditRequestsPerDay`, default 20,000, or `audit_requests_per_day` on the place in places.json); a copy over the budget waits for the next pass and is not counted as a miss. A full pass over every copy (`auditAll`) stays available for tests and after an incident. The audit itself is unchanged: `k` blocks (`auditBlocks`, default 32) of 64 KiB, picked from an unpredictable seed, each checked against the Merkle root this service signed for that place (section 7). A copy goes late on its first failed audit, suspect on the second or when it has been failing for 72 hours (counted from its first failed audit), and lost on the third or when the place no longer has it; a lost copy is rebuilt elsewhere (section 14).
+
+Request counts. With F files, C copies each (2 by default), N the cycle and r the sample rate, audits per day are about `A = F x C x (1/N + r)` plus follow-ups of failing copies. Each audit is one request from the audit service to the place, and the place reads at most `k` blocks: at most `k` ranged reads and `k x 64 KiB` (2 MiB at k = 32) retrieved from its storage, less for files under 2 MiB. For a million files: a full daily pass would be 2,000,000 audits, up to 64 million reads and about 3.9 TiB retrieved a day; the default sample is about 86,700 audits, up to 2.8 million reads and about 170 GiB retrieved a day.
+
+Why. Cool storage tiers charge per read request and per GB retrieved, on top of the GB stored. A daily full pass would make audit cost grow with everything stored; the sample makes it grow with `F x C x (1/N + r)`, independent of file sizes (each audit is capped at `k` blocks), and the per-place budget caps it outright. With prices that are not measured here, the daily audit cost of one place is `A_place x (k x read_price + k x 64 KiB x retrieval_price_per_GB)`; keep it as named variables until each provider's price is confirmed. The price of the sample is detection time: a copy that silently lost its bytes is found within N days (plus two days to be declared lost), and during that time the file rests on its other copy. A copy whose place is gone answers 404 on its day and is marked lost at once. Repair reads the whole file once from a healthy copy.
+
+## 14b. Places on object storage, and what they cost
+
+A place may keep its bytes on Amazon S3 or Azure Blob Storage instead of its own disk (`server/store-s3.js`, `server/store-azure.js`, shared logic in `server/store-object.js`). Nothing above changes, and the place answers the same requests with the same bytes. On TIP node machines (plan of 2026-12-14), copy 1 is on S3 Standard in the node's region, and copy 2, which can be switched off, is on a cool tier (Azure Blob Cold or Cool, or S3 Glacier Instant Retrieval or Standard-IA).
+
+Two prices set the layout. Azure Cold bills USD 0.18 per 10,000 write operations and a 90-day minimum. S3 Standard-IA and Glacier Instant Retrieval bill any object under 128 KB as 128 KB. A copy stored as one object per 1 or 4 MiB segment would pay a write per segment and turn every small part into a 128 KB object, so a place never does that.
+
+Each stored file is three objects, whatever its size.
+
+| Object | Holds | Tier | Written |
+|---|---|---|---|
+| `data/<id>` | all sealed segments back to back, segment i at byte i * (seg + 16) | the configured cool tier; the hot tier when under 128 KiB | once, when the file completes |
+| `aux/<id>` | segment table, thumbnail and audit leaves, packed (magic `TVX1`, a JSON layout, then the bytes) | hot | once, when the file completes |
+| `meta/<id>.json` | header, receipt, record, history, shares, state | hot | at upload start, at completion, and on each change |
+
+Account records (`acct/`) and tombstones (`tomb/`) are small hot objects too. While a file uploads, its segments, table and thumbnail wait on the place's own disk and cost no cloud request.
+
+The table below counts requests for a file of S bytes with part (or block) size P (default 32 MiB).
+
+| Action | Cool tier | Hot tier |
+|---|---|---|
+| Upload and complete | 1 write when S <= P; otherwise ceil(S/P) parts plus 2 (S3: create and complete) or plus 1 (Azure: block list) | about 3 writes (record at start, aux, record at completion) and 1 or 2 reads that find nothing |
+| Download | 1 ranged read per segment (n = ceil(S / seg)); the table and thumbnail come from aux, usually from memory | 0 to 2 reads |
+| One audit of k blocks (section 14a) | k ranged reads of 64 KiB (an audit block is read in one request even across a segment edge) | 0 or 1 read (leaves) |
+| Change to history or shares | none | 1 write |
+| Purge after deletion | 1 delete | 2 deletes |
+
+So a 1 GiB file is 1 cool object and 34 write requests on S3 (32 parts) or 33 on Azure, instead of 1,024 objects and 1,024 writes. On Azure Cold that is 33 x 0.18 / 10,000 = USD 0.0006 for the whole file. Daily audits at the default k = 32 read 2 MiB per copy per day; the read and retrieval prices of each tier are not fixed here and must be filled in (as named variables, the price per 10,000 cool reads and the price per GB retrieved) before any cost model uses them.
+
+Several rules follow. One gateway owns a prefix; versioning and a lifecycle rule for old versions are required, because records are rewritten on every change; the 7-day deletion lock (section 14) is S3 Object Lock retention or Azure version-level immutability on `data/` and `aux/`, and the bucket keeps a locked version after a purge until its date; deleting a cool object before its minimum storage time (Azure Cool 30 days, Cold 90; S3 Standard-IA 30, Glacier IR 90) is billed to that minimum.
+
+Encryption at rest in the cloud is a second layer only. Bytes reach a place already sealed with AES-256-GCM on the owner's device (sections 2 to 6). S3 writes ask for SSE-S3 explicitly; Azure Storage Service Encryption is always on. No cloud key manager (AWS KMS, Azure Key Vault) holds any vault key. Connectors refuse plain-HTTP endpoints, and buckets deny requests without TLS. Hybrid ML-KEM on a cloud's HTTPS endpoints is not relied on.
+
+The place budget (`VAULT_PLACE_BUDGET_BYTES`, section 16) counts the same bytes on every backend: each stored file is charged its sealed size, record and history plus a fixed overhead, taken from the records the place keeps (in the bucket for S3 and Azure). Files still in the staging folder count from the moment their upload starts.
+
+## 16. Storage allowance and billing with VP
+
+Billing is USD 0.21 per GB a month on the most stored at any moment of the month, kept by VP (founder, 2026-12-14; VP's `server/vault_billing.py`). This service keeps the usage ledger and enforces what VP decides. VP's statements are ML-DSA-65 over `canon(body)` with the context named below, the signature in base64 with padding (base64url is also taken); this service's statements to VP use the same encoding.
+
+Allowance. A place no longer has one fixed quota per account. The audit service signs an allowance statement per account (context `tip-vault-allowance-v1`, base64url like every vault statement):
+
+```
+allowance = { t: "tip-vault-allowance", v: 1, tip_id, plan, read_only, max_bytes, standing_seq, hold_ends, issued_at, expires_at }
+plan      = "closed-test"   no standing from VP: max_bytes = the closed-test default (VAULT_CLOSED_TEST_BYTES, 10 GiB)
+          | "paid"          VP standing included, active, grace or cancel_pending: max_bytes = min(VP's cap_bytes, the safety cap VAULT_PAID_SAFETY_CAP_BYTES)
+          | "hold"          VP standing hold_unpaid, hold_cancelled, deleting or deleted: read_only true
+expires_at = issued_at + 7 days
+```
+
+The page fetches its own with `GET /v1/coord/allowance` (signed request, aud `audit`) and attaches it to `POST /v1/vault/objects` as `allowance`; the audit service also pushes every changed one to every place (`POST /v1/vault/allowance`, service signature) and retries places that missed it on every pass. A place checks the signature against the audit service's keys valid at `issued_at`, takes the newest per account, and applies it: a grant until it expires, a hold until a newer statement lifts it. Without a valid statement a place applies its closed-test default (`VAULT_DEFAULT_ALLOWANCE_BYTES`, formerly `VAULT_QUOTA_BYTES`), or refuses the upload when `VAULT_REQUIRE_ALLOWANCE=1`. Copies the audit service makes of existing files count toward `max_bytes` but are never refused for a hold.
+
+Place budget. Separately, a place may have a total budget (`VAULT_PLACE_BUDGET_BYTES`). Past it, new uploads and new copies are refused with 507 and the audit service places the copy elsewhere; changes, removals and deletions are always taken. The health check reports `storage: { used_bytes, budget_bytes, full }`. The memory brake trips at `VAULT_BRAKE_RSS_BYTES`, else at 80% of the container's memory limit (cgroup `memory.max`), else at 1.5 GiB.
+
+Hold (read-only). While VP's standing for an account is a hold, the audit service refuses `register` and any change with `share`, `add-owner`, `team-lock` or `ctid` made by that account (as `by` or `as`) or on a file it is billed for, and places refuse its new uploads. Opening, downloading, removing people, unsharing, unlinking and deleting keep working.
+
+Usage ledger. An append-only file (`usage.jsonl`) with one global series of seqs and no gaps; at most one add and one remove per object, billed to the creator's TIP-ID:
+
+```
+E = { seq, at_ms, tip_id, object_id, kind: "add" | "remove", bytes, source, plain_len_declared }
+source = "register" | "census" | "history-delete" | "tombstone" | "billing-delete"
+```
+
+`bytes` is the plaintext size the creator's receipt declares in `plain_len` (receipt v2 now carries it) when `Padme(plain_len + 8)` equals the stored body size, else the smallest plaintext size that pads to that body size, so a creator can under-declare by at most the Padme rounding (about 12%). An add is dated at the place's completion time (never before the receipt, never after now); a remove at the tombstone's acceptance, the history order's time, or the billing deletion. Files registered before the ledger existed are added once by the audit pass (`census`).
+
+Usage batches, pushed to VP (`VAULT_USAGE_URL`, header `x-tip-vault-usage-token` = `VAULT_USAGE_TOKEN`, every 10 minutes):
+
+```
+POST { statement: { body: B, sig }, entries: [E...], months: [M...] }
+B = { t: "tip-vault-usage", source, from_seq, to_seq, count, entries_sha256, issued_at }      context tip-vault-usage-v1
+entries_sha256 = SHA-256 hex of canon(entries); from_seq = VP's cursor + 1; at most 5000 entries
+M = { body: { t: "tip-vault-usage-month", tip_id, month, start_bytes, peak_bytes, peak_at, end_bytes, to_seq }, sig }   context tip-vault-usage-month-v1
+```
+
+Each batch is signed at send time. VP answers 200 with its cursor; 409 with `cursor` (a gap, or issued too long ago) makes the service resend from VP's cursor, signed again; 503 is retried with backoff. Month statements for the month just ended are sent with the first push after 00:00 UTC on the 1st and before 05:50.
+
+Standing, from VP: `POST /v1/coord/standing` with `{ body: { t: "tip-vault-standing", tip_id, state, since, hold_ends, cap_bytes, seq }, sig }`, context `tip-vault-billing-standing-v1`, VP's billing key (`VAULT_BILLING_PUB`, hex or base64). The newest `seq` per TIP-ID wins; the same statement again answers `duplicate`; an older seq, or another body under the same seq, answers 409 with the seq held. The answer carries the account's allowance. A state change pushes the new allowance to every place.
+
+Deletion orders, from VP: `POST /v1/coord/billing/delete` with `{ body: { t: "tip-vault-billing-delete", order_id, tip_id, reason, hold_start, hold_end, invoices, at, dry_run }, sig }`, context `tip-vault-billing-delete-v1`. `dry_run` is a boolean inside the signed body; a missing `dry_run` means a dry run, and any other type is refused (400). VP sends `dry_run: true` until the founder switches deletion on. Taken only if VP's billing key signed it, `hold_end >= hold_start + 90 days`, `hold_end` is not in the future, the latest standing this service holds for the account is a hold ending at `hold_end`, and this service received that unbroken hold within 2 days of `hold_start`. The order covers every file the account created. Dry run is the default, and it ends only when both sides say so: VP's signed order carries `dry_run: false` AND this service runs with `VAULT_BILLING_DELETE_LIVE=1`. If either says dry (or the order has no `dry_run`), nothing is deleted and the answer lists the files, their places and receipts marked `dry_run`. Changing the flag after VP signed breaks VP's signature (401). Live, for each file the service signs
+
+```
+{ t: "tip-vault-service-delete", v: 1, object_id, tip_id, order_id, order_sha256, at }      context tip-vault-service-delete-v1
+order_sha256 = SHA-256 hex of canon(order body)
+```
+
+and sends `DELETE /v1/vault/objects/{id}` with `{ billing_order, service_delete }` to every place holding it. A place deletes only with both: VP's order (VP's billing key, `VAULT_BILLING_PUB` at the place, signed with `dry_run: false`, for this file's creator, a hold of at least 90 days that has ended) and the audit service's countersignature for this file and this order, dated now; it keeps both as the tombstone and purges after the usual delay. Places that missed it are retried every pass. Every owner of an affected file gets a signed deletion receipt (`{ t: "tip-vault-deletion-receipt", v: 1, order_id, owner, billed_tip_id, reason, objects, count, dry_run, at }`, context `tip-vault-deletion-receipt-v1`) as a notice and in the answer. The same order again returns the same answer and does nothing twice; another order under a used id is refused.
+
+Co-owner notices. On hold day 1 and day 80 (day 1 starts at `hold_ends - 90 days`) every co-owner and team editor of a file the held account created gets a notice `co_owned_file_deletion` ("A file you co-own will be deleted on YYYY-MM-DD"), once per hold; after a gap only the latest due one is sent.
+
+## 15. Known limits (alpha)
+
+- The browser vault page receives the TIP-ID identity secret key from the existing key helper to sign the device certificate, as a hex string that cannot be wiped. The spec's target is that the identity side (plugin or app) signs the certificate from the fixed template and the vault page never sees the identity key.
+- The vault passkey's relying party is the VP host during the alpha, not a dedicated vault host.
+- The master key is held as raw bytes in the page, not as a non-extractable WebCrypto key.
+- After an owner or the creator changes their TIP-ID key, other people see older files as "not verified" until key history is served to the page.
+- People a file is shared with, and its co-owners, can see the whole history of that file, including who else can open it.
+- An editor's rights come from the organization's roster on the TIP network. Places and the audit service read it from a read replica and cache it for a minute, so a removal from the team takes up to a minute to end access.
+- Changes need the audit service. While it is down, files still open from any place, and the creator can still delete directly, but nobody can share, add or remove owners, or approve a deletion.
+- Removing someone stops access from then on. A copy they already saved cannot be taken back, and a removed owner keeps the file key they already had.
+- A TIP-ID key that leaked before it was rotated out can still sign statements dated inside its own validity window for files stored before the rotation. The same holds for a leaked device key inside its certificate's 12 hours (review A, CR-A-4): places, the audit service and readers check every relayed statement at its own `at`, so a backdated receipt, change, own lock or tombstone verifies. Statements sent straight to a service must be dated now, and the key log takes a vault key entry only if it was made within 5 minutes; that does not cover statements relayed later. Planned fix: the audit service and places log the hash of every statement they accept in the key log (or a per-file witnessed head, see CR-B-7), and readers accept a relayed statement only with an inclusion proof dated within 5 minutes of its `at`, so a statement can never be dated before it was first seen.
+- The post-quantum code is @noble/post-quantum 0.5.4, pinned. Known-answer tests (test/kat: X-Wing from draft-connolly-cfrg-xwing-kem-11, ML-DSA-65 key generation, signing and verification from NIST ACVP) run with the suite; moving to a newer release is a separate reviewed change.
+- The key log's answer for one TIP-ID has no completeness proof, so a dishonest log could leave out a newer vault key when a sender looks it up; owners see their own entries at every unlock. Running at least two outside witnesses is recommended.
+- The audit service orders every file's history alone (review B, CR-B-7). It could show different places different histories, or hold changes back from some of them. Clients compare heads across places and warn on a lag or a fork, but a client that reaches only one place cannot tell. Planned: the audit service logs every file's (object id, seq, head) in the key log, cosigned by the witnesses, and places and clients refuse a head that is not in a witnessed checkpoint, so one history is public and checkable.
+- Retention after deletion (review B, CR-B-12). Places stop serving a deleted file at once and purge its segments, table, thumbnail, header, record and history a full delay (default 7 days) after they hear of it, unless a legal hold applies. Each place keeps the tombstone forever (object id, history position, time, creator's TIP-ID). The audit service keeps its own record of the file (creator, places, sealed seal keys, signed history, events) and the key log keeps vault key entries and library states, without time limit. A place's answer to an unsigned account lookup holds only the record's own fields (`v`, `tip_id`, `salt`, `wraps` with passkey ids, `kem_pub`, `kem_sk`, `epoch`, `acct_pub`, `sig`); a place refuses a record with any other field.
+- The library is the union of what every place lists; signed library states with counters are logged but not yet enforced by the page.
+- Usage is counted only for files registered with the audit service. A file stored at a place and never registered is neither copied nor billed; places do not yet report such files.
+- The safety cap for paid accounts (`VAULT_PAID_SAFETY_CAP_BYTES`, 1 TiB until the founder sets it) and the closed-test default are configuration, not published numbers.
