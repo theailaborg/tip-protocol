@@ -68,7 +68,10 @@ async function wrap(rcpt, fk, salt) {
 
 // An identity that can open files: { type:"sym", key, kid } for the owner, or
 // { type:"xwing", pub, sk, kid } for someone a file was shared with.
+// Every lock uses a 96-bit AES-GCM nonce; any other length is refused before it is used.
+function checkIv(st) { let iv; try { iv = unb64(st?.iv); } catch { iv = null; } if (!iv || iv.length !== 12) throw new Error("bad lock iv"); }
 async function unwrapStanza(st, me, salt) {
+  checkIv(st);
   if (st.t === "sym" && me.type === "sym") {
     const kek = await hkdf(me.key, salt, "tip-vault owner wrap v1|" + st.kid);
     return gcmOpen(kek, unb64(st.iv), unb64(st.wk), te.encode(st.kid));
@@ -89,7 +92,7 @@ export function checkHeaderShape(h) {
   if (unb64(h.salt).length !== 32 || unb64(h.fid).length !== 16 || unb64(h.kc).length !== 32 || unb64(h.mac).length !== 32) throw new Error("bad header field length");
   if (!Array.isArray(h.stanzas) || h.stanzas.length === 0 || h.stanzas.length > 256) throw new Error("bad stanza list");
   if (h.owner != null && (typeof h.owner !== "string" || h.owner.length > 128)) throw new Error("bad owner");
-  const kids = new Set(); for (const s of h.stanzas) { if (kids.has(s.kid)) throw new Error("duplicate stanza"); kids.add(s.kid); }
+  const kids = new Set(); for (const s of h.stanzas) { if (kids.has(s.kid)) throw new Error("duplicate stanza"); kids.add(s.kid); checkIv(s); }
 }
 
 async function fileContext(h, fk) {

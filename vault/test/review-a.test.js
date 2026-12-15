@@ -52,6 +52,19 @@ function evilPlace({ stored, only = null, editMeta = null }) {
 }
 const anaVia = (fetchImpl) => createClient({ tipId: ana.tipId, deviceSk: ana.dev.secretKey, cert: ana.cert, fetchImpl, keyOf });
 
+test("CR-A-8: a lock whose IV is not 12 bytes is refused", async () => {
+  const ownerKey = randomBytes(32), me = await F.ownerRecipient(ownerKey);
+  const { header, ctx } = await F.createFile(10, [me]);
+  const h = structuredClone(header), st = h.stanzas[0], iv = randomBytes(16);
+  const kek = await hkdf(ownerKey, unb64(h.salt), "tip-vault owner wrap v1|" + st.kid);
+  Object.assign(st, { iv: b64(iv), wk: b64(await gcmSeal(kek, iv, ctx.fk, te.encode(st.kid))) });
+  h.mac = b64(await hmac(await hkdf(ctx.fk, unb64(h.salt), "tip-vault header v1"), F.coreCanon(h) + "|" + canon(h.stanzas)));
+  assert.throws(() => F.checkHeaderShape(h), /iv/i);
+  await assert.rejects(F.openHeader(h, me), /iv/i);
+  await assert.rejects(F.openHeader(header, me, { extra: [st] }), /iv/i);
+  F.wipeContext(ctx);
+});
+
 test("CR-A-9: signed statements with duplicate keys or non-integer numbers are refused", async () => {
   const enc = (s) => b64(te.encode(s));
   assert.throws(() => R.parseCertHeader(enc('{"body":{"tip_id":"a"},"body":{"tip_id":"b"},"sig":"x"}')), /duplicate/i);

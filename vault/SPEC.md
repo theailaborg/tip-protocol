@@ -71,6 +71,8 @@ Known limit: replacing the recovery code or removing a passkey keeps the same AM
 
 ## 5. Stanzas (who can open a file)
 
+Every stanza `iv` is exactly 12 bytes (96-bit AES-GCM nonce, drawn at random); readers and places refuse a header or own lock with any other length.
+
 Owner stanza, symmetric, no public-key math:
 
 ```
