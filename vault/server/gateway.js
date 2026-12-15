@@ -1,5 +1,6 @@
 // TIP Vault gateway: the service one storage place runs. It stores sealed bytes only and
-// never sees a file key. It runs on its own machine, never next to a TIP validator.
+// never sees a file key. It runs in its own container; on a TIP node machine only with the
+// deploy kit's limits (deploy/RUNBOOK.md).
 import http from "node:http";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { OBJECT_OVERHEAD } from "./store-fs.js";
@@ -477,6 +478,8 @@ export async function createGateway(cfg) {
           if (!billingPubs.length) throw HTTPError(503, "This place does not know VP's billing key.");
           const ob = b.billing_order?.body, sd = b.service_delete, sb = sd?.body;
           if (!verifyStd(b.billing_order, billingPubs, CTX.billingDelete) || ob.t !== "tip-vault-billing-delete") throw HTTPError(403, "The deletion order is not signed by VP's billing key.");
+          // A place deletes only for an order VP signed as live (dry_run: false; missing is dry).
+          if (ob.dry_run !== false) throw HTTPError(403, "The deletion order is a dry run.");
           if (ob.tip_id !== mt.owner || !Number.isSafeInteger(ob.hold_start) || !Number.isSafeInteger(ob.hold_end) || ob.hold_end - ob.hold_start < 90 * 86400e3 || ob.hold_end > now() + MAX_SKEW_MS) throw HTTPError(403, "The deletion order does not cover this file.");
           if (sb?.t !== "tip-vault-service-delete" || sb.object_id !== id || sb.order_id !== ob.order_id || sb.tip_id !== mt.owner || sb.order_sha256 !== sha256hex(canon(ob)) || !Number.isSafeInteger(sb.at) || Math.abs(now() - sb.at) > MAX_SKEW_MS || !auditPub?.verifyAt([sb.at, now()], (pub) => SDEL.verify(sd, pub))) throw HTTPError(403, "The audit service did not countersign this deletion.");
           await store.putTombstone(id, { billing: { order: b.billing_order, service_delete: sd }, at: now(), owner: mt.owner });

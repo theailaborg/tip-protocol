@@ -111,9 +111,10 @@ For Azure, the same through the CLI is `az storage account update --name ACCOUNT
 ## Tests
 
 ```
-npm test                                   # 168 tests: format, keys, audits, gateway, audit service, key log, witness, copies, sampled audits, key rotation, allowance and billing, object store
+npm test                                   # 182 tests: format, keys, audits, gateway, audit service, key log, witness, copies, sampled audits, key rotation, allowance and billing, object store, copy 2 switch
 npm run test:s3                            # the same suite with every place on S3 (Adobe S3Mock in Docker; or VAULT_TEST_S3_ENDPOINT)
 npm run test:azure                         # the same suite with every place on Azure Blob (Azurite, in memory, telemetry off)
+bash deploy/test/local-test.sh             # the node deploy kit end to end in Docker (never on a node machine)
 node scripts/make-vectors.js               # rewrites vectors/tipv1.json (only when the format changes on purpose)
 node scripts/local-stack.js --identity-file ids.json   # five places, audit service, key log and a witness on this machine
 ```

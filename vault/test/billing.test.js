@@ -14,7 +14,8 @@ import { wrapSealKeysForAudit, createClient } from "../lib/client.js";
 import { kem, sig } from "../lib/pq.js";
 import * as F from "../lib/format.js";
 import { tombstone as TOMB, allowance as ALLOW, deletionReceipt as DRECEIPT, serviceDelete as SDEL } from "../lib/signed.js";
-import { randomBytes, equal } from "../lib/util.js";
+import { randomBytes, equal, canon } from "../lib/util.js";
+import { createHash } from "node:crypto";
 import { vpSigner, startUsageIntake, DAY } from "./vp-billing-stub.js";
 
 const book = identityBook();
@@ -170,7 +171,19 @@ test("deletion orders: VP's key only, after a whole 90-day hold this service saw
   // Ana's hold was seen only now, so this service cannot confirm 90 days for her.
   assert.equal((await post("/v1/coord/billing/delete", vp.order({ tip_id: ana.tipId, hold_start: hs, hold_end: he, at: T }))).status, 409);
 
-  // Dry run (the default): nothing deleted, the plan and signed receipts come back.
+  // The dry_run flag is signed: flipping it breaks VP's signature, and it must be a boolean.
+  const liveOrder = vp.order({ tip_id: dan.tipId, hold_start: hs, hold_end: he, at: T, dry_run: false });
+  assert.equal((await post("/v1/coord/billing/delete", { ...order, body: { ...order.body, dry_run: false } })).status, 401, "a forged dry_run flag");
+  assert.equal((await post("/v1/coord/billing/delete", { ...liveOrder, body: { ...liveOrder.body, dry_run: true } })).status, 401);
+  assert.equal((await post("/v1/coord/billing/delete", vp.order({ tip_id: dan.tipId, hold_start: hs, hold_end: he, at: T, dry_run: "no" }))).status, 400);
+
+  // Dry run (the default): nothing deleted, the plan and signed receipts come back. This service
+  // is still dry, so even VP's live order runs dry.
+  for (const o of [vp.order({ tip_id: dan.tipId, hold_start: hs, hold_end: he, at: T, dry_run: null }), liveOrder]) {
+    const r = await post("/v1/coord/billing/delete", o);
+    assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(r.body.dry_run, true, "dry while VAULT_BILLING_DELETE_LIVE is off");
+    assert.ok(r.body.files.every((f) => f.deleted === false));
+  }
   const dry = await post("/v1/coord/billing/delete", order);
   assert.equal(dry.status, 200, JSON.stringify(dry.body)); assert.equal(dry.body.dry_run, true);
   assert.deepEqual(dry.body.files.map((f) => f.object_id).sort(), [f1.up.object_id, f2.up.object_id].sort());
@@ -180,15 +193,26 @@ test("deletion orders: VP's key only, after a whole 90-day hold this service saw
   // A place refuses a billing deletion that lacks either signature.
   const svc = createClient({ tipId: "service", deviceSk: auditSig.secretKey, cert: null, service: true });
   const P = f1.places[0];
-  await assert.rejects(svc.call(P, "DELETE", `/v1/vault/objects/${f1.up.object_id}`, { billing_order: order }), /did not countersign/);
+  await assert.rejects(svc.call(P, "DELETE", `/v1/vault/objects/${f1.up.object_id}`, { billing_order: liveOrder }), /did not countersign/);
   const sdForged = SDEL.sign({ t: "tip-vault-service-delete", v: 1, object_id: f1.up.object_id, tip_id: dan.tipId, order_id: order.body.order_id, order_sha256: "0".repeat(64), at: Date.now() }, auditSig.secretKey);
-  await assert.rejects(svc.call(P, "DELETE", `/v1/vault/objects/${f1.up.object_id}`, { billing_order: order, service_delete: sdForged }), /did not countersign/);
+  await assert.rejects(svc.call(P, "DELETE", `/v1/vault/objects/${f1.up.object_id}`, { billing_order: liveOrder, service_delete: sdForged }), /did not countersign/);
   await assert.rejects(svc.call(P, "DELETE", `/v1/vault/objects/${f1.up.object_id}`, { billing_order: stranger.order({ tip_id: dan.tipId, hold_start: hs, hold_end: he, at: T }), service_delete: sdForged }), /not signed by VP/);
   await assert.rejects(dan.client.call(P, "DELETE", `/v1/vault/objects/${f1.up.object_id}`, { billing_order: order, service_delete: sdForged }), /Audit service only/);
+  // A place refuses an order VP signed as a dry run, even with a good countersignature.
+  const sdDry = SDEL.sign({ t: "tip-vault-service-delete", v: 1, object_id: f1.up.object_id, tip_id: dan.tipId, order_id: order.body.order_id, order_sha256: createHash("sha256").update(canon(order.body)).digest("hex"), at: Date.now() }, auditSig.secretKey);
+  await assert.rejects(svc.call(P, "DELETE", `/v1/vault/objects/${f1.up.object_id}`, { billing_order: order, service_delete: sdDry }), /dry run/);
 
-  // Live.
+  // This service live, but VP's order says dry run (or leaves the flag out): still dry.
   dels.dryRun = false;
-  const live = await post("/v1/coord/billing/delete", order);
+  for (const o of [order, vp.order({ tip_id: dan.tipId, hold_start: hs, hold_end: he, at: T, dry_run: null })]) {
+    const r = await post("/v1/coord/billing/delete", o);
+    assert.equal(r.status, 200); assert.equal(r.body.dry_run, true, "dry unless VP's order says dry_run: false");
+    assert.ok(r.body.receipts.every((x) => x.body.dry_run === true));
+  }
+  assert.ok(equal((await dan.client.download({ place: f1.places[0], id: f1.up.object_id, identity: dan.session.owner })).data, f1.data), "still there");
+
+  // Live: both sides say so.
+  const live = await post("/v1/coord/billing/delete", liveOrder);
   assert.equal(live.status, 200); assert.equal(live.body.dry_run, false);
   assert.ok(live.body.files.every((f) => f.deleted && f.places.every((p) => p.ok)), JSON.stringify(live.body.files));
   for (const f of [f1, f2]) for (const p of f.places) await assert.rejects(dan.client.download({ place: p, id: f.up.object_id, identity: dan.session.owner }), /deleted/);
@@ -200,7 +224,7 @@ test("deletion orders: VP's key only, after a whole 90-day hold this service saw
   const removes = coord.billing.entries().filter((e) => e.kind === "remove" && e.source === "billing-delete");
   assert.deepEqual(removes.map((e) => e.object_id).sort(), [f1.up.object_id, f2.up.object_id].sort());
   // Replayed: the same answer, nothing done twice.
-  const replay = await post("/v1/coord/billing/delete", order);
+  const replay = await post("/v1/coord/billing/delete", liveOrder);
   assert.equal(replay.status, 200); assert.equal(coord.billing.entries().filter((e) => e.source === "billing-delete").length, 2);
   const otherBody = vp.order({ tip_id: dan.tipId, hold_start: hs, hold_end: he, at: T + 1, order_id: order.body.order_id });
   assert.equal((await post("/v1/coord/billing/delete", otherBody)).status, 409, "another order under a used id");

@@ -394,12 +394,14 @@ export async function createCoordinator(cfg) {
   // and the receipts are returned. Live: each file of the account gets this service's
   // countersignature, every place holding it is told to delete (places check both signatures),
   // and every owner gets a signed deletion receipt.
-  const dryRun = () => cfg.billingDeletions?.dryRun !== false;
+  // Live only when both sides say so: VP's signed order carries dry_run: false, and this
+  // service runs with VAULT_BILLING_DELETE_LIVE=1. A missing dry_run is a dry run.
+  const dryRun = (b) => cfg.billingDeletions?.dryRun !== false || b.dry_run !== false;
   async function billingDelete(order) {
     const b = billing.checkOrder(order);
     const prior = billing.orders[b.order_id];
     if (prior && !prior.dry_run) { if (canon(prior.order.body) !== canon(b)) throw HTTPError(409, "Another order with this id was already carried out."); return prior.result; }
-    const dry = dryRun();
+    const dry = dryRun(b);
     const affected = [];
     for (const id of await all()) { const o = await load(id); if (o && !o.tombstoned && o.owner === b.tip_id) affected.push(o); }
     const order_sha256 = sha256hex(canon(b)); const perOwner = new Map(); const files = [];

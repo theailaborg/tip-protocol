@@ -192,7 +192,7 @@ export async function createBilling({ dir, now = () => Date.now(), signer, log =
     if (!billingPubs().length) throw HTTPError(503, "Billing is not configured on this audit service.");
     const b = order?.body;
     if (!b || b.t !== "tip-vault-billing-delete" || !TIP_ID_RE.test(b.tip_id ?? "") || typeof b.order_id !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(b.order_id)
-      || !["unpaid", "cancelled"].includes(b.reason) || !Number.isSafeInteger(b.hold_start) || !Number.isSafeInteger(b.hold_end) || !Number.isSafeInteger(b.at) || !Array.isArray(b.invoices) || b.invoices.length > 100) throw HTTPError(400, "That is not a deletion order.");
+      || !["unpaid", "cancelled"].includes(b.reason) || !Number.isSafeInteger(b.hold_start) || !Number.isSafeInteger(b.hold_end) || !Number.isSafeInteger(b.at) || !Array.isArray(b.invoices) || b.invoices.length > 100 || (b.dry_run !== undefined && typeof b.dry_run !== "boolean")) throw HTTPError(400, "That is not a deletion order.");
     if (!verifyStd(order, billingPubs(), CTX.billingDelete)) throw HTTPError(401, "The deletion order is not signed by VP's billing key.");
     if (b.hold_end - b.hold_start < HOLD_DAYS * DAY) throw HTTPError(403, "The hold in this order is shorter than 90 days.");
     if (b.hold_end > now() || b.at > now() + 5 * 60e3 || b.at < b.hold_end) throw HTTPError(403, "This order is early: the hold has not ended.");
