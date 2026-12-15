@@ -79,6 +79,25 @@ export async function createCoordinator(cfg) {
   const file = (id) => join(dir, "objects", id.replace(/[^A-Za-z0-9_-]/g, "") + ".json");
   async function load(id) { try { return JSON.parse(await readFile(file(id), "utf8")); } catch { return null; } }
   async function save(o) { const f = file(o.object_id); await writeFile(f + ".tmp", JSON.stringify(o)); await rename(f + ".tmp", f); }
+  // Unsolicited access: how many files one sender may share with (or add as owner) people in a
+  // day, and how many one person may receive, so nobody can flood an Inbox or a key log lookup
+  // (review B, CR-B-10). Kept on disk, so a restart does not reset it.
+  const MAX_SHARES_SENT = cfg.maxSharesPerSenderPerDay ?? 500, MAX_SHARES_RECEIVED = cfg.maxSharesPerRecipientPerDay ?? 200;
+  const sharesFile = join(dir, "shares.json");
+  let shares; try { shares = JSON.parse(await readFile(sharesFile, "utf8")); } catch { shares = { sent: {}, received: {} }; }
+  function shareRoom(by, targets) {
+    const day = now() - 86400e3;
+    for (const side of ["sent", "received"]) for (const k of Object.keys(shares[side])) { shares[side][k] = shares[side][k].filter((t) => t > day); if (!shares[side][k].length) delete shares[side][k]; }
+    if ((shares.sent[by]?.length ?? 0) + targets.length > MAX_SHARES_SENT) throw HTTPError(429, "You have shared too many files today. Try again tomorrow.");
+    const per = new Map(); for (const t of targets) per.set(t, (per.get(t) ?? 0) + 1);
+    for (const [t, n] of per) if ((shares.received[t]?.length ?? 0) + n > MAX_SHARES_RECEIVED) throw HTTPError(429, "This person has been sent too many files today. Try again tomorrow.");
+  }
+  async function noteShares(by, targets) {
+    if (!targets.length) return; const t = now();
+    shares.sent[by] = [...(shares.sent[by] ?? []), ...targets.map(() => t)].slice(-MAX_SHARES_SENT);
+    for (const x of targets) shares.received[x] = [...(shares.received[x] ?? []), t].slice(-MAX_SHARES_RECEIVED);
+    await writeFile(sharesFile + ".tmp", JSON.stringify(shares)); await rename(sharesFile + ".tmp", sharesFile);
+  }
   async function all() { return (await readdir(join(dir, "objects"))).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)); }
 
   // ---------- placement
@@ -315,6 +334,8 @@ export async function createCoordinator(cfg) {
       const removal = isRemovalOnly(o.state, b);
       const day = now() - 86400e3; o.recent = o.recent ?? {}; const mine = (o.recent[b.by] ?? []).filter((t) => t > day);
       if (!removal && mine.length >= MAX_CHANGES_PER_DAY) throw HTTPError(429, "Too many changes to this file today. Try again tomorrow.");
+      const targets = b.ops.filter((x) => ["share", "add-owner"].includes(x?.op) && typeof x.to === "string").map((x) => x.to);
+      if (targets.length) shareRoom(b.by, targets);
       let r; try { r = await applyChange(o.state, { change: ch, header }, o.header, { isEditor }); } catch (e) { if (e instanceof StateError) throw HTTPError(403, "Change refused: " + e.message + "."); throw e; }
       const entry = { change: ch, cert, seq: await sequence(ch, cfg.sigSk, now()), ...(header ? { header } : {}) };
       // History size is counted exactly as places count it (lib/state.js logBytes), so a place
@@ -326,6 +347,7 @@ export async function createCoordinator(cfg) {
       if (o.state.deleted && !o.tombstoned) { o.tombstoned = true; o.tombstone = { history_seq: b.seq }; o.events.push({ at: now(), what: "deleted by its owners" }); }
       o.events.push({ at: now(), what: `change ${b.seq} by ${b.by}: ${b.ops.map((x) => x.op).join(", ")}` }); if (o.events.length > 500) o.events = o.events.slice(-500);
       await save(o);
+      await noteShares(b.by, targets);
       await noticesFor(o, before, entry);
       await pushChanges(o);
       return { seq: o.state.seq, head: o.state.head, entry };

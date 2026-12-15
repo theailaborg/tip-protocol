@@ -69,6 +69,8 @@ export async function createGateway(cfg) {
     return () => { release(); if (ownerLocks.get(owner) === chained) ownerLocks.delete(owner); };
   }
 
+  // The fields of an account record (lib/keys.js createAccount); a place keeps and serves no others.
+  const ACCOUNT_FIELDS = ["v", "tip_id", "salt", "wraps", "kem_pub", "kem_sk", "epoch", "acct_pub", "sig"];
   // ---------- helpers
   const readBody = (req, limit) => new Promise((resolve, reject) => {
     const chunks = []; let n = 0;
@@ -180,7 +182,8 @@ export async function createGateway(cfg) {
       if (!TIP_ID_RE.test(tip)) throw HTTPError(400, "Bad TIP-ID.");
       const rec = await store.getAccount(tip);
       if (!rec) return json(res, 404, { error: "No vault for this TIP-ID here." });
-      const { library_state: _l, ...pub } = rec;
+      // Only the fields recovery needs (review B, CR-B-12); nothing the place added.
+      const pub = {}; for (const k of ACCOUNT_FIELDS) if (rec[k] !== undefined) pub[k] = rec[k];
       return json(res, 200, { record: pub });
     }
 
@@ -199,6 +202,7 @@ export async function createGateway(cfg) {
     if (m === "PUT" && seg[2] === "account" && seg.length === 3) {
       const { record } = parseJson(body);
       if (!record || !isStr(record.tip_id, 128) || !Array.isArray(record.wraps) || record.wraps.length > 32) throw HTTPError(400, "Bad account record.");
+      if (Object.keys(record).some((k) => !ACCOUNT_FIELDS.includes(k) && k !== "library_state")) throw HTTPError(400, "The account record has an unknown field.");
       if (a.service || record.tip_id !== a.tipId) throw HTTPError(403, "You can only store your own account record.");
       await mustBeApproved(a.tipId);
       if (!verifyAccountRecord(record)) throw HTTPError(400, "The account record is not signed by its own account key.");

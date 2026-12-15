@@ -169,3 +169,45 @@ test("CR-B-11: a request signed before a service started is refused", async () =
   assert.match((await r.json()).error, /before this place started/);
   assert.equal((await fetch(P.url + "/v1/vault/library", { headers: await signRequest({ method: "GET", path: "/v1/vault/library", body: new Uint8Array(0), deviceSk: ana.dev.secretKey, cert: ana.cert, aud: P.id }) })).status, 200);
 });
+
+// ---------- history across places (CR-B-7), share caps (CR-B-10), account answers (CR-B-12)
+test("CR-B-7: a client compares a file's history across places and the audit service, and spots a lagging or forked copy", async () => {
+  const f = await store(ana, randomBytes(3000), 2);
+  await ana.client.share({ coord: C, places: f.places, id: f.id, identity: ana.session.owner, recipientTipId: dan.tipId, recipientKemPub: dan.session.shareIdentity.pub });
+  await add(ana, f, eve);
+  const ok = await ana.client.compareCopies({ places: f.places, id: f.id, coord: C });
+  assert.equal(ok.consistent, true); assert.equal(ok.seq, 2);
+  const Q = f.places[1]; const mt = await Q.gw.store.getMeta(f.id); const saved = structuredClone(mt);
+  // One place is behind: it lacks the last change.
+  mt.log.pop(); mt.file_state.seq = 1; mt.file_state.head = (await S.changeHash(mt.log[0].change)); await Q.gw.store.putMeta(f.id, mt);
+  const lag = await ana.client.compareCopies({ places: f.places, id: f.id, coord: C });
+  assert.equal(lag.consistent, false); assert.equal(lag.forked, false); assert.deepEqual(lag.behind, [Q.id]);
+  // One place serves a head that is on no branch of the others' history.
+  mt.file_state.head = "forked-head"; await Q.gw.store.putMeta(f.id, mt);
+  const fork = await ana.client.compareCopies({ places: f.places, id: f.id, coord: C });
+  assert.equal(fork.forked, true);
+  await Q.gw.store.putMeta(f.id, saved);
+});
+
+test("CR-B-10: unsolicited shares are capped per recipient and per sender", async () => {
+  const dir2 = await mkdtemp(join(tmpdir(), "tip-vault-review-b-c2-"));
+  const c2 = await createCoordinator({ dataDir: dir2, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, maxSharesPerRecipientPerDay: 2, maxSharesPerSenderPerDay: 3 });
+  cleanup.push(async () => { await c2.close(); await rm(dir2, { recursive: true, force: true }); });
+  const C2 = { url: `http://127.0.0.1:${c2.port}`, aud: "audit" };
+  const file = async () => { const data = randomBytes(2000); const up = await h2.client.upload({ place: net.places[0], slot: 0, length: data.length, readData: rd(data), recipients: [h2.session.owner] }); await h2.client.call(C2, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-0", slot: 0 }, want: 1, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey, up.object_id, h2.tipId) }); return up.object_id; };
+  const shareTo = async (id, who) => h2.client.share({ coord: C2, places: [net.places[0]], id, identity: h2.session.owner, recipientTipId: who.tipId, recipientKemPub: who.session.shareIdentity.pub });
+  const ids = []; for (let i = 0; i < 4; i++) ids.push(await file());
+  await shareTo(ids[0], dan); await shareTo(ids[1], dan);
+  await assert.rejects(shareTo(ids[2], dan), /too many files today/);
+  await shareTo(ids[2], eve);
+  await assert.rejects(shareTo(ids[3], h1), /too many files today/);
+});
+
+test("CR-B-12: the open account answer holds only the record's own fields; unknown fields are refused", async () => {
+  const P = net.places[0];
+  await ana.client.putAccount(P, ana.record);
+  await assert.rejects(ana.client.putAccount(P, { ...ana.record, note: "x" }), /unknown field/);
+  const kept = await P.gw.store.getAccount(ana.tipId); await P.gw.store.putAccount(ana.tipId, { ...kept, operator_note: "internal", library_state: { x: 1 } });
+  const r = await (await fetch(`${P.url}/v1/vault/account/${encodeURIComponent(ana.tipId)}`)).json();
+  assert.deepEqual(Object.keys(r.record).sort(), Object.keys(ana.record).sort());
+});

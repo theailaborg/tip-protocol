@@ -4,7 +4,7 @@ import * as F from "./format.js";
 import { createLeafBuilder, levelsFromLeaves, rootOf, segmentHash, segmentTableHash } from "./merkle.js";
 import { signRequest } from "./request.js";
 import { receipt as RECEIPT, library as LIB, tombstone as TOMB, selfLock as SELF, change as CHANGE, seqSig as SEQ, headerHash, libraryRoot } from "./signed.js";
-import { initialState, apply as applyChange, changeHash, canOpen } from "./state.js";
+import { initialState, apply as applyChange, changeHash, startHash, canOpen } from "./state.js";
 import { te, b64, unb64, sha256, canon, readU64be, parseStrict, concat, equal } from "./util.js";
 import { kem } from "./pq.js";
 import { verifyDeviceCert } from "./keys.js";
@@ -236,6 +236,29 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     return Object.assign(results, { tombstone: t });
   }
 
+  // Compare one file's history across its places (and the audit service, if given). Places only
+  // take changes the audit service put in order, so every copy's head must lie on one chain: a
+  // copy may be behind (it has not heard of the latest changes yet) but never on another branch.
+  // A fork means the audit service, or a place, served different histories; the page warns
+  // either way (review B, CR-B-7; the witnessed-heads plan is in SPEC section 15).
+  async function compareCopies({ places, id, coord = null }) {
+    const copies = await Promise.all(places.map(async (pl) => { try { const mt = await meta(pl, id); return { place: pl.id, seq: mt.seq, head: mt.head, log: mt.log ?? [] }; } catch (e) { return { place: pl.id, error: e.message }; } }));
+    const ok = copies.filter((c) => !c.error && Number.isSafeInteger(c.seq));
+    if (coord) { try { const s = await status(coord, id); ok.push({ place: "audit", seq: s.seq, head: s.head, log: null }); } catch (e) { copies.push({ place: "audit", error: e.message }); } }
+    const longest = ok.filter((c) => c.log).sort((a, b) => b.seq - a.seq)[0];
+    let forked = false; const chain = [await startHash(id)];
+    if (longest) {
+      for (const [i, e] of longest.log.entries()) { if (e.change?.body?.seq !== i + 1 || e.change.body.prev !== chain[i]) { forked = true; break; } chain.push(await changeHash(e.change)); }
+      if (chain.length - 1 !== longest.seq || chain[longest.seq] !== longest.head) forked = true;
+    }
+    const top = Math.max(0, ...ok.map((c) => c.seq));
+    // A copy (or the audit service) further along than the longest place log cannot be checked
+    // here yet; it makes the others count as behind.
+    for (const c of ok) if (c.seq < chain.length && chain[c.seq] !== c.head) forked = true;
+    const behind = ok.filter((c) => c.seq < top).map((c) => c.place), unreachable = copies.filter((c) => c.error).map((c) => c.place);
+    return { consistent: !forked && !behind.length && !unreachable.length, forked, behind, unreachable, seq: top, copies: [...ok, ...copies.filter((c) => c.error)].map(({ log: _l, ...c }) => c) };
+  }
+
   async function library(place) { return call(place, "GET", "/v1/vault/library"); }
   async function signLibrary(place, counter) {
     const lib = await library(place);
@@ -247,7 +270,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
 
   async function putAccount(place, record) { return call(place, "PUT", "/v1/vault/account", { record }); }
 
-  return { call, upload, download, record, thumb, meta, status, propose, share, unshare, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount };
+  return { call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount };
 }
 
 // The encrypted account record is readable without sign-in (recovery with the code alone).
