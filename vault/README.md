@@ -6,7 +6,7 @@ Keep signed files locked on the owner's device, in places the owner chooses, wit
 
 | Service | What it does | Holds | Where it runs |
 |---|---|---|---|
-| Gateway (`server/gateway.js`) | One storage place. Stores sealed bytes, answers audits, enforces quotas, deletion and the upload brake | Sealed bytes, encrypted account records, signed statements. Never a file key | Its own machine per place, never a validator host |
+| Gateway (`server/gateway.js`) | One storage place. Stores sealed bytes, answers audits, enforces each account's allowance, the place's storage budget, deletion and the upload brake | Sealed bytes, encrypted account records, signed statements. Never a file key | Its own machine per place, never a validator host |
 | Audit service (`coordinator/coordinator.js`) | Copies files between places, resealed per place; signs each copy's root; audits a rotating daily sample (every copy at least once in 30 days); rebuilds lost copies inside the owner's regions; deletion beats repair | Per-place seal keys, wrapped to its own X-Wing key. Never a file key | A control machine, separate from places and validators |
 | Key log (`directory/directory.js`) | Append-only log of vault public keys and library states, with witnessed checkpoints | Public data only | The control machine |
 | Witness (`directory/witness-server.js`) | Cosigns a checkpoint only when the log grew append-only | Its own signing key and the last checkpoint it saw | Outside The AI Lab (a partner or a university) |
@@ -40,7 +40,7 @@ Step 5. Run the restore drill before inviting anyone: store a file, switch off t
 ## Tests
 
 ```
-npm test                                   # 67 tests: format, keys, audits, gateway, audit service, key log, witness
+npm test                                   # 168 tests: format, keys, audits, gateway, audit service, key log, witness, copies, sampled audits, key rotation, allowance and billing
 node scripts/make-vectors.js               # rewrites vectors/tipv1.json (only when the format changes on purpose)
 node scripts/local-stack.js --identity-file ids.json   # five places, audit service, key log and a witness on this machine
 ```
