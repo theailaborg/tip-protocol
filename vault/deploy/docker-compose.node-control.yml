@@ -36,7 +36,7 @@ services:
     hostname: vault-audit
     command: ["sh", "-c", "echo 500 > /proc/self/oom_score_adj && exec node coordinator/coordinator.js"]
     labels: { org.theailab.tip-vault: "1", org.theailab.tip-vault.role: "audit" }
-    deploy: { resources: { limits: { cpus: "${VAULT_CONTROL_CPUS:-0.5}" } } }
+    deploy: { resources: { limits: { cpus: "${VAULT_CONTROL_CPUS:-0.5}", memory: "${VAULT_CONTROL_MEM:-512m}" } } }
     mem_limit: ${VAULT_CONTROL_MEM:-512m}
     memswap_limit: ${VAULT_CONTROL_MEM:-512m}
     ports: ["127.0.0.1:7670:7670"]
@@ -88,7 +88,7 @@ services:
     hostname: vault-keylog
     command: ["sh", "-c", "echo 500 > /proc/self/oom_score_adj && exec node directory/directory.js"]
     labels: { org.theailab.tip-vault: "1", org.theailab.tip-vault.role: "keylog" }
-    deploy: { resources: { limits: { cpus: "${VAULT_SMALL_CPUS:-0.25}" } } }
+    deploy: { resources: { limits: { cpus: "${VAULT_SMALL_CPUS:-0.25}", memory: "${VAULT_SMALL_MEM:-256m}" } } }
     mem_limit: ${VAULT_SMALL_MEM:-256m}
     memswap_limit: ${VAULT_SMALL_MEM:-256m}
     ports: ["127.0.0.1:7680:7680"]
@@ -119,7 +119,7 @@ services:
     hostname: vault-witness
     command: ["sh", "-c", "echo 500 > /proc/self/oom_score_adj && exec node directory/witness-server.js"]
     labels: { org.theailab.tip-vault: "1", org.theailab.tip-vault.role: "witness" }
-    deploy: { resources: { limits: { cpus: "${VAULT_SMALL_CPUS:-0.25}" } } }
+    deploy: { resources: { limits: { cpus: "${VAULT_SMALL_CPUS:-0.25}", memory: "${VAULT_SMALL_MEM:-256m}" } } }
     mem_limit: ${VAULT_SMALL_MEM:-256m}
     memswap_limit: ${VAULT_SMALL_MEM:-256m}
     ports: ["127.0.0.1:7690:7690"]
