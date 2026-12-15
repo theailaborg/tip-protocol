@@ -2,7 +2,8 @@
 // never sees a file key. It runs on its own machine, never next to a TIP validator.
 import http from "node:http";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { createFsStore, OBJECT_OVERHEAD } from "./store-fs.js";
+import { OBJECT_OVERHEAD } from "./store-fs.js";
+import { createStore } from "./store.js";
 import { createBrake } from "./brake.js";
 import { createIdentityResolver } from "./identity.js";
 import { b64, unb64, concat, canon, sha256, parseStrict } from "../lib/util.js";
@@ -23,7 +24,8 @@ const isStr = (x, max = 4096) => typeof x === "string" && x.length <= max;
 export const TIP_ID_RE = /^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/;
 
 export async function createGateway(cfg) {
-  const store = cfg.store ?? createFsStore(cfg.dataDir);
+  // Local disk unless VAULT_STORE picks S3 or Azure (server/store.js).
+  const store = cfg.store ?? await createStore({ env: cfg.storeEnv ?? process.env, dataDir: cfg.dataDir, placeId: cfg.placeId, quiet: cfg.quiet });
   await store.init();
   const brake = cfg.brake ?? createBrake({ dataDir: cfg.dataDir });
   const identity = cfg.identity ?? createIdentityResolver({ baseUrl: cfg.identityUrl });
@@ -466,7 +468,9 @@ export async function createGateway(cfg) {
       for (const i of idx) {
         if (i >= nBlocks) throw HTTPError(400, "Block out of range.");
         const start = i * AUDIT_BLOCK, end = Math.min(start + AUDIT_BLOCK, mt.stored_len);
-        const parts = []; let pos = start;
+        // An object store reads the block with one ranged request; disk reads it by segment.
+        const whole = store.readRange ? await store.readRange(id, start, end) : null;
+        const parts = whole ? [whole] : []; let pos = whole ? end : start;
         while (pos < end) { const si = Math.floor(pos / stride), so = pos - si * stride; const s = await store.getSegment(id, si); if (!s) throw HTTPError(500, "Segment missing."); const take = Math.min(end - pos, s.length - so); parts.push(s.subarray(so, so + take)); pos += take; }
         answers.push({ i, block: b64(concat(...parts)), path: prove(lv, i).map((p) => ({ left: p.left, h: b64(p.h) })) });
       }
@@ -501,7 +505,8 @@ export async function createGateway(cfg) {
 
   async function sweep() {
     const t = now();
-    for (const id of await store.listObjects()) {
+    // An object store names the few files due from memory instead of reading every record.
+    for (const id of store.sweepCandidates ? store.sweepCandidates(t) : await store.listObjects()) {
       const mt = await store.getMeta(id); if (!mt) continue;
       if (mt.state === "uploading" && mt.expires_at < t) { await store.deleteObjectData(id); continue; }
       if (mt.state === "deleted" && mt.purge_after <= t && !mt.legal_hold) { await store.deleteObjectData(id); levelCache.delete(id); }
