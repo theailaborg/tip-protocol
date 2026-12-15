@@ -45,7 +45,7 @@ x-vault-place: &vault-place
   command: ["sh", "-c", "echo 500 > /proc/self/oom_score_adj && exec node server/gateway.js"]
   # deploy.resources is the CPU cap form every Compose v2 applies; a plain `cpus:` key is
   # silently ignored by Compose 2.10 (measured 2026-12-14).
-  deploy: { resources: { limits: { cpus: "${VAULT_PLACE_CPUS:-0.5}", memory: "${VAULT_PLACE_MEM:-512m}" } } }
+  deploy: { resources: { limits: { cpus: "${VAULT_PLACE_CPUS:-0.5}", memory: "${VAULT_PLACE_MEM:-512m}", pids: "${VAULT_PIDS:-256}" } } }
   cpu_shares: ${VAULT_CPU_SHARES:-256}
   mem_limit: ${VAULT_PLACE_MEM:-512m}
   # Equal to mem_limit: no swap at all, so a busy vault cannot push the node into swap.
