@@ -5,14 +5,19 @@ import { checkpoint as CKPT, witnessSig as WIT } from "./signed.js";
 import { leafHash, verifyInclusion, verifyConsistency } from "./translog.js";
 import { verifyVaultKeyEntry } from "./keys.js";
 import { canon, unb64, b64 } from "./util.js";
+import { asRing, learnKeys } from "./rotation.js";
 
 // minWitnesses defaults to a majority of the configured witnesses (review B, CR-B-8).
-export function createDirectoryClient({ url, logPub, witnessPubs, minWitnesses = Math.floor(witnessPubs.length / 2) + 1, pinned = null, maxAgeMs = 7 * 24 * 3600 * 1000, now = () => Date.now(), fetchImpl = globalThis.fetch.bind(globalThis), onPin }) {
+export function createDirectoryClient({ url, logPub, witnessPubs, minWitnesses = Math.floor(witnessPubs.length / 2) + 1, pinned = null, maxAgeMs = 7 * 24 * 3600 * 1000, now = () => Date.now(), fetchImpl = globalThis.fetch.bind(globalThis), onPin, onKeys }) {
   let pin = pinned; // { size, root }
+  // logPub: the log's key, or its key ring. A new log key is learnt from a rotation inside the
+  // checkpoint's own tree (SPEC section 8a); onKeys(ring) lets the page keep it.
+  let ring = asRing("keylog", logPub);
   async function getJson(path) { const r = await fetchImpl(url + path); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error ?? "directory error"); return r.json(); }
 
   async function acceptCheckpoint(c) {
-    if (!c?.checkpoint || !CKPT.verify(c.checkpoint, logPub)) throw new Error("Checkpoint not signed by the key log.");
+    const next = c?.checkpoint ? await learnKeys(ring, c.checkpoint, c.rotations ?? [], now(), { strict: false }) : null;
+    if (!next) throw new Error("Checkpoint not signed by the key log.");
     const b = c.checkpoint.body;
     // Count distinct witnesses, not signatures: one witness repeated is still one.
     // Count distinct witnesses, and freshness comes from each witness's own date: the log
@@ -32,6 +37,7 @@ export function createDirectoryClient({ url, logPub, witnessPubs, minWitnesses =
       }
     }
     pin = { size: b.size, root: b.root }; onPin?.(pin);
+    if (next !== ring) { ring = next; onKeys?.(ring.toJSON()); }
     return pin;
   }
 
@@ -58,5 +64,5 @@ export function createDirectoryClient({ url, logPub, witnessPubs, minWitnesses =
     return { kemPub: unb64(best.body.kem_pub), version: best.body.version, entry: best, signed_by: signedBy(best), foreign, warning: foreign.length > 0, current_is_mine: mine ? best.body.kem_pub === b64(mine) : null };
   }
 
-  return { acceptCheckpoint, vaultKeyOf, get pin() { return pin; } };
+  return { acceptCheckpoint, vaultKeyOf, get pin() { return pin; }, get logKeys() { return ring.toJSON(); } };
 }

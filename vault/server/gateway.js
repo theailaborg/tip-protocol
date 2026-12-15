@@ -15,6 +15,7 @@ import { createMembershipResolver } from "./membership.js";
 import { readFile as readFileFs, writeFile as writeFileFs, rename as renameFs } from "node:fs/promises";
 import { join as joinPath } from "node:path";
 import { makeEntryVerifier } from "../lib/history.js";
+import { asRing } from "../lib/rotation.js";
 import { AUDIT_BLOCK, createLeafBuilder, levelsFromLeaves, rootOf, prove, segmentTableHash } from "../lib/merkle.js";
 
 export const VERSION = "0.4.0";
@@ -28,7 +29,14 @@ export async function createGateway(cfg) {
   const brake = cfg.brake ?? createBrake({ dataDir: cfg.dataDir });
   const identity = cfg.identity ?? createIdentityResolver({ baseUrl: cfg.identityUrl });
   const identityAt = identity.at ?? ((t) => identity(t));
-  const auditPub = cfg.auditPub ?? null;
+  // The audit service's signing keys (lib/rotation.js): the configured key, then every rotation
+  // the audit service sent, kept on disk. During an overlap both keys are taken.
+  const auditKeysFile = joinPath(cfg.dataDir ?? ".", "audit-keys.json");
+  let auditPub = null;
+  { let saved = null; try { saved = JSON.parse(await readFileFs(auditKeysFile, "utf8")); } catch {}
+    const start = saved?.keys?.length ? saved : (cfg.auditKeys ?? cfg.auditPub ?? null);
+    if (start) { auditPub = asRing("audit", start); await auditPub.ready; } }
+  async function saveAuditKeys() { await writeFileFs(auditKeysFile + ".tmp", JSON.stringify(auditPub.toJSON())); await renameFs(auditKeysFile + ".tmp", auditKeysFile); }
   const placeId = cfg.placeId;
   const quotaBytes = cfg.quotaBytes ?? 10 * 2 ** 30;
   const purgeDelayMs = cfg.purgeDelayMs ?? 7 * 24 * 3600 * 1000;
@@ -109,7 +117,9 @@ export async function createGateway(cfg) {
     const fresh = (r) => { if (r.ts < startedAt) throw HTTPError(401, "Request refused: it was signed before this place started. Try again."); };
     if (h["x-tip-vault-service"] === "audit") {
       if (!auditPub) throw HTTPError(401, "Service access is not configured.");
-      const r = await verifyRequestSig({ method: req.method, path, bodyHash, headers: h, devicePub: auditPub, aud: placeId, now: now() });
+      // Any audit-service key valid now (both, during a rotation's overlap).
+      let r = { ok: false, why: "no audit key is valid now" };
+      for (const pub of auditPub.at(now())) { r = await verifyRequestSig({ method: req.method, path, bodyHash, headers: h, devicePub: pub, aud: placeId, now: now() }); if (r.ok) break; }
       if (!r.ok) throw HTTPError(401, "Service signature refused: " + r.why + ".");
       fresh(r); useNonce(r.nonce, r.ts);
       return { service: true };
@@ -429,6 +439,16 @@ export async function createGateway(cfg) {
         if (mt.state !== "deleted") { mt.state = "deleted"; mt.purge_after = now() + purgeDelayMs; await store.putMeta(id, mt); }
         return json(res, 200, { ok: true, purge_after: mt.purge_after });
       }
+    }
+
+    // A rotation of the audit service's signing key, sent by the audit service while the old key
+    // is still valid. Checked here on its own signatures (old key and new key).
+    if (m === "POST" && seg[2] === "service-key" && seg.length === 3) {
+      if (!a.service) throw HTTPError(403, "Audit service only.");
+      const { rotation } = parseJson(body);
+      let added; try { added = await auditPub.apply(rotation, now()); } catch (e) { throw HTTPError(400, "Rotation refused: " + e.message + "."); }
+      if (added) await saveAuditKeys();
+      return json(res, 200, { ok: true, added, keys: auditPub.toJSON().keys.map((k) => ({ id: k.id, from: k.from, until: k.until })) });
     }
 
     if (m === "GET" && seg[2] === "library" && seg.length === 3) {

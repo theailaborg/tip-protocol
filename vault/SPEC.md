@@ -176,12 +176,33 @@ All signatures are ML-DSA-65 with a FIPS 204 context string. TIP transactions us
 | place root | audit service | `tip-vault-place-v1` |
 | checkpoint | key log | `tip-vault-checkpoint-v1` |
 | witness cosignature | outside witness | `tip-vault-witness-v1` |
+| key rotation | old key and new key of the audit service or the key log | `tip-vault-key-rotation-v1` |
+| allowance statement | audit service | `tip-vault-allowance-v1` |
+| usage batch, month statement | audit service | `tip-vault-usage-v1`, `tip-vault-usage-month-v1` |
+| billing standing, deletion order | VP billing key | `tip-vault-billing-standing-v1`, `tip-vault-billing-delete-v1` |
+| deletion countersignature, deletion receipt | audit service | `tip-vault-service-delete-v1`, `tip-vault-deletion-receipt-v1` |
 
 The receipt (`v` 2) binds the object id, the creator, `core_hash`, the suite, `n` and `stored_len`, the record hash, the hash of the first header, the root of the unsealed segments (`unsealed_root`), the segment table hash (`seg_table`, section 7a) and the hash of the sealed thumbnail (`thumb_hash`, or null). A thumbnail is accepted only while the file is being stored. The creator's TIP-ID is part of the header core, so the object id depends on the creator, and a place accepts a direct upload only from the creator the header names. A receipt sent with a direct upload must be dated now. Statements the audit service relays (own locks, tombstones) must be dated after the creator's receipt and not in the future. Copies made by the audit service carry the creator's receipt, the first header and the whole history, and the receiving place checks every signature against the TIP-ID key that was valid at each statement's own time and replays every change, so a later key change does not break repair and a bad source place cannot pass on a forged header, owner or share.
 
 Parsing. Every message that carries a signed statement (request bodies, the certificate header, place and audit-service answers, log entries) is parsed strictly, in the same value space as `canon`: a duplicate object key, a number with a fraction or exponent (`1.0`, `1e3`), `-0`, an integer outside the safe range (|n| > 2^53 - 1), a lone surrogate, nesting deeper than 64 or trailing data makes the whole message invalid. Signatures are always checked over `canon` of the parsed value, so a message two parsers could read two ways is refused rather than read one way (lib/util.js `parseStrict`).
 
 The device certificate is built by the identity side (TIP plugin or app) from a fixed template; it accepts only a device public key from the vault page, lasts at most 12 hours, and binds SHA-256 of the full identity public key.
+
+## 8a. Rotating the audit service's and the key log's signing keys
+
+A rotation is one statement, signed by the old key and by the new key (proof of possession), context `tip-vault-key-rotation-v1`:
+
+```
+rotation = { body: { t: "tip-vault-key-rotation", v: 1, service: "audit" | "keylog", old_key, new_pub, at, old_until }, sig, new_sig }
+old_key  = b64(SHA-256(old public key)[0..16])
+sig      = ML-DSA-65(old key, canon(body)),  new_sig = ML-DSA-65(new key, canon(body))
+```
+
+`old_until - at` is more than zero and at most 30 days (the overlap; default 7 days). Every holder keeps a key ring, one entry per key with the time it may sign from and until. A holder takes a rotation only if the old key is in its ring and valid at `at` and now, both signatures verify, and `at` is not in the future; the same rotation again changes nothing. During the overlap both keys are taken; after `old_until` the old key signs nothing new. Statements are checked against the keys that were valid at their own time (an order at its `at`, a checkpoint at its `at` and now, a request now), so history ordered under an old key keeps verifying after the key expires.
+
+Audit service. `rotateKey` (or `VAULT_AUDIT_NEXT_KEY_FILE` at start) signs the rotation with the old key, keeps it in `keys.json`, sends it to every place (`POST /v1/vault/service-key`, signed with the old key) and to the key log (`POST /v1/dir/rotation`, `VAULT_KEYLOG_URL`), then signs everything with the new key. Places and the key log that missed it get it on every audit pass while the old key is valid. Places keep their ring in `audit-keys.json`; the audit service shows its ring and rotations in `GET /v1/coord/health` (`sig_keys`, `rotations`), which the vault page uses to check orders and allowance statements. After the overlap, set `VAULT_AUDIT_KEY_FILE` to the new key and remove the next-key file.
+
+Key log. `rotateKey` (or `VAULT_LOG_NEXT_KEY_FILE` at start) appends the rotation to the log as an entry `{ kind: "rotation", rotation }`, under a checkpoint the old key signs and the witnesses cosign; every later checkpoint is signed by the new key. Checkpoint answers carry `rotations` (every key log rotation with an inclusion proof). A witness or a client whose ring does not verify a checkpoint looks for rotations inside that same checkpoint's tree (inclusion proof against its root), applies them, and accepts the checkpoint only if the extended ring verifies it; a client still needs its witness cosignatures. Witnesses require the old key to be valid now; a client catching up after a long time offline also takes a rotation whose overlap is over, since it sits inside a witnessed tree. Audit service rotations are recorded in the same log and listed with proofs at `GET /v1/dir/rotations?service=audit`.
 
 ## 9. Algorithm agility
 

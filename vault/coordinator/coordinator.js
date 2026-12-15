@@ -14,6 +14,7 @@ import { initialState, apply as applyChange, replay, isOwner, canOpen, summary a
 import { makeEntryVerifier, sequence } from "../lib/history.js";
 import { backupQualifies, copiesWanted, copyStatus, DEFAULT_COPIES } from "../lib/places.js";
 import { createMembershipResolver } from "../server/membership.js";
+import { keyRing, makeRotation } from "../lib/rotation.js";
 import { verifyDeviceCert } from "../lib/keys.js";
 import { parseCertHeader, verifyRequestSig, MAX_SKEW_MS } from "../lib/request.js";
 import { b64, unb64, randomBytes, concat, parseStrict, equal } from "../lib/util.js";
@@ -26,7 +27,21 @@ const parseBody = (b) => { try { return parseStrict(b); } catch (e) { throw HTTP
 export async function createCoordinator(cfg) {
   const dir = cfg.dataDir; await mkdir(join(dir, "objects"), { recursive: true }); await mkdir(join(dir, "notices"), { recursive: true });
   const places = new Map(cfg.places.map((p) => [p.id, p]));
-  const svc = createClient({ tipId: "service", deviceSk: cfg.sigSk, cert: null, service: true, timeoutMs: cfg.placeTimeoutMs ?? 60000 });
+  // Signing keys (lib/rotation.js, SPEC section 8a): the key ring is kept on disk; the key that
+  // signs is the configured one until rotateKey() moves to a new one. During the overlap the old
+  // key is kept in memory to send the rotation to places that missed it.
+  const keysFile = join(dir, "keys.json");
+  let savedKeys = null; try { savedKeys = JSON.parse(await readFile(keysFile, "utf8")); } catch {}
+  const ring = keyRing("audit", savedKeys?.keys?.length ? savedKeys : (cfg.sigKeys ?? cfg.sigPub)); await ring.ready;
+  // cfg.nextSig ({ sk, pub }, VAULT_AUDIT_NEXT_KEY_FILE): rotate to it at start, or sign with it
+  // if a rotation to it already happened.
+  let signer = { sk: cfg.sigSk, pub: cfg.sigPub };
+  if (cfg.nextSig && ring.keys.some((k) => equal(k.pub, cfg.nextSig.pub))) signer = { sk: cfg.nextSig.sk, pub: cfg.nextSig.pub };
+  if (!ring.at(cfg.now ? cfg.now() : Date.now()).some((k) => equal(k, signer.pub))) throw new Error("The audit signing key is not valid in the audit service's key ring (keys.json). Start it with the newest key.");
+  const mkSvc = (sk) => createClient({ tipId: "service", deviceSk: sk, cert: null, service: true, timeoutMs: cfg.placeTimeoutMs ?? 60000 });
+  let svc = mkSvc(signer.sk);
+  let previous = null; const rotationPending = { places: new Set(savedKeys?.pending_places ?? []), keylog: !!savedKeys?.pending_keylog };
+  async function saveKeys() { const f = keysFile; await writeFile(f + ".tmp", JSON.stringify({ ...ring.toJSON(), pending_places: [...rotationPending.places], pending_keylog: rotationPending.keylog })); await rename(f + ".tmp", f); }
   const TIP_ID_RE = /^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/;
   const auditBlocks = cfg.auditBlocks ?? 32;
   const now = cfg.now ?? (() => Date.now());
@@ -46,7 +61,7 @@ export async function createCoordinator(cfg) {
   const headerAfter = (o, k) => { let h = o.first_header; for (const e of o.log.slice(0, k)) if (e.header) h = e.header; return h; };
   // Changes one signer may make to one file in a day; changes that only remove people are exempt.
   const MAX_CHANGES_PER_DAY = cfg.maxChangesPerDay ?? 200;
-  const verifyEntry = makeEntryVerifier({ identityAt, auditPub: cfg.sigPub });
+  const verifyEntry = makeEntryVerifier({ identityAt, auditPub: ring });
   const membership = cfg.membership ?? (cfg.identityUrl ? createMembershipResolver({ baseUrl: cfg.identityUrl }) : null);
   const isEditor = membership ? (org, tip, at) => membership.isEditor(org, tip, at) : null;
   // Owners, and editors of an organization that owns the file (checked now, against its roster).
@@ -203,7 +218,7 @@ export async function createCoordinator(cfg) {
     return { root: b64(await rootOf(await levelsFromLeaves(leaves))), n_blocks: leaves.length };
   }
   function signRoot(o, c) {
-    return PLACE.sign({ t: "tip-vault-place", v: 1, object_id: o.object_id, place_id: c.place_id, slot: c.slot, root: c.root, n_blocks: c.n_blocks, at: now() }, cfg.sigSk);
+    return PLACE.sign({ t: "tip-vault-place", v: 1, object_id: o.object_id, place_id: c.place_id, slot: c.slot, root: c.root, n_blocks: c.n_blocks, at: now() }, signer.sk);
   }
 
   // ---------- register a new file: owner tells us where the first copy is
@@ -321,6 +336,42 @@ export async function createCoordinator(cfg) {
     return out;
   }
 
+  // ---------- signing key rotation (SPEC section 8a)
+  // The rotation is signed by the old key and the new key, applied here, recorded in the key log
+  // (witnessed) and sent to every place with the old key, before the new key signs anything.
+  async function rotateKey({ newSk, newPub, overlapMs = cfg.rotationOverlapMs ?? 7 * 86400e3 }) {
+    const rotation = await makeRotation({ service: "audit", oldSk: signer.sk, oldPub: signer.pub, newSk, newPub, at: now(), overlapMs });
+    await ring.apply(rotation, now());
+    previous = { ...signer, svc, until: rotation.body.old_until, rotation };
+    rotationPending.places = new Set(places.keys()); rotationPending.keylog = !!(cfg.keylogUrl || cfg.recordRotation);
+    await saveKeys();
+    const out = await sendRotation();
+    signer = { sk: newSk, pub: newPub }; svc = mkSvc(newSk);
+    log("audit key rotated; old key valid until", new Date(rotation.body.old_until).toISOString());
+    return { rotation, ...out };
+  }
+  async function sendRotation() {
+    const rotation = previous?.rotation; if (!rotation) return { places: [], keylog: null };
+    const res = [];
+    for (const id of [...rotationPending.places]) {
+      const p = places.get(id); if (!p) { rotationPending.places.delete(id); continue; }
+      try { await previous.svc.call(p, "POST", "/v1/vault/service-key", { rotation }); rotationPending.places.delete(id); res.push({ place_id: id, ok: true }); }
+      catch (e) { res.push({ place_id: id, ok: false, error: e.message }); }
+    }
+    let keylog = null;
+    if (rotationPending.keylog) {
+      try {
+        if (cfg.recordRotation) keylog = await cfg.recordRotation(rotation);
+        else { const r = await fetch(cfg.keylogUrl + "/v1/dir/rotation", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ rotation }), signal: AbortSignal.timeout(15000) }); keylog = await r.json(); if (!r.ok) throw new Error(keylog.error ?? "key log refused the rotation"); }
+        rotationPending.keylog = false;
+      } catch (e) { keylog = { ok: false, error: e.message }; }
+    }
+    await saveKeys();
+    return { places: res, keylog };
+  }
+  // Places that missed the rotation get it on every pass while the old key is still valid.
+  async function retryRotation() { if (previous && now() <= previous.until && (rotationPending.places.size || rotationPending.keylog)) await sendRotation(); }
+
   // ---------- audit passes
   // The daily pass audits a rotating sample, not every copy of every file: each copy falls on one
   // day of an N-day cycle (default 30) by a hash of its file and place, plus a small random sample
@@ -358,6 +409,7 @@ export async function createCoordinator(cfg) {
   }
   let lastPass = null;
   async function pass({ select, seedPrefix = b64(randomBytes(16)), kind }) {
+    await retryRotation().catch((e) => log("rotation retry", e?.message));
     const report = []; const budget = repairBudget(); repairSoon = false;
     const stats = { kind, started: now(), files: 0, audits: 0, deferred: 0, requests: {} };
     await inPool(await all(), concurrency, async (id) => {
@@ -437,7 +489,7 @@ export async function createCoordinator(cfg) {
       const targets = b.ops.filter((x) => ["share", "add-owner"].includes(x?.op) && typeof x.to === "string").map((x) => x.to);
       if (targets.length) shareRoom(b.by, targets);
       let r; try { r = await applyChange(o.state, { change: ch, header }, o.header, { isEditor }); } catch (e) { if (e instanceof StateError) throw HTTPError(403, "Change refused: " + e.message + "."); throw e; }
-      const entry = { change: ch, cert, seq: await sequence(ch, cfg.sigSk, now()), ...(header ? { header } : {}) };
+      const entry = { change: ch, cert, seq: await sequence(ch, signer.sk, now()), ...(header ? { header } : {}) };
       // History size is counted exactly as places count it (lib/state.js logBytes), so a place
       // never stalls on a change this service accepted (review B, CR-B-6).
       const bytes = (o.log_bytes ?? logBytes(o.log)) + entryBytes(entry);
@@ -532,7 +584,7 @@ export async function createCoordinator(cfg) {
     try {
       const url = new URL(req.url, "http://x"); const seg = url.pathname.split("/").filter(Boolean);
       rateLimit(req.socket.remoteAddress ?? "", cfg.ipPerMinute ?? 600);
-      if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label, backup_ok: backupQualifies(p, now()).ok, standby: standby(p) })), copies: { target: maxWant, second_copy: ops.second_copy, second_copy_off_for: ops.second_copy_off_for }, audits: { cycle_days: cycleDays, sample_rate: sampleRate, concurrency, requests_per_place_per_day: requestsPerDay, last_pass: lastPass }, kem_pub: b64(cfg.kemPub), sig_pub: b64(cfg.sigPub) });
+      if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label, backup_ok: backupQualifies(p, now()).ok, standby: standby(p) })), copies: { target: maxWant, second_copy: ops.second_copy, second_copy_off_for: ops.second_copy_off_for }, audits: { cycle_days: cycleDays, sample_rate: sampleRate, concurrency, requests_per_place_per_day: requestsPerDay, last_pass: lastPass }, kem_pub: b64(cfg.kemPub), sig_pub: b64(signer.pub), sig_keys: ring.toJSON().keys, rotations: ring.rotations });
       // The VP server reads a person's notices for their Inbox with its own token (hash
       // configured here, never the token), only after its own sign-in check for that person.
       if (req.method === "GET" && seg[2] === "notices" && seg[3] && req.headers["x-tip-vault-relay"] != null) {
@@ -593,16 +645,18 @@ export async function createCoordinator(cfg) {
   }
   server.headersTimeout = cfg.headersTimeoutMs ?? 15000; server.requestTimeout = cfg.requestTimeoutMs ?? 60000;
   await new Promise((r) => server.listen(cfg.port ?? 0, cfg.host ?? "127.0.0.1", r));
+  if (cfg.nextSig && !equal(signer.pub, cfg.nextSig.pub)) await rotateKey({ newSk: cfg.nextSig.sk, newPub: cfg.nextSig.pub }).catch((e) => log("key rotation failed", e?.message));
   let timer = null;
   if (cfg.auditEveryMs) { timer = setInterval(() => auditSample().catch((e) => log("audit error", e)), cfg.auditEveryMs); timer.unref?.(); }
-  return { server, port: server.address().port, register, fill, auditAll, auditSample, dueToday, get lastPass() { return lastPass; }, auditOne, deleteObject, setOps, get ops() { return { ...ops }; }, copyState, applyTombstone, learnDeletion, reconcile, change, pushChanges, notices, load, save, summary, choosePlaces, async close() { clearInterval(timer); await new Promise((r) => server.close(r)); } };
+  return { server, port: server.address().port, register, fill, auditAll, auditSample, rotateKey, keyRing: ring, get signingPub() { return signer.pub; }, dueToday, get lastPass() { return lastPass; }, auditOne, deleteObject, setOps, get ops() { return { ...ops }; }, copyState, applyTombstone, learnDeletion, reconcile, change, pushChanges, notices, load, save, summary, choosePlaces, async close() { clearInterval(timer); await new Promise((r) => server.close(r)); } };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const { readFileSync } = await import("node:fs");
   const { createIdentityResolver } = await import("../server/identity.js");
   const env = process.env; const k = JSON.parse(readFileSync(env.VAULT_AUDIT_KEY_FILE, "utf8"));
+  const nk = env.VAULT_AUDIT_NEXT_KEY_FILE ? JSON.parse(readFileSync(env.VAULT_AUDIT_NEXT_KEY_FILE, "utf8")) : null;
   const places = JSON.parse(readFileSync(env.VAULT_PLACES_FILE, "utf8"));
-  const c = await createCoordinator({ dataDir: env.VAULT_DATA_DIR ?? "./audit", places, sigSk: unb64(k.sig_sk), sigPub: unb64(k.sig_pub), kemSk: unb64(k.kem_sk), kemPub: unb64(k.kem_pub), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), relayTokenSha256: env.VAULT_RELAY_TOKEN_SHA256, identityUrl: env.VAULT_IDENTITY_URL, port: Number(env.VAULT_PORT ?? 7670), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN, auditEveryMs: Number(env.VAULT_AUDIT_EVERY_MS ?? 24 * 3600 * 1000), copies: env.VAULT_COPIES ? Number(env.VAULT_COPIES) : undefined, opsTokenSha256: env.VAULT_OPS_TOKEN_SHA256, ops: env.VAULT_SECOND_COPY === "off" ? { second_copy: false } : undefined, auditBlocks: Number(env.VAULT_AUDIT_BLOCKS ?? 32), auditCycleDays: env.VAULT_AUDIT_CYCLE_DAYS ? Number(env.VAULT_AUDIT_CYCLE_DAYS) : undefined, auditSampleRate: env.VAULT_AUDIT_SAMPLE_RATE ? Number(env.VAULT_AUDIT_SAMPLE_RATE) : undefined, auditConcurrency: env.VAULT_AUDIT_CONCURRENCY ? Number(env.VAULT_AUDIT_CONCURRENCY) : undefined, placeAuditRequestsPerDay: env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY ? Number(env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY) : undefined, log: (...a) => console.log("[vault audit]", ...a) });
+  const c = await createCoordinator({ dataDir: env.VAULT_DATA_DIR ?? "./audit", places, sigSk: unb64(k.sig_sk), sigPub: unb64(k.sig_pub), nextSig: nk ? { sk: unb64(nk.sig_sk), pub: unb64(nk.sig_pub) } : undefined, keylogUrl: env.VAULT_KEYLOG_URL, kemSk: unb64(k.kem_sk), kemPub: unb64(k.kem_pub), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), relayTokenSha256: env.VAULT_RELAY_TOKEN_SHA256, identityUrl: env.VAULT_IDENTITY_URL, port: Number(env.VAULT_PORT ?? 7670), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN, auditEveryMs: Number(env.VAULT_AUDIT_EVERY_MS ?? 24 * 3600 * 1000), copies: env.VAULT_COPIES ? Number(env.VAULT_COPIES) : undefined, opsTokenSha256: env.VAULT_OPS_TOKEN_SHA256, ops: env.VAULT_SECOND_COPY === "off" ? { second_copy: false } : undefined, auditBlocks: Number(env.VAULT_AUDIT_BLOCKS ?? 32), auditCycleDays: env.VAULT_AUDIT_CYCLE_DAYS ? Number(env.VAULT_AUDIT_CYCLE_DAYS) : undefined, auditSampleRate: env.VAULT_AUDIT_SAMPLE_RATE ? Number(env.VAULT_AUDIT_SAMPLE_RATE) : undefined, auditConcurrency: env.VAULT_AUDIT_CONCURRENCY ? Number(env.VAULT_AUDIT_CONCURRENCY) : undefined, placeAuditRequestsPerDay: env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY ? Number(env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY) : undefined, log: (...a) => console.log("[vault audit]", ...a) });
   console.log(`[vault audit] listening on ${c.port}, ${places.length} places`);
 }

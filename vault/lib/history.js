@@ -5,8 +5,12 @@ import { change as CHANGE, seqSig as SEQ } from "./signed.js";
 import { verifyDeviceCert } from "./keys.js";
 import { changeHash, StateError } from "./state.js";
 import { MAX_SKEW_MS } from "./request.js";
+import { asRing } from "./rotation.js";
 
+// auditPub: the audit service's key, or its key ring; an order is checked against the keys that
+// were valid when it was signed (seq.at), so a rotation never breaks an old history.
 export function makeEntryVerifier({ identityAt, auditPub }) {
+  const ring = auditPub ? asRing("audit", auditPub) : null;
   // notBefore: when the file was stored (the owner's receipt). A change cannot predate it, and
   // the audit service must have put it in order within minutes of when it was made, so an old
   // device key cannot sign a backdated change even if the audit service were fooled.
@@ -20,7 +24,7 @@ export function makeEntryVerifier({ identityAt, auditPub }) {
     if (!v.ok || v.tipId !== b.by) throw new StateError("a change is not signed by the owner it names");
     if (!CHANGE.verify(e.change, v.devicePub)) throw new StateError("a change signature does not verify");
     const s = e.seq.body;
-    if (!auditPub || !SEQ.verify(e.seq, auditPub) || s.object_id !== b.object_id || s.seq !== b.seq || s.change_hash !== await changeHash(e.change)) throw new StateError("a change was not put in order by the audit service");
+    if (!ring || !ring.verifyAt(e.seq.body.at, (pub) => SEQ.verify(e.seq, pub)) || s.object_id !== b.object_id || s.seq !== b.seq || s.change_hash !== await changeHash(e.change)) throw new StateError("a change was not put in order by the audit service");
     return v;
   };
 }

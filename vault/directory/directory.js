@@ -8,7 +8,8 @@ import { leafHash, mth, inclusionProof, consistencyProof, verifyConsistency } fr
 import { checkpoint as CKPT, witnessSig as WIT, library as LIB } from "../lib/signed.js";
 import { verifyVaultKeyEntry, verifyDeviceCert } from "../lib/keys.js";
 import { parseCertHeader, verifyRequestSig, MAX_SKEW_MS } from "../lib/request.js";
-import { b64, unb64, canon, te, parseStrict } from "../lib/util.js";
+import { b64, unb64, canon, te, parseStrict, equal } from "../lib/util.js";
+import { keyRing, asRing, makeRotation, learnKeys } from "../lib/rotation.js";
 
 const HTTPError = (s, m) => Object.assign(new Error(m), { status: s });
 
@@ -20,7 +21,7 @@ export async function createDirectory(cfg) {
   // Entries indexed by TIP-ID, and proofs cached, so reads stay cheap as the log grows
   // (security review round 2, M9).
   const byTip = new Map();
-  const tipOf = (e) => (e.kind === "vault-key" ? e.entry.body.tip_id : e.state?.body?.owner);
+  const tipOf = (e) => (e.kind === "vault-key" ? e.entry.body.tip_id : e.kind === "rotation" ? e.rotation.body.service : e.state?.body?.owner);
   const indexEntry = (e, i) => { const k = e.kind + "|" + tipOf(e); if (!byTip.has(k)) byTip.set(k, []); byTip.get(k).push(i); };
   st.entries.forEach(indexEntry);
   const inclCache = new Map();
@@ -28,19 +29,37 @@ export async function createDirectory(cfg) {
   const TIP_ID_RE = /^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/;
   const save = async () => { await writeFile(f + ".tmp", JSON.stringify(st)); await rename(f + ".tmp", f); };
   const now = cfg.now ?? (() => Date.now());
+  // Signing keys (SPEC section 8a). The log's own key ring, and the audit service's, whose
+  // rotations the log records. Both kept in log.json.
+  let logSk = cfg.logSk;
+  const logRing = keyRing("keylog", st.log_keys ?? cfg.logKeys ?? cfg.logPub ?? []); await logRing.ready;
+  let logPub = st.log_keys ? logRing.current : (cfg.logPub ?? null);
+  if (cfg.nextLog && logRing.keys.some((k) => equal(k.pub, cfg.nextLog.pub))) { logSk = cfg.nextLog.sk; logPub = cfg.nextLog.pub; }
+  const auditRing = st.audit_keys ? keyRing("audit", st.audit_keys) : (cfg.auditKeys || cfg.auditPub) ? asRing("audit", cfg.auditKeys ?? cfg.auditPub) : null;
+  if (auditRing) await auditRing.ready;
+  const keepKeys = () => { if (logRing.keys.length) st.log_keys = logRing.toJSON(); if (auditRing) st.audit_keys = auditRing.toJSON(); };
+  // Rotations of the log's key, with inclusion proofs against `size` leaves, for witnesses and
+  // clients that must learn a new log key from a checkpoint the old key signed.
+  async function rotationItems(service, size = leaves.length) {
+    const idx = (byTip.get("rotation|" + service) ?? []).filter((i) => i < size);
+    const snap = leaves.slice(0, size);
+    return Promise.all(idx.map(async (i) => ({ index: i, entry: st.entries[i], proof: (await inclusionProof(snap, i)).map(b64) })));
+  }
+  async function view() { const l = await fresh(); return l ? { ...l, rotations: await rotationItems("keylog", l.checkpoint.body.size) } : l; }
 
   async function latest() { return st.checkpoints[st.checkpoints.length - 1] ?? null; }
   async function append(entry) {
     st.entries.push(entry); leaves.push(await leafHash(canon(entry))); indexEntry(entry, st.entries.length - 1);
     const size = leaves.length, root = b64(await mth(leaves));
     const prev = await latest();
-    const ck = CKPT.sign({ t: "tip-vault-checkpoint", v: 1, size, root, at: now() }, cfg.logSk);
+    const ck = CKPT.sign({ t: "tip-vault-checkpoint", v: 1, size, root, at: now() }, logSk);
     const snapshot = leaves.slice(0, size);
     const getProof = async (m) => (await consistencyProof(snapshot, m, size)).map(b64);
+    const rotations = await rotationItems("keylog", size);
     const cosigs = [];
-    for (const w of cfg.witnesses ?? []) { try { const c = await w.cosign({ checkpoint: ck, getProof }); if (c) cosigs.push(c); } catch {} }
+    for (const w of cfg.witnesses ?? []) { try { const c = await w.cosign({ checkpoint: ck, getProof, rotations }); if (c) cosigs.push(c); } catch {} }
     st.checkpoints.push({ checkpoint: ck, cosigs });
-    await save();
+    keepKeys(); await save();
     return { index: size - 1, checkpoint: ck, cosigs };
   }
   // Re-sign the same tree now and then, so clients can tell a live log from one that stopped
@@ -51,9 +70,10 @@ export async function createDirectory(cfg) {
     if (!l || now() - l.checkpoint.body.at < refreshMs || !leaves.length) return l;
     if (!reissuing) reissuing = (async () => {
       const size = leaves.length, root = b64(await mth(leaves));
-      const ck = CKPT.sign({ t: "tip-vault-checkpoint", v: 1, size, root, at: now() }, cfg.logSk);
+      const ck = CKPT.sign({ t: "tip-vault-checkpoint", v: 1, size, root, at: now() }, logSk);
       const snapshot = leaves.slice(0, size); const getProof = async (m) => (await consistencyProof(snapshot, m, size)).map(b64);
-      const cosigs = []; for (const w of cfg.witnesses ?? []) { try { const c = await w.cosign({ checkpoint: ck, getProof }); if (c) cosigs.push(c); } catch {} }
+      const rotations = await rotationItems("keylog", size);
+      const cosigs = []; for (const w of cfg.witnesses ?? []) { try { const c = await w.cosign({ checkpoint: ck, getProof, rotations }); if (c) cosigs.push(c); } catch {} }
       // An unwitnessed re-sign would replace a good witnessed checkpoint; keep the old one.
       if ((cfg.witnesses ?? []).length && !cosigs.length) return;
       st.checkpoints.push({ checkpoint: ck, cosigs }); if (st.checkpoints.length > 1000) st.checkpoints.splice(0, st.checkpoints.length - 1000);
@@ -87,7 +107,14 @@ export async function createDirectory(cfg) {
     try {
       const url = new URL(req.url, "http://x"); const seg = url.pathname.split("/").filter(Boolean);
       rateLimit(req.socket.remoteAddress ?? "", req.method === "GET" ? (cfg.getPerMinute ?? 600) : (cfg.postPerMinute ?? 30));
-      if (req.method === "GET" && url.pathname === "/v1/dir/checkpoint") return send(200, (await fresh()) ?? { checkpoint: null, cosigs: [] });
+      if (req.method === "GET" && url.pathname === "/v1/dir/checkpoint") return send(200, (await view()) ?? { checkpoint: null, cosigs: [], rotations: [] });
+      // Key rotations of the audit service or the log, each with an inclusion proof.
+      if (req.method === "GET" && url.pathname === "/v1/dir/rotations") {
+        const service = url.searchParams.get("service");
+        if (!["audit", "keylog"].includes(service)) throw HTTPError(400, "Bad service.");
+        const ck = await view();
+        return send(200, { service, items: await rotationItems(service, ck?.checkpoint?.body?.size ?? 0), checkpoint: ck });
+      }
       if (req.method === "GET" && url.pathname === "/v1/dir/consistency") {
         const m = Number(url.searchParams.get("from")), n = Number(url.searchParams.get("to"));
         if (!(m >= 1 && n >= m && n <= leaves.length)) throw HTTPError(400, "Bad range.");
@@ -101,13 +128,13 @@ export async function createDirectory(cfg) {
       if (req.method === "GET" && seg[2] === "keys" && seg[3]) {
         let tip; try { tip = decodeURIComponent(seg[3]); } catch { throw HTTPError(400, "Bad TIP-ID."); }
         const idx = byTip.get("vault-key|" + tip) ?? [];
-        return send(200, { tip_id: tip, items: await Promise.all(idx.map(proveIndex)), checkpoint: await fresh() });
+        return send(200, { tip_id: tip, items: await Promise.all(idx.map(proveIndex)), checkpoint: await view() });
       }
       if (req.method === "GET" && seg[2] === "library" && seg[3]) {
         let tip; try { tip = decodeURIComponent(seg[3]); } catch { throw HTTPError(400, "Bad TIP-ID."); }
         const idx = byTip.get("library|" + tip) ?? [];
         const last = idx[idx.length - 1];
-        return send(200, { tip_id: tip, item: last == null ? null : await proveIndex(last), checkpoint: await fresh() });
+        return send(200, { tip_id: tip, item: last == null ? null : await proveIndex(last), checkpoint: await view() });
       }
       const body = await readBody(req);
       if (req.method === "POST" && url.pathname === "/v1/dir/keys") {
@@ -134,6 +161,15 @@ export async function createDirectory(cfg) {
         if (ver !== top + 1) throw HTTPError(409, `The next vault key version for this TIP-ID is ${top + 1}.`);
         return send(200, await append({ kind: "vault-key", entry }));
       }
+      // The audit service records a rotation of its signing key. Checked on its own signatures
+      // against the audit keys this log knows (configured, then every rotation it recorded).
+      if (req.method === "POST" && url.pathname === "/v1/dir/rotation") {
+        if (!auditRing) throw HTTPError(503, "This key log does not know the audit service's key.");
+        let rotation; try { ({ rotation } = parseStrict(body)); } catch { throw HTTPError(400, "Bad JSON."); }
+        let added; try { added = await auditRing.apply(rotation, now()); } catch (e) { throw HTTPError(400, "Rotation refused: " + e.message + "."); }
+        if (!added) { const i = (byTip.get("rotation|audit") ?? []).find((j) => st.entries[j].rotation.body.new_pub === rotation?.body?.new_pub); return send(200, { duplicate: true, ...(i != null ? await proveIndex(i) : {}) }); }
+        return send(200, await append({ kind: "rotation", rotation }));
+      }
       if (req.method === "POST" && url.pathname === "/v1/dir/library") {
         const a = await ownerAuth(req, url.pathname, body);
         let state; try { ({ state } = parseStrict(body)); } catch { throw HTTPError(400, "Bad JSON."); }
@@ -149,24 +185,42 @@ export async function createDirectory(cfg) {
   });
   server.headersTimeout = cfg.headersTimeoutMs ?? 15000; server.requestTimeout = cfg.requestTimeoutMs ?? 30000;
   await new Promise((r) => server.listen(cfg.port ?? 0, cfg.host ?? "127.0.0.1", r));
-  return { server, port: server.address().port, append, latest, fresh, get size() { return leaves.length; }, close: () => new Promise((r) => server.close(r)) };
+  // Rotate the log's own key: the rotation is appended (and witnessed) under the old key, then
+  // the new key signs every checkpoint after it.
+  async function rotateKey({ newSk, newPub, overlapMs = cfg.rotationOverlapMs ?? 7 * 86400e3 }) {
+    if (!logPub) throw new Error("The key log needs its public key (logPub) to rotate.");
+    const rotation = await makeRotation({ service: "keylog", oldSk: logSk, oldPub: logPub, newSk, newPub, at: now(), overlapMs });
+    await logRing.apply(rotation, now());
+    const r = await append({ kind: "rotation", rotation });
+    logSk = newSk; logPub = newPub; keepKeys(); await save();
+    return { rotation, ...r };
+  }
+  if (cfg.nextLog && !equal(logPub ?? new Uint8Array(0), cfg.nextLog.pub)) await rotateKey({ newSk: cfg.nextLog.sk, newPub: cfg.nextLog.pub });
+  return { server, port: server.address().port, append, latest, fresh, view, rotateKey, logRing, auditRing, get size() { return leaves.length; }, close: () => new Promise((r) => server.close(r)) };
 }
 
 // An outside witness: cosigns a checkpoint only if it extends the last one it cosigned.
-export function createWitness({ sk, logPub }) {
+export function createWitness({ sk, logPub, now = () => Date.now() }) {
   let last = null, queue = Promise.resolve();
+  // The log's key ring. A new log key is learnt only from a rotation that the old key signed,
+  // that sits inside the checkpoint being cosigned (inclusion proof), and that the new key also
+  // signed (SPEC section 8a).
+  let ring = asRing("keylog", logPub);
   // One checkpoint at a time, so two answers can never both pass while a proof is awaited.
   const serial = (fn) => { const r = queue.then(fn, fn); queue = r.catch(() => {}); return r; };
   const w = {
     get last() { return last; },
-    restore(saved) { if (saved && Number.isSafeInteger(saved.size) && typeof saved.root === "string") last = { size: saved.size, root: saved.root }; },
+    get ring() { return ring; },
+    state() { return last ? { ...last, log_keys: ring.toJSON() } : null; },
+    restore(saved) { if (saved && Number.isSafeInteger(saved.size) && typeof saved.root === "string") last = { size: saved.size, root: saved.root }; if (saved?.log_keys?.keys?.length) ring = keyRing("keylog", saved.log_keys); },
     // getProof(m) returns the consistency proof from size m to this checkpoint. A remote
     // witness fetches it from the log's /v1/dir/consistency endpoint instead.
     cosign(args) { return serial(() => cosignOne(args)); },
   };
-  async function cosignOne({ checkpoint, getProof }) {
-      if (!CKPT.verify(checkpoint, logPub)) throw new Error("bad log signature");
-      const b = checkpoint.body;
+  async function cosignOne({ checkpoint, getProof, rotations = [] }) {
+      const b = checkpoint?.body ?? {};
+      const next = await learnKeys(ring, checkpoint, rotations, now());
+      if (!next) throw new Error("bad log signature");
       if (last) {
         if (b.size < last.size) throw new Error("log went backwards");
         if (b.size === last.size && b.root !== last.root) throw new Error("fork at the same size");
@@ -177,7 +231,7 @@ export function createWitness({ sk, logPub }) {
           if (last !== from) throw new Error("state changed meanwhile");
         }
       }
-      last = { size: b.size, root: b.root };
+      last = { size: b.size, root: b.root }; ring = next;
       return WIT.sign({ t: "tip-vault-witness", v: 1, size: b.size, root: b.root, at: Date.now() }, sk);
   }
   return w;
@@ -188,6 +242,6 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const { createIdentityResolver } = await import("../server/identity.js");
   const { remoteWitness } = await import("./remote-witness.js");
   const env = process.env; const k = JSON.parse(readFileSync(env.VAULT_LOG_KEY_FILE, "utf8"));
-  const d = await createDirectory({ dataDir: env.VAULT_DATA_DIR ?? "./keylog", logSk: unb64(k.sig_sk), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), witnesses: (env.VAULT_WITNESS_URLS ?? "").split(",").filter(Boolean).map((u) => remoteWitness(u)), port: Number(env.VAULT_PORT ?? 7680), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN });
+  const d = await createDirectory({ dataDir: env.VAULT_DATA_DIR ?? "./keylog", logSk: unb64(k.sig_sk), logPub: k.sig_pub ? unb64(k.sig_pub) : undefined, auditPub: env.VAULT_AUDIT_PUB ? unb64(env.VAULT_AUDIT_PUB) : undefined, nextLog: env.VAULT_LOG_NEXT_KEY_FILE ? (() => { const n = JSON.parse(readFileSync(env.VAULT_LOG_NEXT_KEY_FILE, "utf8")); return { sk: unb64(n.sig_sk), pub: unb64(n.sig_pub) }; })() : undefined, identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), witnesses: (env.VAULT_WITNESS_URLS ?? "").split(",").filter(Boolean).map((u) => remoteWitness(u)), port: Number(env.VAULT_PORT ?? 7680), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN });
   console.log(`[vault key log] listening on ${d.port}`);
 }

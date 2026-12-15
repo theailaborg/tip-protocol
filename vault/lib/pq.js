@@ -29,6 +29,15 @@ export const CTX = Object.freeze({
   selfLock: "tip-vault-self-lock-v1",
   change: "tip-vault-change-v1",
   seq: "tip-vault-seq-v1",
+  rotation: "tip-vault-key-rotation-v1",
+  allowance: "tip-vault-allowance-v1",
+  // Billing with VP (VP's server/vault_billing.py AUDIT_SERVICE_CONTRACT).
+  usage: "tip-vault-usage-v1",
+  usageMonth: "tip-vault-usage-month-v1",
+  billingStanding: "tip-vault-billing-standing-v1",
+  billingDelete: "tip-vault-billing-delete-v1",
+  serviceDelete: "tip-vault-service-delete-v1",
+  deletionReceipt: "tip-vault-deletion-receipt-v1",
 });
 
 const enc = new TextEncoder();

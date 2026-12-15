@@ -1,5 +1,6 @@
 // TIP Vault client. Used by the browser vault page, the tests and the audit service.
 // Every call is signed by the device key; file keys never leave the client.
+import { asRing } from "./rotation.js";
 import * as F from "./format.js";
 import { createLeafBuilder, levelsFromLeaves, rootOf, segmentHash, segmentTableHash } from "./merkle.js";
 import { signRequest } from "./request.js";
@@ -301,7 +302,8 @@ export async function unwrapSealKeysForAudit(w, auditKemSk, objectId, owner) {
 
 // For a file someone else made: did the creator really store it, and was every change that
 // gave this TIP-ID access signed by a real owner and put in order by the audit service? keyOf
-// returns a TIP-ID's current public key; auditPub is the audit service's signing key. A place
+// returns a TIP-ID's current public key; auditPub is the audit service's signing key, or its key
+// ring (lib/rotation.js), so orders signed before a rotation keep checking out. A place
 // cannot label a file it made itself as coming from someone else (security review M10).
 // isEditor(org, tip, at) reads an organization's roster, for changes an editor made for it.
 export async function checkSharedFile(mt, keyOf, myTipId, auditPub, { isEditor = null } = {}) {
@@ -316,7 +318,7 @@ export async function checkSharedFile(mt, keyOf, myTipId, auditPub, { isEditor =
     for (const e of mt.log ?? []) {
       const b = e.change?.body; const v = await verifyDeviceCert(e.cert, await keyOf(b.by), b.at);
       if (!v.ok || v.tipId !== b.by || !CHANGE.verify(e.change, v.devicePub)) return false;
-      if (!SEQ.verify(e.seq, auditPub) || e.seq.body.seq !== b.seq || e.seq.body.change_hash !== await changeHash(e.change) || e.seq.body.object_id !== mt.object_id) return false;
+      if (!asRing("audit", auditPub).verifyAt(e.seq?.body?.at, (pub) => SEQ.verify(e.seq, pub)) || e.seq.body.seq !== b.seq || e.seq.body.change_hash !== await changeHash(e.change) || e.seq.body.object_id !== mt.object_id) return false;
       ({ state: st } = await applyChange(st, e, null, { headers: false, isEditor }));
     }
     // The person is an owner or reader, a current editor of an owning organization, or an editor
