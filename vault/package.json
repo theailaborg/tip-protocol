@@ -5,7 +5,9 @@
   "private": true,
   "type": "module",
   "license": "SEE LICENSE IN ../LICENSE.txt",
-  "engines": { "node": ">=20.6.0" },
+  "engines": {
+    "node": ">=20.6.0"
+  },
   "scripts": {
     "test": "node --test --test-concurrency=1 test/*.test.js",
     "gateway": "node server/gateway.js",
@@ -14,6 +16,12 @@
     "vectors": "node scripts/make-vectors.js"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "3.1180.0",
+    "@aws-sdk/lib-storage": "3.1180.0",
+    "@azure/storage-blob": "12.34.0",
     "@noble/post-quantum": "0.5.4"
+  },
+  "devDependencies": {
+    "azurite": "3.38.0"
   }
 }
