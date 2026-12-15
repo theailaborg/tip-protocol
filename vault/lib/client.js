@@ -27,13 +27,15 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
 
   // Upload one file to one place (the primary). readData(start, end) returns bytes of the
   // plaintext; it is called segment by segment so a 25 GB file never sits in memory.
-  async function upload({ place, slot = 0, length, readData, recipients, meta, thumb, onProgress, places = [], now = Date.now() }) {
+  // allowance: the account's signed allowance statement from the audit service
+  // (GET /v1/coord/allowance), which the place checks before it takes the file (SPEC section 16).
+  async function upload({ place, slot = 0, length, readData, recipients, meta, thumb, onProgress, places = [], allowance = null, now = Date.now() }) {
     const { header, ctx, plan: p } = await F.createFile(length, recipients, { owner: tipId });
     try {
       const id = await F.objectId(header);
       const sealer = await F.placeSealer(await F.placeKeyRaw(ctx, slot));
       const record = await F.sealRecord(ctx, meta ?? {});
-      await call(place, "POST", "/v1/vault/objects", { object_id: id, header, record, slot, n: p.n, stored_len: p.storedLen, places });
+      await call(place, "POST", "/v1/vault/objects", { object_id: id, header, record, slot, n: p.n, stored_len: p.storedLen, places, ...(allowance ? { allowance } : {}) });
       // One pass: lock, seal for this place, hash, send, drop. Memory stays at one segment
       // plus 32 bytes per 64 KiB, so a 25 GB file never sits in memory.
       const unsealedLeaves = createLeafBuilder(), storedLeaves = createLeafBuilder(), table = new Uint8Array(32 * p.n);
@@ -50,7 +52,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
       let thumbHash = null;
       if (thumb) { const blob = await F.sealThumb(ctx, thumb); thumbHash = b64(await sha256(blob)); await call(place, "PUT", `/v1/vault/objects/${id}/thumb`, blob); }
       // Receipt v2 binds the segment table and the thumbnail too (review A, CR-A-1; review B, CR-B-3).
-      const receipt = RECEIPT.sign({ t: "tip-vault-receipt", v: 2, object_id: id, owner: tipId, core_hash: b64(await F.coreHash(header)), suite: header.suite, stored_len: p.storedLen, n: p.n, unsealed_root: b64(unsealedRoot), seg_table: await segmentTableHash(p.n, table), record_hash: b64(await sha256(canon(record))), thumb_hash: thumbHash, header_hash: await headerHash(header), created_at: now }, deviceSk);
+      const receipt = RECEIPT.sign({ t: "tip-vault-receipt", v: 2, object_id: id, owner: tipId, core_hash: b64(await F.coreHash(header)), suite: header.suite, stored_len: p.storedLen, n: p.n, unsealed_root: b64(unsealedRoot), seg_table: await segmentTableHash(p.n, table), record_hash: b64(await sha256(canon(record))), thumb_hash: thumbHash, header_hash: await headerHash(header), plain_len: length, created_at: now }, deviceSk);
       await call(place, "POST", `/v1/vault/objects/${id}/complete`, { receipt, place_root: b64(placeRoot) });
       // Seal keys for the audit service, so it can copy and audit without the file key.
       const sealKeys = {}; for (let s = 0; s < 8; s++) sealKeys[s] = b64(await F.placeKeyRaw(ctx, s));

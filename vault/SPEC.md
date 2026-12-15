@@ -295,6 +295,59 @@ Request counts. With F files, C copies each (2 by default), N the cycle and r th
 
 Why. Cool storage tiers charge per read request and per GB retrieved, on top of the GB stored. A daily full pass would make audit cost grow with everything stored; the sample makes it grow with `F x C x (1/N + r)`, independent of file sizes (each audit is capped at `k` blocks), and the per-place budget caps it outright. With prices that are not measured here, the daily audit cost of one place is `A_place x (k x read_price + k x 64 KiB x retrieval_price_per_GB)`; keep it as named variables until each provider's price is confirmed. The price of the sample is detection time: a copy that silently lost its bytes is found within N days (plus two days to be declared lost), and during that time the file rests on its other copy. A copy whose place is gone answers 404 on its day and is marked lost at once. Repair reads the whole file once from a healthy copy.
 
+## 16. Storage allowance and billing with VP
+
+Billing is USD 0.21 per GB a month on the most stored at any moment of the month, kept by VP (founder, 2026-12-14; VP's `server/vault_billing.py`). This service keeps the usage ledger and enforces what VP decides. VP's statements are ML-DSA-65 over `canon(body)` with the context named below, the signature in base64 with padding (base64url is also taken); this service's statements to VP use the same encoding.
+
+Allowance. A place no longer has one fixed quota per account. The audit service signs an allowance statement per account (context `tip-vault-allowance-v1`, base64url like every vault statement):
+
+```
+allowance = { t: "tip-vault-allowance", v: 1, tip_id, plan, read_only, max_bytes, standing_seq, hold_ends, issued_at, expires_at }
+plan      = "closed-test"   no standing from VP: max_bytes = the closed-test default (VAULT_CLOSED_TEST_BYTES, 10 GiB)
+          | "paid"          VP standing included, active, grace or cancel_pending: max_bytes = min(VP's cap_bytes, the safety cap VAULT_PAID_SAFETY_CAP_BYTES)
+          | "hold"          VP standing hold_unpaid, hold_cancelled, deleting or deleted: read_only true
+expires_at = issued_at + 7 days
+```
+
+The page fetches its own with `GET /v1/coord/allowance` (signed request, aud `audit`) and attaches it to `POST /v1/vault/objects` as `allowance`; the audit service also pushes every changed one to every place (`POST /v1/vault/allowance`, service signature) and retries places that missed it on every pass. A place checks the signature against the audit service's keys valid at `issued_at`, takes the newest per account, and applies it: a grant until it expires, a hold until a newer statement lifts it. Without a valid statement a place applies its closed-test default (`VAULT_DEFAULT_ALLOWANCE_BYTES`, formerly `VAULT_QUOTA_BYTES`), or refuses the upload when `VAULT_REQUIRE_ALLOWANCE=1`. Copies the audit service makes of existing files count toward `max_bytes` but are never refused for a hold.
+
+Place budget. Separately, a place may have a total budget (`VAULT_PLACE_BUDGET_BYTES`). Past it, new uploads and new copies are refused with 507 and the audit service places the copy elsewhere; changes, removals and deletions are always taken. The health check reports `storage: { used_bytes, budget_bytes, full }`. The memory brake trips at `VAULT_BRAKE_RSS_BYTES`, else at 80% of the container's memory limit (cgroup `memory.max`), else at 1.5 GiB.
+
+Hold (read-only). While VP's standing for an account is a hold, the audit service refuses `register` and any change with `share`, `add-owner`, `team-lock` or `ctid` made by that account (as `by` or `as`) or on a file it is billed for, and places refuse its new uploads. Opening, downloading, removing people, unsharing, unlinking and deleting keep working.
+
+Usage ledger. An append-only file (`usage.jsonl`) with one global series of seqs and no gaps; at most one add and one remove per object, billed to the creator's TIP-ID:
+
+```
+E = { seq, at_ms, tip_id, object_id, kind: "add" | "remove", bytes, source, plain_len_declared }
+source = "register" | "census" | "history-delete" | "tombstone" | "billing-delete"
+```
+
+`bytes` is the plaintext size the creator's receipt declares in `plain_len` (receipt v2 now carries it) when `Padme(plain_len + 8)` equals the stored body size, else the smallest plaintext size that pads to that body size, so a creator can under-declare by at most the Padme rounding (about 12%). An add is dated at the place's completion time (never before the receipt, never after now); a remove at the tombstone's acceptance, the history order's time, or the billing deletion. Files registered before the ledger existed are added once by the audit pass (`census`).
+
+Usage batches, pushed to VP (`VAULT_USAGE_URL`, header `x-tip-vault-usage-token` = `VAULT_USAGE_TOKEN`, every 10 minutes):
+
+```
+POST { statement: { body: B, sig }, entries: [E...], months: [M...] }
+B = { t: "tip-vault-usage", source, from_seq, to_seq, count, entries_sha256, issued_at }      context tip-vault-usage-v1
+entries_sha256 = SHA-256 hex of canon(entries); from_seq = VP's cursor + 1; at most 5000 entries
+M = { body: { t: "tip-vault-usage-month", tip_id, month, start_bytes, peak_bytes, peak_at, end_bytes, to_seq }, sig }   context tip-vault-usage-month-v1
+```
+
+Each batch is signed at send time. VP answers 200 with its cursor; 409 with `cursor` (a gap, or issued too long ago) makes the service resend from VP's cursor, signed again; 503 is retried with backoff. Month statements for the month just ended are sent with the first push after 00:00 UTC on the 1st and before 05:50.
+
+Standing, from VP: `POST /v1/coord/standing` with `{ body: { t: "tip-vault-standing", tip_id, state, since, hold_ends, cap_bytes, seq }, sig }`, context `tip-vault-billing-standing-v1`, VP's billing key (`VAULT_BILLING_PUB`, hex or base64). The newest `seq` per TIP-ID wins; the same statement again answers `duplicate`; an older seq, or another body under the same seq, answers 409 with the seq held. The answer carries the account's allowance. A state change pushes the new allowance to every place.
+
+Deletion orders, from VP: `POST /v1/coord/billing/delete` with `{ body: { t: "tip-vault-billing-delete", order_id, tip_id, reason, hold_start, hold_end, invoices, at }, sig }`, context `tip-vault-billing-delete-v1`. Taken only if VP's billing key signed it, `hold_end >= hold_start + 90 days`, `hold_end` is not in the future, the latest standing this service holds for the account is a hold ending at `hold_end`, and this service received that unbroken hold within 2 days of `hold_start`. The order covers every file the account created. Dry run is on by default (`VAULT_BILLING_DELETE_LIVE=1` turns it off): nothing is deleted and the answer lists the files, their places and receipts marked `dry_run`. Live, for each file the service signs
+
+```
+{ t: "tip-vault-service-delete", v: 1, object_id, tip_id, order_id, order_sha256, at }      context tip-vault-service-delete-v1
+order_sha256 = SHA-256 hex of canon(order body)
+```
+
+and sends `DELETE /v1/vault/objects/{id}` with `{ billing_order, service_delete }` to every place holding it. A place deletes only with both: VP's order (VP's billing key, `VAULT_BILLING_PUB` at the place, for this file's creator, a hold of at least 90 days that has ended) and the audit service's countersignature for this file and this order, dated now; it keeps both as the tombstone and purges after the usual delay. Places that missed it are retried every pass. Every owner of an affected file gets a signed deletion receipt (`{ t: "tip-vault-deletion-receipt", v: 1, order_id, owner, billed_tip_id, reason, objects, count, dry_run, at }`, context `tip-vault-deletion-receipt-v1`) as a notice and in the answer. The same order again returns the same answer and does nothing twice; another order under a used id is refused.
+
+Co-owner notices. On hold day 1 and day 80 (day 1 starts at `hold_ends - 90 days`) every co-owner and team editor of a file the held account created gets a notice `co_owned_file_deletion` ("A file you co-own will be deleted on YYYY-MM-DD"), once per hold; after a gap only the latest due one is sent.
+
 ## 15. Known limits (alpha)
 
 - The browser vault page receives the TIP-ID identity secret key from the existing key helper to sign the device certificate, as a hex string that cannot be wiped. The spec's target is that the identity side (plugin or app) signs the certificate from the fixed template and the vault page never sees the identity key.
@@ -311,3 +364,5 @@ Why. Cool storage tiers charge per read request and per GB retrieved, on top of 
 - The audit service orders every file's history alone (review B, CR-B-7). It could show different places different histories, or hold changes back from some of them. Clients compare heads across places and warn on a lag or a fork, but a client that reaches only one place cannot tell. Planned: the audit service logs every file's (object id, seq, head) in the key log, cosigned by the witnesses, and places and clients refuse a head that is not in a witnessed checkpoint, so one history is public and checkable.
 - Retention after deletion (review B, CR-B-12). Places stop serving a deleted file at once and purge its segments, table, thumbnail, header, record and history a full delay (default 7 days) after they hear of it, unless a legal hold applies. Each place keeps the tombstone forever (object id, history position, time, creator's TIP-ID). The audit service keeps its own record of the file (creator, places, sealed seal keys, signed history, events) and the key log keeps vault key entries and library states, without time limit. A place's answer to an unsigned account lookup holds only the record's own fields (`v`, `tip_id`, `salt`, `wraps` with passkey ids, `kem_pub`, `kem_sk`, `epoch`, `acct_pub`, `sig`); a place refuses a record with any other field.
 - The library is the union of what every place lists; signed library states with counters are logged but not yet enforced by the page.
+- Usage is counted only for files registered with the audit service. A file stored at a place and never registered is neither copied nor billed; places do not yet report such files.
+- The safety cap for paid accounts (`VAULT_PAID_SAFETY_CAP_BYTES`, 1 TiB until the founder sets it) and the closed-test default are configuration, not published numbers.

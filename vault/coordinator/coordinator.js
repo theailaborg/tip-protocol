@@ -15,6 +15,10 @@ import { makeEntryVerifier, sequence } from "../lib/history.js";
 import { backupQualifies, copiesWanted, copyStatus, DEFAULT_COPIES } from "../lib/places.js";
 import { createMembershipResolver } from "../server/membership.js";
 import { keyRing, makeRotation } from "../lib/rotation.js";
+import { createBilling, billedBytes, DAY as DAY_MS, READ_ONLY } from "./billing.js";
+import { allowance as ALLOW, serviceDelete as SDEL, deletionReceipt as DRECEIPT } from "../lib/signed.js";
+import { sha256hex, keyBytes } from "../lib/vpsig.js";
+import { canon } from "../lib/util.js";
 import { verifyDeviceCert } from "../lib/keys.js";
 import { parseCertHeader, verifyRequestSig, MAX_SKEW_MS } from "../lib/request.js";
 import { b64, unb64, randomBytes, concat, parseStrict, equal } from "../lib/util.js";
@@ -227,6 +231,7 @@ export async function createCoordinator(cfg) {
   async function register({ owner, object_id, primary, residency, want = maxWant, seal_keys }) {
     const existing = await load(object_id);
     if (existing) { if (existing.owner !== owner) throw HTTPError(404, "Unknown file."); return existing; }
+    if (billing.isHeld(owner)) throw HTTPError(403, "This vault is read-only while its storage bill is unpaid. Files still open, download and delete.");
     const pl = places.get(primary?.place_id); if (!pl) throw HTTPError(400, "Unknown place.");
     if (!Number.isSafeInteger(primary.slot) || primary.slot < 0 || primary.slot > 7) throw HTTPError(400, "Bad slot.");
     if (residency != null && (!Array.isArray(residency) || residency.length > 16 || residency.some((r) => typeof r !== "string"))) throw HTTPError(400, "Bad residency.");
@@ -246,6 +251,7 @@ export async function createCoordinator(cfg) {
     Object.assign(first, await measure(o, first)); first.signed = signRoot(o, first); first.last_ok = now();
     o.copies.push(first);
     await save(o);
+    await noteAdd(o, rc.body, mt.stored_at, "register");
     await fill(o);
     return o;
   }
@@ -324,6 +330,7 @@ export async function createCoordinator(cfg) {
   async function applyTombstone(o, tombstone, cert) {
     await checkTombstone(o, tombstone, cert);
     if (!o.tombstoned) { o.tombstoned = true; o.tombstone = { tombstone, cert }; o.events.push({ at: now(), what: "tombstone received" }); }
+    await billing.record({ at_ms: now(), tip_id: o.owner, object_id: o.object_id, kind: "remove", source: "tombstone" });
     return pushTombstone(o, o.copies.map((c) => c.place_id));
   }
   // Places that could not be reached stay on a list and get the tombstone on every later pass,
@@ -333,6 +340,94 @@ export async function createCoordinator(cfg) {
     for (const id of ids) out.push(await svc.call(places.get(id), "DELETE", `/v1/vault/objects/${o.object_id}`, { tombstone, cert }).then(() => ({ place_id: id, ok: true }), (e) => ({ place_id: id, ok: e.status === 404, error: e.message })));
     o.tombstone_pending = out.filter((r) => !r.ok).map((r) => r.place_id);
     await save(o);
+    return out;
+  }
+
+  // ---------- billing (coordinator/billing.js, SPEC section 16)
+  const GROWING_OPS = ["share", "add-owner", "team-lock", "ctid"];
+  const billing = await createBilling({ dir, now, signer: () => signer, log, cfg: { usage: cfg.usage, billingPubs: cfg.billingPubs ?? (cfg.billingPub ? [cfg.billingPub] : []), closedTestBytes: cfg.closedTestBytes, paidSafetyCapBytes: cfg.paidSafetyCapBytes, fetch: cfg.fetch } });
+  // A file counts once, at its plaintext size, from the earliest time a place saw it complete.
+  async function noteAdd(o, rb, storedAt, source) {
+    if (!rb || !Number.isSafeInteger(rb.stored_len) || !Number.isSafeInteger(rb.n)) return;
+    const { bytes, declared } = billedBytes(rb);
+    const at = Math.max(rb.created_at ?? 0, Math.min(Number.isSafeInteger(storedAt) ? storedAt : now(), now()));
+    await billing.record({ at_ms: at, tip_id: o.owner, object_id: o.object_id, kind: "add", bytes, source, plain_len_declared: declared });
+  }
+  const allowanceFor = (tip) => ALLOW.sign(billing.allowanceStatement(tip), signer.sk);
+  // Allowance statements go to every place when an account's standing changes; places that
+  // missed one get it on the next pass.
+  const allowanceDue = new Set();
+  async function pushAllowances() {
+    if (!allowanceDue.size) return;
+    const list = [...allowanceDue].map(allowanceFor);
+    let ok = true;
+    for (const p of places.values()) { try { await svc.call(p, "POST", "/v1/vault/allowance", { allowances: list }); } catch { ok = false; } }
+    if (ok) allowanceDue.clear();
+  }
+  async function takeStanding(stmt) {
+    const r = await billing.acceptStanding(stmt);
+    const tip = stmt.body.tip_id;
+    if (r.changed) { allowanceDue.add(tip); await pushAllowances().catch(() => {}); await holdNotices([tip]).catch((e) => log("hold notices", e?.message)); }
+    return { ok: true, result: r.result, seq: r.seq, allowance: billing.allowanceOf(tip) };
+  }
+  // Co-owners hear on hold day 1 and day 80 that a file they co-own will be deleted (only this
+  // service knows co-owners). When the service was away for days, only the latest due notice goes.
+  const noticesSentFile = join(dir, "hold-notices.json");
+  let holdSent; try { holdSent = JSON.parse(await readFile(noticesSentFile, "utf8")); } catch { holdSent = {}; }
+  async function holdNotices(tips = billing.heldAccounts()) {
+    for (const tip of tips) {
+      const s = billing.standingOf(tip); if (!s || !READ_ONLY.has(s.state) || !Number.isSafeInteger(s.hold_ends)) continue;
+      const start = s.hold_ends - 90 * DAY_MS, day = Math.floor((now() - start) / DAY_MS) + 1;
+      const due = [80, 1].find((d) => day >= d); if (!due) continue;
+      const key = `${tip}|${s.hold_ends}|${due}`; if (holdSent[key]) continue;
+      const coOwners = new Map();
+      for (const id of await all()) {
+        const o = await load(id); if (!o || o.tombstoned || o.owner !== tip || !o.state) continue;
+        for (const t of [...Object.keys(o.state.owners ?? {}), ...Object.keys(o.state.editors ?? {})]) if (t !== tip) coOwners.set(t, [...(coOwners.get(t) ?? []), o.object_id]);
+      }
+      const date = new Date(s.hold_ends).toISOString().slice(0, 10);
+      for (const [t, ids] of coOwners) await addNotice(t, { id: `vault-billing:${tip}:${s.hold_ends}:${due}`, kind: "co_owned_file_deletion", by: tip, about: null, at: now(), day: due, delete_on: s.hold_ends, objects: ids.slice(0, 50), count: ids.length, text: `A file you co-own will be deleted on ${date}` });
+      holdSent[key] = now(); await writeFile(noticesSentFile + ".tmp", JSON.stringify(holdSent)); await rename(noticesSentFile + ".tmp", noticesSentFile);
+    }
+  }
+  // VP's deletion order after the 90-day hold. Dry run by default: nothing is deleted, the plan
+  // and the receipts are returned. Live: each file of the account gets this service's
+  // countersignature, every place holding it is told to delete (places check both signatures),
+  // and every owner gets a signed deletion receipt.
+  const dryRun = () => cfg.billingDeletions?.dryRun !== false;
+  async function billingDelete(order) {
+    const b = billing.checkOrder(order);
+    const prior = billing.orders[b.order_id];
+    if (prior && !prior.dry_run) { if (canon(prior.order.body) !== canon(b)) throw HTTPError(409, "Another order with this id was already carried out."); return prior.result; }
+    const dry = dryRun();
+    const affected = [];
+    for (const id of await all()) { const o = await load(id); if (o && !o.tombstoned && o.owner === b.tip_id) affected.push(o); }
+    const order_sha256 = sha256hex(canon(b)); const perOwner = new Map(); const files = [];
+    for (const o of affected) {
+      const owners = new Set([o.owner, ...Object.keys(o.state?.owners ?? {})]);
+      for (const t of owners) perOwner.set(t, [...(perOwner.get(t) ?? []), o.object_id]);
+      if (dry) { files.push({ object_id: o.object_id, places: o.copies.filter((c) => c.state !== "lost").map((c) => c.place_id), deleted: false }); continue; }
+      const sd = SDEL.sign({ t: "tip-vault-service-delete", v: 1, object_id: o.object_id, tip_id: b.tip_id, order_id: b.order_id, order_sha256, at: now() }, signer.sk);
+      o.tombstoned = true; o.tombstone = { billing: { order, service_delete: sd } }; o.events.push({ at: now(), what: `deleted by billing order ${b.order_id}` });
+      await save(o);
+      await billing.record({ at_ms: now(), tip_id: o.owner, object_id: o.object_id, kind: "remove", source: "billing-delete" });
+      const res = await pushBillingDelete(o, o.copies.map((c) => c.place_id));
+      files.push({ object_id: o.object_id, places: res.map((x) => ({ place_id: x.place_id, ok: x.ok })), deleted: true });
+    }
+    const receipts = [];
+    for (const [t, ids] of perOwner) {
+      const rcpt = DRECEIPT.sign({ t: "tip-vault-deletion-receipt", v: 1, order_id: b.order_id, owner: t, billed_tip_id: b.tip_id, reason: b.reason, objects: ids.slice(0, 1000), count: ids.length, dry_run: dry, at: now() }, signer.sk);
+      receipts.push(rcpt);
+      if (!dry) await addNotice(t, { id: `vault-billing-deleted:${b.order_id}:${t}`, kind: "billing_deleted", by: b.tip_id, about: null, at: now(), count: ids.length, receipt: rcpt });
+    }
+    const result = { ok: true, order_id: b.order_id, dry_run: dry, files, receipts };
+    billing.orders[b.order_id] = { order, at: now(), dry_run: dry, result: { ...result, files: files.length > 200 ? files.slice(0, 200) : files } }; await billing.saveOrders();
+    return result;
+  }
+  async function pushBillingDelete(o, ids) {
+    const { order, service_delete } = o.tombstone.billing; const out = [];
+    for (const id of ids) out.push(await svc.call(places.get(id), "DELETE", `/v1/vault/objects/${o.object_id}`, { billing_order: order, service_delete }).then(() => ({ place_id: id, ok: true }), (e) => ({ place_id: id, ok: e.status === 404, error: e.message })));
+    o.tombstone_pending = out.filter((r) => !r.ok).map((r) => r.place_id); await save(o);
     return out;
   }
 
@@ -410,11 +505,15 @@ export async function createCoordinator(cfg) {
   let lastPass = null;
   async function pass({ select, seedPrefix = b64(randomBytes(16)), kind }) {
     await retryRotation().catch((e) => log("rotation retry", e?.message));
+    await pushAllowances().catch((e) => log("allowance push", e?.message));
+    await holdNotices().catch((e) => log("hold notices", e?.message));
     const report = []; const budget = repairBudget(); repairSoon = false;
     const stats = { kind, started: now(), files: 0, audits: 0, deferred: 0, requests: {} };
     await inPool(await all(), concurrency, async (id) => {
       let o = await load(id); if (!o) return; stats.files++;
-      if (o.tombstoned) { if (o.tombstone?.tombstone && o.tombstone_pending?.length) await pushTombstone(o, o.tombstone_pending); if (o.state?.deleted) await pushChanges(o); return; }
+      if (o.tombstoned) { if (o.tombstone?.tombstone && o.tombstone_pending?.length) await pushTombstone(o, o.tombstone_pending); if (o.tombstone?.billing && o.tombstone_pending?.length) await pushBillingDelete(o, o.tombstone_pending); if (o.state?.deleted) await pushChanges(o); return; }
+      // Files registered before the usage ledger existed are counted once ("census").
+      if (!billing.hasAdd(o.object_id)) { try { const mt = await svc.meta(places.get(o.copies[0]?.place_id), o.object_id); await noteAdd(o, mt.receipt?.body, mt.stored_at, "census"); } catch {} }
       if (o.copies.some((c) => c.state !== "lost" && (c.seq ?? 0) < o.state.seq)) await pushChanges(o);
       const results = [];
       for (const c of o.copies.filter((x) => x.state !== "lost")) {
@@ -486,6 +585,9 @@ export async function createCoordinator(cfg) {
       const removal = isRemovalOnly(o.state, b);
       const day = now() - 86400e3; o.recent = o.recent ?? {}; const mine = (o.recent[b.by] ?? []).filter((t) => t > day);
       if (!removal && mine.length >= MAX_CHANGES_PER_DAY) throw HTTPError(429, "Too many changes to this file today. Try again tomorrow.");
+      // A held account is read-only (SPEC section 16): no new shares, owners, team locks or CTID
+      // links, by that account or on a file it is billed for. Removals and deletion still work.
+      if (b.ops.some((x) => GROWING_OPS.includes(x?.op)) && [b.by, b.as, o.owner].some((t) => t && billing.isHeld(t))) throw HTTPError(403, "This vault is read-only while its storage bill is unpaid. You can still remove people, unshare and delete.");
       const targets = b.ops.filter((x) => ["share", "add-owner"].includes(x?.op) && typeof x.to === "string").map((x) => x.to);
       if (targets.length) shareRoom(b.by, targets);
       let r; try { r = await applyChange(o.state, { change: ch, header }, o.header, { isEditor }); } catch (e) { if (e instanceof StateError) throw HTTPError(403, "Change refused: " + e.message + "."); throw e; }
@@ -496,7 +598,7 @@ export async function createCoordinator(cfg) {
       if (!historyRoom(o.state, b, bytes)) throw HTTPError(413, "This file's history is full. Only changes that remove someone can still be made.");
       o.log.push(entry); o.state = r.state; o.header = r.header; o.log_bytes = bytes;
       o.recent[b.by] = [...mine, now()].slice(-MAX_CHANGES_PER_DAY); for (const k of Object.keys(o.recent)) if (!o.recent[k].some((t) => t > day)) delete o.recent[k];
-      if (o.state.deleted && !o.tombstoned) { o.tombstoned = true; o.tombstone = { history_seq: b.seq }; o.events.push({ at: now(), what: "deleted by its owners" }); }
+      if (o.state.deleted && !o.tombstoned) { o.tombstoned = true; o.tombstone = { history_seq: b.seq }; o.events.push({ at: now(), what: "deleted by its owners" }); await billing.record({ at_ms: entry.seq.body.at, tip_id: o.owner, object_id: o.object_id, kind: "remove", source: "history-delete" }); }
       o.events.push({ at: now(), what: `change ${b.seq} by ${b.by}: ${b.ops.map((x) => x.op).join(", ")}` }); if (o.events.length > 500) o.events = o.events.slice(-500);
       await save(o);
       await noteShares(b.by, targets);
@@ -603,8 +705,13 @@ export async function createCoordinator(cfg) {
         if (req.method === "GET") return send(200, { ...ops });
         if (req.method === "POST") return send(200, await setOps(parseBody(await readBody(req))));
       }
+      // VP's billing statements, checked on VP's billing-key signature (SPEC section 16).
+      if (req.method === "POST" && url.pathname === "/v1/coord/standing") { rateLimit("billing", cfg.billingPerMinute ?? 600); return send(200, await takeStanding(parseBody(await readBody(req)))); }
+      if (req.method === "POST" && url.pathname === "/v1/coord/billing/delete") { rateLimit("billing", cfg.billingPerMinute ?? 600); return send(200, await billingDelete(parseBody(await readBody(req)))); }
       const body = req.method === "GET" ? new Uint8Array(0) : await readBody(req);
       const v = await ownerAuth(req, url.pathname + url.search, body);
+      // The signed-in account's allowance statement, for the page to attach to uploads.
+      if (req.method === "GET" && url.pathname === "/v1/coord/allowance") return send(200, { allowance: allowanceFor(v.tipId) });
       if (req.method === "POST" && url.pathname === "/v1/coord/objects") {
         const b = parseBody(body);
         const o = await register({ ...b, owner: v.tipId });
@@ -625,7 +732,7 @@ export async function createCoordinator(cfg) {
         return send(200, { results: await deleteObject({ object_id: seg[3], tombstone: b.tombstone, cert: parseCertHeader(req.headers["x-tip-vault-cert"]) }) });
       }
       throw HTTPError(404, "Not found.");
-    } catch (e) { send(e.status ?? 500, { error: e.status ? e.message : "Audit service error." }); if (!e.status && !cfg.quiet) console.error(e); }
+    } catch (e) { send(e.status ?? 500, { error: e.status ? e.message : "Audit service error.", ...(e.extra ?? {}) }); if (!e.status && !cfg.quiet) console.error(e); }
   });
   function summary(o) { return { object_id: o.object_id, tombstoned: o.tombstoned, want: o.want, want_asked: o.want_asked ?? o.want, residency: o.residency, seq: o.state?.seq ?? 0, head: o.state?.head ?? null, file: o.state ? stateSummary(o.state) : null, copies: o.copies.map((c) => ({ place_id: c.place_id, region: places.get(c.place_id)?.region, domain: places.get(c.place_id)?.domain, state: c.state, last_ok: c.last_ok, signed_root: c.signed, seq: c.seq ?? 0, lagging: c.lagging ?? null })), protected: protectedLabel(o), copy_state: copyState(o), repair_waiting: !!o.repair_waiting }; }
   // Machine-readable copy state for the vault page (lib/places.js copyStatus), honest whether the
@@ -646,9 +753,10 @@ export async function createCoordinator(cfg) {
   server.headersTimeout = cfg.headersTimeoutMs ?? 15000; server.requestTimeout = cfg.requestTimeoutMs ?? 60000;
   await new Promise((r) => server.listen(cfg.port ?? 0, cfg.host ?? "127.0.0.1", r));
   if (cfg.nextSig && !equal(signer.pub, cfg.nextSig.pub)) await rotateKey({ newSk: cfg.nextSig.sk, newPub: cfg.nextSig.pub }).catch((e) => log("key rotation failed", e?.message));
-  let timer = null;
+  let timer = null, usageTimer = null;
   if (cfg.auditEveryMs) { timer = setInterval(() => auditSample().catch((e) => log("audit error", e)), cfg.auditEveryMs); timer.unref?.(); }
-  return { server, port: server.address().port, register, fill, auditAll, auditSample, rotateKey, keyRing: ring, get signingPub() { return signer.pub; }, dueToday, get lastPass() { return lastPass; }, auditOne, deleteObject, setOps, get ops() { return { ...ops }; }, copyState, applyTombstone, learnDeletion, reconcile, change, pushChanges, notices, load, save, summary, choosePlaces, async close() { clearInterval(timer); await new Promise((r) => server.close(r)); } };
+  if (cfg.usage?.url && cfg.usage?.everyMs !== 0) { usageTimer = setInterval(() => billing.pushUsage().catch((e) => log("usage push error", e?.message)), cfg.usage.everyMs ?? 600e3); usageTimer.unref?.(); }
+  return { server, port: server.address().port, register, fill, auditAll, auditSample, rotateKey, keyRing: ring, get signingPub() { return signer.pub; }, dueToday, get lastPass() { return lastPass; }, auditOne, deleteObject, setOps, get ops() { return { ...ops }; }, copyState, applyTombstone, learnDeletion, reconcile, change, pushChanges, notices, load, save, summary, choosePlaces, billing, takeStanding, billingDelete, allowanceFor, holdNotices, async close() { clearInterval(timer); clearInterval(usageTimer); await new Promise((r) => server.close(r)); } };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -657,6 +765,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const env = process.env; const k = JSON.parse(readFileSync(env.VAULT_AUDIT_KEY_FILE, "utf8"));
   const nk = env.VAULT_AUDIT_NEXT_KEY_FILE ? JSON.parse(readFileSync(env.VAULT_AUDIT_NEXT_KEY_FILE, "utf8")) : null;
   const places = JSON.parse(readFileSync(env.VAULT_PLACES_FILE, "utf8"));
-  const c = await createCoordinator({ dataDir: env.VAULT_DATA_DIR ?? "./audit", places, sigSk: unb64(k.sig_sk), sigPub: unb64(k.sig_pub), nextSig: nk ? { sk: unb64(nk.sig_sk), pub: unb64(nk.sig_pub) } : undefined, keylogUrl: env.VAULT_KEYLOG_URL, kemSk: unb64(k.kem_sk), kemPub: unb64(k.kem_pub), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), relayTokenSha256: env.VAULT_RELAY_TOKEN_SHA256, identityUrl: env.VAULT_IDENTITY_URL, port: Number(env.VAULT_PORT ?? 7670), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN, auditEveryMs: Number(env.VAULT_AUDIT_EVERY_MS ?? 24 * 3600 * 1000), copies: env.VAULT_COPIES ? Number(env.VAULT_COPIES) : undefined, opsTokenSha256: env.VAULT_OPS_TOKEN_SHA256, ops: env.VAULT_SECOND_COPY === "off" ? { second_copy: false } : undefined, auditBlocks: Number(env.VAULT_AUDIT_BLOCKS ?? 32), auditCycleDays: env.VAULT_AUDIT_CYCLE_DAYS ? Number(env.VAULT_AUDIT_CYCLE_DAYS) : undefined, auditSampleRate: env.VAULT_AUDIT_SAMPLE_RATE ? Number(env.VAULT_AUDIT_SAMPLE_RATE) : undefined, auditConcurrency: env.VAULT_AUDIT_CONCURRENCY ? Number(env.VAULT_AUDIT_CONCURRENCY) : undefined, placeAuditRequestsPerDay: env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY ? Number(env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY) : undefined, log: (...a) => console.log("[vault audit]", ...a) });
+  const c = await createCoordinator({ dataDir: env.VAULT_DATA_DIR ?? "./audit", places, sigSk: unb64(k.sig_sk), sigPub: unb64(k.sig_pub), nextSig: nk ? { sk: unb64(nk.sig_sk), pub: unb64(nk.sig_pub) } : undefined, keylogUrl: env.VAULT_KEYLOG_URL, kemSk: unb64(k.kem_sk), kemPub: unb64(k.kem_pub), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), relayTokenSha256: env.VAULT_RELAY_TOKEN_SHA256, identityUrl: env.VAULT_IDENTITY_URL, port: Number(env.VAULT_PORT ?? 7670), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN, auditEveryMs: Number(env.VAULT_AUDIT_EVERY_MS ?? 24 * 3600 * 1000), copies: env.VAULT_COPIES ? Number(env.VAULT_COPIES) : undefined, opsTokenSha256: env.VAULT_OPS_TOKEN_SHA256, ops: env.VAULT_SECOND_COPY === "off" ? { second_copy: false } : undefined, auditBlocks: Number(env.VAULT_AUDIT_BLOCKS ?? 32), auditCycleDays: env.VAULT_AUDIT_CYCLE_DAYS ? Number(env.VAULT_AUDIT_CYCLE_DAYS) : undefined, auditSampleRate: env.VAULT_AUDIT_SAMPLE_RATE ? Number(env.VAULT_AUDIT_SAMPLE_RATE) : undefined, auditConcurrency: env.VAULT_AUDIT_CONCURRENCY ? Number(env.VAULT_AUDIT_CONCURRENCY) : undefined, placeAuditRequestsPerDay: env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY ? Number(env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY) : undefined,
+    billingPub: env.VAULT_BILLING_PUB ? keyBytes(env.VAULT_BILLING_PUB) : undefined, billingDeletions: { dryRun: env.VAULT_BILLING_DELETE_LIVE !== "1" },
+    usage: env.VAULT_USAGE_URL ? { url: env.VAULT_USAGE_URL, token: env.VAULT_USAGE_TOKEN, source: env.VAULT_USAGE_SOURCE ?? "audit" } : undefined,
+    closedTestBytes: env.VAULT_CLOSED_TEST_BYTES ? Number(env.VAULT_CLOSED_TEST_BYTES) : undefined, paidSafetyCapBytes: env.VAULT_PAID_SAFETY_CAP_BYTES ? Number(env.VAULT_PAID_SAFETY_CAP_BYTES) : undefined, log: (...a) => console.log("[vault audit]", ...a) });
   console.log(`[vault audit] listening on ${c.port}, ${places.length} places`);
 }
