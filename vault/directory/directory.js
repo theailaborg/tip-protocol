@@ -106,7 +106,10 @@ export async function createDirectory(cfg) {
     if (req.method === "OPTIONS") { res.writeHead(204, { "access-control-allow-origin": cfg.corsOrigin ?? "*", "access-control-allow-headers": "content-type, x-tip-vault-cert, x-tip-vault-ts, x-tip-vault-nonce, x-tip-vault-sig, x-tip-vault-aud, x-tip-vault-body", "access-control-allow-methods": "GET, POST, OPTIONS" }); return res.end(); }
     try {
       const url = new URL(req.url, "http://x"); const seg = url.pathname.split("/").filter(Boolean);
-      rateLimit(req.socket.remoteAddress ?? "", req.method === "GET" ? (cfg.getPerMinute ?? 600) : (cfg.postPerMinute ?? 30));
+      // Reads and writes are counted apart, so a page that reads checkpoints and keys while it sets
+      // up never runs out of writes (and the other way round).
+      const isRead = req.method === "GET";
+      rateLimit((req.socket.remoteAddress ?? "") + (isRead ? "|read" : "|write"), isRead ? (cfg.getPerMinute ?? 1200) : (cfg.postPerMinute ?? 60));
       if (req.method === "GET" && url.pathname === "/v1/dir/checkpoint") return send(200, (await view()) ?? { checkpoint: null, cosigs: [], rotations: [] });
       // Key rotations of the audit service or the log, each with an inclusion proof.
       if (req.method === "GET" && url.pathname === "/v1/dir/rotations") {

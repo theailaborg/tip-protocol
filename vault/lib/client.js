@@ -304,7 +304,7 @@ export async function unwrapSealKeysForAudit(w, auditKemSk, objectId, owner) {
 
 // For a file someone else made: did the creator really store it, and was every change that
 // gave this TIP-ID access signed by a real owner and put in order by the audit service? keyOf
-// returns a TIP-ID's current public key; auditPub is the audit service's signing key, or its key
+// returns a TIP-ID's public key valid at a time, keyOf(tipId, at); auditPub is the audit service's signing key, or its key
 // ring (lib/rotation.js), so orders signed before a rotation keep checking out. A place
 // cannot label a file it made itself as coming from someone else (security review M10).
 // isEditor(org, tip, at) reads an organization's roster, for changes an editor made for it.
@@ -313,12 +313,14 @@ export async function checkSharedFile(mt, keyOf, myTipId, auditPub, { isEditor =
     const rc = mt.receipt; const at = rc?.body?.created_at;
     // The served header, record and id must be the creator's (security review round 3, finding 4).
     if ((await F.objectId(mt.header)) !== mt.object_id || rc?.body?.core_hash !== b64(await F.coreHash(mt.header)) || rc?.body?.record_hash !== b64(await sha256(canon(mt.record)))) return false;
-    const cv = await verifyDeviceCert(mt.owner_cert, await keyOf(mt.owner), at);
+    // The creator's TIP-ID key valid when the file was stored, and each signer's key valid at its
+    // own change, so a file shared before someone rotated their key still checks out.
+    const cv = await verifyDeviceCert(mt.owner_cert, await keyOf(mt.owner, at), at);
     if (!cv.ok || cv.tipId !== mt.owner || !RECEIPT.verify(rc, cv.devicePub) || rc.body.owner !== mt.owner || rc.body.object_id !== mt.object_id) return false;
     let st = await initialState({ objectId: mt.object_id, creator: mt.owner, header: { stanzas: [] } });
     st.header_hash = rc.body.header_hash;
     for (const e of mt.log ?? []) {
-      const b = e.change?.body; const v = await verifyDeviceCert(e.cert, await keyOf(b.by), b.at);
+      const b = e.change?.body; const v = await verifyDeviceCert(e.cert, await keyOf(b.by, b.at), b.at);
       if (!v.ok || v.tipId !== b.by || !CHANGE.verify(e.change, v.devicePub)) return false;
       if (!asRing("audit", auditPub).verifyAt(e.seq?.body?.at, (pub) => SEQ.verify(e.seq, pub)) || e.seq.body.seq !== b.seq || e.seq.body.change_hash !== await changeHash(e.change) || e.seq.body.object_id !== mt.object_id) return false;
       ({ state: st } = await applyChange(st, e, null, { headers: false, isEditor }));

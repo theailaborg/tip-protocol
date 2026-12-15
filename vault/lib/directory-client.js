@@ -66,3 +66,39 @@ export function createDirectoryClient({ url, logPub, witnessPubs, minWitnesses =
 
   return { acceptCheckpoint, vaultKeyOf, get pin() { return pin; }, get logKeys() { return ring.toJSON(); } };
 }
+
+// ---------- setup that can be resumed
+// Setup saves the account record at places and then publishes the vault's sharing key to the
+// key log. If the second step fails (the key log is busy or down), the vault exists but nobody
+// can share with it yet. setupStatus tells the page which state it is in, and publishVaultKey
+// finishes (or repeats) the key-log step on its own, so the page never offers a second setup.
+//   records: the account records the places hold for this TIP-ID (empty: no vault)
+//   pinnedAcctPub: the acct_pub this browser saved when it made the vault, if any
+export async function setupStatus({ records, dir, tipId, identityPub, pinnedAcctPub = null }) {
+  if (!records?.length) return { state: "none" };
+  const record = (pinnedAcctPub && records.find((r) => r.acct_pub === pinnedAcctPub)) || records[0];
+  let key = null;
+  try { key = await dir.vaultKeyOf(tipId, identityPub); } catch (e) { if (!/no vault key/i.test(e.message)) throw e; }
+  if (!key) return { state: "half-done", why: "the key log has no sharing key for this vault yet", record };
+  if (b64(key.kemPub) !== record.kem_pub) return { state: "half-done", why: "the key log holds another sharing key", record };
+  return { state: "done", record, version: key.version };
+}
+// Publish kemPub as this TIP-ID's next vault key unless the key log already holds it. Retries a
+// busy key log (429, 5xx) and a version race (409 names the next version).
+export async function publishVaultKey({ url, dir, tipId, identityPub, identitySk, deviceSk, cert, kemPub, vaultKeyEntry, fetchImpl = globalThis.fetch.bind(globalThis), retries = 4, retryMs = 1000, now = () => Date.now() }) {
+  let version = null;
+  for (let attempt = 0; ; attempt++) {
+    let have = null;
+    try { have = await dir.vaultKeyOf(tipId, identityPub); } catch (e) { if (!/no vault key/i.test(e.message)) { if (attempt >= retries) throw e; await new Promise((r) => setTimeout(r, retryMs * (attempt + 1))); continue; } }
+    if (have && b64(have.kemPub) === b64(kemPub)) return { published: false, version: have.version };
+    const v = Math.max(version ?? 0, (have?.version ?? 0) + 1);
+    const entry = await vaultKeyEntry({ tipId, identityPub, identitySk, deviceSk, cert, kemPub, version: v, now: now() });
+    let r, body = {};
+    try { r = await fetchImpl(url + "/v1/dir/keys", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ entry }) }); body = await r.json().catch(() => ({})); } catch (e) { r = { status: 503 }; body = { error: e.message }; }
+    if (r.status === 200) return { published: true, version: v, index: body.index };
+    if (attempt >= retries) throw new Error(body.error || "The key log did not accept your vault key.");
+    if (r.status === 409) { const m = /version for this TIP-ID is (\d+)/.exec(body.error ?? ""); version = m ? Number(m[1]) : null; continue; }
+    if (r.status === 429 || r.status >= 500) { await new Promise((res) => setTimeout(res, retryMs * (attempt + 1))); continue; }
+    throw new Error(body.error || "The key log did not accept your vault key.");
+  }
+}
