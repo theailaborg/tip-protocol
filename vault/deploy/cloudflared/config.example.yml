@@ -1,0 +1,18 @@
+# Locally managed tunnel, as an alternative to the token run. Placeholders only.
+# Mount this file and the credentials file read only, and change the tunnel command to
+# ["tunnel", "--no-autoupdate", "--config", "/etc/cloudflared/config.yml", "run"].
+tunnel: <TUNNEL-UUID>
+credentials-file: /etc/cloudflared/<TUNNEL-UUID>.json
+ingress:
+  # One public hostname per service. Each one answers only for its own service.
+  - hostname: <place-1.vault.example.org>
+    service: http://vault-place:7600
+  - hostname: <place-2.vault.example.org>
+    service: http://vault-place-2:7600
+  # Only on the machine that runs the control services:
+  - hostname: <audit.vault.example.org>
+    service: http://vault-audit:7670
+  - hostname: <keylog.vault.example.org>
+    service: http://vault-keylog:7680
+  # Everything else is refused.
+  - service: http_status:404

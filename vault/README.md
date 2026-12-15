@@ -19,6 +19,10 @@ Keep signed files locked on the owner's device, in places the owner chooses, wit
 3. Library reads use a read replica (`VAULT_IDENTITY_URL`), never a validator API.
 4. The upload brake reacts only to the place's own disk, memory and event loop, never to consensus speed.
 
+## On a TIP node machine
+
+The founder decided on 2026-12-14 that the vault runs on the same machines as the TIP node, each service in its own capped container, with a second copy that can be switched on and off. For those machines this replaces rule 1 above. The kit, its limits and the steps are in [deploy/RUNBOOK.md](deploy/RUNBOOK.md).
+
 ## First deployment (closed test)
 
 Step 1. Make keys on the control machine, into a folder only root can read.

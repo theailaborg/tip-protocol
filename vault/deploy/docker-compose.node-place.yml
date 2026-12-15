@@ -1,0 +1,109 @@
+# TIP Vault storage place on a TIP node machine, in its own containers beside the node.
+# Founder decision 2026-12-14: same machines as the TIP node, own container, two copies,
+# the second one switchable (profile copy2, see switch-copy2.sh).
+#
+# What keeps the node safe:
+#   hard caps on CPU, memory (no swap), processes and disk throughput; a low CPU weight so
+#   the node wins any contention; the kernel kills a vault process before the node when
+#   memory runs out; read-only root, no capabilities, no new privileges, a dedicated uid;
+#   its own network and its own data folder; nothing of the node is ever mounted; ports on
+#   loopback only (Cloudflare reaches the services through the tunnel sidecar).
+#
+# Disk throughput caps (blkio read and write bytes and operations per second) need the
+# real device under VAULT_DATA_ROOT, so install.sh writes them to io-limits.generated.yml
+# and adds that file to COMPOSE_FILE. Compose cannot read those numbers from .env.
+#
+# Run from this folder through install.sh, which writes .env. By hand:
+#   docker compose up -d                 (copy 1)
+#   ./switch-copy2.sh on|off             (copy 2)
+
+x-vault-place: &vault-place
+  image: ${VAULT_IMAGE:-tip-vault:0.1.0}
+  pull_policy: ${VAULT_PULL_POLICY:-never}
+  user: "${VAULT_UID:-10100}:${VAULT_GID:-10100}"
+  init: true
+  restart: unless-stopped
+  read_only: true
+  tmpfs: ["/tmp:size=64m,mode=1777,noexec,nosuid,nodev"]
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: ["ALL"]
+  ulimits: { nofile: { soft: 4096, hard: 4096 } }
+  # Under memory pressure on the host the kernel picks the vault before the node. Compose
+  # 2.10 ignores oom_score_adj, so the command also raises it itself (allowed unprivileged).
+  oom_score_adj: 500
+  command: ["sh", "-c", "echo 500 > /proc/self/oom_score_adj && exec node server/gateway.js"]
+  # deploy.resources is the CPU cap form every Compose v2 applies; a plain `cpus:` key is
+  # silently ignored by Compose 2.10 (measured 2026-12-14).
+  deploy: { resources: { limits: { cpus: "${VAULT_PLACE_CPUS:-0.5}" } } }
+  cpu_shares: ${VAULT_CPU_SHARES:-256}
+  mem_limit: ${VAULT_PLACE_MEM:-512m}
+  # Equal to mem_limit: no swap at all, so a busy vault cannot push the node into swap.
+  memswap_limit: ${VAULT_PLACE_MEM:-512m}
+  pids_limit: ${VAULT_PIDS:-256}
+  stop_grace_period: 30s
+  logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+  labels: { org.theailab.tip-vault: "1", org.theailab.tip-vault.role: "place" }
+  networks: [vault]
+  healthcheck:
+    test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:7600/v1/vault/health').then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 20s
+
+services:
+  vault-place:
+    <<: *vault-place
+    container_name: tip-vault-place
+    hostname: vault-place
+    ports: ["127.0.0.1:${VAULT_PLACE_PORT:-7600}:7600"]
+    # Its own folder only. The node's data, logs and key files are never mounted here.
+    volumes: ["${VAULT_DATA_ROOT:?set VAULT_DATA_ROOT}/place:/data"]
+    environment:
+      NODE_OPTIONS: "--max-old-space-size=${VAULT_PLACE_HEAP_MB:-320}"
+      VAULT_PORT: "7600"
+      VAULT_HOST: "0.0.0.0"
+      VAULT_DATA_DIR: /data
+      VAULT_PLACE_ID: "${VAULT_PLACE_ID:?set VAULT_PLACE_ID}"
+      VAULT_REGION: "${VAULT_REGION:?set VAULT_REGION}"
+      VAULT_DOMAIN: "${VAULT_DOMAIN:?set VAULT_DOMAIN}"
+      VAULT_IDENTITY_URL: "${VAULT_IDENTITY_URL:?read replica URL, never this machine's node}"
+      VAULT_AUDIT_PUB: "${VAULT_AUDIT_PUB:?audit service public key}"
+      VAULT_ADMIN_TOKEN_SHA256: "${VAULT_ADMIN_TOKEN_SHA256:-}"
+      VAULT_CORS_ORIGIN: "${VAULT_CORS_ORIGIN:-https://vault.theailab.org}"
+      VAULT_QUOTA_BYTES: "${VAULT_QUOTA_BYTES:-10737418240}"
+      VAULT_ACCESS: "${VAULT_ACCESS:-open}"
+      VAULT_ALLOW: "${VAULT_ALLOW:-}"
+
+  # Copy 2: a second place with its own id, folder and port. Off unless COMPOSE_PROFILES
+  # includes copy2. Values use soft defaults so the file still parses while it is off;
+  # switch-copy2.sh checks them before it turns the copy on.
+  vault-place-2:
+    <<: *vault-place
+    profiles: ["copy2"]
+    container_name: tip-vault-place-2
+    hostname: vault-place-2
+    ports: ["127.0.0.1:${VAULT_COPY2_PORT:-7601}:7600"]
+    volumes: ["${VAULT_COPY2_DATA_ROOT:-/nonexistent-copy2-root}:/data"]
+    environment:
+      NODE_OPTIONS: "--max-old-space-size=${VAULT_PLACE_HEAP_MB:-320}"
+      VAULT_PORT: "7600"
+      VAULT_HOST: "0.0.0.0"
+      VAULT_DATA_DIR: /data
+      VAULT_PLACE_ID: "${VAULT_COPY2_PLACE_ID:-}"
+      VAULT_REGION: "${VAULT_COPY2_REGION:-}"
+      VAULT_DOMAIN: "${VAULT_COPY2_DOMAIN:-}"
+      VAULT_IDENTITY_URL: "${VAULT_IDENTITY_URL:-}"
+      VAULT_AUDIT_PUB: "${VAULT_AUDIT_PUB:-}"
+      VAULT_ADMIN_TOKEN_SHA256: "${VAULT_ADMIN_TOKEN_SHA256:-}"
+      VAULT_CORS_ORIGIN: "${VAULT_CORS_ORIGIN:-https://vault.theailab.org}"
+      VAULT_QUOTA_BYTES: "${VAULT_QUOTA_BYTES:-10737418240}"
+      VAULT_ACCESS: "${VAULT_ACCESS:-open}"
+      VAULT_ALLOW: "${VAULT_ALLOW:-}"
+
+# Its own bridge network, never the node's. Docker picks a subnet that does not clash
+# with the host's routes. Not internal, because places must reach the identity read replica.
+networks:
+  vault:
+    name: tip-vault-net
+    labels: { org.theailab.tip-vault: "1" }

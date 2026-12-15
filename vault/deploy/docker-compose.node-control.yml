@@ -1,0 +1,128 @@
+# TIP Vault control services on a TIP node machine: the audit service, the key log and
+# (test networks only) a witness. Same hardening as the places. Run on ONE machine.
+#
+# Each service gets only its own key file, read only. The keys come from
+# `node ../scripts/keygen.js --out <VAULT_SECRETS_DIR> audit log` and are owned by
+# VAULT_UID with mode 600. The node's key files and data folder are never mounted.
+#
+# Disk throughput caps come from io-limits.generated.yml, written by install.sh.
+#
+# Production witnesses run outside The AI Lab (a partner or a university). The witness
+# service here sits behind the "witness" profile for test networks only.
+
+x-vault-control: &vault-control
+  image: ${VAULT_IMAGE:-tip-vault:0.1.0}
+  pull_policy: ${VAULT_PULL_POLICY:-never}
+  user: "${VAULT_UID:-10100}:${VAULT_GID:-10100}"
+  init: true
+  restart: unless-stopped
+  read_only: true
+  tmpfs: ["/tmp:size=32m,mode=1777,noexec,nosuid,nodev"]
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: ["ALL"]
+  ulimits: { nofile: { soft: 4096, hard: 4096 } }
+  # Compose 2.10 ignores oom_score_adj; each command below also raises it itself.
+  oom_score_adj: 500
+  cpu_shares: ${VAULT_CPU_SHARES:-256}
+  pids_limit: ${VAULT_PIDS:-256}
+  stop_grace_period: 30s
+  logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+  networks: [vault]
+
+services:
+  vault-audit:
+    <<: *vault-control
+    container_name: tip-vault-audit
+    hostname: vault-audit
+    command: ["sh", "-c", "echo 500 > /proc/self/oom_score_adj && exec node coordinator/coordinator.js"]
+    labels: { org.theailab.tip-vault: "1", org.theailab.tip-vault.role: "audit" }
+    deploy: { resources: { limits: { cpus: "${VAULT_CONTROL_CPUS:-0.5}" } } }
+    mem_limit: ${VAULT_CONTROL_MEM:-512m}
+    memswap_limit: ${VAULT_CONTROL_MEM:-512m}
+    ports: ["127.0.0.1:7670:7670"]
+    volumes:
+      - "${VAULT_DATA_ROOT:?set VAULT_DATA_ROOT}/audit:/data"
+      - "${VAULT_SECRETS_DIR:?set VAULT_SECRETS_DIR}/vault-audit-key.json:/secrets/vault-audit-key.json:ro"
+      - "${VAULT_CONFIG_DIR:?set VAULT_CONFIG_DIR}/places.json:/config/places.json:ro"
+    environment:
+      NODE_OPTIONS: "--max-old-space-size=${VAULT_CONTROL_HEAP_MB:-320}"
+      VAULT_PORT: "7670"
+      VAULT_HOST: "0.0.0.0"
+      VAULT_DATA_DIR: /data
+      VAULT_AUDIT_KEY_FILE: /secrets/vault-audit-key.json
+      VAULT_PLACES_FILE: /config/places.json
+      VAULT_IDENTITY_URL: "${VAULT_IDENTITY_URL:?read replica URL, never this machine's node}"
+      VAULT_CORS_ORIGIN: "${VAULT_CORS_ORIGIN:-https://vault.theailab.org}"
+      VAULT_AUDIT_EVERY_MS: "${VAULT_AUDIT_EVERY_MS:-86400000}"
+      VAULT_AUDIT_BLOCKS: "${VAULT_AUDIT_BLOCKS:-32}"
+      VAULT_RELAY_TOKEN_SHA256: "${VAULT_RELAY_TOKEN_SHA256:-}"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:7670/v1/coord/health').then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  vault-keylog:
+    <<: *vault-control
+    container_name: tip-vault-keylog
+    hostname: vault-keylog
+    command: ["sh", "-c", "echo 500 > /proc/self/oom_score_adj && exec node directory/directory.js"]
+    labels: { org.theailab.tip-vault: "1", org.theailab.tip-vault.role: "keylog" }
+    deploy: { resources: { limits: { cpus: "${VAULT_SMALL_CPUS:-0.25}" } } }
+    mem_limit: ${VAULT_SMALL_MEM:-256m}
+    memswap_limit: ${VAULT_SMALL_MEM:-256m}
+    ports: ["127.0.0.1:7680:7680"]
+    volumes:
+      - "${VAULT_DATA_ROOT}/keylog:/data"
+      - "${VAULT_SECRETS_DIR}/vault-log-key.json:/secrets/vault-log-key.json:ro"
+    environment:
+      NODE_OPTIONS: "--max-old-space-size=${VAULT_SMALL_HEAP_MB:-160}"
+      VAULT_PORT: "7680"
+      VAULT_HOST: "0.0.0.0"
+      VAULT_DATA_DIR: /data
+      VAULT_LOG_KEY_FILE: /secrets/vault-log-key.json
+      VAULT_IDENTITY_URL: "${VAULT_IDENTITY_URL}"
+      VAULT_WITNESS_URLS: "${VAULT_WITNESS_URLS:?at least one witness, outside The AI Lab in production}"
+      VAULT_CORS_ORIGIN: "${VAULT_CORS_ORIGIN:-https://vault.theailab.org}"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:7680/v1/dir/checkpoint').then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # Test networks only. In production the witness is run by someone outside The AI Lab.
+  vault-witness:
+    <<: *vault-control
+    profiles: ["witness"]
+    container_name: tip-vault-witness
+    hostname: vault-witness
+    command: ["sh", "-c", "echo 500 > /proc/self/oom_score_adj && exec node directory/witness-server.js"]
+    labels: { org.theailab.tip-vault: "1", org.theailab.tip-vault.role: "witness" }
+    deploy: { resources: { limits: { cpus: "${VAULT_SMALL_CPUS:-0.25}" } } }
+    mem_limit: ${VAULT_SMALL_MEM:-256m}
+    memswap_limit: ${VAULT_SMALL_MEM:-256m}
+    ports: ["127.0.0.1:7690:7690"]
+    volumes:
+      - "${VAULT_DATA_ROOT}/witness:/data"
+      - "${VAULT_SECRETS_DIR}/vault-witness-key.json:/secrets/vault-witness-key.json:ro"
+    environment:
+      NODE_OPTIONS: "--max-old-space-size=${VAULT_SMALL_HEAP_MB:-160}"
+      VAULT_PORT: "7690"
+      VAULT_HOST: "0.0.0.0"
+      VAULT_WITNESS_KEY_FILE: /secrets/vault-witness-key.json
+      VAULT_WITNESS_STATE: /data/witness-state.json
+      VAULT_LOG_PUB: "${VAULT_LOG_PUB:-}"
+      VAULT_LOG_URL: "${VAULT_LOG_URL:-http://vault-keylog:7680}"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:7690/').then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+networks:
+  vault:
+    name: tip-vault-net
+    labels: { org.theailab.tip-vault: "1" }

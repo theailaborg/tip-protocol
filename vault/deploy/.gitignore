@@ -1,0 +1,8 @@
+# Never commit the filled environment, tunnel secrets or local test output.
+.env
+.env.*
+!env.example
+cloudflared/tunnel.env
+cloudflared/*.json
+
+io-limits.generated.yml
