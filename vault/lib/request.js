@@ -1,6 +1,6 @@
 // Request signing (spec section 10). Every call to a vault place is signed by the device
 // key, which carries a certificate from the TIP-ID. Places check time, nonce and scope.
-import { te, canon, b64, unb64, sha256, randomBytes } from "./util.js";
+import { te, canon, b64, unb64, sha256, randomBytes, parseStrict } from "./util.js";
 import { sig, CTX } from "./pq.js";
 
 export const MAX_SKEW_MS = 5 * 60 * 1000;
@@ -24,7 +24,7 @@ export async function signRequest({ method, path, body, deviceSk, cert, aud, now
   };
 }
 
-export function parseCertHeader(v) { return JSON.parse(new TextDecoder().decode(unb64(v))); }
+export function parseCertHeader(v) { return parseStrict(unb64(v)); }
 
 export async function verifyRequestSig({ method, path, body, headers, devicePub, aud, now = Date.now() }) {
   const ts = Number(headers["x-tip-vault-ts"]), nonce = headers["x-tip-vault-nonce"];

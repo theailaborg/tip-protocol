@@ -4,7 +4,7 @@
 import http from "node:http";
 import { readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
 import { createWitness } from "./directory.js";
-import { unb64 } from "../lib/util.js";
+import { unb64, parseStrict } from "../lib/util.js";
 
 export async function createWitnessServer({ sk, logPub, logUrl, stateFile, port = 0, host = "127.0.0.1", fetchImpl = fetch }) {
   const w = createWitness({ sk, logPub });
@@ -16,7 +16,7 @@ export async function createWitnessServer({ sk, logPub, logUrl, stateFile, port 
     req.on("data", (c) => { n += c.length; if (n > 65536) req.destroy(); else ch.push(c); });
     req.on("end", async () => {
       try {
-        const { checkpoint } = JSON.parse(Buffer.concat(ch).toString());
+        const { checkpoint } = parseStrict(Buffer.concat(ch).toString());
         const getProof = async (m) => { const r = await fetchImpl(`${logUrl}/v1/dir/consistency?from=${m}&to=${checkpoint.body.size}`, { signal: AbortSignal.timeout(10000) }); if (!r.ok) throw new Error("no proof"); return (await r.json()).proof; };
         const c = await w.cosign({ checkpoint, getProof });
         if (stateFile) { writeFileSync(stateFile + ".tmp", JSON.stringify(w.last)); renameSync(stateFile + ".tmp", stateFile); }

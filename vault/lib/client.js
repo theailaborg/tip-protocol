@@ -5,7 +5,7 @@ import { createLeafBuilder, levelsFromLeaves, rootOf } from "./merkle.js";
 import { signRequest } from "./request.js";
 import { receipt as RECEIPT, library as LIB, tombstone as TOMB, selfLock as SELF, change as CHANGE, seqSig as SEQ, headerHash, libraryRoot } from "./signed.js";
 import { initialState, apply as applyChange, changeHash, canOpen } from "./state.js";
-import { te, b64, unb64, sha256, canon, readU64be } from "./util.js";
+import { te, b64, unb64, sha256, canon, readU64be, parseStrict } from "./util.js";
 import { kem } from "./pq.js";
 import { verifyDeviceCert } from "./keys.js";
 
@@ -18,7 +18,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     if (bytes && !(body instanceof Uint8Array)) h["content-type"] = "application/json";
     const r = await fetchImpl(place.url + path, { method, headers: h, body: bytes, ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}) });
     if (!okStatuses.includes(r.status)) { let msg = r.statusText; try { msg = (await r.json()).error ?? msg; } catch {} throw Object.assign(new Error(msg), { status: r.status }); }
-    return raw ? new Uint8Array(await r.arrayBuffer()) : r.json();
+    return raw ? new Uint8Array(await r.arrayBuffer()) : parseStrict(await r.text());
   }
 
   // Upload one file to one place (the primary). readData(start, end) returns bytes of the

@@ -5,7 +5,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { createFsStore, OBJECT_OVERHEAD } from "./store-fs.js";
 import { createBrake } from "./brake.js";
 import { createIdentityResolver } from "./identity.js";
-import { b64, unb64, concat, canon, sha256 } from "../lib/util.js";
+import { b64, unb64, concat, canon, sha256, parseStrict } from "../lib/util.js";
 import { objectId, coreHash, coreCanon, checkHeaderShape, TAG, SEG_SMALL, SEG_LARGE } from "../lib/format.js";
 import { verifyDeviceCert, verifyAccountRecord } from "../lib/keys.js";
 import { parseCertHeader, verifyRequestSig, precheck, MAX_SKEW_MS } from "../lib/request.js";
@@ -77,7 +77,8 @@ export async function createGateway(cfg) {
   });
   const json = (res, status, obj) => { res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" }); res.end(JSON.stringify(obj)); };
   const bytes = (res, buf) => { res.writeHead(200, { "content-type": "application/octet-stream", "content-length": buf.length, "cache-control": "private, no-store", "x-content-type-options": "nosniff" }); res.end(buf); };
-  const parseJson = (b) => { try { return JSON.parse(new TextDecoder().decode(b)); } catch { throw HTTPError(400, "That request is not valid JSON."); } };
+  // Strict JSON (spec section 8): no duplicate keys, integers only.
+  const parseJson = (b) => { try { return parseStrict(b); } catch (e) { throw HTTPError(400, "That request is not valid JSON (" + e.message.replace(/^strict JSON: /, "") + ")."); } };
   const rateLimit = (key, max) => { const t = Math.floor(now() / 60000); const k = key + "|" + t; const v = (ipHits.get(k) ?? 0) + 1; ipHits.set(k, v); if (ipHits.size > 50000) ipHits.clear(); if (v > max) throw HTTPError(429, "Too many requests. Try again in a minute."); };
 
   // A certificate checked against the TIP-ID key valid at time `at` (the statement's own time

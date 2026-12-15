@@ -8,7 +8,7 @@ import { leafHash, mth, inclusionProof, consistencyProof, verifyConsistency } fr
 import { checkpoint as CKPT, witnessSig as WIT, library as LIB } from "../lib/signed.js";
 import { verifyVaultKeyEntry, verifyDeviceCert } from "../lib/keys.js";
 import { parseCertHeader, verifyRequestSig, MAX_SKEW_MS } from "../lib/request.js";
-import { b64, unb64, canon, te } from "../lib/util.js";
+import { b64, unb64, canon, te, parseStrict } from "../lib/util.js";
 
 const HTTPError = (s, m) => Object.assign(new Error(m), { status: s });
 
@@ -107,7 +107,7 @@ export async function createDirectory(cfg) {
       }
       const body = await readBody(req);
       if (req.method === "POST" && url.pathname === "/v1/dir/keys") {
-        let entry; try { ({ entry } = JSON.parse(new TextDecoder().decode(body))); } catch { throw HTTPError(400, "Bad JSON."); }
+        let entry; try { ({ entry } = parseStrict(body)); } catch { throw HTTPError(400, "Bad JSON."); }
         if (!TIP_ID_RE.test(entry?.body?.tip_id ?? "")) throw HTTPError(400, "Bad TIP-ID.");
         const ver = entry.body.version;
         if (!Number.isSafeInteger(ver) || ver < 1 || ver > 2 ** 31) throw HTTPError(400, "Bad version.");
@@ -127,7 +127,7 @@ export async function createDirectory(cfg) {
       }
       if (req.method === "POST" && url.pathname === "/v1/dir/library") {
         const a = await ownerAuth(req, url.pathname, body);
-        const { state } = JSON.parse(new TextDecoder().decode(body));
+        let state; try { ({ state } = parseStrict(body)); } catch { throw HTTPError(400, "Bad JSON."); }
         if (!LIB.verify(state, a.devicePub) || state.body.owner !== a.tipId) throw HTTPError(400, "Library state refused.");
         const libIdx = byTip.get("library|" + a.tipId) ?? [];
         if (libIdx.length >= (cfg.maxLibraryPerTip ?? 5000)) throw HTTPError(429, "Too many library states for this TIP-ID.");

@@ -16,10 +16,12 @@ import { backupQualifies, copiesWanted } from "../lib/places.js";
 import { createMembershipResolver } from "../server/membership.js";
 import { verifyDeviceCert } from "../lib/keys.js";
 import { parseCertHeader, verifyRequestSig, MAX_SKEW_MS } from "../lib/request.js";
-import { b64, unb64, randomBytes, concat } from "../lib/util.js";
+import { b64, unb64, randomBytes, concat, parseStrict } from "../lib/util.js";
 
 export const STATES = ["healthy", "late", "suspect", "lost"];
 const HTTPError = (status, message) => Object.assign(new Error(message), { status });
+// Strict JSON (spec section 8): no duplicate keys, integers only.
+const parseBody = (b) => { try { return parseStrict(b); } catch (e) { throw HTTPError(400, "That request is not valid JSON (" + e.message.replace(/^strict JSON: /, "") + ")."); } };
 
 export async function createCoordinator(cfg) {
   const dir = cfg.dataDir; await mkdir(join(dir, "objects"), { recursive: true }); await mkdir(join(dir, "notices"), { recursive: true });
@@ -402,7 +404,7 @@ export async function createCoordinator(cfg) {
       const body = req.method === "GET" ? new Uint8Array(0) : await readBody(req);
       const v = await ownerAuth(req, url.pathname + url.search, body);
       if (req.method === "POST" && url.pathname === "/v1/coord/objects") {
-        const b = JSON.parse(new TextDecoder().decode(body));
+        const b = parseBody(body);
         const o = await register({ ...b, owner: v.tipId });
         return send(200, summary(o));
       }
@@ -411,13 +413,13 @@ export async function createCoordinator(cfg) {
         return send(200, summary(o));
       }
       if (req.method === "POST" && seg[2] === "objects" && seg[3] && seg[4] === "changes") {
-        const b = JSON.parse(new TextDecoder().decode(body));
+        const b = parseBody(body);
         const r = await change({ object_id: seg[3], change: b.change, header: b.header ?? undefined, cert: parseCertHeader(req.headers["x-tip-vault-cert"]), devicePub: v.devicePub, tipId: v.tipId });
         return send(200, { seq: r.seq, head: r.head });
       }
       if (req.method === "GET" && url.pathname === "/v1/coord/notices") return send(200, { notices: await notices(v.tipId) });
       if (req.method === "POST" && seg[2] === "objects" && seg[4] === "delete") {
-        const b = JSON.parse(new TextDecoder().decode(body));
+        const b = parseBody(body);
         return send(200, { results: await deleteObject({ object_id: seg[3], tombstone: b.tombstone, cert: parseCertHeader(req.headers["x-tip-vault-cert"]) }) });
       }
       throw HTTPError(404, "Not found.");

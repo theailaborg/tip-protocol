@@ -55,6 +55,61 @@ export function canon(v) {
   throw new Error("canon: unsupported type " + typeof v);
 }
 
+// Strict JSON for anything that carries a signed statement (spec section 8): the same value
+// space as canon(). A duplicate key, a number that is not a safe integer (1.0, 1e3, -0, 2^53)
+// or a lone surrogate is refused, so two parsers can never read one message two ways.
+const RUN = /[^"\\\u0000-\u001f]*/y;
+export function parseStrict(text) {
+  if (typeof text !== "string") text = td.decode(text);
+  let i = 0, depth = 0;
+  const fail = (why) => { throw new Error("strict JSON: " + why + " at " + i); };
+  const ws = () => { while (i < text.length && " \t\n\r".includes(text[i])) i++; };
+  function str() {
+    let out = ""; i++;
+    for (;;) {
+      if (i >= text.length) fail("unterminated string");
+      const c = text.charCodeAt(i);
+      if (c === 34) { i++; break; }
+      if (c < 32) fail("control character in string");
+      if (c !== 92) { RUN.lastIndex = i; RUN.test(text); out += text.slice(i, RUN.lastIndex); i = RUN.lastIndex; continue; }
+      const e = text[i + 1]; i += 2;
+      if (e === "u") { if (!/^[0-9a-fA-F]{4}$/.test(text.slice(i, i + 4))) fail("bad escape"); out += String.fromCharCode(parseInt(text.slice(i, i + 4), 16)); i += 4; }
+      else { const m = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" }[e]; if (m == null) fail("bad escape"); out += m; }
+    }
+    if (!out.isWellFormed()) fail("lone surrogate");
+    return out;
+  }
+  function value() {
+    ws(); const c = text[i];
+    if (c === "{" || c === "[") { if (++depth > 64) fail("nested too deeply"); }
+    if (c === "{") {
+      i++; const o = {}; ws();
+      if (text[i] === "}") { i++; depth--; return o; }
+      for (;;) {
+        ws(); if (text[i] !== '"') fail("expected key");
+        const k = str(); if (Object.hasOwn(o, k)) fail("duplicate key " + JSON.stringify(k));
+        ws(); if (text[i++] !== ":") fail("expected colon");
+        Object.defineProperty(o, k, { value: value(), enumerable: true, writable: true, configurable: true });
+        ws(); if (text[i] === ",") { i++; continue; } if (text[i] === "}") { i++; depth--; return o; } fail("expected , or }");
+      }
+    }
+    if (c === "[") {
+      i++; const a = []; ws();
+      if (text[i] === "]") { i++; depth--; return a; }
+      for (;;) { a.push(value()); ws(); if (text[i] === ",") { i++; continue; } if (text[i] === "]") { i++; depth--; return a; } fail("expected , or ]"); }
+    }
+    if (c === '"') return str();
+    for (const [w, v] of [["true", true], ["false", false], ["null", null]]) if (text.startsWith(w, i)) { i += w.length; return v; }
+    const m = /^-?(0|[1-9][0-9]*)([.eE][-+0-9.eE]*)?/.exec(text.slice(i, i + 40));
+    if (!m) fail("unexpected character");
+    if (m[2]) fail("only integers are allowed");
+    const n = Number(m[0]); if (!Number.isSafeInteger(n) || Object.is(n, -0)) fail("only safe integers are allowed");
+    i += m[0].length; return n;
+  }
+  const v = value(); ws(); if (i !== text.length) fail("trailing data");
+  return v;
+}
+
 export async function sha256(data) { return new Uint8Array(await subtle.digest("SHA-256", typeof data === "string" ? te.encode(data) : data)); }
 
 export async function hkdf(ikm, salt, info, len = 32) {
