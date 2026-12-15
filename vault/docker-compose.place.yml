@@ -1,5 +1,9 @@
 # One TIP Vault storage place. Run on its own machine (not a validator host), with its own
 # disk and its own admin keys. Put HTTPS (Cloudflare or a reverse proxy) in front.
+# Storage: local disk by default. To keep the bytes on S3 or Azure Blob, set VAULT_STORE and
+# the matching variables below (README "Storage backends"). Secrets (AWS keys, the Azure
+# connection string) come from the shell or an env file kept off git, never from this file;
+# on AWS prefer an instance role so no key is stored at all.
 services:
   vault-gateway:
     build: .
@@ -26,5 +30,36 @@ services:
       VAULT_PLACE_BUDGET_BYTES: "${VAULT_PLACE_BUDGET_BYTES:-}"
       VAULT_BILLING_PUB: "${VAULT_BILLING_PUB:-}"
       VAULT_BRAKE_RSS_BYTES: "${VAULT_BRAKE_RSS_BYTES:-}"
+      # Where the bytes live: fs (this volume), s3 or azure.
+      VAULT_STORE: "${VAULT_STORE:-fs}"
+      # Copy 1, S3 Standard in the node's region (example values):
+      #   VAULT_STORE=s3 VAULT_S3_BUCKET=tip-vault-use1-copy1 VAULT_S3_REGION=us-east-1
+      #   VAULT_S3_STORAGE_CLASS=STANDARD
+      # Copy 2 on S3 Glacier Instant Retrieval with the 7-day lock (bucket made with Object Lock):
+      #   VAULT_S3_STORAGE_CLASS=GLACIER_IR VAULT_S3_LOCK_MODE=COMPLIANCE VAULT_S3_LOCK_DAYS=7
+      VAULT_S3_BUCKET: "${VAULT_S3_BUCKET:-}"
+      VAULT_S3_REGION: "${VAULT_S3_REGION:-}"
+      VAULT_S3_PREFIX: "${VAULT_S3_PREFIX:-}"   # empty: vault/<place id>/
+      VAULT_S3_STORAGE_CLASS: "${VAULT_S3_STORAGE_CLASS:-STANDARD}"
+      VAULT_S3_SMALL_STORAGE_CLASS: "${VAULT_S3_SMALL_STORAGE_CLASS:-STANDARD}"
+      VAULT_S3_HOT_BELOW_BYTES: "${VAULT_S3_HOT_BELOW_BYTES:-131072}"
+      VAULT_S3_PART_BYTES: "${VAULT_S3_PART_BYTES:-33554432}"
+      VAULT_S3_LOCK_MODE: "${VAULT_S3_LOCK_MODE:-}"
+      VAULT_S3_LOCK_DAYS: "${VAULT_S3_LOCK_DAYS:-0}"
+      # Only when not using an instance role. Passed through from the shell when set, never written here.
+      AWS_ACCESS_KEY_ID:
+      AWS_SECRET_ACCESS_KEY:
+      # Copy 2 on Azure Blob Cold (or Cool):
+      #   VAULT_STORE=azure VAULT_AZURE_CONTAINER=tip-vault-copy2 VAULT_AZURE_TIER=Cold
+      #   VAULT_AZURE_IMMUTABLE_DAYS=7   (container with version-level immutability support)
+      VAULT_AZURE_CONTAINER: "${VAULT_AZURE_CONTAINER:-}"
+      VAULT_AZURE_PREFIX: "${VAULT_AZURE_PREFIX:-}"   # empty: vault/<place id>/
+      VAULT_AZURE_TIER: "${VAULT_AZURE_TIER:-Cool}"
+      VAULT_AZURE_SMALL_TIER: "${VAULT_AZURE_SMALL_TIER:-Hot}"
+      VAULT_AZURE_HOT_BELOW_BYTES: "${VAULT_AZURE_HOT_BELOW_BYTES:-131072}"
+      VAULT_AZURE_BLOCK_BYTES: "${VAULT_AZURE_BLOCK_BYTES:-33554432}"
+      VAULT_AZURE_IMMUTABLE_DAYS: "${VAULT_AZURE_IMMUTABLE_DAYS:-0}"
+      # A secret: passed through from the shell when set, never written here.
+      VAULT_AZURE_CONNECTION_STRING:
 volumes:
   vault-data: {}
