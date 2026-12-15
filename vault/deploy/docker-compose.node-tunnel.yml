@@ -27,11 +27,10 @@ services:
     cap_drop: ["ALL"]
     # Compose 2.10 ignores oom_score_adj and this image has no shell to raise it itself.
     oom_score_adj: 500
-    deploy: { resources: { limits: { cpus: "0.25" } } }
+    deploy: { resources: { limits: { cpus: "0.25", memory: 128m, pids: 64 } } }
     cpu_shares: ${VAULT_CPU_SHARES:-256}
     mem_limit: 128m
     memswap_limit: 128m
-    pids_limit: 64
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
     labels: { org.theailab.tip-vault: "1", org.theailab.tip-vault.role: "tunnel" }
     networks: [vault]

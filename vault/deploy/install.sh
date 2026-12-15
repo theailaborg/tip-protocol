@@ -147,8 +147,8 @@ $DOCKER image inspect "$VAULT_IMAGE" >/dev/null 2>&1 || die "image $VAULT_IMAGE 
 # 9. Control role: keys and the places file
 if case ":$COMPOSE_FILE:" in *node-control*) true ;; *) false ;; esac; then
   kinds=""
-  for k in audit log; do [ -f "$VAULT_SECRETS_DIR/vault-$k-key.json" ] || kinds="$kinds $k"; done
-  case ",${COMPOSE_PROFILES:-}," in *,witness,*) [ -f "$VAULT_SECRETS_DIR/vault-witness-key.json" ] || kinds="$kinds witness" ;; esac
+  for k in audit log; do vault_file_exists "$VAULT_SECRETS_DIR/vault-$k-key.json" || kinds="$kinds $k"; done
+  case ",${COMPOSE_PROFILES:-}," in *,witness,*) vault_file_exists "$VAULT_SECRETS_DIR/vault-witness-key.json" || kinds="$kinds witness" ;; esac
   if [ -n "$kinds" ]; then
     [ "$MAKE_KEYS" = 1 ] || die "missing keys in $VAULT_SECRETS_DIR:$kinds. Rerun with --make-keys, or copy them in"
     make_vault_dir "$VAULT_SECRETS_DIR"
@@ -163,7 +163,7 @@ if case ":$COMPOSE_FILE:" in *node-control*) true ;; *) false ;; esac; then
     a="$(printf '%s' "$pub" | $DOCKER run --rm -i --network none "$VAULT_IMAGE" node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{process.stdout.write(JSON.parse(s).public_keys.audit?.sig_pub??"")}catch{}})' 2>/dev/null || true)"
     if [ -n "$a" ] && case "$(env_get VAULT_AUDIT_PUB)" in ''|*'<'*) true ;; *) false ;; esac; then env_set VAULT_AUDIT_PUB "$a"; ok "VAULT_AUDIT_PUB set from the new audit key"; fi
   fi
-  [ -f "$VAULT_CONFIG_DIR/places.json" ] || die "write $VAULT_CONFIG_DIR/places.json (see RUNBOOK.md), then rerun"
+  vault_file_exists "$VAULT_CONFIG_DIR/places.json" || die "write $VAULT_CONFIG_DIR/places.json (see RUNBOOK.md), then rerun"
   ok "control keys and places.json present"
   # The operations token for the copy 2 switch (POST /v1/coord/ops). The audit service keeps
   # only its SHA-256; the token stays in .env (mode 600) for switch-copy2.sh.

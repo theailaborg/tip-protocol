@@ -31,6 +31,8 @@ dc() { (cd "$DEPLOY_DIR" && clean_env $DOCKER compose --env-file "$ENV_FILE" "$@
 
 # Root for filesystem changes outside the user's own folders.
 as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi; }
+# A file in a folder only the vault user may enter (mode 700 or 711): ask as root when needed.
+vault_file_exists() { [ -f "$1" ] || as_root test -f "$1" 2>/dev/null; }
 
 # .env helpers. Values are written verbatim; keys are plain names.
 env_get() { [ -f "$ENV_FILE" ] || return 0; sed -n "s/^$1=//p" "$ENV_FILE" | tail -1 | sed -e 's/^"//' -e 's/"$//'; }
@@ -112,10 +114,13 @@ write_io_override() {
   [ -n "$dev1" ] || die "VAULT_IO_DEVICE is empty; set it to the disk under VAULT_DATA_ROOT"
   # Work out the services from the base files only, so a stale override never breaks parsing.
   files="$(env_get COMPOSE_FILE | tr ':' '\n' | grep -v '^io-limits.generated.yml$' | grep -v '^$' | sed 's/^/-f /' | paste -sd' ' -)"
+  local svcs
+  svcs="$(cd "$DEPLOY_DIR" && clean_env $DOCKER compose --env-file "$ENV_FILE" $files config --services 2>&1)" || die "docker compose could not read the vault files: $svcs"
+  [ -n "$svcs" ] || die "docker compose listed no vault services"
   {
     echo "# Written by install.sh or switch-copy2.sh on $(date -u +%Y-%m-%dT%H:%MZ). Do not edit; edit .env and rerun."
     echo "services:"
-    for svc in $(cd "$DEPLOY_DIR" && clean_env $DOCKER compose --env-file "$ENV_FILE" $files config --services 2>/dev/null); do
+    for svc in $svcs; do
       case "$svc" in vault-tunnel) continue ;; vault-place-2) dev="$dev2" ;; *) dev="$dev1" ;; esac
       [ -n "$dev" ] || continue
       cat <<YML
