@@ -191,8 +191,10 @@ Every header carries `suite`. A KEM change re-wraps file keys only. A bulk ciphe
 
 ```
 digest = "TIPVAULT-REQ-V2\n" || aud || "\n" || METHOD || "\n" || path || "\n" || b64(SHA-256(body)) || "\n" || ts || "\n" || nonce
-headers: x-tip-vault-cert (b64 canon cert), x-tip-vault-ts, x-tip-vault-nonce, x-tip-vault-sig, x-tip-vault-aud
+headers: x-tip-vault-cert (b64 canon cert), x-tip-vault-ts, x-tip-vault-nonce, x-tip-vault-sig, x-tip-vault-aud, x-tip-vault-body (b64(SHA-256(body)))
 ```
+
+A place checks the certificate and the signature over the headers, using the body hash in `x-tip-vault-body`, before it reads any body; it then reads the body (within the route's size limit) and refuses it unless it has that hash. Places allow 15 seconds for headers and 2 minutes for a whole request. Each service keeps its used nonces in memory, so after a restart it refuses any request signed before it started (a client simply signs again).
 
 `aud` names the service the request is for (a place id, `audit` or `keylog`), so one place cannot replay a request at another. Places, the audit service and the key log reject a time more than 5 minutes off, a reused nonce, an expired certificate, or a certificate whose identity key does not match the TIP-ID's current key from a read replica. Places check the time and signature headers before reading a body, cap requests in flight per address, and charge audit-service copies to the owner's allowance.
 

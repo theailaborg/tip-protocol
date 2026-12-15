@@ -67,13 +67,15 @@ export async function createDirectory(cfg) {
     const cert = parseCertHeader(req.headers["x-tip-vault-cert"] ?? "");
     const v = await verifyDeviceCert(cert, await cfg.identity(cert.body.tip_id), now()); if (!v.ok) throw HTTPError(401, v.why);
     const r = await verifyRequestSig({ method: req.method, path, body, headers: req.headers, devicePub: v.devicePub, aud: "keylog", now: now() }); if (!r.ok) throw HTTPError(401, r.why);
+    // The nonce list starts empty, so a request signed before this log started is refused (review B, CR-B-11).
+    if (r.ts < startedAt) throw HTTPError(401, "Request refused: it was signed before the key log started. Try again.");
     useNonce(r.nonce);
     return { ...v, cert };
   }
   const readBody = (req) => new Promise((res, rej) => { const ch = []; let n = 0; req.on("data", (c) => { n += c.length; if (n > 65536) { rej(HTTPError(413, "Too large.")); req.destroy(); } else ch.push(c); }); req.on("end", () => res(new Uint8Array(Buffer.concat(ch)))); req.on("error", rej); });
   const hits = new Map();
   const rateLimit = (key, max) => { const k = key + "|" + Math.floor(now() / 60000); const v = (hits.get(k) ?? 0) + 1; hits.set(k, v); if (hits.size > 50000) hits.clear(); if (v > max) throw HTTPError(429, "Too many requests. Try again in a minute."); };
-  const nonces = new Map();
+  const nonces = new Map(); const startedAt = now();
   const useNonce = (n) => { const t = now(); if (nonces.size > 100000) for (const [k, e] of nonces) if (e < t) nonces.delete(k); if (nonces.has(n)) throw HTTPError(401, "This request was already used."); nonces.set(n, t + 2 * MAX_SKEW_MS); };
   // Consistency proofs are cached per (from, to): the log only grows, so they never change.
   const proofCache = new Map();
@@ -81,7 +83,7 @@ export async function createDirectory(cfg) {
 
   const server = http.createServer(async (req, res) => {
     const send = (s, o) => { res.writeHead(s, { "content-type": "application/json", "access-control-allow-origin": cfg.corsOrigin ?? "*" }); res.end(JSON.stringify(o)); };
-    if (req.method === "OPTIONS") { res.writeHead(204, { "access-control-allow-origin": cfg.corsOrigin ?? "*", "access-control-allow-headers": "content-type, x-tip-vault-cert, x-tip-vault-ts, x-tip-vault-nonce, x-tip-vault-sig, x-tip-vault-aud", "access-control-allow-methods": "GET, POST, OPTIONS" }); return res.end(); }
+    if (req.method === "OPTIONS") { res.writeHead(204, { "access-control-allow-origin": cfg.corsOrigin ?? "*", "access-control-allow-headers": "content-type, x-tip-vault-cert, x-tip-vault-ts, x-tip-vault-nonce, x-tip-vault-sig, x-tip-vault-aud, x-tip-vault-body", "access-control-allow-methods": "GET, POST, OPTIONS" }); return res.end(); }
     try {
       const url = new URL(req.url, "http://x"); const seg = url.pathname.split("/").filter(Boolean);
       rateLimit(req.socket.remoteAddress ?? "", req.method === "GET" ? (cfg.getPerMinute ?? 600) : (cfg.postPerMinute ?? 30));
@@ -145,6 +147,7 @@ export async function createDirectory(cfg) {
       throw HTTPError(404, "Not found.");
     } catch (e) { send(e.status ?? 500, { error: e.status ? e.message : "Directory error." }); if (!e.status && !cfg.quiet) console.error(e); }
   });
+  server.headersTimeout = cfg.headersTimeoutMs ?? 15000; server.requestTimeout = cfg.requestTimeoutMs ?? 30000;
   await new Promise((r) => server.listen(cfg.port ?? 0, cfg.host ?? "127.0.0.1", r));
   return { server, port: server.address().port, append, latest, fresh, get size() { return leaves.length; }, close: () => new Promise((r) => server.close(r)) };
 }

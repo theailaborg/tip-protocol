@@ -9,6 +9,8 @@ import { identityBook, startPlaces, person, signInAgain } from "./helpers.js";
 import { createDirectory, createWitness } from "../directory/directory.js";
 import { createDirectoryClient } from "../lib/directory-client.js";
 import * as K from "../lib/keys.js";
+import http from "node:http";
+import { signRequest } from "../lib/request.js";
 import { createCoordinator } from "../coordinator/coordinator.js";
 import { wrapSealKeysForAudit } from "../lib/client.js";
 import * as S from "../lib/state.js";
@@ -139,4 +141,31 @@ test("CR-B-8: by default a checkpoint needs a majority of the configured witness
   await assert.rejects(one.acceptCheckpoint(cp), /witness/);
   const solo = createDirectoryClient({ url: dirUrl, logPub: logKey.publicKey, witnessPubs: [wKey.publicKey], now: () => clock });
   await solo.acceptCheckpoint(cp);
+});
+
+// ---------- requests (CR-B-9, CR-B-11)
+test("CR-B-9: a place checks the signature before reading a body, and sets server timeouts", async () => {
+  const P = net.places[0];
+  const h = await signRequest({ method: "PUT", path: "/v1/vault/library", body: new Uint8Array(0), deviceSk: ana.dev.secretKey, cert: ana.cert, aud: P.id });
+  h["x-tip-vault-sig"] = h["x-tip-vault-sig"].slice(0, -4) + "AAAA"; // a forged signature
+  const { port } = new URL(P.url);
+  const status = await new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port, method: "PUT", path: "/v1/vault/library", headers: { ...h, "content-length": 2_000_000 } }, (res) => { res.resume(); resolve(res.statusCode); req.destroy(); });
+    req.on("error", () => {});
+    req.write(new Uint8Array(1024)); // the rest of the body never comes
+    setTimeout(() => { req.destroy(); reject(new Error("the place waited for the body before checking the signature")); }, 3000);
+  });
+  assert.equal(status, 401);
+  assert.ok(P.gw.server.headersTimeout <= 15000 && P.gw.server.requestTimeout > 0 && P.gw.server.requestTimeout <= 120000);
+});
+
+test("CR-B-11: a request signed before a service started is refused", async () => {
+  const fresh = await startPlaces(1, book);
+  cleanup.push(() => fresh.stop());
+  const P = fresh.places[0];
+  const h = await signRequest({ method: "GET", path: "/v1/vault/library", body: new Uint8Array(0), deviceSk: ana.dev.secretKey, cert: ana.cert, aud: P.id, now: Date.now() - 60_000 });
+  const r = await fetch(P.url + "/v1/vault/library", { headers: h });
+  assert.equal(r.status, 401);
+  assert.match((await r.json()).error, /before this place started/);
+  assert.equal((await fetch(P.url + "/v1/vault/library", { headers: await signRequest({ method: "GET", path: "/v1/vault/library", body: new Uint8Array(0), deviceSk: ana.dev.secretKey, cert: ana.cert, aud: P.id }) })).status, 200);
 });

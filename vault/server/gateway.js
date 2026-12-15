@@ -98,21 +98,26 @@ export async function createGateway(cfg) {
     return v;
   }
 
-  async function authenticate(req, path, body) {
+  // The signature is checked over the headers, with the body hash the request names, before any
+  // body is read; the body read afterwards must have that hash (review B, CR-B-9). A request
+  // signed before this place started is refused, since the nonce list starts empty (CR-B-11).
+  const startedAt = now();
+  async function authenticate(req, path, bodyHash) {
     const h = req.headers;
+    const fresh = (r) => { if (r.ts < startedAt) throw HTTPError(401, "Request refused: it was signed before this place started. Try again."); };
     if (h["x-tip-vault-service"] === "audit") {
       if (!auditPub) throw HTTPError(401, "Service access is not configured.");
-      const r = await verifyRequestSig({ method: req.method, path, body, headers: h, devicePub: auditPub, aud: placeId, now: now() });
+      const r = await verifyRequestSig({ method: req.method, path, bodyHash, headers: h, devicePub: auditPub, aud: placeId, now: now() });
       if (!r.ok) throw HTTPError(401, "Service signature refused: " + r.why + ".");
-      useNonce(r.nonce, r.ts);
+      fresh(r); useNonce(r.nonce, r.ts);
       return { service: true };
     }
     if (!h["x-tip-vault-cert"]) throw HTTPError(401, "Sign in to your vault first.");
     let cert; try { cert = parseCertHeader(h["x-tip-vault-cert"]); } catch { throw HTTPError(401, "Unreadable certificate."); }
     const v = await certNow(cert);
-    const r = await verifyRequestSig({ method: req.method, path, body, headers: h, devicePub: v.devicePub, aud: placeId, now: now() });
+    const r = await verifyRequestSig({ method: req.method, path, bodyHash, headers: h, devicePub: v.devicePub, aud: placeId, now: now() });
     if (!r.ok) throw HTTPError(401, "Request refused: " + r.why + ".");
-    useNonce(r.nonce, r.ts);
+    fresh(r); useNonce(r.nonce, r.ts);
     return { tipId: v.tipId, devicePub: v.devicePub, cert };
   }
   function useNonce(n, ts) {
@@ -183,9 +188,13 @@ export async function createGateway(cfg) {
     if (m !== "GET") { const why = precheck(req.headers, now()); if (why) throw HTTPError(401, "Request refused: " + why + "."); }
     const isSegPut = m === "PUT" && seg[2] === "objects" && seg[4] === "segments";
     const limit = isSegPut ? SEG_LARGE + TAG : seg[4] === "thumb" ? 65536 + 64 : 2 * 2 ** 20;
-    const body = m === "GET" ? new Uint8Array(0) : await readBody(req, limit);
-    const a = await authenticate(req, path + url.search, body);
+    const EMPTY = "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"; // b64(SHA-256(""))
+    const bodyHash = m === "GET" ? EMPTY : String(req.headers["x-tip-vault-body"] ?? "");
+    if (!/^[A-Za-z0-9_-]{43}$/.test(bodyHash)) throw HTTPError(401, "Request refused: missing body hash.");
+    const a = await authenticate(req, path + url.search, bodyHash);
     rateLimit((a.tipId ?? "svc") + "|" + ip, a.service ? 100000 : 600);
+    const body = m === "GET" ? new Uint8Array(0) : await readBody(req, limit);
+    if (m !== "GET" && b64(await sha256(body)) !== bodyHash) throw HTTPError(400, "The body does not match its signed hash.");
 
     if (m === "PUT" && seg[2] === "account" && seg.length === 3) {
       const { record } = parseJson(body);
@@ -513,7 +522,7 @@ export async function createGateway(cfg) {
 
   const server = http.createServer(async (req, res) => {
     res.setHeader("access-control-allow-origin", cfg.corsOrigin ?? "*");
-    res.setHeader("access-control-allow-headers", "content-type, x-tip-vault-cert, x-tip-vault-ts, x-tip-vault-nonce, x-tip-vault-sig, x-tip-vault-aud");
+    res.setHeader("access-control-allow-headers", "content-type, x-tip-vault-cert, x-tip-vault-ts, x-tip-vault-nonce, x-tip-vault-sig, x-tip-vault-aud, x-tip-vault-body");
     res.setHeader("access-control-allow-methods", "GET, PUT, POST, DELETE, OPTIONS");
     if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
     const ip = req.socket.remoteAddress ?? "";
@@ -530,6 +539,9 @@ export async function createGateway(cfg) {
     } finally { const v = (inflight.get(ip) ?? 1) - 1; if (v <= 0) inflight.delete(ip); else inflight.set(ip, v); inflightAll--; }
   });
   const sweeper = setInterval(() => sweep().catch(() => {}), cfg.sweepMs ?? 60000); sweeper.unref?.();
+  // Slow senders cannot hold a connection open: headers within 15 s, a whole request (at most a
+  // 4 MiB segment) within 2 minutes (review B, CR-B-9).
+  server.headersTimeout = cfg.headersTimeoutMs ?? 15000; server.requestTimeout = cfg.requestTimeoutMs ?? 120000;
   await new Promise((r) => server.listen(cfg.port ?? 0, cfg.host ?? "127.0.0.1", r));
   return { server, store, brake, sweep, port: server.address().port, async close() { clearInterval(sweeper); brake.stop?.(); await new Promise((r) => server.close(r)); } };
 }
