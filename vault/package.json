@@ -10,6 +10,9 @@
   },
   "scripts": {
     "test": "node --test --test-concurrency=1 test/*.test.js",
+    "test:s3": "node scripts/test-backend.js s3",
+    "test:azure": "node scripts/test-backend.js azure",
+    "test:all": "npm test && npm run test:s3 && npm run test:azure",
     "gateway": "node server/gateway.js",
     "coordinator": "node coordinator/coordinator.js",
     "directory": "node directory/directory.js",
