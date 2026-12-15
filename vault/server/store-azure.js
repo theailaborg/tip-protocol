@@ -4,12 +4,25 @@
 // Sign-in: a connection string (VAULT_AZURE_CONNECTION_STRING, a secret, from the environment
 // or a secret file), or an account URL with a managed identity when the optional
 // @azure/identity package is installed.
+//
+// Encryption layers (README "Encryption layers"): every byte here is already AES-256-GCM
+// ciphertext made on the owner's device. Azure Storage Service Encryption (AES-256, always on,
+// cannot be switched off) is the second layer. Azure Key Vault is not used, and no vault file
+// key ever reaches Azure. Only HTTPS endpoints are accepted (plain HTTP only for Azurite on
+// this machine); the storage account must also require secure transfer and TLS 1.2 or later.
 import { BlobServiceClient } from "@azure/storage-blob";
 import { createObjectStore } from "./store-object.js";
 
 export const AZURE_TIERS = ["Hot", "Cool", "Cold"];
 const MiB = 1024 * 1024;
 const notFound = (e) => e?.statusCode === 404;
+
+// HTTPS only. A loopback http endpoint is allowed for Azurite and nothing else.
+export function checkBlobUrl(url) {
+  let u; try { u = new URL(url); } catch { throw new Error("the Azure blob endpoint is not a URL"); }
+  const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(u.hostname);
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && loopback)) throw new Error("the Azure blob endpoint must use https (plain http only for Azurite on 127.0.0.1)");
+}
 
 async function serviceClient(cfg) {
   if (cfg.connectionString) return BlobServiceClient.fromConnectionString(cfg.connectionString);
@@ -26,6 +39,7 @@ export async function azureBackend(cfg) {
   for (const t of [tier, smallTier]) if (!AZURE_TIERS.includes(t)) throw new Error(`unknown Azure access tier ${t}`);
   if (blockBytes < 1 * MiB || blockBytes > 4000 * MiB) throw new Error("VAULT_AZURE_BLOCK_BYTES must be 1 MiB to 4000 MiB");
   const svc = cfg.serviceClient ?? (await serviceClient(cfg));
+  checkBlobUrl(svc.url);
   const cc = svc.getContainerClient(container);
   const blob = (k) => cc.getBlockBlobClient(prefix + k);
   // Version-level WORM: the container (or account) must have version-level immutability

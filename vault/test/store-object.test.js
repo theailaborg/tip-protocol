@@ -145,6 +145,7 @@ test("S3: the storage class, the 7-day lock and multipart parts are on the wire;
   const h = (r, k) => r.headers[k] ?? r.headers[k.toLowerCase()];
   assert.equal(h(create, "x-amz-storage-class"), "GLACIER_IR");
   assert.equal(h(create, "x-amz-object-lock-mode"), "COMPLIANCE");
+  assert.equal(h(create, "x-amz-server-side-encryption"), "AES256", "SSE-S3 asked for explicitly, never KMS");
   const until = Date.parse(h(create, "x-amz-object-lock-retain-until-date"));
   assert.ok(Math.abs(until - (Date.now() + 7 * 86400e3)) < 60e3, "locked for 7 days");
   assert.ok(create.path.endsWith("/vault/p1/data/x"), "the key carries the prefix");
@@ -155,13 +156,14 @@ test("S3: the storage class, the 7-day lock and multipart parts are on the wire;
   await be.putSmall("meta/x.json", new Uint8Array(10), "application/json");
   assert.equal(h(reqs[0], "x-amz-storage-class"), "STANDARD", "small records stay on the hot class");
   assert.equal(h(reqs[0], "x-amz-object-lock-mode"), undefined, "records that change are not locked");
+  assert.equal(h(reqs[0], "x-amz-server-side-encryption"), "AES256");
   reqs.length = 0;
   const b = await be.getRange("data/x", 65536, 131072);
   assert.equal(b.length, 65536);
   assert.equal(h(reqs[0], "range"), "bytes=65536-131071");
 });
 
-test("the factory picks fs by default and refuses unknown backends or classes", async () => {
+test("the factory picks fs by default and refuses unknown backends, classes and plain-http endpoints", async () => {
   const dir = await mkdtemp(join(tmpdir(), "tip-vault-factory-"));
   try {
     const s = await createStore({ env: {}, dataDir: dir });
@@ -169,6 +171,11 @@ test("the factory picks fs by default and refuses unknown backends or classes", 
     await assert.rejects(createStore({ env: { VAULT_STORE: "ftp" }, dataDir: dir }), /fs, s3 or azure/);
     await assert.rejects(createStore({ env: { VAULT_STORE: "s3", VAULT_S3_BUCKET: "b", VAULT_S3_STORAGE_CLASS: "DEEP_ARCHIVE" }, dataDir: dir }), /storage class/);
     await assert.rejects(createStore({ env: { VAULT_STORE: "azure", VAULT_AZURE_CONTAINER: "c", VAULT_AZURE_TIER: "Archive", VAULT_AZURE_CONNECTION_STRING: "UseDevelopmentStorage=true" }, dataDir: dir }), /access tier/);
+    // HTTPS only; plain http is accepted only for an emulator on this machine.
+    await assert.rejects(createStore({ env: { VAULT_STORE: "s3", VAULT_S3_BUCKET: "b", VAULT_S3_ENDPOINT: "http://s3.example.com" }, dataDir: dir }), /https/);
+    await assert.rejects(createStore({ env: { VAULT_STORE: "azure", VAULT_AZURE_CONTAINER: "c", VAULT_AZURE_CONNECTION_STRING: "DefaultEndpointsProtocol=http;AccountName=acct;AccountKey=AAAA;EndpointSuffix=core.windows.net" }, dataDir: dir }), /https/);
+    assert.ok(await createStore({ env: { VAULT_STORE: "s3", VAULT_S3_BUCKET: "b", VAULT_S3_REGION: "us-east-1", VAULT_S3_ENDPOINT: "https://s3.us-east-1.amazonaws.com" }, dataDir: dir }));
+    assert.ok(await createStore({ env: { VAULT_STORE: "azure", VAULT_AZURE_CONTAINER: "c", VAULT_AZURE_CONNECTION_STRING: "DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=AAAA;EndpointSuffix=core.windows.net" }, dataDir: dir }));
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
