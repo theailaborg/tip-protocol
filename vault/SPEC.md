@@ -242,6 +242,36 @@ A file asks for 1 to 3 copies. One copy is allowed only where that place keeps a
 
 A place can be approved-only. It then keeps vaults and files only for TIP-IDs its operator approved, or for members of an organization it approved (from that organization's roster). It refuses everyone else's uploads and account records, and refuses copies the audit service relays for a creator it has not approved. The audit service asks such a place before placing a copy there and never copies to it for a creator it has not approved, even when no other place is left in the chosen regions. Operators approve and remove TIP-IDs with the place's admin token (`POST /v1/vault/admin/access`), and the list is kept on the place's disk. The page asks each approved-only place whether it keeps files for the signed-in TIP-ID and shows the others as needing approval.
 
+## 14a. Places on object storage, and what they cost
+
+A place may keep its bytes on Amazon S3 or Azure Blob Storage instead of its own disk (`server/store-s3.js`, `server/store-azure.js`, shared logic in `server/store-object.js`). Nothing above changes: the place answers the same requests with the same bytes. Plan for TIP node machines (2026-12-14): copy 1 on S3 Standard in the node's region; copy 2, which can be switched off, on a cool tier (Azure Blob Cold or Cool, or S3 Glacier Instant Retrieval or Standard-IA).
+
+Two prices set the layout. Azure Cold bills USD 0.18 per 10,000 write operations and a 90-day minimum. S3 Standard-IA and Glacier Instant Retrieval bill any object under 128 KB as 128 KB. A copy stored as one object per 1 or 4 MiB segment would pay a write per segment and turn every small part into a 128 KB object, so a place never does that.
+
+Objects per stored file, whatever its size:
+
+| Object | Holds | Tier | Written |
+|---|---|---|---|
+| `data/<id>` | all sealed segments back to back, segment i at byte i * (seg + 16) | the configured cool tier; the hot tier when under 128 KiB | once, when the file completes |
+| `aux/<id>` | segment table, thumbnail and audit leaves, packed (magic `TVX1`, a JSON layout, then the bytes) | hot | once, when the file completes |
+| `meta/<id>.json` | header, receipt, record, history, shares, state | hot | at upload start, at completion, and on each change |
+
+Account records (`acct/`) and tombstones (`tomb/`) are small hot objects too. While a file uploads, its segments, table and thumbnail wait on the place's own disk and cost no cloud request.
+
+Requests, for a file of S bytes with part (or block) size P (default 32 MiB):
+
+| Action | Cool tier | Hot tier |
+|---|---|---|
+| Upload and complete | 1 write when S <= P; otherwise ceil(S/P) parts plus 2 (S3: create and complete) or plus 1 (Azure: block list) | about 3 writes (record at start, aux, record at completion) and 1 or 2 reads that find nothing |
+| Download | 1 ranged read per segment (n = ceil(S / seg)); the table and thumbnail come from aux, usually from memory | 0 to 2 reads |
+| One audit sample of k blocks | k ranged reads of 64 KiB (an audit block is read in one request even across a segment edge) | 0 or 1 read (leaves) |
+| Change to history or shares | none | 1 write |
+| Purge after deletion | 1 delete | 2 deletes |
+
+So a 1 GiB file is 1 cool object and 34 write requests on S3 (32 parts) or 33 on Azure, instead of 1,024 objects and 1,024 writes. On Azure Cold that is 33 x 0.18 / 10,000 = USD 0.0006 for the whole file. Daily audits at the default k = 32 read 2 MiB per copy per day; the read and retrieval prices of each tier are not fixed here and must be filled in (as named variables: price per 10,000 cool reads, price per GB retrieved) before any cost model uses them.
+
+Rules that follow: one gateway owns a prefix; versioning and a lifecycle rule for old versions are required, because records are rewritten on every change; the 7-day deletion lock (section 14) is S3 Object Lock retention or Azure version-level immutability on `data/` and `aux/`, and the bucket keeps a locked version after a purge until its date; deleting a cool object before its minimum storage time (Azure Cool 30 days, Cold 90; S3 Standard-IA 30, Glacier IR 90) is billed to that minimum.
+
 ## 15. Known limits (alpha)
 
 - The browser vault page receives the TIP-ID identity secret key from the existing key helper to sign the device certificate, as a hex string that cannot be wiped. The spec's target is that the identity side (plugin or app) signs the certificate from the fixed template and the vault page never sees the identity key.
