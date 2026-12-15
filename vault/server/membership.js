@@ -5,8 +5,16 @@
 // a change made while someone was an editor still checks out after they leave.
 const TIP_ID_RE = /^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/;
 
+// The node sends these times as ISO text ("2026-10-09T15:43:28.952Z"); tests and older rosters use
+// epoch milliseconds. Both are read; anything else counts as no time, so the row is not active.
+export function timeOf(v) {
+  if (typeof v === "number") return Number.isFinite(v) ? v : NaN;
+  if (typeof v === "string" && v.trim() !== "") { const n = /^\d+$/.test(v.trim()) ? Number(v) : Date.parse(v); return Number.isFinite(n) ? n : NaN; }
+  return NaN;
+}
 export function rowActiveAt(r, at) {
-  const from = Number(r?.accepted_at), to = r?.removed_at == null ? null : Number(r.removed_at);
+  const from = timeOf(r?.accepted_at), to = r?.removed_at == null ? null : timeOf(r.removed_at);
+  if (to != null && !Number.isFinite(to)) return false;
   return Number.isFinite(from) && from <= at && (to == null || at < to);
 }
 
