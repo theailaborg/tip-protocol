@@ -252,9 +252,9 @@ export async function createCoordinator(cfg) {
       let slot;
       try { slot = nextSlot(o); } catch { o.events.push({ at: now(), what: "every copy slot is used; no more repairs for this file" }); break; }
       try {
-        if (budget && (budget.copies <= 0 || budget.bytes <= 0)) { o.repair_waiting = o.repair_waiting ?? now(); break; }
+        // The budget is taken before the copy starts, so passes working in parallel share it.
+        if (budget) { if (budget.copies <= 0 || budget.bytes <= 0) { o.repair_waiting = o.repair_waiting ?? now(); break; } budget.copies--; budget.bytes -= (source.n_blocks ?? 1) * 65536; }
         const r = await copy(o, source, dst, slot);
-        if (budget) { budget.copies--; budget.bytes -= r.n_blocks * 65536; }
         const c = { place_id: dst.id, slot, state: "healthy", misses: 0, last_ok: now(), last_audit: now(), ...r }; c.signed = signRoot(o, c);
         o.copies.push(c); o.events.push({ at: now(), what: `copied to ${dst.id}` }); delete o.repair_waiting;
       } catch (e) {
@@ -321,34 +321,95 @@ export async function createCoordinator(cfg) {
     return out;
   }
 
-  async function auditAll({ seedPrefix = b64(randomBytes(16)) } = {}) {
+  // ---------- audit passes
+  // The daily pass audits a rotating sample, not every copy of every file: each copy falls on one
+  // day of an N-day cycle (default 30) by a hash of its file and place, plus a small random sample
+  // each day (default 1%), plus every copy whose last audit failed or is older than N days. Files
+  // are worked on a few at a time (bounded concurrency) and each place has a daily budget of audit
+  // requests; a copy over the budget waits for the next day and is not counted as a miss. So the
+  // cost follows the sample, not the bytes stored (SPEC section 14a). Each audit is still the same
+  // Merkle challenge (k random 64 KiB blocks against the root this service signed).
+  const DAY = 86400e3;
+  const cycleDays = Math.max(1, Math.floor(cfg.auditCycleDays ?? 30));
+  const sampleRate = Math.min(1, Math.max(0, cfg.auditSampleRate ?? 0.01));
+  const concurrency = Math.max(1, Math.floor(cfg.auditConcurrency ?? 4));
+  const requestsPerDay = cfg.placeAuditRequestsPerDay ?? 20000;
+  const spent = new Map();
+  function takeRequest(placeId) {
+    const day = Math.floor(now() / DAY), k = placeId + "|" + day, v = spent.get(k) ?? 0;
+    const cap = places.get(placeId)?.audit_requests_per_day ?? requestsPerDay;
+    if (v >= cap) return false;
+    spent.set(k, v + 1); if (spent.size > 4096) for (const key of spent.keys()) if (!key.endsWith("|" + day)) spent.delete(key);
+    return true;
+  }
+  const bucketOf = (id, placeId) => createHash("sha256").update(id + "|" + placeId).digest().readUInt32BE(0) % cycleDays;
+  function dueToday(o, c) {
+    if (c.state !== "healthy") return "follow-up";
+    const last = c.last_audit ?? c.last_ok ?? 0, t = now();
+    if (t - last >= cycleDays * DAY) return "overdue";
+    if (t - last >= DAY / 2 && bucketOf(o.object_id, c.place_id) === Math.floor(t / DAY) % cycleDays) return "rotation";
+    if (sampleRate > 0 && randomBytes(4).reduce((a, x) => a * 256 + x, 0) / 2 ** 32 < sampleRate) return "random";
+    return null;
+  }
+  async function inPool(items, n, fn) {
+    let i = 0;
+    const run = async () => { while (i < items.length) { const x = items[i++]; try { await fn(x); } catch (e) { log("audit pass error", x, e?.message ?? e); } } };
+    await Promise.all(Array.from({ length: Math.min(n, items.length) }, run));
+  }
+  let lastPass = null;
+  async function pass({ select, seedPrefix = b64(randomBytes(16)), kind }) {
     const report = []; const budget = repairBudget(); repairSoon = false;
-    for (const id of await all()) {
-      let o = await load(id); if (!o) continue;
-      if (o.tombstoned) { if (o.tombstone?.tombstone && o.tombstone_pending?.length) await pushTombstone(o, o.tombstone_pending); if (o.state?.deleted) await pushChanges(o); continue; }
+    const stats = { kind, started: now(), files: 0, audits: 0, deferred: 0, requests: {} };
+    await inPool(await all(), concurrency, async (id) => {
+      let o = await load(id); if (!o) return; stats.files++;
+      if (o.tombstoned) { if (o.tombstone?.tombstone && o.tombstone_pending?.length) await pushTombstone(o, o.tombstone_pending); if (o.state?.deleted) await pushChanges(o); return; }
       if (o.copies.some((c) => c.state !== "lost" && (c.seq ?? 0) < o.state.seq)) await pushChanges(o);
+      const results = [];
       for (const c of o.copies.filter((x) => x.state !== "lost")) {
+        if (!select(o, c)) continue;
+        if (!takeRequest(c.place_id)) { stats.deferred++; continue; }
+        stats.audits++; stats.requests[c.place_id] = (stats.requests[c.place_id] ?? 0) + 1;
         const r = await auditOne(o, c, seedPrefix + "|" + id + "|" + c.place_id);
-        if (r.deleted) { o = await load(id); break; }
-        if (r.ok) { c.state = "healthy"; c.misses = 0; c.last_ok = now(); }
-        else {
-          c.misses++; c.last_why = r.why;
-          const age = now() - (c.last_ok ?? 0);
-          c.state = r.gone || c.misses >= 3 ? "lost" : (c.misses >= 2 || age > 72 * 3600e3) ? "suspect" : "late";
-          o.events.push({ at: now(), what: `${c.place_id} ${c.state}: ${r.why}` });
-        }
-        report.push({ object_id: id, place_id: c.place_id, state: c.state, why: r.why });
+        if (r.deleted) return;
+        results.push({ place_id: c.place_id, slot: c.slot, r });
       }
-      await save(o);
+      if (results.length) {
+        // Results are written to the file's latest record under its lock, so a change made
+        // while the audit was out is kept.
+        const release = await lockFile(id);
+        try {
+          o = await load(id); if (!o) return;
+          for (const { place_id, slot, r } of results) {
+            const c = o.copies.find((x) => x.place_id === place_id && x.slot === slot); if (!c) continue;
+            c.last_audit = now();
+            if (r.ok) { c.state = "healthy"; c.misses = 0; c.last_ok = now(); delete c.first_miss; }
+            else {
+              // How long a copy has been failing counts from its first failed audit, not from its
+              // last good one, since a sampled copy may not have been asked for weeks.
+              c.misses = (c.misses ?? 0) + 1; c.last_why = r.why; c.first_miss = c.first_miss ?? now();
+              const age = now() - c.first_miss;
+              c.state = r.gone || c.misses >= 3 ? "lost" : (c.misses >= 2 || age > 72 * 3600e3) ? "suspect" : "late";
+              o.events.push({ at: now(), what: `${c.place_id} ${c.state}: ${r.why}` });
+            }
+            report.push({ object_id: id, place_id: c.place_id, state: c.state, why: r.why });
+          }
+          await save(o);
+        } finally { release(); }
+      }
       // The one-place rule is checked on every pass: if the place's backup stops qualifying, the
       // file gets a second copy (security review round 3, finding 7).
       // The operations switch is read here too: copy 2 off keeps one place (where its backup
       // qualifies), copy 2 back on re-copies missing files at the repair rate limit.
       if (!o.tombstoned) { const w = wantNow(o); if (w !== o.want) { o.events.push({ at: now(), what: `copies wanted now ${w}` }); o.want = w; await save(o); } }
       if (!o.tombstoned && o.copies.filter((c) => c.state !== "lost").length < o.want) await fill(o, budget);
-    }
+    });
+    stats.finished = now(); lastPass = stats;
     return report;
   }
+  // Every live copy of every file (tests, a manual check after an incident).
+  const auditAll = (opts = {}) => pass({ ...opts, kind: "full", select: () => true });
+  // The scheduled daily pass: the rotating sample.
+  const auditSample = (opts = {}) => pass({ ...opts, kind: "sample", select: dueToday });
 
   // ---------- deletion: the owner's signed tombstone goes to every place, and repair stops
   async function deleteObject({ object_id, tombstone, cert }) {
@@ -471,7 +532,7 @@ export async function createCoordinator(cfg) {
     try {
       const url = new URL(req.url, "http://x"); const seg = url.pathname.split("/").filter(Boolean);
       rateLimit(req.socket.remoteAddress ?? "", cfg.ipPerMinute ?? 600);
-      if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label, backup_ok: backupQualifies(p, now()).ok, standby: standby(p) })), copies: { target: maxWant, second_copy: ops.second_copy, second_copy_off_for: ops.second_copy_off_for }, kem_pub: b64(cfg.kemPub), sig_pub: b64(cfg.sigPub) });
+      if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label, backup_ok: backupQualifies(p, now()).ok, standby: standby(p) })), copies: { target: maxWant, second_copy: ops.second_copy, second_copy_off_for: ops.second_copy_off_for }, audits: { cycle_days: cycleDays, sample_rate: sampleRate, concurrency, requests_per_place_per_day: requestsPerDay, last_pass: lastPass }, kem_pub: b64(cfg.kemPub), sig_pub: b64(cfg.sigPub) });
       // The VP server reads a person's notices for their Inbox with its own token (hash
       // configured here, never the token), only after its own sign-in check for that person.
       if (req.method === "GET" && seg[2] === "notices" && seg[3] && req.headers["x-tip-vault-relay"] != null) {
@@ -533,8 +594,8 @@ export async function createCoordinator(cfg) {
   server.headersTimeout = cfg.headersTimeoutMs ?? 15000; server.requestTimeout = cfg.requestTimeoutMs ?? 60000;
   await new Promise((r) => server.listen(cfg.port ?? 0, cfg.host ?? "127.0.0.1", r));
   let timer = null;
-  if (cfg.auditEveryMs) { timer = setInterval(() => auditAll().catch((e) => log("audit error", e)), cfg.auditEveryMs); timer.unref?.(); }
-  return { server, port: server.address().port, register, fill, auditAll, auditOne, deleteObject, setOps, get ops() { return { ...ops }; }, copyState, applyTombstone, learnDeletion, reconcile, change, pushChanges, notices, load, save, summary, choosePlaces, async close() { clearInterval(timer); await new Promise((r) => server.close(r)); } };
+  if (cfg.auditEveryMs) { timer = setInterval(() => auditSample().catch((e) => log("audit error", e)), cfg.auditEveryMs); timer.unref?.(); }
+  return { server, port: server.address().port, register, fill, auditAll, auditSample, dueToday, get lastPass() { return lastPass; }, auditOne, deleteObject, setOps, get ops() { return { ...ops }; }, copyState, applyTombstone, learnDeletion, reconcile, change, pushChanges, notices, load, save, summary, choosePlaces, async close() { clearInterval(timer); await new Promise((r) => server.close(r)); } };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -542,6 +603,6 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const { createIdentityResolver } = await import("../server/identity.js");
   const env = process.env; const k = JSON.parse(readFileSync(env.VAULT_AUDIT_KEY_FILE, "utf8"));
   const places = JSON.parse(readFileSync(env.VAULT_PLACES_FILE, "utf8"));
-  const c = await createCoordinator({ dataDir: env.VAULT_DATA_DIR ?? "./audit", places, sigSk: unb64(k.sig_sk), sigPub: unb64(k.sig_pub), kemSk: unb64(k.kem_sk), kemPub: unb64(k.kem_pub), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), relayTokenSha256: env.VAULT_RELAY_TOKEN_SHA256, identityUrl: env.VAULT_IDENTITY_URL, port: Number(env.VAULT_PORT ?? 7670), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN, auditEveryMs: Number(env.VAULT_AUDIT_EVERY_MS ?? 24 * 3600 * 1000), copies: env.VAULT_COPIES ? Number(env.VAULT_COPIES) : undefined, opsTokenSha256: env.VAULT_OPS_TOKEN_SHA256, ops: env.VAULT_SECOND_COPY === "off" ? { second_copy: false } : undefined, auditBlocks: Number(env.VAULT_AUDIT_BLOCKS ?? 32), log: (...a) => console.log("[vault audit]", ...a) });
+  const c = await createCoordinator({ dataDir: env.VAULT_DATA_DIR ?? "./audit", places, sigSk: unb64(k.sig_sk), sigPub: unb64(k.sig_pub), kemSk: unb64(k.kem_sk), kemPub: unb64(k.kem_pub), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), relayTokenSha256: env.VAULT_RELAY_TOKEN_SHA256, identityUrl: env.VAULT_IDENTITY_URL, port: Number(env.VAULT_PORT ?? 7670), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN, auditEveryMs: Number(env.VAULT_AUDIT_EVERY_MS ?? 24 * 3600 * 1000), copies: env.VAULT_COPIES ? Number(env.VAULT_COPIES) : undefined, opsTokenSha256: env.VAULT_OPS_TOKEN_SHA256, ops: env.VAULT_SECOND_COPY === "off" ? { second_copy: false } : undefined, auditBlocks: Number(env.VAULT_AUDIT_BLOCKS ?? 32), auditCycleDays: env.VAULT_AUDIT_CYCLE_DAYS ? Number(env.VAULT_AUDIT_CYCLE_DAYS) : undefined, auditSampleRate: env.VAULT_AUDIT_SAMPLE_RATE ? Number(env.VAULT_AUDIT_SAMPLE_RATE) : undefined, auditConcurrency: env.VAULT_AUDIT_CONCURRENCY ? Number(env.VAULT_AUDIT_CONCURRENCY) : undefined, placeAuditRequestsPerDay: env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY ? Number(env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY) : undefined, log: (...a) => console.log("[vault audit]", ...a) });
   console.log(`[vault audit] listening on ${c.port}, ${places.length} places`);
 }
