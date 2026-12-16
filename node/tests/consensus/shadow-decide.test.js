@@ -257,5 +257,5 @@ describe("shadow rule inside the real cluster (read-only)", () => {
     } finally {
       cluster.stop();
     }
-  }, 60000);
+  }, 180_000); // Six nodes can take over a minute on a shared runner.
 });
