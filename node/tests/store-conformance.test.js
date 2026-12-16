@@ -850,7 +850,8 @@ describe.each(STORES)("store contract: %s", (storeName, makeDag, caps) => {
     ];
     const ct = {};
     for (const [k, at, extras, urls] of rows) {
-      ct[k] = uniq("ct-" + k);
+      // Base-36 timestamps in searchable IDs can match "ab" or "42".
+      ct[k] = `ct-${k}`;
       dag.saveContent(contentRec(ct[k], me, { registered_at: at, extras, registered_urls: urls }));
     }
     dag.saveContent(contentRec(uniq("ct-theirs"), other, { registered_at: NOV1 + H, extras: { email: {} } }));
