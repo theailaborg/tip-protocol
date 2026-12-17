@@ -145,7 +145,7 @@ test("share through the history: every copy gets it; the reader adopts a lock, t
   assert.ok(equal((await ana.client.download({ place: places[2], id: up.object_id, identity: ana.session.owner })).data, data));
 });
 
-test("a person a file was shared with can take themselves off it, and nothing more (founder, 2026-12-17)", async () => {
+test("a person a file was shared with can take themselves off it, and nothing more", async () => {
   const data = randomBytes(120_000);
   const { up, r } = await storeAndRegister(data);
   const places = r.copies.map((c) => net.places.find((p) => p.id === c.place_id));
@@ -185,7 +185,7 @@ test("a person a file was shared with can take themselves off it, and nothing mo
   assert.ok(!(await coord.notices(ben.tipId)).some((n) => n.kind === "shared_with_you" && n.object_id === up.object_id));
 });
 
-test("consent: a person decides who may put files in their vault, and the audit service enforces it (founder, 2026-12-17)", async () => {
+test("consent: a person decides who may put files in their vault, and the audit service enforces it", async () => {
   const data = randomBytes(60_000);
   const { up, r } = await storeAndRegister(data);
   const places = r.copies.map((c) => net.places.find((p) => p.id === c.place_id));

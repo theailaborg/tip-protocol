@@ -1,5 +1,5 @@
 // Editors of an organization's team manage the files that organization owns, and a place can
-// keep files only for TIP-IDs its operator approved (founder, 2026-12-13). Each rule is tried
+// keep files only for TIP-IDs its operator approved. Each rule is tried
 // the way an attacker would try it, against the real services.
 import test from "node:test";
 import assert from "node:assert/strict";

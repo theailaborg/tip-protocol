@@ -50,7 +50,7 @@ export async function createCoordinator(cfg) {
   const auditBlocks = cfg.auditBlocks ?? 32;
   const now = cfg.now ?? (() => Date.now());
   const log = cfg.log ?? (() => {});
-  // Copies kept per file: two by default (founder decision, 2026-12-14).
+  // Copies kept per file: two by default.
   const maxWant = cfg.copies ?? cfg.maxWant ?? DEFAULT_COPIES;
   const identityAt = cfg.identity.at ?? ((t) => cfg.identity(t));
   const keyAt = async (tipId, at) => identityAt(tipId, at);

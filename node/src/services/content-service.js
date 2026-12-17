@@ -137,7 +137,7 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     return total;
   }
 
-  // Signed emails a month by plan (founder, 2026-11-13: Free 100, Plus 500;
+  // Signed emails a month by plan (Free 100, Plus 500;
   // since 2026-11-19 Pro 5,000 and Max 10,000). The allowance comes from the
   // operator's billing service; the count from this node's own records. Asked
   // only for an email; an unreachable billing service, or one whose limits

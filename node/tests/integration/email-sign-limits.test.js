@@ -191,7 +191,7 @@ describe("email sign limits", () => {
   });
 });
 
-// One pool for a licensed organization (node 2.9.10, founder 2026-11-19):
+// One pool for a licensed organization (node 2.9.10):
 // 5,000 signed emails a month for the organization's TIP-ID and its active
 // members together, each member held to 500. Here the pool is 3 and a member 2.
 describe("a licensed organization's shared pool", () => {

@@ -1,5 +1,5 @@
-// Two copies by default, the owner's choice of one (founder, 2026-12-15), and the operations
-// switch for the second copy (founder, 2026-12-14).
+// Two copies by default, the owner's choice of one, and the operations
+// switch for the second copy.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -89,7 +89,7 @@ test("copy 2 back on: the audit service re-copies missing files, a limited numbe
   assert.ok(after2.every((o) => o.copies.length === 2 && !o.repair_waiting));
 });
 
-test("the owner may choose one place, with or without a backup, and the second-copy switch never adds a copy to it (founder, 2026-12-15)", async () => {
+test("the owner may choose one place, with or without a backup, and the second-copy switch never adds a copy to it", async () => {
   assert.equal(copiesWanted(1, placesCfg[1]), 1, "a place without a backup");
   assert.equal(copiesWanted(1, placesCfg[0]), 1, "a place with a backup");
   const one = await store(1, 1);

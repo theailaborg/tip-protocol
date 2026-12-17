@@ -67,7 +67,7 @@ export const isReader = (st, tip) => !!tip && Object.hasOwn(st.readers, tip);
 // they are still an editor right now is checked against the live roster by whoever asks.
 export const teamLock = (st, tip) => { const e = tip && st.editors && Object.hasOwn(st.editors, tip) ? st.editors[tip] : null; return e && isOwner(st, e.org) ? e : null; };
 // A person a file was shared with may take themselves off it: one "unshare" naming themselves,
-// with the header change that drops their own lock, and nothing else (founder, 2026-12-17: nobody
+// with the header change that drops their own lock, and nothing else (nobody
 // keeps a file in their vault that they did not want). Every place and the audit service apply
 // this same rule, so it holds wherever the history is replayed.
 // It carries no header operation: the leaver's own lock stays in the header, marked departed.

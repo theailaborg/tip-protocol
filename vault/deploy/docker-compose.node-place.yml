@@ -1,5 +1,5 @@
 # TIP Vault storage place on a TIP node machine, in its own containers beside the node.
-# Founder decision 2026-12-14: same machines as the TIP node, own container, two copies,
+# Same machines as the TIP node, own container, two copies,
 # the second one switchable (profile copy2, and the audit service's operations switch, see
 # switch-copy2.sh).
 #

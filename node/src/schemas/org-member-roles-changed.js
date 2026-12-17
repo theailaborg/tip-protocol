@@ -2,8 +2,8 @@
  * @file @tip-protocol/node/src/schemas/org-member-roles-changed.js
  * @description Canonical schema for `ORG_MEMBER_ROLES_CHANGED`: the
  * organization changes an active member's roster roles (node 2.9.26).
- * The organization signs alone, as it does when it removes a member
- * (founder, 2026-12-13); the member sees the change in their history and
+ * The organization signs alone, as it does when it removes a member;
+ * the member sees the change in their history and
  * can always leave.
  *
  * Gated on ORG_MEMBER_ROLES_CHANGE.ACTIVATION_MS on the frozen tx.timestamp:

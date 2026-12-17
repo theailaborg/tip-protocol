@@ -67,7 +67,7 @@ test("CR-B-2: a header change that adds or removes no lock is refused and is nev
   await assert.rejects(ben.client.propose({ coord: C, id: f.id, ops: [{ op: "header", header_hash: await headerHash(mt.header) }], header: mt.header }), /add or remove a lock/);
   assert.equal(S.isRemovalOnly({ creator: ana.tipId }, { by: ben.tipId, ops: [{ op: "header", header_hash: "x" }] }), false);
   assert.equal(S.isRemovalOnly({ creator: ana.tipId }, { by: ben.tipId, ops: [{ op: "unshare", to: dan.tipId }, { op: "header", header_hash: "x" }] }), true);
-  // Leaving a share (founder, 2026-12-17): only a reader, only themselves, no header, exact fields.
+  // Leaving a share: only a reader, only themselves, no header, exact fields.
   const st = { owners: { [ana.tipId]: {} }, readers: { [ben.tipId]: {} } };
   const body = (by, ops, extra = {}) => ({ t: "tip-vault-change", v: 1, object_id: "o", seq: 2, prev: "p", by, at: 1, ops, ...extra });
   assert.equal(S.isSelfLeave(st, body(ben.tipId, [{ op: "unshare", to: ben.tipId }])), true);
