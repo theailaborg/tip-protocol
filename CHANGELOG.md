@@ -19,10 +19,13 @@ included, on 2.9.27 before it)
   its label, with no score change, no creator window and no auto dispute. Anyone can still
   file an ordinary dispute, which gets a jury as usual.
 - The same tx closes cap auto-confirms made before activation: one still in the creator
-  window, and one escalated to an auto dispute that never got a jury (posts stuck as
-  disputed). The post goes back to `registered`, leftover `confirmed` cap slots close, and
-  no score changes. A dispute with a jury seated, a verdict or a person as disputer is
-  never closed this way.
+  window, and one escalated to a dispute that never got a jury, whether the window ran out
+  or the creator escalated it by hand (posts stuck as disputed). The post goes back to
+  `registered`, leftover `confirmed` cap slots close, and no score changes. A dispute with
+  a jury seated, a verdict or a person as disputer is never closed this way.
+- A creator can no longer escalate a review with no reviewer by hand ("Disagree with
+  reviewer"): the request answers 409 `review_has_no_reviewer`. Request side only, so it
+  holds from the moment a node runs 2.9.27.
 - The review_id derives from the ctid, so the copies several nodes propose collide and
   one commits. New review state `closed_no_decision`.
 - From activation, commit refuses the cap auto-confirm and an auto dispute from a cap slot
