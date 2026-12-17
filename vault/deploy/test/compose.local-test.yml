@@ -1,0 +1,9 @@
+# Local tests only (test/local-test.sh). Lets the places resolve the throwaway test TIP-ID
+# from a file instead of a read replica. Never add this file on a node machine.
+services:
+  vault-place:
+    volumes: ["${VAULT_TEST_DIR:?}/smoke/ids.json:/config/ids.json:ro"]
+    environment: { VAULT_IDENTITY_FILE: /config/ids.json }
+  vault-place-2:
+    volumes: ["${VAULT_TEST_DIR:?}/smoke/ids.json:/config/ids.json:ro"]
+    environment: { VAULT_IDENTITY_FILE: /config/ids.json }

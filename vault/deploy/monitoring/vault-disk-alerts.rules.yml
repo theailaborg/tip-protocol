@@ -1,0 +1,42 @@
+# Prometheus alert rules for TIP Vault disks on node machines. Example: add the file to
+# rule_files in the monitoring Prometheus and route the alerts as the node alerts are routed.
+#
+# Two sources:
+#   tip_vault_disk_*  from disk-alert.sh through the node_exporter textfile collector
+#                     (set VAULT_TEXTFILE_DIR in .env; needs node_exporter on the machine)
+#   tip_disk_*        published by every TIP node on /metrics already (its root filesystem)
+groups:
+  - name: tip-vault-disk
+    rules:
+      - alert: TipVaultDiskWarning
+        expr: tip_vault_disk_used_percent >= 70 and tip_vault_disk_used_percent < 85
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.target }} disk {{ $value }}% used on {{ $labels.instance }}"
+          description: "Plan more space or lower the vault budget. See RUNBOOK.md, Reading the alerts."
+      - alert: TipVaultDiskCritical
+        expr: tip_vault_disk_used_percent >= 85
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.target }} disk {{ $value }}% used on {{ $labels.instance }}"
+          description: "If the node disk: turn the vault off now (pause.sh). See RUNBOOK.md."
+      - alert: TipVaultDiskReportStale
+        expr: time() - node_textfile_mtime_seconds{file=~".*tip_vault_disk.prom"} > 1800
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "disk-alert.sh has not reported for 30 minutes on {{ $labels.instance }}"
+      - alert: TipNodeDiskWarning
+        expr: 100 * (1 - tip_disk_free_bytes / tip_disk_total_bytes) >= 70
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "TIP node disk {{ $value | humanize }}% used on {{ $labels.instance }}"
+      - alert: TipNodeDiskCritical
+        expr: 100 * (1 - tip_disk_free_bytes / tip_disk_total_bytes) >= 85
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "TIP node disk {{ $value | humanize }}% used on {{ $labels.instance }}"
