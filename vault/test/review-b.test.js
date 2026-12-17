@@ -67,6 +67,17 @@ test("CR-B-2: a header change that adds or removes no lock is refused and is nev
   await assert.rejects(ben.client.propose({ coord: C, id: f.id, ops: [{ op: "header", header_hash: await headerHash(mt.header) }], header: mt.header }), /add or remove a lock/);
   assert.equal(S.isRemovalOnly({ creator: ana.tipId }, { by: ben.tipId, ops: [{ op: "header", header_hash: "x" }] }), false);
   assert.equal(S.isRemovalOnly({ creator: ana.tipId }, { by: ben.tipId, ops: [{ op: "unshare", to: dan.tipId }, { op: "header", header_hash: "x" }] }), true);
+  // Leaving a share (founder, 2026-12-17): only a reader, only themselves, no header, exact fields.
+  const st = { owners: { [ana.tipId]: {} }, readers: { [ben.tipId]: {} } };
+  const body = (by, ops, extra = {}) => ({ t: "tip-vault-change", v: 1, object_id: "o", seq: 2, prev: "p", by, at: 1, ops, ...extra });
+  assert.equal(S.isSelfLeave(st, body(ben.tipId, [{ op: "unshare", to: ben.tipId }])), true);
+  assert.equal(S.isSelfLeave(st, body(ben.tipId, [{ op: "unshare", to: ben.tipId }, { op: "header", header_hash: "x" }])), false, "never a header: only owners rewrite it");
+  assert.equal(S.isSelfLeave(st, body(ben.tipId, [{ op: "unshare", to: dan.tipId }])), false, "never someone else");
+  assert.equal(S.isSelfLeave(st, body(ben.tipId, [{ op: "unshare", to: ben.tipId }, { op: "share", to: dan.tipId, kid: "xw:1" }])), false, "nothing more");
+  assert.equal(S.isSelfLeave(st, body(dan.tipId, [{ op: "unshare", to: dan.tipId }])), false, "only someone it was shared with");
+  assert.equal(S.isSelfLeave(st, body(ben.tipId, [{ op: "unshare", to: ben.tipId }], { as: ana.tipId })), false, "never acting for someone");
+  assert.equal(S.isSelfLeave(st, body(ben.tipId, [{ op: "unshare", to: ben.tipId }], { junk: "x" })), false, "exact fields only");
+  assert.equal(S.isSelfLeave(st, body(ben.tipId, [{ op: "unshare", to: ben.tipId, junk: "x".repeat(10) }])), false, "exact operation fields only");
 });
 
 test("CR-B-2: the end of the reserve is kept for the creator, so she can always remove an owner", async () => {

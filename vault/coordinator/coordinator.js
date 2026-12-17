@@ -10,7 +10,7 @@ import { createClient, unwrapSealKeysForAudit } from "../lib/client.js";
 import { placeSealer } from "../lib/format.js";
 import { createLeafBuilder, levelsFromLeaves, rootOf, challenge, verify as verifyBlock, segmentHash, segmentTableHash } from "../lib/merkle.js";
 import { placeRoot as PLACE, tombstone as TOMB, receipt as RECEIPT, change as CHANGE, selfLock as SELF, headerHash } from "../lib/signed.js";
-import { initialState, apply as applyChange, replay, isOwner, canOpen, summary as stateSummary, StateError, isRemovalOnly, historyRoom, logBytes, entryBytes } from "../lib/state.js";
+import { initialState, apply as applyChange, replay, isOwner, canOpen, isSelfLeave, summary as stateSummary, StateError, isRemovalOnly, historyRoom, logBytes, entryBytes } from "../lib/state.js";
 import { makeEntryVerifier, sequence } from "../lib/history.js";
 import { backupQualifies, copiesWanted, copyStatus, DEFAULT_COPIES } from "../lib/places.js";
 import { createMembershipResolver } from "../server/membership.js";
@@ -578,7 +578,8 @@ export async function createCoordinator(cfg) {
       const o = await load(object_id); if (!o) throw HTTPError(404, "Unknown file.");
       const b = ch?.body;
       if (!b || b.by !== tipId || !CHANGE.verify(ch, devicePub)) throw HTTPError(403, "A change must be signed by the owner who sends it.");
-      if (!(await canManage(o, tipId))) throw HTTPError(404, "Unknown file.");
+      // Owners and editors manage a file; a person it was shared with may only take themselves off.
+      if (!isSelfLeave(o.state, b) && !(await canManage(o, tipId))) throw HTTPError(404, "Unknown file.");
       if (!Number.isSafeInteger(b.at) || Math.abs(now() - b.at) > MAX_SKEW_MS) throw HTTPError(400, "A change must be dated now.");
       if (b.seq !== o.state.seq + 1 || b.prev !== o.state.head) throw HTTPError(409, "This file changed meanwhile. Reload and try again.");
       const before = o.state;

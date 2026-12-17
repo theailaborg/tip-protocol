@@ -145,6 +145,37 @@ test("share through the history: every copy gets it; the reader adopts a lock, t
   assert.ok(equal((await ana.client.download({ place: places[2], id: up.object_id, identity: ana.session.owner })).data, data));
 });
 
+test("a person a file was shared with can take themselves off it, and nothing more (founder, 2026-12-17)", async () => {
+  const data = randomBytes(120_000);
+  const { up, r } = await storeAndRegister(data);
+  const places = r.copies.map((c) => net.places.find((p) => p.id === c.place_id));
+  await ana.client.share({ coord: C, places, id: up.object_id, identity: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
+  assert.equal((await ben.client.library(places[0])).shared_with_me.filter((o) => o.object_id === up.object_id).length, 1);
+  // Ben still cannot make any other change: no deletion, no removing someone else, no sharing on.
+  await assert.rejects(ben.client.requestDelete({ coord: C, id: up.object_id }), /Unknown file|only an owner/);
+  await assert.rejects(ben.client.unshare({ coord: C, places, id: up.object_id, identity: ben.session.shareIdentity, recipientTipId: ana.tipId }), /Unknown file|only an owner|no access/);
+  // A reader can never rewrite the header, even on the way out: places cannot check its seal, so a
+  // damaged one would lock every owner out (review 2026-12-17).
+  const mt0 = await ben.client.meta(places[0], up.object_id);
+  const { change: CH } = await import("../lib/signed.js");
+  const badLeave = CH.sign({ t: "tip-vault-change", v: 1, object_id: up.object_id, seq: mt0.seq + 1, prev: mt0.head, by: ben.tipId, at: Date.now(), ops: [{ op: "unshare", to: ben.tipId }, { op: "header", header_hash: mt0.header_hash }] }, ben.dev.secretKey);
+  await assert.rejects(ben.client.call(C, "POST", `/v1/coord/objects/${up.object_id}/changes`, { change: badLeave, header: mt0.header }), /Unknown file|only an owner/);
+  const padded = CH.sign({ t: "tip-vault-change", v: 1, object_id: up.object_id, seq: mt0.seq + 1, prev: mt0.head, by: ben.tipId, at: Date.now(), ops: [{ op: "unshare", to: ben.tipId }], junk: "x".repeat(5000) }, ben.dev.secretKey);
+  await assert.rejects(ben.client.call(C, "POST", `/v1/coord/objects/${up.object_id}/changes`, { change: padded }), /Unknown file|only an owner/);
+  // He takes himself off: the file leaves his list on every copy; his lock stays, marked departed.
+  const res = await ben.client.leave({ coord: C, places, id: up.object_id });
+  assert.equal(res.seq, 2);
+  for (const P of places) await assert.rejects(ben.client.meta(P, up.object_id), /No such file/);
+  for (const P of places) { const m = await P.gw.store.getMeta(up.object_id); assert.equal(m.file_state.readers[ben.tipId], undefined); assert.ok(Object.keys(m.file_state.departed ?? {}).length >= 1); }
+  assert.equal((await ben.client.library(places[0])).shared_with_me.filter((o) => o.object_id === up.object_id).length, 0);
+  // The owner keeps the file and can still change who has it; leaving twice is refused.
+  assert.ok(equal((await ana.client.download({ place: places[1], id: up.object_id, identity: ana.session.owner })).data, data));
+  await ana.client.share({ coord: C, places, id: up.object_id, identity: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
+  await ana.client.unshare({ coord: C, places, id: up.object_id, identity: ana.session.owner, recipientTipId: ben.tipId });
+  assert.ok(equal((await ana.client.download({ place: places[2], id: up.object_id, identity: ana.session.owner })).data, data));
+  await assert.rejects(ben.client.leave({ coord: C, places, id: up.object_id }), /No such file|Unknown file|no access|No place answered/);
+});
+
 test("the owner sees copy states; another person cannot", async () => {
   const lib = (await ana.client.library(net.places[0])).objects;
   const id = lib.find((o) => !o.deleted).object_id;

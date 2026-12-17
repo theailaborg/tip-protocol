@@ -166,6 +166,8 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   async function share({ coord, places, id, identity, recipientTipId, recipientKemPub, as = null }) {
     return withKey(places[0], id, identity, async (ctx) => {
       const r = await F.kemRecipient(recipientKemPub);
+      // Their lock may still be in the header from before they left: then it only needs naming.
+      if (ctx.header.stanzas.some((x) => x.kid === r.kid)) return propose({ coord, id, as, ops: [{ op: "share", to: recipientTipId, kid: r.kid }], retries: 0 });
       const h = await F.rewriteStanzas(ctx, { add: [r] });
       return propose({ coord, id, as, ops: [{ op: "share", to: recipientTipId, kid: r.kid }, { op: "header", header_hash: await headerHash(h) }], header: h, retries: 0 });
     });
@@ -206,6 +208,20 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
       ops.push({ op: "header", header_hash: await headerHash(h) });
       return propose({ coord, id, as, ops, header: h, retries: 0 });
     });
+  }
+  // Take this TIP-ID off a file someone shared with it, so it leaves its Shared with me list
+  // everywhere. No header change: only owners rewrite headers. The file's place in its history
+  // comes from the places (only owners may read it from the coordinator): the furthest one, and
+  // again if the coordinator says the file moved on meanwhile.
+  async function leave({ coord, places, id }) {
+    for (let attempt = 0; ; attempt++) {
+      const metas = (await Promise.allSettled(places.map((p) => meta(p, id)))).filter((r) => r.status === "fulfilled").map((r) => r.value);
+      if (!metas.length) throw Object.assign(new Error("No place answered for this file. Try again in a minute."), { status: 503 });
+      const mt = metas.reduce((a, m) => (m.seq > a.seq ? m : a));
+      const change = CHANGE.sign({ t: "tip-vault-change", v: 1, object_id: id, seq: mt.seq + 1, prev: mt.head, by: tipId, at: Date.now(), ops: [{ op: "unshare", to: tipId }] }, deviceSk);
+      try { return await call(coord, "POST", `/v1/coord/objects/${id}/changes`, { change }); }
+      catch (e) { if (e.status !== 409 || attempt >= 3) throw e; await new Promise((r) => setTimeout(r, 1500 * (attempt + 1))); }
+    }
   }
   // Deletion. The creator alone may delete; any other owner asks, and a second owner who did
   // not bring them in (and was not brought in by them) approves. Any owner may cancel.
@@ -273,7 +289,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
 
   async function putAccount(place, record) { return call(place, "PUT", "/v1/vault/account", { record }); }
 
-  return { call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount };
+  return { call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount };
 }
 
 // The encrypted account record is readable without sign-in (recovery with the code alone).
