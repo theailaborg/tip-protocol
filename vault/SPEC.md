@@ -267,6 +267,15 @@ An organization owner is an organization's TIP-ID; whoever holds that TIP-ID ope
 
 The audit service keeps notices per TIP-ID for the VP Inbox, only for TIP-IDs that exist, one "shared with you" notice per file and sender (a repeat moves it up), and at most 20 from one sender: owners hear when an owner is added or removed and when a deletion is asked for, approved or cancelled; a person hears when a file is shared with them. VP reads them with its own relay token, only for a person signed in to VP.
 
+### 13a. Consent: nobody gets a file they did not want (2026-12-17)
+
+- A person a file is shared with may take themselves off it (a "leave"): one `unshare` naming themselves, with exactly the fields `at, by, object_id, ops, prev, seq, t, v`, at most 2 KB and no header operation. Their lock stays in the header, marked departed, and every owner's next header change drops departed locks.
+- The audit service sends a leave only when every place that keeps the file lists `self-leave` in `features` on `GET /v1/vault/health`, so a place on an older engine never stalls.
+- Each person chooses who may share a file with them or make them an owner: anyone, or nobody, and a list of blocked TIP-IDs (`GET` and `POST /v1/coord/sharing`, signed in as that person). The audit service refuses a `share` or `add-owner` against that choice, and refuses to send a file again to someone who took it out.
+- The creator always stays an owner; letting go of a file is a deletion. So nobody can be left as the last owner of a file they never wanted.
+- The vault page keeps a file someone else put in a vault under "Waiting for your OK" (no tile, no preview, nothing opened) until the person accepts it, which writes their own lock beside the file. Decline is a leave, or removing oneself as an owner.
+- Operator switches: `VAULT_SHARING=on` and `VAULT_OWNERS=on` on the audit service. Both are off when unset, so a hidden button is never the only thing that keeps them off.
+
 ## 14. Where copies live
 
 A file is kept in two places by default (founder decision, 2026-12-14; the target is the audit service's `copies` setting, `VAULT_COPIES`). An owner may ask for fewer, never more. One copy is the owner's choice, on any place (founder decision, 2026-12-15); two copies is the most for now, at the same price. The audit service keeps the number the owner asked for, and a one-copy file is shown as "Kept in 1 place". A place that also keeps a separate backup meeting every rule in lib/places.js (another region, another account, deletion locked for at least 7 days, a restore tested within 92 days) is shown as "Kept in 1 place with a locked backup".

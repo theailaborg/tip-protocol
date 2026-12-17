@@ -24,6 +24,10 @@ import { verifyStd, sha256hex, keyBytes } from "../lib/vpsig.js";
 import { CTX } from "../lib/pq.js";
 import { AUDIT_BLOCK, createLeafBuilder, levelsFromLeaves, rootOf, prove, segmentTableHash } from "../lib/merkle.js";
 
+// What this place's history rules accept, so the audit service never sends a change an older
+// place would refuse and stall on (review 2026-12-17, finding 4).
+export const PLACE_FEATURES = ["self-leave"];
+
 export const VERSION = "0.4.0";
 const HTTPError = (status, message) => Object.assign(new Error(message), { status });
 const isStr = (x, max = 4096) => typeof x === "string" && x.length <= max;
@@ -219,7 +223,7 @@ export async function createGateway(cfg) {
     // Every request counts against its address before any lookup or signature check.
     rateLimit("ip|" + ip, cfg.ipPerMinute ?? 2400);
 
-    if (m === "GET" && seg[2] === "health" && seg.length === 3) return json(res, 200, { ok: true, version: VERSION, place_id: placeId, region: cfg.region, domain: cfg.domain, access: access.mode, brake: brake.state(), storage: storageState(), audit_keys: auditPub ? auditPub.toJSON().keys.map((k) => ({ id: k.id, from: k.from, until: k.until })) : [] });
+    if (m === "GET" && seg[2] === "health" && seg.length === 3) return json(res, 200, { ok: true, version: VERSION, features: PLACE_FEATURES, place_id: placeId, region: cfg.region, domain: cfg.domain, access: access.mode, brake: brake.state(), storage: storageState(), audit_keys: auditPub ? auditPub.toJSON().keys.map((k) => ({ id: k.id, from: k.from, until: k.until })) : [] });
 
     // Encrypted account record: readable without sign-in, so recovery needs only the code
     // and a signed-in TIP-ID. It contains only wrapped keys; library state is not shown.

@@ -161,34 +161,43 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     try { return await fn(ctx, mt); } finally { F.wipeContext(ctx); }
   }
   const lockOf = (st, tip) => Object.entries(st.file?.kids ?? {}).filter(([, t]) => t === tip).map(([k]) => k);
+  // Every header an owner rewrites also drops the locks of people who left (they are marked
+  // departed and can no longer open the file), so departed locks never pile up (review
+  // 2026-12-17, finding 5). A lock being added now is kept. Null when nothing changes.
+  async function newHeader(ctx, mt, { add = [], removeKids = [] }) {
+    const keep = new Set(add.map((r) => r.kid));
+    const dep = (mt?.file?.departed ?? []).filter((k) => !keep.has(k));
+    const drop = [...new Set([...removeKids, ...dep])].filter((k) => ctx.header.stanzas.some((x) => x.kid === k));
+    const adds = add.filter((r) => !ctx.header.stanzas.some((x) => x.kid === r.kid));
+    if (!drop.length && !adds.length) return null;
+    return F.rewriteStanzas(ctx, { add: adds, removeKids: drop });
+  }
+  const withHeader = async (ops, h) => (h ? { ops: [...ops, { op: "header", header_hash: await headerHash(h) }], header: h } : { ops });
 
   // Share with another TIP-ID: one new lock in the header plus a "share" change, together.
   async function share({ coord, places, id, identity, recipientTipId, recipientKemPub, as = null }) {
-    return withKey(places[0], id, identity, async (ctx) => {
+    return withKey(places[0], id, identity, async (ctx, mt) => {
       const r = await F.kemRecipient(recipientKemPub);
       // Their lock may still be in the header from before they left: then it only needs naming.
-      if (ctx.header.stanzas.some((x) => x.kid === r.kid)) return propose({ coord, id, as, ops: [{ op: "share", to: recipientTipId, kid: r.kid }], retries: 0 });
-      const h = await F.rewriteStanzas(ctx, { add: [r] });
-      return propose({ coord, id, as, ops: [{ op: "share", to: recipientTipId, kid: r.kid }, { op: "header", header_hash: await headerHash(h) }], header: h, retries: 0 });
+      const x = await withHeader([{ op: "share", to: recipientTipId, kid: r.kid }], await newHeader(ctx, mt, { add: [r] }));
+      return propose({ coord, id, as, ...x, retries: 0 });
     });
   }
   // A lock of their own for a current editor of an organization that owns the file.
   async function teamLock({ coord, places, id, identity, org, editorTipId, editorKemPub, as = null }) {
-    return withKey(places[0], id, identity, async (ctx) => {
+    return withKey(places[0], id, identity, async (ctx, mt) => {
       const r = await F.kemRecipient(editorKemPub);
-      const h = await F.rewriteStanzas(ctx, { add: [r] });
-      return propose({ coord, id, as, ops: [{ op: "team-lock", org, to: editorTipId, kid: r.kid }, { op: "header", header_hash: await headerHash(h) }], header: h, retries: 0 });
+      const x = await withHeader([{ op: "team-lock", org, to: editorTipId, kid: r.kid }], await newHeader(ctx, mt, { add: [r] }));
+      return propose({ coord, id, as, ...x, retries: 0 });
     });
   }
   async function teamUnlock({ coord, places, id, identity, editorTipId, as = null }) { return removePerson({ coord, places, id, identity, tip: editorTipId, op: "team-unlock", as }); }
   // Add an owner (a person's or an organization's TIP-ID). They open with their own vault.
   async function addOwner({ coord, places, id, identity, ownerTipId, kind = "person", ownerKemPub, as = null }) {
-    return withKey(places[0], id, identity, async (ctx) => {
+    return withKey(places[0], id, identity, async (ctx, mt) => {
       const r = await F.kemRecipient(ownerKemPub);
-      const h = await F.rewriteStanzas(ctx, { add: [r] });
-      const ops = [{ op: "add-owner", to: ownerTipId, kind, kid: r.kid }];
-      if (h.stanzas.length !== ctx.header.stanzas.length) ops.push({ op: "header", header_hash: await headerHash(h) });
-      return propose({ coord, id, as, ops, header: ops.length > 1 ? h : undefined, retries: 0 });
+      const x = await withHeader([{ op: "add-owner", to: ownerTipId, kind, kid: r.kid }], await newHeader(ctx, mt, { add: [r] }));
+      return propose({ coord, id, as, ...x, retries: 0 });
     });
   }
   // Remove a reader or an owner: the change, and their locks out of the header, together.
@@ -200,13 +209,9 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     // An organization that leaves takes its editors' team locks with it.
     const gone_people = [tip, ...(op === "remove-owner" ? (st.file?.editors ?? []).filter((e) => e.org === tip).map((e) => e.tip_id) : [])];
     const kids = gone_people.flatMap((t) => lockOf(st, t));
-    return withKey(places[0], id, identity, async (ctx) => {
-      const gone = kids.filter((k) => ctx.header.stanzas.some((s) => s.kid === k));
-      const ops = [{ op, to: tip }];
-      if (!gone.length) return propose({ coord, id, as, ops, retries: 0 });
-      const h = await F.rewriteStanzas(ctx, { removeKids: gone });
-      ops.push({ op: "header", header_hash: await headerHash(h) });
-      return propose({ coord, id, as, ops, header: h, retries: 0 });
+    return withKey(places[0], id, identity, async (ctx, mt) => {
+      const x = await withHeader([{ op, to: tip }], await newHeader(ctx, mt, { removeKids: kids }));
+      return propose({ coord, id, as, ...x, retries: 0 });
     });
   }
   // Take this TIP-ID off a file someone shared with it, so it leaves its Shared with me list
@@ -288,8 +293,12 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   }
 
   async function putAccount(place, record) { return call(place, "PUT", "/v1/vault/account", { record }); }
+  // Who may put files in this vault (shares and ownerships), kept and enforced by the audit
+  // service: { nobody, blocked }. setSharing takes { nobody } or { block } or { unblock }.
+  const sharing = (coord) => call(coord, "GET", "/v1/coord/sharing");
+  const setSharing = (coord, change) => call(coord, "POST", "/v1/coord/sharing", change);
 
-  return { call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount };
+  return { call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
 }
 
 // The encrypted account record is readable without sign-in (recovery with the code alone).

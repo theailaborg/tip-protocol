@@ -242,6 +242,9 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
     for (const kid of before) if (!after.has(kid)) { delete s.kids[kid]; if (s.departed) delete s.departed[kid]; }
     header = newHeader; s.header_hash = headerOp.header_hash;
   } else if (newHeader) bad("a header was sent without a header operation");
+  // A lock this change names belongs to someone who can open the file again (shared again, made an
+  // owner, given a team lock), so it is no longer marked departed (review 2026-12-17, finding 6).
+  if (s.departed) { for (const [kid, to] of named) if (s.departed[kid] && s.kids[kid] === to) delete s.departed[kid]; if (!Object.keys(s.departed).length) delete s.departed; }
   // The header holds only locks of people who can open the file, and every lock this change
   // names must be in it. Nobody can strip a current owner's or reader's lock.
   const active = (tip) => isOwner(s, tip) || isReader(s, tip) || !!teamLock(s, tip);
@@ -264,5 +267,5 @@ export async function replay({ objectId, creator, firstHeader, log, verifyEntry,
 
 // What the page shows: owners with who added them, readers, a waiting deletion, linked CTIDs.
 export function summary(st) {
-  return { kids: st.kids, creator: st.creator, seq: st.seq, head: st.head, owners: Object.entries(st.owners).map(([tip, o]) => ({ tip_id: tip, kind: o.kind, added_by: o.added_by, ...(o.via ? { via: o.via } : {}), at: o.at })), readers: Object.entries(st.readers).map(([tip, r]) => ({ tip_id: tip, by: r.by, at: r.at })), editors: Object.entries(st.editors ?? {}).map(([tip, e]) => ({ tip_id: tip, org: e.org, by: e.by, at: e.at })), deletion: st.deletion, deleted: st.deleted, ctids: st.ctids };
+  return { kids: st.kids, departed: Object.keys(st.departed ?? {}), creator: st.creator, seq: st.seq, head: st.head, owners: Object.entries(st.owners).map(([tip, o]) => ({ tip_id: tip, kind: o.kind, added_by: o.added_by, ...(o.via ? { via: o.via } : {}), at: o.at })), readers: Object.entries(st.readers).map(([tip, r]) => ({ tip_id: tip, by: r.by, at: r.at })), editors: Object.entries(st.editors ?? {}).map(([tip, e]) => ({ tip_id: tip, org: e.org, by: e.by, at: e.at })), deletion: st.deletion, deleted: st.deleted, ctids: st.ctids };
 }
