@@ -522,6 +522,13 @@ function createDisputeService({ dag, scoring, config, submitTx, submitBatch, dis
         events.push(t);
       }
     }
+    // A no-reviewer close ends every auto dispute of its no-show cap case,
+    // the duplicate copies included, so it ignores the episode end.
+    if (disputeTx.data?.auto && disputeTx.data.reason === DISPUTE_REASON.CREATOR_WINDOW_EXPIRED) {
+      for (const t of dag.getTxsByTypeAndCtid(TX_TYPES.PRESCAN_REVIEW_CLOSED, ctid)) {
+        if (t.timestamp >= startTs) events.push(t);
+      }
+    }
     return events.sort((a, b) =>
       (a.timestamp - b.timestamp) ||
       _eventPrio(a) - _eventPrio(b) ||
@@ -556,6 +563,8 @@ function createDisputeService({ dag, scoring, config, submitTx, submitBatch, dis
       return `resolved_${v || "unknown"}`;
     }
 
+    if (find(TX_TYPES.PRESCAN_REVIEW_CLOSED)) return "closed_no_decision";
+
     const summons = findByAppealFlag(TX_TYPES.JURY_SUMMONS, false);
     if (summons) {
       const c = summons.data.commit_deadline;
@@ -586,6 +595,8 @@ function createDisputeService({ dag, scoring, config, submitTx, submitBatch, dis
         return { event: "verdict", label: `Verdict: ${d.verdict}`, ts: tx.timestamp, data: { verdict: d.verdict, confirmed_origin: d.confirmed_origin, match_count: d.match_count, mismatch_count: d.mismatch_count, abstain_count: d.abstain_count } };
       case TX_TYPES.APPEAL_FILED:
         return { event: "appeal_filed", label: "Appeal filed", ts: tx.timestamp, actor_tip_id: d.appellant_tip_id };
+      case TX_TYPES.PRESCAN_REVIEW_CLOSED:
+        return { event: "closed_no_decision", label: "Closed: no reviewer decided", ts: tx.timestamp };
       case TX_TYPES.APPEAL_RESULT:
         return { event: "appeal_verdict", label: `Appeal verdict: ${d.verdict}${d.overturned ? " (overturned)" : ""}`, ts: tx.timestamp, data: { verdict: d.verdict, overturned: d.overturned, stage2_verdict: d.stage2_verdict } };
       default:

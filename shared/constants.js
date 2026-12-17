@@ -292,6 +292,7 @@ const PRESCAN_REVIEW_STATES = Object.freeze({
   ESCALATED_TO_DISPUTE: "escalated_to_dispute",        // auto-escalated to CONTENT_DISPUTED after creator window
   RECUSED: "recused",                                  // reviewer recused; reassigned (terminal for this review_id slot)
   CLAIMED_OVER: "claimed_over",                        // a desk member took the case; the claimer's slot replaces it
+  CLOSED_NO_DECISION: "closed_no_decision",            // no reviewer decided by the no-show cap; no penalty, no dispute
 });
 
 const PRESCAN_REVIEW_STATE_VALUES = Object.freeze(Object.values(PRESCAN_REVIEW_STATES));
@@ -314,8 +315,11 @@ const RECUSAL_REASONS = Object.freeze({
 // classification.
 const DISPUTE_REASON = Object.freeze({
   ORIGIN_MISMATCH: "origin_mismatch",
+  // Node-filed only: a confirmed review's creator decision window ran out.
+  CREATOR_WINDOW_EXPIRED: "creator_decision_window_expired",
 });
-const DISPUTE_REASONS = Object.freeze(Object.values(DISPUTE_REASON));
+// The reasons a person may file a dispute under.
+const DISPUTE_REASONS = Object.freeze([DISPUTE_REASON.ORIGIN_MISMATCH]);
 
 // ─── Canonical signing schema versions ────────────────────────────────────────
 // One entry per signing schema in node/src/signing/. Bump on any
@@ -759,6 +763,7 @@ const TX_TYPES = Object.freeze({
   PRESCAN_REVIEW_CONFIRMED: "PRESCAN_REVIEW_CONFIRMED",
   PRESCAN_REVIEW_RECUSED: "PRESCAN_REVIEW_RECUSED",
   PRESCAN_REVIEW_CLAIMED: "PRESCAN_REVIEW_CLAIMED",
+  PRESCAN_REVIEW_CLOSED: "PRESCAN_REVIEW_CLOSED",
   // Async prescan: emitted by the worker on the assigned API node (or a
   // failover leader) once the classifier call returns. Carries the
   // probability/tier/modality breakdown for downstream consumers.
@@ -858,6 +863,7 @@ const DISPUTE_EVENT_PRIORITY = Object.freeze({
   [TX_TYPES.ADJUDICATION_RESULT]: 5,
   [TX_TYPES.APPEAL_FILED]: 6,
   [TX_TYPES.APPEAL_RESULT]: 7,
+  [TX_TYPES.PRESCAN_REVIEW_CLOSED]: 8,
 });
 
 
@@ -1258,11 +1264,15 @@ const SHARED_HOST_DOMAINS = Object.freeze([
 // assignment; the creator's decision window and the existing escalation then
 // close the case. New commit rule, so gated on the round's cert timestamp
 // like the others (TIP_PRESCAN_REVIEW_CAP_ACTIVATION_MS on an isolated cluster).
+// From CLOSE_ACTIVATION_MS the cap closes the review instead (PRESCAN_REVIEW_CLOSED,
+// no penalty, no dispute), and the same tx closes a cap auto-confirm still in its
+// creator window or stuck in its jury-less auto dispute.
 const PRESCAN_REVIEW_CAP = Object.freeze({
   MAX_NO_SHOWS: 3,
   ACTIVATION_MS: 1793275200000, // 2026-10-29 12:00:00 UTC
   AUTO_DECISION_NOTE: "reviewer_pool_no_show",
   AUTO_SUGGESTED_ORIGIN: "AG",
+  CLOSE_ACTIVATION_MS: 1797523680000, // 2026-12-17 16:08:00 UTC
 });
 
 // Review desk. Roster members of the genesis organization holding ROLE may
