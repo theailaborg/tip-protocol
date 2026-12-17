@@ -111,6 +111,8 @@ function subjectTipIds(tx) {
       return _clean([d.reviewer_tip_id, d.creator_tip_id]);
     case TX_TYPES.PRESCAN_REVIEW_CLAIMED:
       return _clean([d.reviewer_tip_id, d.previous_reviewer_tip_id, d.creator_tip_id]);
+    case TX_TYPES.PRESCAN_REVIEW_CLOSED:
+      return _clean([d.creator_tip_id]);
 
     // ── Multi-party: disputes & appeals (#40) ───────────────────────────
     // Both parties see the whole lifecycle, not just their own action.

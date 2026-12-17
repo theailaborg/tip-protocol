@@ -201,6 +201,10 @@ const SCHEMA = {
     required: ["reviewer_tip_id"],
     types: { reviewer_tip_id: "string" },
   },
+  [TX_TYPES.PRESCAN_REVIEW_CLOSED]: {
+    required: ["review_id", "ctid", "creator_tip_id", "node_id"],
+    types: { review_id: "string", ctid: "string", creator_tip_id: "string", node_id: "string" },
+  },
   [TX_TYPES.PRESCAN_REVIEW_RECUSED]: {
     // review_id is always required. reviewer_tip_id is user-recuse only;
     // node-emitted auto-recuse (data.auto = true) carries node_id
@@ -618,7 +622,8 @@ function validateBusinessRules(tx, dag = null) {
     case TX_TYPES.PRESCAN_REVIEW_DISMISSED:
     case TX_TYPES.PRESCAN_REVIEW_CONFIRMED:
     case TX_TYPES.PRESCAN_REVIEW_RECUSED:
-    case TX_TYPES.PRESCAN_REVIEW_CLAIMED: {
+    case TX_TYPES.PRESCAN_REVIEW_CLAIMED:
+    case TX_TYPES.PRESCAN_REVIEW_CLOSED: {
       // Format checks for ids present on each. Existence + state-machine
       // gating happens in the per-tx schema module's verifyTx.
       if (d.ctid && !/^tip:\/\/c\/(OH|AA|AG|MX)-[0-9a-f]{14}-[0-9a-f]{4}$/.test(d.ctid)) {
