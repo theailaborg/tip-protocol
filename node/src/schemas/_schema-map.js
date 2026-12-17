@@ -24,6 +24,7 @@ const SCHEMA_FOR_TX_TYPE = Object.freeze({
   [TX_TYPES.PRESCAN_REVIEW_CONFIRMED]: require("./prescan-review-confirmed"),
   [TX_TYPES.PRESCAN_REVIEW_RECUSED]: require("./prescan-review-recused"),
   [TX_TYPES.PRESCAN_REVIEW_CLAIMED]: require("./prescan-review-claimed"),
+  [TX_TYPES.PRESCAN_REVIEW_CLOSED]: require("./prescan-review-closed"),
   [TX_TYPES.PRESCAN_COMPLETED]: require("./prescan-completed"),
   [TX_TYPES.KEY_ROTATED]: require("./key-rotated"),
   [TX_TYPES.KEY_RECOVERY]: require("./key-recovery"),
@@ -35,6 +36,7 @@ const SCHEMA_FOR_TX_TYPE = Object.freeze({
   [TX_TYPES.ORG_MEMBER_ADDED]: require("./org-member-added"),
   [TX_TYPES.ORG_MEMBER_REMOVED]: require("./org-member-removed"),
   [TX_TYPES.SITE_SNAPSHOT]: require("./site-snapshot"),
+  [TX_TYPES.ORG_MEMBER_ROLES_CHANGED]: require("./org-member-roles-changed"),
   [TX_TYPES.ORG_REGISTRY_ATTACHED]: require("./org-registry-attached"),
 });
 

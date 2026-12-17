@@ -292,6 +292,7 @@ const PRESCAN_REVIEW_STATES = Object.freeze({
   ESCALATED_TO_DISPUTE: "escalated_to_dispute",        // auto-escalated to CONTENT_DISPUTED after creator window
   RECUSED: "recused",                                  // reviewer recused; reassigned (terminal for this review_id slot)
   CLAIMED_OVER: "claimed_over",                        // a desk member took the case; the claimer's slot replaces it
+  CLOSED_NO_DECISION: "closed_no_decision",            // no reviewer decided by the no-show cap; no penalty, no dispute
 });
 
 const PRESCAN_REVIEW_STATE_VALUES = Object.freeze(Object.values(PRESCAN_REVIEW_STATES));
@@ -314,8 +315,11 @@ const RECUSAL_REASONS = Object.freeze({
 // classification.
 const DISPUTE_REASON = Object.freeze({
   ORIGIN_MISMATCH: "origin_mismatch",
+  // Node-filed only: a confirmed review's creator decision window ran out.
+  CREATOR_WINDOW_EXPIRED: "creator_decision_window_expired",
 });
-const DISPUTE_REASONS = Object.freeze(Object.values(DISPUTE_REASON));
+// The reasons a person may file a dispute under.
+const DISPUTE_REASONS = Object.freeze([DISPUTE_REASON.ORIGIN_MISMATCH]);
 
 // ─── Canonical signing schema versions ────────────────────────────────────────
 // One entry per signing schema in node/src/signing/. Bump on any
@@ -442,8 +446,12 @@ const DOCUMENT_MATCH = Object.freeze({
 // Locked .tip.json key file export: the VP app's "tip-key-export-v2" download.
 // Byte layout and KDF parameters must stay identical on both sides or a file
 // written here will not import there (and vice versa).
+// v2 is locked with a date. v3 uses the same layout, locked with a 12-word
+// recovery phrase instead.
 const KEY_FILE_EXPORT = Object.freeze({
   VERSION: "tip-key-export-v2",
+  PHRASE_VERSION: "tip-key-export-v3",
+  PHRASE_LOCK: "recovery-phrase",
   ALGORITHM: "AES-256-GCM-PBKDF2-200k",
   SIG_ALGORITHM: "ML-DSA-65",
   PBKDF2_ITERATIONS: 200_000,
@@ -741,6 +749,9 @@ const TX_TYPES = Object.freeze({
   ORG_MEMBER_INVITE_CANCELLED: "ORG_MEMBER_INVITE_CANCELLED",
   ORG_MEMBER_ADDED: "ORG_MEMBER_ADDED",
   ORG_MEMBER_REMOVED: "ORG_MEMBER_REMOVED",
+  // The organization alone changes an active member's roster roles
+  // (node 2.9.26, gated on ORG_MEMBER_ROLES_CHANGE.ACTIVATION_MS).
+  ORG_MEMBER_ROLES_CHANGED: "ORG_MEMBER_ROLES_CHANGED",
   // A lab_issued org's real registry number, attached to the same TIP-ID.
   // VP-signed, org-cosigned; see schemas/org-registry-attached.js.
   ORG_REGISTRY_ATTACHED: "ORG_REGISTRY_ATTACHED",
@@ -761,6 +772,7 @@ const TX_TYPES = Object.freeze({
   PRESCAN_REVIEW_CONFIRMED: "PRESCAN_REVIEW_CONFIRMED",
   PRESCAN_REVIEW_RECUSED: "PRESCAN_REVIEW_RECUSED",
   PRESCAN_REVIEW_CLAIMED: "PRESCAN_REVIEW_CLAIMED",
+  PRESCAN_REVIEW_CLOSED: "PRESCAN_REVIEW_CLOSED",
   // Async prescan: emitted by the worker on the assigned API node (or a
   // failover leader) once the classifier call returns. Carries the
   // probability/tier/modality breakdown for downstream consumers.
@@ -863,6 +875,7 @@ const DISPUTE_EVENT_PRIORITY = Object.freeze({
   [TX_TYPES.ADJUDICATION_RESULT]: 5,
   [TX_TYPES.APPEAL_FILED]: 6,
   [TX_TYPES.APPEAL_RESULT]: 7,
+  [TX_TYPES.PRESCAN_REVIEW_CLOSED]: 8,
 });
 
 
@@ -1350,11 +1363,15 @@ const SHARED_HOST_DOMAINS = Object.freeze([
 // assignment; the creator's decision window and the existing escalation then
 // close the case. New commit rule, so gated on the round's cert timestamp
 // like the others (TIP_PRESCAN_REVIEW_CAP_ACTIVATION_MS on an isolated cluster).
+// From CLOSE_ACTIVATION_MS the cap closes the review instead (PRESCAN_REVIEW_CLOSED,
+// no penalty, no dispute), and the same tx closes a cap auto-confirm still in its
+// creator window or stuck in its jury-less auto dispute.
 const PRESCAN_REVIEW_CAP = Object.freeze({
   MAX_NO_SHOWS: 3,
   ACTIVATION_MS: 1793275200000, // 2026-10-29 12:00:00 UTC
   AUTO_DECISION_NOTE: "reviewer_pool_no_show",
   AUTO_SUGGESTED_ORIGIN: "AG",
+  CLOSE_ACTIVATION_MS: 1797854400000, // 2026-12-21 12:00:00 UTC
 });
 
 // Review desk. Roster members of the genesis organization holding ROLE may
@@ -1421,6 +1438,13 @@ const ORG_MEMBER_ROLES = Object.freeze(["author", "editor", "contributor", "revi
 const ORG_MEMBER_EXTRA_ROLES = Object.freeze({
   MAX: 4,
   ACTIVATION_MS: 1797192000000, // 2026-12-13 20:00:00 UTC mainnet activation
+});
+// The organization changes an active member's roles with ORG_MEMBER_ROLES_CHANGED,
+// signed by the organization alone (founder, 2026-12-13). New tx type, so a
+// node without this code rejects it; before ACTIVATION_MS every node rejects
+// it too, so a mixed fleet agrees until all nodes run 2.9.26.
+const ORG_MEMBER_ROLES_CHANGE = Object.freeze({
+  ACTIVATION_MS: 1797364800000, // 2026-12-15 20:00:00 UTC mainnet activation
 });
 // A person's further roles on one post, next to `role`: optional signed
 // `authors[].extra_roles`, absent when there are none (strip rule). Each role
@@ -1577,6 +1601,7 @@ module.exports = {
   SEALED_REQUEUE_ACTIVATION_MS,
   ORG_MEMBER_ROLES,
   ORG_MEMBER_EXTRA_ROLES,
+  ORG_MEMBER_ROLES_CHANGE,
   AUTHOR_EXTRA_ROLES,
   ORG_MEMBER_STATUS,
   PARENT_URL_LOOKUP,

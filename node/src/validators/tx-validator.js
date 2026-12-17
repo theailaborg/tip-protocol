@@ -128,6 +128,13 @@ const SCHEMA = {
       captured_at: "number", signer_tip_id: "string", origin_code: "string",
     },
   },
+  [TX_TYPES.ORG_MEMBER_ROLES_CHANGED]: {
+    required: ["org_tip_id", "member_tip_id", "add_tx_id", "role", "changed_at"],
+    types: {
+      org_tip_id: "string", member_tip_id: "string", add_tx_id: "string",
+      role: "string", changed_at: "number",
+    },
+  },
   [TX_TYPES.ORG_REGISTRY_ATTACHED]: {
     required: ["tip_id", "dedup_hash", "zk_proof", "vp_id", "cosignatures"],
     types: { tip_id: "string", dedup_hash: "string", vp_id: "string" },
@@ -206,6 +213,10 @@ const SCHEMA = {
     // module requires exactly one.
     required: ["reviewer_tip_id"],
     types: { reviewer_tip_id: "string" },
+  },
+  [TX_TYPES.PRESCAN_REVIEW_CLOSED]: {
+    required: ["review_id", "ctid", "creator_tip_id", "node_id"],
+    types: { review_id: "string", ctid: "string", creator_tip_id: "string", node_id: "string" },
   },
   [TX_TYPES.PRESCAN_REVIEW_RECUSED]: {
     // review_id is always required. reviewer_tip_id is user-recuse only;
@@ -608,6 +619,7 @@ function validateBusinessRules(tx, dag = null) {
     case TX_TYPES.ORG_MEMBER_INVITE_CANCELLED:
     case TX_TYPES.ORG_MEMBER_ADDED:
     case TX_TYPES.ORG_MEMBER_REMOVED:
+    case TX_TYPES.ORG_MEMBER_ROLES_CHANGED:
     case TX_TYPES.SITE_SNAPSHOT: {
       // Shape only: the schema's buildSigningPayload rejects a malformed
       // body with the same codes the API returns. Roster state (open
@@ -624,7 +636,8 @@ function validateBusinessRules(tx, dag = null) {
     case TX_TYPES.PRESCAN_REVIEW_DISMISSED:
     case TX_TYPES.PRESCAN_REVIEW_CONFIRMED:
     case TX_TYPES.PRESCAN_REVIEW_RECUSED:
-    case TX_TYPES.PRESCAN_REVIEW_CLAIMED: {
+    case TX_TYPES.PRESCAN_REVIEW_CLAIMED:
+    case TX_TYPES.PRESCAN_REVIEW_CLOSED: {
       // Format checks for ids present on each. Existence + state-machine
       // gating happens in the per-tx schema module's verifyTx.
       if (d.ctid && !/^tip:\/\/c\/(OH|AA|AG|MX)-[0-9a-f]{14}-[0-9a-f]{4}$/.test(d.ctid)) {
@@ -792,7 +805,8 @@ function validateState(tx, dag) {
       break;
     }
 
-    case TX_TYPES.ORG_MEMBER_INVITED: {
+    case TX_TYPES.ORG_MEMBER_INVITED:
+    case TX_TYPES.ORG_MEMBER_ROLES_CHANGED: {
       if (d.org_tip_id && dag.isRevoked(d.org_tip_id)) errors.push(`TIP-ID is revoked: ${d.org_tip_id}`);
       break;
     }

@@ -1,0 +1,27 @@
+# The audit service and the key log, each in its own container. On a TIP node machine use
+# deploy/docker-compose.node-control.yml instead (its limits).
+# Keys come from files made by scripts/keygen.js, mounted read-only.
+services:
+  vault-audit:
+    build: .
+    image: tip-vault:0.1.0
+    command: ["node", "coordinator/coordinator.js"]
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp"]
+    security_opt: ["no-new-privileges:true"]
+    ports: ["127.0.0.1:7670:7670"]
+    volumes: ["audit-data:/data", "${VAULT_SECRETS_DIR:?}:/secrets:ro", "./places.json:/config/places.json:ro"]
+    environment: { VAULT_PORT: "7670", VAULT_HEALTH_PATH: "/v1/coord/health", VAULT_AUDIT_KEY_FILE: /secrets/vault-audit-key.json, VAULT_PLACES_FILE: /config/places.json, VAULT_IDENTITY_URL: "${VAULT_IDENTITY_URL:?}", VAULT_CORS_ORIGIN: "${VAULT_CORS_ORIGIN:-https://vault.theailab.org}", VAULT_COPIES: "${VAULT_COPIES:-2}", VAULT_SECOND_COPY: "${VAULT_SECOND_COPY:-on}", VAULT_OPS_TOKEN_SHA256: "${VAULT_OPS_TOKEN_SHA256:-}", VAULT_AUDIT_CYCLE_DAYS: "${VAULT_AUDIT_CYCLE_DAYS:-30}", VAULT_AUDIT_SAMPLE_RATE: "${VAULT_AUDIT_SAMPLE_RATE:-0.01}", VAULT_AUDIT_CONCURRENCY: "${VAULT_AUDIT_CONCURRENCY:-4}", VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY: "${VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY:-20000}", VAULT_KEYLOG_URL: "${VAULT_KEYLOG_URL:-}", VAULT_BILLING_PUB: "${VAULT_BILLING_PUB:-}", VAULT_BILLING_DELETE_LIVE: "${VAULT_BILLING_DELETE_LIVE:-0}", VAULT_USAGE_URL: "${VAULT_USAGE_URL:-}", VAULT_USAGE_TOKEN: "${VAULT_USAGE_TOKEN:-}", VAULT_CLOSED_TEST_BYTES: "${VAULT_CLOSED_TEST_BYTES:-}", VAULT_PAID_SAFETY_CAP_BYTES: "${VAULT_PAID_SAFETY_CAP_BYTES:-}" }
+  vault-keylog:
+    build: .
+    image: tip-vault:0.1.0
+    command: ["node", "directory/directory.js"]
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp"]
+    security_opt: ["no-new-privileges:true"]
+    ports: ["127.0.0.1:7680:7680"]
+    volumes: ["keylog-data:/data", "${VAULT_SECRETS_DIR:?}:/secrets:ro"]
+    environment: { VAULT_PORT: "7680", VAULT_HEALTH_PATH: "/v1/dir/checkpoint", VAULT_LOG_KEY_FILE: /secrets/vault-log-key.json, VAULT_IDENTITY_URL: "${VAULT_IDENTITY_URL:?}", VAULT_WITNESS_URLS: "${VAULT_WITNESS_URLS:?at least one witness outside The AI Lab}", VAULT_CORS_ORIGIN: "${VAULT_CORS_ORIGIN:-https://vault.theailab.org}" }
+volumes: { audit-data: {}, keylog-data: {} }

@@ -88,10 +88,17 @@ flow in one run, signed with the approving VP's key:
    ledger;
 3. registers the organization (`org_id_basis: "lab_issued"`);
 4. waits until the identity has **committed**, then **confirms** the TIP-ID to the
-   VP, so a confirmed row always points at an identity that exists.
+   VP, so a confirmed row always points at an identity that exists;
+5. hands the key file, locked with 12 recovery words, and the words to the VP
+   (`POST /api/recovery/handover`, `scripts/vp-recovery-handover.js`), prints the
+   handover link for the organization's registered approver, and deletes the local
+   key file. The file never carries the founding date. `--no-handover` keeps the
+   file and prints the words once instead; every registration, Lab-issued or not,
+   takes the same handover step.
 
 `scripts/lab-org-id.js` checks an ID (`--check`), re-sends a lost confirmation
-after checking the chain (`--confirm`), and voids a reservation whose
+after checking the chain (`--confirm`, from the key file or from `--lab-id`,
+`--tip-id` and `--dedup-hash` once the file has been handed over), and voids a reservation whose
 registration never reached the chain (`--void`; see below).
 
 ### The VP ledger API

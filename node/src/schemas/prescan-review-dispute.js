@@ -98,6 +98,11 @@ function validateRequest(reviewId, body, deps) {
 
   // State + identity
   const review = resolveReview(reviewId, dag);
+  // A no-show cap auto-confirm has no reviewer: there is no confirm to
+  // dispute and no one to hold the disputer seat or the stake.
+  if (!review.assigned_reviewer) {
+    throw schemaError(409, `Review ${reviewId} has no reviewer: no reviewer decided, so there is nothing to dispute`, "review_has_no_reviewer");
+  }
   if (body.author_tip_id !== review.creator_tip_id) {
     throw schemaError(403, "Only the content's creator can escalate the review to a public dispute", "not_creator");
   }

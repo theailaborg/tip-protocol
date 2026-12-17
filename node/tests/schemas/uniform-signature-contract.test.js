@@ -38,6 +38,7 @@ const prescanReviewTriggered = require(path.join(SRC, "schemas", "prescan-review
 const prescanReviewDismissed = require(path.join(SRC, "schemas", "prescan-review-dismissed"));
 const prescanReviewConfirmed = require(path.join(SRC, "schemas", "prescan-review-confirmed"));
 const prescanReviewRecused = require(path.join(SRC, "schemas", "prescan-review-recused"));
+const prescanReviewClosed = require(path.join(SRC, "schemas", "prescan-review-closed"));
 const prescanReviewClaimed = require(path.join(SRC, "schemas", "prescan-review-claimed"));
 const keyRotatedSchema = require(path.join(SRC, "schemas", "key-rotated"));
 const keyRecoverySchema = require(path.join(SRC, "schemas", "key-recovery"));
@@ -47,6 +48,7 @@ const unlinkPlatformSchema = require(path.join(SRC, "schemas", "unlink-platform"
 const orgMemberInvitedSchema = require(path.join(SRC, "schemas", "org-member-invited"));
 const orgMemberAddedSchema = require(path.join(SRC, "schemas", "org-member-added"));
 const orgMemberRemovedSchema = require(path.join(SRC, "schemas", "org-member-removed"));
+const orgMemberRolesChangedSchema = require(path.join(SRC, "schemas", "org-member-roles-changed"));
 
 const SCHEMA_FOR_TX_TYPE = {
   [TX_TYPES.REGISTER_CONTENT]: contentRegisterSchema,
@@ -57,6 +59,7 @@ const SCHEMA_FOR_TX_TYPE = {
   [TX_TYPES.PRESCAN_REVIEW_DISMISSED]: prescanReviewDismissed,
   [TX_TYPES.PRESCAN_REVIEW_CONFIRMED]: prescanReviewConfirmed,
   [TX_TYPES.PRESCAN_REVIEW_RECUSED]: prescanReviewRecused,
+  [TX_TYPES.PRESCAN_REVIEW_CLOSED]: prescanReviewClosed,
   [TX_TYPES.PRESCAN_REVIEW_CLAIMED]: prescanReviewClaimed,
   [TX_TYPES.KEY_ROTATED]: keyRotatedSchema,
   [TX_TYPES.KEY_RECOVERY]: keyRecoverySchema,
@@ -66,6 +69,7 @@ const SCHEMA_FOR_TX_TYPE = {
   [TX_TYPES.ORG_MEMBER_INVITED]: orgMemberInvitedSchema,
   [TX_TYPES.ORG_MEMBER_ADDED]: orgMemberAddedSchema,
   [TX_TYPES.ORG_MEMBER_REMOVED]: orgMemberRemovedSchema,
+  [TX_TYPES.ORG_MEMBER_ROLES_CHANGED]: orgMemberRolesChangedSchema,
   [TX_TYPES.ORG_MEMBER_INVITE_CANCELLED]: require(path.join(SRC, "schemas", "org-member-invite-cancelled")),
   [TX_TYPES.SITE_SNAPSHOT]: require(path.join(SRC, "schemas", "site-snapshot")),
   [TX_TYPES.ORG_REGISTRY_ATTACHED]: require(path.join(SRC, "schemas", "org-registry-attached")),

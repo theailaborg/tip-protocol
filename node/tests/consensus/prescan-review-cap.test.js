@@ -5,7 +5,8 @@
  * node-signed auto PRESCAN_REVIEW_CONFIRMED that opens the creator's
  * decision window; the existing auto-escalation then closes the case.
  * Epoch-gated: before activation the loop behaves exactly as before.
- * Runs on the memory store and on SQLite.
+ * Covers the cap before the close activation (prescan-review-close.test.js
+ * covers it after). Runs on the memory store and on SQLite.
  *
  * © 2026 The AI Lab Intelligence Unobscured, Inc.
  * License: TIPCL-1.0
@@ -40,6 +41,7 @@ const REVIEWER_1 = "tip://id/US-1111aaaa1111aaaa";
 const CTID = "tip://c/OH-11111111111111-0001";
 const ACTIVATION = 1_800_000_000_000;
 const T0 = ACTIVATION - 30 * 24 * 3600 * 1000;   // content registered well before activation
+const CLOSE_ACTIVATION = ACTIVATION + 365 * 24 * 3600 * 1000;
 // Keys must already be valid at the emitted tx's wall-clock timestamp.
 const REG = 1767225600000;                       // 2026-01-01
 
@@ -70,7 +72,10 @@ function _setup({ sqlite = false, activationMs = ACTIVATION } = {}) {
     registered_at: REG, tx_id: seedAnchorTx(dag, "REGISTER_IDENTITY", { tip_id: REVIEWER_1 }),
   });
 
-  const config = { nodeId: NODE_ID, nodeRegisteredId: NODE_ID, nodePrivateKey: nodeKp.privateKey, prescanReviewCapActivationMs: activationMs };
+  const config = {
+    nodeId: NODE_ID, nodeRegisteredId: NODE_ID, nodePrivateKey: nodeKp.privateKey,
+    prescanReviewCapActivationMs: activationMs, prescanReviewCloseActivationMs: CLOSE_ACTIVATION,
+  };
   const scoring = initScoring(dag, config);
   dag.setScore(REVIEWER_1, 900, 0, REG);
 

@@ -1,0 +1,42 @@
+# Cloudflare tunnel sidecar for the vault services on a TIP node machine. Example only:
+# no real tunnel id, token or hostname lives in this repo.
+#
+# cloudflared makes an outbound connection to Cloudflare, so no port is opened on the
+# machine. It joins only the vault network and reaches the services by name
+# (http://vault-place:7600 and so on). It never joins the node's network.
+#
+# Token-run tunnel (routes kept in the Cloudflare dashboard):
+#   cp cloudflared/tunnel.env.example cloudflared/tunnel.env   # then paste the token, chmod 600
+#   add docker-compose.node-tunnel.yml to COMPOSE_FILE in .env, then: docker compose up -d
+# Locally managed tunnel: see cloudflared/config.example.yml.
+#
+# This tunnel serves the vault's HTTPS only. SSH to the machine follows The AI Lab's
+# server access rules and is never routed through this container.
+
+services:
+  vault-tunnel:
+    image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:2024.12.2}
+    container_name: tip-vault-tunnel
+    command: ["tunnel", "--no-autoupdate", "--metrics", "127.0.0.1:20241", "run"]
+    env_file: ["./cloudflared/tunnel.env"]
+    # The image runs as its own unprivileged user.
+    init: true
+    restart: unless-stopped
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    # Compose 2.10 ignores oom_score_adj and this image has no shell to raise it itself.
+    oom_score_adj: 500
+    deploy: { resources: { limits: { cpus: "0.25", memory: 128m, pids: 64 } } }
+    cpu_shares: ${VAULT_CPU_SHARES:-256}
+    mem_limit: 128m
+    memswap_limit: 128m
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+    labels: { org.theailab.tip-vault: "1", org.theailab.tip-vault.role: "tunnel" }
+    networks: [vault]
+    # No ports: the tunnel only dials out.
+
+networks:
+  vault:
+    name: tip-vault-net
+    labels: { org.theailab.tip-vault: "1" }

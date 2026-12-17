@@ -38,6 +38,7 @@ const invitedSchema = require(path.join(SRC, "schemas", "org-member-invited"));
 const cancelledSchema = require(path.join(SRC, "schemas", "org-member-invite-cancelled"));
 const addedSchema = require(path.join(SRC, "schemas", "org-member-added"));
 const removedSchema = require(path.join(SRC, "schemas", "org-member-removed"));
+const changedSchema = require(path.join(SRC, "schemas", "org-member-roles-changed"));
 
 beforeAll(async () => { await initCrypto(); });
 
@@ -48,7 +49,7 @@ const BOB = "tip://id/US-ed1c6dbddac62443";
 const BASE_TS = 1767225600000;
 const enc = (id) => encodeURIComponent(id);
 
-function harness() {
+function harness(extraConfig = {}) {
   const dag = initDAG({ dbPath: ":memory:" });
   const nodeKp = generateMLDSAKeypair();
   const keys = { [ORG]: generateMLDSAKeypair(), [ALICE]: generateMLDSAKeypair(), [BOB]: generateMLDSAKeypair() };
@@ -64,7 +65,7 @@ function harness() {
 
   // The /v1 limiter runs on library defaults without these; this file fires
   // enough requests to trip it depending on where the window boundary falls.
-  const config = { nodeId: NODE_ID, nodeRegisteredId: NODE_ID, nodePrivateKey: nodeKp.privateKey, orgMembersActivationMs: 0, rateLimitWindow: 60_000, rateLimitMax: 10000 };
+  const config = { nodeId: NODE_ID, nodeRegisteredId: NODE_ID, nodePrivateKey: nodeKp.privateKey, orgMembersActivationMs: 0, rateLimitWindow: 60_000, rateLimitMax: 10000, ...extraConfig };
   const scoring = initScoring(dag, config);
   const handler = createCommitHandler({ dag, scoring, config });
 
@@ -191,6 +192,64 @@ describe("org roster API", () => {
     expect(ghost.status).toBe(412);
     expect(ghost.body.error.code).toBe("invite_not_found");
     expect(h.commitProposed()).toMatchObject({ committed: 0 });
+  });
+});
+
+function signedRoles(h, member, addTxId, role, extra, signer = ORG) {
+  const body = { org_tip_id: ORG, member_tip_id: member, add_tx_id: addTxId, role, changed_at: nowMs() };
+  if (extra) body.extra_roles = extra;
+  body.signature = changedSchema.sign(changedSchema.buildSigningPayload(body), h.keys[signer].privateKey);
+  return body;
+}
+
+describe("org roster API: change roles (2.9.26)", () => {
+  async function joined(h) {
+    const inv = await request(h.app).post(`/v1/identity/${enc(ORG)}/members/invite`).send(signedInvite(h, ALICE));
+    h.commitProposed();
+    const acc = await request(h.app).post(`/v1/identity/${enc(ALICE)}/members/accept`).send(signedAccept(h, ALICE, inv.body.invite_tx_id));
+    h.commitProposed();
+    return acc.body.add_tx_id;
+  }
+
+  test("the org changes Alice's roles; the roster shows them and when", async () => {
+    const h = harness({ orgMemberRolesChangeActivationMs: 0 });
+    const addTxId = await joined(h);
+    let members = await request(h.app).get(`/v1/identity/${enc(ORG)}/members`);
+    expect(members.body.roles_change_from_ms).toBe(0);
+    expect(members.body.members[0]).toMatchObject({ roles: ["author"], roles_changed_at: null });
+
+    const body = signedRoles(h, ALICE, addTxId, "editor", ["reviewer"]);
+    const res = await request(h.app).post(`/v1/identity/${enc(ORG)}/members/roles`).send(body);
+    expect(res.status).toBe(202);
+    expect(res.body).toMatchObject({ roles: ["editor", "reviewer"], add_tx_id: addTxId, confirmation: "proposed" });
+    expect(h.commitProposed()).toMatchObject({ committed: 1 });
+
+    members = await request(h.app).get(`/v1/identity/${enc(ORG)}/members`);
+    expect(members.body.members[0]).toMatchObject({ role: "editor", extra_roles: ["reviewer"], roles: ["editor", "reviewer"], roles_changed_at: body.changed_at });
+    const mine = await request(h.app).get(`/v1/identity/${enc(ALICE)}/memberships`);
+    expect(mine.body.memberships[0].roles).toEqual(["editor", "reviewer"]);
+  });
+
+  test("refusals: member's signature, wrong URL, same roles", async () => {
+    const h = harness({ orgMemberRolesChangeActivationMs: 0 });
+    const addTxId = await joined(h);
+    const byAlice = await request(h.app).post(`/v1/identity/${enc(ORG)}/members/roles`).send(signedRoles(h, ALICE, addTxId, "editor", null, ALICE));
+    expect(byAlice.status).toBe(403);
+    expect(byAlice.body.error.code).toBe("signature_invalid");
+    const wrongUrl = await request(h.app).post(`/v1/identity/${enc(ALICE)}/members/roles`).send(signedRoles(h, ALICE, addTxId, "editor"));
+    expect(wrongUrl.status).toBe(400);
+    expect(wrongUrl.body.error.code).toBe("tip_id_mismatch");
+    const same = await request(h.app).post(`/v1/identity/${enc(ORG)}/members/roles`).send(signedRoles(h, ALICE, addTxId, "author"));
+    expect(same.status).toBe(409);
+    expect(same.body.error.code).toBe("roles_unchanged");
+  });
+
+  test("before the switch-on time the node says it is not open yet", async () => {
+    const h = harness({ orgMemberRolesChangeActivationMs: nowMs() + 3_600_000 });
+    const addTxId = await joined(h);
+    const res = await request(h.app).post(`/v1/identity/${enc(ORG)}/members/roles`).send(signedRoles(h, ALICE, addTxId, "editor"));
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe("roles_change_not_open");
   });
 });
 

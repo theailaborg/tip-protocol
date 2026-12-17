@@ -41,9 +41,12 @@
 
 const { shake256, computeTxId, signTransaction } = require("../../../shared/crypto");
 const { nowMs } = require("../../../shared/time");
-const { TX_TYPES, PRESCAN_REVIEW_STATES, RECUSAL_REASONS, PRESCAN_REVIEW_CAP } = require("../../../shared/constants");
+const {
+  TX_TYPES, PRESCAN_REVIEW_STATES, RECUSAL_REASONS, PRESCAN_REVIEW_CAP, CONTENT_STATUS, DISPUTE_REASON,
+} = require("../../../shared/constants");
 const { selectReviewer } = require("../reviewer-selection");
 const { countNoShows } = require("../schemas/prescan-review-confirmed");
+const { closeReviewId, isCapSlot, resolveClose } = require("../schemas/prescan-review-closed");
 const { isPrivateEmailRecord } = require("../validators/business-rules");
 const { getLogger } = require("../logger");
 
@@ -70,8 +73,18 @@ function createPrescanReviewTrigger({ dag, scoring, config, submitTx, getCommitt
     log.warn(`TIP_PRESCAN_REVIEW_CAP_ACTIVATION_MS=${_capActivationMs} overrides the network activation (${PRESCAN_REVIEW_CAP.ACTIVATION_MS}); every node must use the same value or this node forks`);
   }
 
+  const _closeActivationMs = Number.isFinite(config?.prescanReviewCloseActivationMs)
+    ? config.prescanReviewCloseActivationMs : PRESCAN_REVIEW_CAP.CLOSE_ACTIVATION_MS;
+  if (_closeActivationMs !== PRESCAN_REVIEW_CAP.CLOSE_ACTIVATION_MS) {
+    log.warn(`TIP_PRESCAN_REVIEW_CLOSE_ACTIVATION_MS=${_closeActivationMs} overrides the network activation (${PRESCAN_REVIEW_CAP.CLOSE_ACTIVATION_MS}); every node must use the same value or this node forks`);
+  }
+
   function _capActive(certTimestamp) {
     return certTimestamp >= _capActivationMs;
+  }
+
+  function _closeActive(certTimestamp) {
+    return certTimestamp >= _closeActivationMs;
   }
 
   function _isMyRoundLeader(round) {
@@ -91,6 +104,7 @@ function createPrescanReviewTrigger({ dag, scoring, config, submitTx, getCommitt
     if (Number.isFinite(round) && !_isMyRoundLeader(round)) return;
 
     _emitDueReviews(certTimestamp, round);
+    _emitCapCloses(certTimestamp);
     _emitAutoEscalations(certTimestamp, round);
     _emitAutoRecusals(certTimestamp, round);
   }
@@ -110,9 +124,13 @@ function createPrescanReviewTrigger({ dag, scoring, config, submitTx, getCommitt
       if (isPrivateEmailRecord(content, certTimestamp)) continue;
       try {
         // No-show cap: after MAX_NO_SHOWS SLA recusals the post stops
-        // being reassigned; the node opens the creator's decision window
-        // itself (auto-confirm) and the existing escalation closes the case.
+        // being reassigned. From the close activation the node closes the
+        // review (no penalty, no dispute); before it, it auto-confirms.
         if (_capActive(certTimestamp) && countNoShows(dag, content.ctid) >= PRESCAN_REVIEW_CAP.MAX_NO_SHOWS) {
+          if (_closeActive(certTimestamp)) {
+            _submitClose(content.ctid, content.author_tip_id);
+            continue;
+          }
           const tx = _buildAutoConfirmTx({
             reviewId: _deriveAutoReviewId(content.ctid, round),
             ctid: content.ctid,
@@ -160,6 +178,44 @@ function createPrescanReviewTrigger({ dag, scoring, config, submitTx, getCommitt
     }
   }
 
+  // Cap auto-confirms made before the close activation: still in the creator
+  // window, or escalated to an auto dispute that never got a jury.
+  function _emitCapCloses(certTimestamp) {
+    if (!_closeActive(certTimestamp)) return;
+    for (const status of [CONTENT_STATUS.PENDING_REVIEW, CONTENT_STATUS.DISPUTED]) {
+      let contents;
+      try {
+        contents = dag.getContentByStatus(status);
+      } catch (err) {
+        log.warn(`getContentByStatus(${status}) failed: ${err.message}`);
+        continue;
+      }
+      for (const content of contents || []) {
+        if (isPrivateEmailRecord(content, certTimestamp)) continue;
+        if (dag.getPrescanReview(closeReviewId(content.ctid))) continue;
+        try {
+          resolveClose(dag, content.ctid);
+        } catch (err) {
+          if (err && err.status) continue;
+          log.warn(`Review close check failed for ${content.ctid}: ${err.message}`);
+          continue;
+        }
+        _submitClose(content.ctid, content.author_tip_id);
+      }
+    }
+  }
+
+  function _submitClose(ctid, creatorTipId) {
+    try {
+      const tx = _buildCloseTx({ ctid, creatorTipId });
+      submitTx(tx);
+      log.info(`No reviewer decided on ${ctid}; review close proposed (review_id=${tx.data.review_id})`);
+    } catch (err) {
+      const reason = err?.error || err?.message || String(err);
+      log.debug(`Review close submission deferred for ${ctid}: ${reason}`);
+    }
+  }
+
   function _emitAutoEscalations(certTimestamp, round) {
     let reviews;
     try {
@@ -172,6 +228,8 @@ function createPrescanReviewTrigger({ dag, scoring, config, submitTx, getCommitt
 
     for (const review of reviews) {
       if (isPrivateEmailRecord(dag.getContent(review.ctid), certTimestamp)) continue;
+      // From the close activation a cap auto-confirm closes instead of escalating.
+      if (_closeActive(certTimestamp) && isCapSlot(review)) continue;
       try {
         // Idempotency — another node may have already auto-escalated.
         // The review's state would still be CONFIRMED here (apply hasn't
@@ -235,13 +293,28 @@ function createPrescanReviewTrigger({ dag, scoring, config, submitTx, getCommitt
     return signTransaction(txBody, _nodePrivateKey);
   }
 
+  function _buildCloseTx({ ctid, creatorTipId }) {
+    const txBody = {
+      tx_type: TX_TYPES.PRESCAN_REVIEW_CLOSED,
+      timestamp: nowMs(),
+      data: {
+        review_id: closeReviewId(ctid),
+        ctid,
+        creator_tip_id: creatorTipId,
+        node_id: _myNodeId,
+      },
+    };
+    txBody.tx_id = computeTxId(txBody);
+    return signTransaction(txBody, _nodePrivateKey);
+  }
+
   function _buildAutoDisputeTx({ ctid, reviewId, creatorTipId, suggestedOrigin }) {
     const txBody = {
       tx_type: TX_TYPES.CONTENT_DISPUTED,
       timestamp: nowMs(),
       data: {
         ctid,
-        reason: "creator_decision_window_expired",
+        reason: DISPUTE_REASON.CREATOR_WINDOW_EXPIRED,
         auto: true,
         node_id: _myNodeId,
         source_review_id: reviewId,

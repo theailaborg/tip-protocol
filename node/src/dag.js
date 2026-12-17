@@ -306,7 +306,9 @@ const SQL_TITLE = "coalesce(CASE WHEN json_valid(extras) THEN CASE WHEN json_typ
 // reachable through the tx ids, not duplicated here. invited_claim and
 // extra_roles are strip-when-absent so rows written before each column (and
 // every one-role row) keep their hash. extra_roles is the stored form from
-// _org-members.encodeExtraRoles: roles joined by ",".
+// _org-members.encodeExtraRoles: roles joined by ",". roles_claim (2.9.26) is
+// the signed changed_at of the last ORG_MEMBER_ROLES_CHANGED applied to the
+// row, also strip-when-absent, so a row never changed keeps its hash.
 function _canonOrgMember(r) {
   return {
     invite_tx_id: r.invite_tx_id,
@@ -314,6 +316,7 @@ function _canonOrgMember(r) {
     member_tip_id: r.member_tip_id,
     role: r.role,
     ...(r.extra_roles != null ? { extra_roles: r.extra_roles } : {}),
+    ...(r.roles_claim != null ? { roles_claim: Number(r.roles_claim) } : {}),
     status: r.status,
     invited_at: r.invited_at,
     ...(r.invited_claim != null ? { invited_claim: r.invited_claim } : {}),
@@ -3503,9 +3506,9 @@ class SQLiteStore {
 
       saveOrgMember: this.db.prepare(
         `INSERT OR REPLACE INTO org_members
-         (invite_tx_id, org_tip_id, member_tip_id, role, extra_roles, status, invited_at, invited_claim,
+         (invite_tx_id, org_tip_id, member_tip_id, role, extra_roles, roles_claim, status, invited_at, invited_claim,
           accepted_at, add_tx_id, removed_at, remove_tx_id, removed_by)
-         VALUES (@invite_tx_id, @org_tip_id, @member_tip_id, @role, @extra_roles, @status, @invited_at, @invited_claim,
+         VALUES (@invite_tx_id, @org_tip_id, @member_tip_id, @role, @extra_roles, @roles_claim, @status, @invited_at, @invited_claim,
                  @accepted_at, @add_tx_id, @removed_at, @remove_tx_id, @removed_by)`
       ),
       getOrgMember: this.db.prepare("SELECT * FROM org_members WHERE invite_tx_id=?"),
@@ -4546,7 +4549,7 @@ class SQLiteStore {
   }
 
   // ── Org members (canonical) ──────────────────────────────────────────────
-  saveOrgMember(rec) { this._stmts.saveOrgMember.run({ invited_claim: null, extra_roles: null, ..._canonOrgMember(rec) }); }
+  saveOrgMember(rec) { this._stmts.saveOrgMember.run({ invited_claim: null, extra_roles: null, roles_claim: null, ..._canonOrgMember(rec) }); }
   getOrgMember(inviteTxId) { return this._stmts.getOrgMember.get(inviteTxId) || null; }
   getOrgMemberByAddTxId(addTxId) { return this._stmts.getOrgMemberByAddTxId.get(addTxId) || null; }
   getOrgMembersByOrg(orgTipId) { return this._stmts.getOrgMembersByOrg.all(orgTipId); }
@@ -4698,8 +4701,16 @@ class SQLiteStore {
     this.db.transaction(() => {
       const prev = this._stmts.getActiveEntityKey.get(entity_type, entity_id);
       if (prev) {
-        if (prev.public_key === public_key && prev.algorithm === algorithm && prev.valid_from_ts === valid_from_ts) {
-          return;  // idempotent re-write (snapshot install replay)
+        // Skip if the active key is already this key, regardless of
+        // valid_from_ts, as MemoryStore does. saveIdentity passes
+        // valid_from_ts = registered_at, but after a KEY_ROTATED or
+        // KEY_RECOVERY the active row starts at the rotation time. Requiring
+        // valid_from_ts to match made an UPDATE_PROFILE re-save close that
+        // row at registered_at and overwrite the original one, so this
+        // store's state root parted from the other stores'. Also covers the
+        // idempotent re-write of a snapshot install replay.
+        if (prev.public_key === public_key && prev.algorithm === algorithm) {
+          return;
         }
         this._stmts.closeActiveEntityKey.run(valid_from_ts, entity_type, entity_id);
       }

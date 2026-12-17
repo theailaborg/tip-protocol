@@ -40,6 +40,7 @@ const prescanReviewDismissedSchema = require("../schemas/prescan-review-dismisse
 const prescanReviewConfirmedSchema = require("../schemas/prescan-review-confirmed");
 const prescanReviewRecusedSchema = require("../schemas/prescan-review-recused");
 const prescanReviewClaimedSchema = require("../schemas/prescan-review-claimed");
+const prescanReviewClosedSchema = require("../schemas/prescan-review-closed");
 const { _deriveClaimReviewId } = require("./prescan-review-trigger");
 const prescanCompletedSchema = require("../schemas/prescan-completed");
 const registerDomainSchema = require("../schemas/register-domain");
@@ -54,6 +55,7 @@ const orgMemberInvitedSchema = require("../schemas/org-member-invited");
 const orgMemberInviteCancelledSchema = require("../schemas/org-member-invite-cancelled");
 const orgMemberAddedSchema = require("../schemas/org-member-added");
 const orgMemberRemovedSchema = require("../schemas/org-member-removed");
+const orgMemberRolesChangedSchema = require("../schemas/org-member-roles-changed");
 const orgRegistryAttachedSchema = require("../schemas/org-registry-attached");
 const orgRoster = require("../schemas/_org-members");
 const { verifyTxSignature: unifiedVerifyTxSignature, verifyCosignatures, checkSignerKeysCurrent } = require("../schemas/_common");
@@ -161,6 +163,7 @@ const CONTENT_STATUS_MUTATORS = Object.freeze([
   TX_TYPES.PRESCAN_REVIEW_TRIGGERED,
   // Only its ctid form (a desk pickup) carries data.ctid and flips the status.
   TX_TYPES.PRESCAN_REVIEW_CLAIMED,
+  TX_TYPES.PRESCAN_REVIEW_CLOSED,
 ]);
 
 function _claimsDedupHash(tx, hash) {
@@ -188,6 +191,7 @@ function _actorTipId(tx) {
       return d.tip_id ?? null;
     // Org roster: the signing party.
     case TX_TYPES.ORG_MEMBER_INVITED:
+    case TX_TYPES.ORG_MEMBER_ROLES_CHANGED:
       return d.org_tip_id ?? null;
     case TX_TYPES.ORG_MEMBER_ADDED:
       return d.member_tip_id ?? null;
@@ -815,6 +819,18 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         return { valid: true };
       }
 
+      case TX_TYPES.ORG_MEMBER_ROLES_CHANGED: {
+        // One change per membership per batch, and none after that
+        // membership's removal earlier in the batch: both were checked
+        // against the same committed row.
+        if (!d.add_tx_id) return { valid: true };
+        const clash = validated.find(t =>
+          (t.tx_type === TX_TYPES.ORG_MEMBER_ROLES_CHANGED || t.tx_type === TX_TYPES.ORG_MEMBER_REMOVED)
+          && t.data?.add_tx_id === d.add_tx_id);
+        if (clash) return { valid: false, error: `${clash.tx_type} already in batch for ${d.add_tx_id}` };
+        return { valid: true };
+      }
+
       case TX_TYPES.ORG_MEMBER_INVITE_CANCELLED: {
         // One outcome per invite per batch: a cancel and an accept of the
         // same invite cannot both land.
@@ -1009,7 +1025,8 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
       case TX_TYPES.PRESCAN_REVIEW_DISMISSED:
       case TX_TYPES.PRESCAN_REVIEW_CONFIRMED:
       case TX_TYPES.PRESCAN_REVIEW_RECUSED:
-      case TX_TYPES.PRESCAN_REVIEW_CLAIMED: {
+      case TX_TYPES.PRESCAN_REVIEW_CLAIMED:
+      case TX_TYPES.PRESCAN_REVIEW_CLOSED: {
         // Cross-type: each review_id gets exactly ONE terminal decision
         // per batch. Real collisions: reviewer decision racing the
         // scheduler's SLA auto-recuse at the 48h boundary, or a desk claim.
@@ -1028,14 +1045,15 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
           TX_TYPES.PRESCAN_REVIEW_CONFIRMED,
           TX_TYPES.PRESCAN_REVIEW_RECUSED,
           TX_TYPES.PRESCAN_REVIEW_CLAIMED,
+          TX_TYPES.PRESCAN_REVIEW_CLOSED,
         ];
         const inBatch = validated.find(t =>
           TERMINAL_TYPES.includes(t.tx_type) && t.data?.review_id === d.review_id);
         if (inBatch) return { valid: false, error: `duplicate prescan-review terminal decision in batch for ${d.review_id}` };
-        // The no-show auto-confirm opens a new review on the content and
-        // flips its status, so it takes the same content-status conflict
-        // guard as a trigger.
-        if (tx.tx_type === TX_TYPES.PRESCAN_REVIEW_CONFIRMED && d.auto && d.ctid) {
+        // The no-show auto-confirm and the close each write a new review
+        // row and flip the content status, so they take the same
+        // content-status conflict guard as a trigger.
+        if (((tx.tx_type === TX_TYPES.PRESCAN_REVIEW_CONFIRMED && d.auto) || tx.tx_type === TX_TYPES.PRESCAN_REVIEW_CLOSED) && d.ctid) {
           const sibling = validated.find(t =>
             CONTENT_STATUS_MUTATORS.includes(t.tx_type) && t.data?.ctid === d.ctid);
           if (sibling) return { valid: false, error: `content-status conflict in batch: ${sibling.tx_type} already accepted for ${d.ctid}` };
@@ -1360,6 +1378,11 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         // the disputer-score / state predicates because the issuer is the node
         // itself, not a TIP-ID with a score. They still pass through dedup.
         if (d.auto) {
+          // Any state: a slot the close already ended must not reopen the post.
+          if (d.source_review_id && _reviewCloseActive(certTimestamp)
+            && prescanReviewClosedSchema.isCapReview(dag.getPrescanReview(d.source_review_id))) {
+            return { valid: false, error: `auto dispute of a no-show cap review for ${d.ctid} after the review close activation` };
+          }
           const a = rules.canAutoDispute(dag, { ctid: d.ctid }, { at_ms: _siteAt(now, certTimestamp) });
           return a.valid ? { valid: true } : { valid: false, error: a.error.message };
         }
@@ -1454,6 +1477,9 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         if (d.auto && !_reviewCapActive(certTimestamp)) {
           return { valid: false, error: `auto review confirm for ${d.ctid} before the no-show cap activation` };
         }
+        if (d.auto && _reviewCloseActive(certTimestamp)) {
+          return { valid: false, error: `auto review confirm for ${d.ctid} after the review close activation` };
+        }
         const email = rules.canReviewContent(dag, { ctid: _reviewCtid(d) }, { at_ms: _siteAt(now, certTimestamp) });
         if (!email.valid) return { valid: false, error: email.error.message };
         const r = prescanReviewConfirmedSchema.verifyTx(tx, dag);
@@ -1470,6 +1496,16 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         const email = rules.canReviewContent(dag, { ctid: _reviewCtid(d) }, { at_ms: _siteAt(now, certTimestamp) });
         if (!email.valid) return { valid: false, error: email.error.message };
         const r = prescanReviewClaimedSchema.verifyTx(tx, dag, { nowMs: certTimestamp });
+        return r.ok ? { valid: true } : { valid: false, error: r.error };
+      }
+
+      case TX_TYPES.PRESCAN_REVIEW_CLOSED: {
+        if (!_reviewCloseActive(certTimestamp)) {
+          return { valid: false, error: `review close for ${d.ctid} before the review close activation` };
+        }
+        const email = rules.canReviewContent(dag, { ctid: d.ctid }, { at_ms: _siteAt(now, certTimestamp) });
+        if (!email.valid) return { valid: false, error: email.error.message };
+        const r = prescanReviewClosedSchema.verifyTx(tx, dag);
         return r.ok ? { valid: true } : { valid: false, error: r.error };
       }
 
@@ -1540,6 +1576,11 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
       // neither enter before activation nor skip the owner and rate checks.
       case TX_TYPES.SITE_SNAPSHOT: {
         const r = siteSnapshotSchema.verifyTx(tx, dag, { atMs: _siteAt(Number(tx.timestamp), certTimestamp) });
+        return r.ok ? { valid: true } : { valid: false, error: r.error };
+      }
+
+      case TX_TYPES.ORG_MEMBER_ROLES_CHANGED: {
+        const r = orgMemberRolesChangedSchema.verifyTx(tx, dag, _orgMemberOpts());
         return r.ok ? { valid: true } : { valid: false, error: r.error };
       }
 
@@ -1627,8 +1668,16 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
     return certTimestamp > 0 && certTimestamp >= gate;
   }
 
+  function _reviewCloseActive(certTimestamp) {
+    const gate = config && Number.isFinite(config.prescanReviewCloseActivationMs) ? config.prescanReviewCloseActivationMs : PRESCAN_REVIEW_CAP.CLOSE_ACTIVATION_MS;
+    return certTimestamp > 0 && certTimestamp >= gate;
+  }
+
   function _orgMemberOpts() {
-    return { activationMs: config ? config.orgMembersActivationMs : undefined };
+    return {
+      activationMs: config ? config.orgMembersActivationMs : undefined,
+      rolesChangeActivationMs: config ? config.orgMemberRolesChangeActivationMs : undefined,
+    };
   }
 
   // Quorum rule: record this node's attestation; the binding (or its renewal)
@@ -1884,6 +1933,32 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
             triggered_at_ms: _committedCertTimestamp || null,
             state: PRESCAN_REVIEW_STATES.TRIGGERED,
           });
+        }
+        break;
+      }
+
+      case TX_TYPES.PRESCAN_REVIEW_CLOSED: {
+        // No reviewer decided: close any cap slot still confirmed, record the
+        // close under its ctid-derived id, and the post is registered again.
+        for (const r of dag.getPrescanReviewsByCtid(d.ctid) || []) {
+          if (r.state === PRESCAN_REVIEW_STATES.CONFIRMED && prescanReviewClosedSchema.isCapSlot(r)) {
+            dag.savePrescanReview({ ...r, state: PRESCAN_REVIEW_STATES.CLOSED_NO_DECISION, decided_at_round: round });
+          }
+        }
+        dag.savePrescanReview({
+          review_id: d.review_id,
+          ctid: d.ctid,
+          creator_tip_id: d.creator_tip_id,
+          assigned_reviewer: null,
+          triggered_at_round: round,
+          triggered_at_ms: _committedCertTimestamp || null,
+          state: PRESCAN_REVIEW_STATES.CLOSED_NO_DECISION,
+          decided_at_round: round,
+          decision_note: PRESCAN_REVIEW_CAP.AUTO_DECISION_NOTE,
+        });
+        const content = dag.getContent(d.ctid);
+        if (content && (content.status === CONTENT_STATUS.PENDING_REVIEW || content.status === CONTENT_STATUS.DISPUTED)) {
+          dag.updateContentStatus(d.ctid, CONTENT_STATUS.REGISTERED);
         }
         break;
       }
@@ -2210,6 +2285,20 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
           dag.saveOrgMember({
             ...row, status: ORG_MEMBER_STATUS.REMOVED,
             removed_at: tx.timestamp, remove_tx_id: tx.tx_id, removed_by: d.signer_tip_id,
+          });
+        }
+        break;
+      }
+
+      case TX_TYPES.ORG_MEMBER_ROLES_CHANGED: {
+        const row = dag.getOrgMemberByAddTxId(d.add_tx_id);
+        if (row) {
+          dag.saveOrgMember({
+            ...row,
+            role: d.role,
+            extra_roles: Array.isArray(d.extra_roles) && d.extra_roles.length
+              ? orgRoster.encodeExtraRoles(d.extra_roles) : null,
+            roles_claim: d.changed_at,
           });
         }
         break;

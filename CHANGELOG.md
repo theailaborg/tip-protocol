@@ -9,7 +9,70 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+**Node 2.9.27: a review no reviewer decided closes with no penalty** (new tx type, gated
+on `PRESCAN_REVIEW_CAP.CLOSE_ACTIVATION_MS` = 2026-12-21 12:00 UTC; every node, partners
+included, on 2.9.27 before it)
+- `PRESCAN_REVIEW_CLOSED`, node-signed, closes a review as "no reviewer decided". From
+  activation it replaces the no-show cap's auto-confirm: the post stays `registered` with
+  its label, with no score change, no creator window and no auto dispute. Anyone can still
+  file an ordinary dispute, which gets a jury as usual.
+- The same tx closes cap auto-confirms made before activation: one still in the creator
+  window, and one escalated to a dispute that never got a jury, whether the window ran out
+  or the creator escalated it by hand (posts stuck as disputed). The post goes back to
+  `registered`, leftover `confirmed` cap slots close, and no score changes. A dispute with
+  a jury seated, a verdict or a person as disputer is never closed this way.
+- A creator can no longer escalate a review with no reviewer by hand ("Disagree with
+  reviewer"): the request answers 409 `review_has_no_reviewer`. Request side only, so it
+  holds from the moment a node runs 2.9.27.
+- The review_id derives from the ctid, so the copies several nodes propose collide and
+  one commits. New review state `closed_no_decision`.
+- From activation, commit refuses the cap auto-confirm and an auto dispute from a cap slot
+  in any state, so one built before activation cannot reopen a post the close ended.
+- Dispute views show `closed_no_decision` (duplicate auto disputes included); the
+  oversight view counts the case as resolved.
+
 ### Added
+
+**Node 2.9.26: an organization changes a team member's roles** (new tx type, gated on
+`ORG_MEMBER_ROLES_CHANGE.ACTIVATION_MS` = 2026-12-15 20:00 UTC; every node, partners
+included, on 2.9.26 before it)
+- `ORG_MEMBER_ROLES_CHANGED`, signed by the organization alone (founder, 2026-12-13),
+  sets an active member's `role` and optional `extra_roles` with the same rules as an
+  invite (`ORG_MEMBER_ROLES` order, each once, at most four extras). Signed payload:
+  `add_tx_id`, `changed_at`, `extra_roles` (when present), `member_tip_id`,
+  `org_tip_id`, `role`. `POST /v1/identity/:org/members/roles`.
+- Refused: before activation (`roles_change_not_open`, exactly as a node without this
+  code refuses an unknown tx type), a membership that is not active, a signature not
+  by the organization, the same roles (`roles_unchanged`), a `changed_at` older than
+  15 minutes or not later than the last change applied (`roles_change_stale`), and a
+  second change or a change after a removal of the same membership in one batch.
+- `org_members.roles_claim` (migration 029) holds the last applied `changed_at`. It is
+  strip-when-absent in the canonical row, so every row never changed hashes as before.
+- `GET /v1/identity/:org/members` adds `roles_change_from_ms`; each row adds
+  `roles_changed_at`. The oversight desk list reads all of a member's roles.
+
+**Organization key files: 12 recovery words and a VP handover** (scripts only; no
+consensus, schema or validation change, nodes never read these files)
+- `register-org.js` locks the organization key file with 12 random BIP39 words
+  (`tip-key-export-v3`, the same PBKDF2-SHA256 200k and AES-256-GCM as v2, only the
+  password differs) instead of the date of incorporation or founding. The file never
+  carries that date: no `incorporated` field, and a guard in `scripts/org-key-file.js`
+  refuses a date field, a value equal to the date, or a warning that names it. The
+  date is still used for the dedup proof and the Lab ledger.
+- By default the script hands the written file and its 12 words to the VP
+  (`scripts/vp-recovery-handover.js`, `POST <vp-url>/api/recovery/handover`, signed
+  with the approving VP key like the Lab ledger calls), prints the handover link and
+  its expiry for the organization's registered approver, deletes the local key file
+  and does not print the words. `--vp-url` is required unless `--no-handover`, which
+  keeps the file and prints the words once. If the handover fails, the file stays and
+  the words are printed once.
+- `readKeyFile` opens v3 files with the words and still opens v2 files with the date.
+  `register-node.js --operator-key-phrase`, `generate-link-claim.js --key-phrase` and
+  `attach-org-registry.js --org-key-phrase` take the words; the date options remain
+  for older files. `lab-org-id.js --confirm` also accepts `--lab-id`, `--tip-id` and
+  `--dedup-hash`, so a lost confirmation can be re-sent after the key file is gone.
 
 **Node 2.9.25: several roster roles for one team member** (commit rule, gated on
 `ORG_MEMBER_EXTRA_ROLES.ACTIVATION_MS` = 2026-12-13 20:00 UTC; every node, partners
