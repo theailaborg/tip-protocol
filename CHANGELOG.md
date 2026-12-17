@@ -48,7 +48,7 @@ included, on 2.9.27 before it)
 **Node 2.9.26: an organization changes a team member's roles** (new tx type, gated on
 `ORG_MEMBER_ROLES_CHANGE.ACTIVATION_MS` = 2026-12-15 20:00 UTC; every node, partners
 included, on 2.9.26 before it)
-- `ORG_MEMBER_ROLES_CHANGED`, signed by the organization alone (founder, 2026-12-13),
+- `ORG_MEMBER_ROLES_CHANGED`, signed by the organization alone,
   sets an active member's `role` and optional `extra_roles` with the same rules as an
   invite (`ORG_MEMBER_ROLES` order, each once, at most four extras). Signed payload:
   `add_tx_id`, `changed_at`, `extra_roles` (when present), `member_tip_id`,
@@ -420,7 +420,7 @@ on 2.9.12 before it)
 no consensus change and no activation; mixed versions are safe)
 - The billing answer to `POST /api/email-signs/check` may now carry
   `pool: { org_tip_id, limit, member_limit }` (VP sends it from January 1, 2027,
-  founder 2026-11-19: a TIPCL-1.0 commercial license includes 5,000 signed emails a
+  A TIPCL-1.0 commercial license includes 5,000 signed emails a
   month for the whole organization, and each member can sign up to 500 of them).
 - After the signer's own check (`limit`, 500 for a member), the node adds up the
   month's emails of the organization's TIP-ID and of its active team members on its
@@ -475,7 +475,7 @@ run 2.9.9 before it)
   have not started (`enforced: false`), lets the email through.
 - API time only. Nothing about a tx, its hash or consensus changes, so no
   activation is needed and a node without the billing key behaves as before.
-- The AI Lab's allowances (founder, 2026-11-13): Free 100, Plus 500, Pro 1,000,
+- The AI Lab's allowances: Free 100, Plus 500, Pro 1,000,
   Max 5,000, a commercial licence 5,000, enforced from 2026-12-14.
 
 **Node 2.9.6: My Content sections, dates and search on the content list**

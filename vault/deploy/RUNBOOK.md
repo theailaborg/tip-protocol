@@ -1,6 +1,6 @@
 # Runbook for TIP Vault on a TIP node machine
 
-This folder runs TIP Vault in its own containers on the same machine as a TIP node. That placement is a founder decision of 2026-12-14. Each machine runs one vault place (copy 1). A second place (copy 2) can be switched on and off. One machine also runs the control services, which are the audit service and the key log.
+This folder runs TIP Vault in its own containers on the same machine as a TIP node. Each machine runs one vault place (copy 1). A second place (copy 2) can be switched on and off. One machine also runs the control services, which are the audit service and the key log.
 
 The node always comes first. Every rule below exists so the vault can be turned off, throttled or removed without touching the node, and so the vault can never read the node's keys or fill the node's disk.
 

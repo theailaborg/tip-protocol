@@ -1,6 +1,6 @@
 # TIP Vault, format and protocol, version 1 (draft for external review)
 
-Status: draft, not frozen. Nothing in this document changes TIP consensus. Vault services run in their own containers; on a TIP node machine only within the deploy kit's limits (founder decision, 2026-12-14).
+Status: draft, not frozen. Nothing in this document changes TIP consensus. Vault services run in their own containers; on a TIP node machine only within the deploy kit's limits.
 
 All encodings are UTF-8. `b64` is base64url without padding. `canon(x)` is canonical JSON: object keys sorted by UTF-16 code unit, no whitespace, only strings, safe integers, booleans, null, arrays and objects. `HKDF` is HKDF-SHA-256. `AES-GCM` uses a 96-bit nonce and a 128-bit tag. `||` is byte concatenation. `u64(n)` is an 8-byte big-endian integer.
 
@@ -278,7 +278,7 @@ The audit service keeps notices per TIP-ID for the VP Inbox, only for TIP-IDs th
 
 ## 14. Where copies live
 
-A file is kept in two places by default (founder decision, 2026-12-14; the target is the audit service's `copies` setting, `VAULT_COPIES`). An owner may ask for fewer, never more. One copy is the owner's choice, on any place (founder decision, 2026-12-15); two copies is the most for now, at the same price. The audit service keeps the number the owner asked for, and a one-copy file is shown as "Kept in 1 place". A place that also keeps a separate backup meeting every rule in lib/places.js (another region, another account, deletion locked for at least 7 days, a restore tested within 92 days) is shown as "Kept in 1 place with a locked backup".
+A file is kept in two places by default (the target is the audit service's `copies` setting, `VAULT_COPIES`). An owner may ask for fewer, never more. One copy is the owner's choice, on any place; two copies is the most for now, at the same price. The audit service keeps the number the owner asked for, and a one-copy file is shown as "Kept in 1 place". A place that also keeps a separate backup meeting every rule in lib/places.js (another region, another account, deletion locked for at least 7 days, a restore tested within 92 days) is shown as "Kept in 1 place with a locked backup".
 
 Operations switch. The AI Lab can switch the second copy off, for every place or only for files whose first copy is in named places (`second_copy`, `second_copy_off_for`), and can put places on standby (no new copies; also `standby: true` or `enabled: false` in places.json). It is set with the audit service's operations token (`GET` and `POST /v1/coord/ops`, header `x-tip-vault-ops`, hash in `VAULT_OPS_TOKEN_SHA256`) and kept on disk. With copy 2 off, a file is brought down to one place only where that place's backup qualifies; a file whose place has no qualifying backup keeps the copies its owner asked for. Copies already made stay and are still audited. When copy 2 is switched back on, every audit pass re-copies files that have fewer copies than wanted, at most `repairCopiesPerPass` copies (default 200) and `repairBytesPerPass` bytes (default 200 GiB) per pass; the rest wait for the next pass (`repair_waiting` on the file).
 
@@ -342,7 +342,7 @@ The place budget (`VAULT_PLACE_BUDGET_BYTES`, section 16) counts the same bytes 
 
 ## 16. Storage allowance and billing with VP
 
-Billing is USD 0.21 per GB a month on the most stored at any moment of the month, kept by VP (founder, 2026-12-14; VP's `server/vault_billing.py`). This service keeps the usage ledger and enforces what VP decides. VP's statements are ML-DSA-65 over `canon(body)` with the context named below, the signature in base64 with padding (base64url is also taken); this service's statements to VP use the same encoding.
+Billing is USD 0.21 per GB a month on the most stored at any moment of the month, kept by VP (VP's `server/vault_billing.py`). This service keeps the usage ledger and enforces what VP decides. VP's statements are ML-DSA-65 over `canon(body)` with the context named below, the signature in base64 with padding (base64url is also taken); this service's statements to VP use the same encoding.
 
 Allowance. A place no longer has one fixed quota per account. The audit service signs an allowance statement per account (context `tip-vault-allowance-v1`, base64url like every vault statement):
 

@@ -1,5 +1,4 @@
-// Co-owners, deletion by two owners, one place with a backup, and CTID links (founder,
-// 2026-12-13). Each rule is tried the way an attacker would try it, against the real services.
+// Co-owners, deletion by two owners, one place with a backup, and CTID links. Each rule is tried the way an attacker would try it, against the real services.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -48,7 +47,7 @@ async function store(p, data, want = 3) {
 const add = (by, places, id, who, kind = "person") => by.client.addOwner({ coord: C, places, id, identity: [by.session.owner, by.session.shareIdentity], ownerTipId: who.tipId, kind, ownerKemPub: who.session.shareIdentity.pub });
 const status = (p, id) => p.client.status(C, id);
 
-test("one place is the owner's choice; a place with a qualifying backup says so (founder, 2026-12-15)", async () => {
+test("one place is the owner's choice; a place with a qualifying backup says so", async () => {
   assert.equal(backupQualifies(placesCfg[0]).ok, true);
   assert.equal(backupQualifies(placesCfg[1]).ok, false);
   assert.match(backupQualifies({ ...placesCfg[0], backup: { ...placesCfg[0].backup, region: "us-e" } }).why, /same region/);

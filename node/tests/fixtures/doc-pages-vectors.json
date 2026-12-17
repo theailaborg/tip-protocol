@@ -1,5 +1,5 @@
 {
-  "_comment": "Pages a cf-doc-1 document item counts as for the plan page limits (founder, 2026-11-02). Page and slide units count themselves; every other document counts standard pages of chars_per_page characters, rounded up, at least 1. The VP (public/shared/doc-pages.js) and the TIP node must both return these exact numbers; keep a byte-identical copy in each repo.",
+  "_comment": "Pages a cf-doc-1 document item counts as for the plan page limits. Page and slide units count themselves; every other document counts standard pages of chars_per_page characters, rounded up, at least 1. The VP (public/shared/doc-pages.js) and the TIP node must both return these exact numbers; keep a byte-identical copy in each repo.",
   "chars_per_page": 1800,
   "cases": [
     { "name": "pdf at the Free limit", "item": { "format": "pdf", "unit": "page", "unit_count": 300, "units_covered": 300, "chars_covered": 540000 }, "pages": 300 },

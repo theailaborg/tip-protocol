@@ -103,8 +103,7 @@ const PRESCAN_JOB = Object.freeze({
 // PROTOCOL_PARAM_UPDATE ships; changing genesis on a live chain is not an option.
 const PRESCAN_FAIL_OPEN_AFTER_MS = 2 * 60 * 60_000;
 
-// Points a voluntary retraction takes off the author's score (founder,
-// 2026-11-28): 10, down from the genesis 50. In code (not genesis) until
+// Points a voluntary retraction takes off the author's score: 10, down from the genesis 50. In code (not genesis) until
 // PROTOCOL_PARAM_UPDATE ships; changing genesis on a live chain is not an
 // option, so genesis keeps -50 as the founding record and GET /v1/constants
 // reports this value instead. No activation epoch is needed: the node that
@@ -411,7 +410,7 @@ const DOCUMENT_FINGERPRINT = Object.freeze({
   TEXTLESS_REASONS: Object.freeze(["no-text", "rejected", "scrambled", "ocr-layer"]),
 });
 
-// Plan page limits for documents (founder, 2026-11-02). A page or slide unit
+// Plan page limits for documents. A page or slide unit
 // counts itself; any other document counts one page per CHARS_PER_PAGE
 // characters (perceptual/document-pages.js, same vectors as the VP). The
 // billing service decides the limit per TIP-ID; upload-init accepts a declared
@@ -1341,7 +1340,7 @@ const ORG_MEMBER_EXTRA_ROLES = Object.freeze({
   ACTIVATION_MS: 1797192000000, // 2026-12-13 20:00:00 UTC mainnet activation
 });
 // The organization changes an active member's roles with ORG_MEMBER_ROLES_CHANGED,
-// signed by the organization alone (founder, 2026-12-13). New tx type, so a
+// signed by the organization alone. New tx type, so a
 // node without this code rejects it; before ACTIVATION_MS every node rejects
 // it too, so a mixed fleet agrees until all nodes run 2.9.26.
 const ORG_MEMBER_ROLES_CHANGE = Object.freeze({

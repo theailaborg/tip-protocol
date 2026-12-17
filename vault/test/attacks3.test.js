@@ -160,7 +160,7 @@ test("R3-6: repeated shares make one notice; one sender cannot push out other no
   assert.equal((await readdir(join(coordDir, "notices"))).length, before, "no notice file for a TIP-ID that does not exist");
 });
 
-// R3-7, updated for the founder's decision of 2026-12-15: one place is the owner's choice. When
+// R3-7: one place is the owner's choice. When
 // that place's backup stops qualifying, the file stays in the one place the owner chose and its
 // status stops saying it has a locked backup. (The operations switch, which brings a file the
 // owner left at two copies down to one, still restores the second copy: test/copies.test.js.)

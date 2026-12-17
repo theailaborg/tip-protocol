@@ -14,14 +14,14 @@ Keep signed files locked on the owner's device, in places the owner chooses, wit
 
 ## Rules that keep the network safe
 
-1. Every vault service runs in its own container. On a TIP node machine it runs only through the deploy kit ([deploy/RUNBOOK.md](deploy/RUNBOOK.md)), with its hard caps on CPU, memory, processes and disk throughput, a lower CPU weight than the node, its own network and data folder, and nothing of the node mounted (founder decision, 2026-12-14). Uncapped, storage on the same machine made the slowest 1% of round gaps about 11% longer on a local 3-node network; with the kit's caps the test network kept the same round rate (1.88 rounds a second before and after).
+1. Every vault service runs in its own container. On a TIP node machine it runs only through the deploy kit ([deploy/RUNBOOK.md](deploy/RUNBOOK.md)), with its hard caps on CPU, memory, processes and disk throughput, a lower CPU weight than the node, its own network and data folder, and nothing of the node mounted. Uncapped, storage on the same machine made the slowest 1% of round gaps about 11% longer on a local 3-node network; with the kit's caps the test network kept the same round rate (1.88 rounds a second before and after).
 2. Each place has its own disk or bucket, its own admin keys and its own cloud account. No single login may be able to delete every copy.
 3. Library reads use a read replica (`VAULT_IDENTITY_URL`), never a validator API.
 4. The upload brake reacts only to the place's own disk, memory and event loop, never to consensus speed.
 
 ## On a TIP node machine
 
-The founder decided on 2026-12-14 that the vault runs on the same machines as the TIP node, each service in its own capped container, with a second copy that can be switched on and off (`deploy/switch-copy2.sh`, which also flips the audit service's operations switch). Copy 1 goes on S3 Standard, copy 2 on a cool tier (Azure Blob Cold or S3 Glacier Instant Retrieval). The kit, its limits and the steps are in [deploy/RUNBOOK.md](deploy/RUNBOOK.md).
+The vault runs on the same machines as the TIP node, each service in its own capped container, with a second copy that can be switched on and off (`deploy/switch-copy2.sh`, which also flips the audit service's operations switch). Copy 1 goes on S3 Standard, copy 2 on a cool tier (Azure Blob Cold or S3 Glacier Instant Retrieval). The kit, its limits and the steps are in [deploy/RUNBOOK.md](deploy/RUNBOOK.md).
 
 ## First deployment (closed test)
 
@@ -43,7 +43,7 @@ Step 5. Run the restore drill before inviting anyone: store a file, switch off t
 
 ## Storage backends
 
-A place keeps its bytes on local disk (default), on Amazon S3 or on Azure Blob Storage. `server/store.js` picks one from `VAULT_STORE`; the gateway and the audit service work the same on all three. The plan for the TIP node machines (founder, 2026-12-14) runs the vault in its own container. Copy 1 goes on S3 Standard in the node's region. Copy 2, which can be switched off, goes on a cool tier, either Azure Blob Cold or Cool, or S3 Glacier Instant Retrieval or Standard-IA. Each copy is its own place with its own account.
+A place keeps its bytes on local disk (default), on Amazon S3 or on Azure Blob Storage. `server/store.js` picks one from `VAULT_STORE`; the gateway and the audit service work the same on all three. The plan for the TIP node machines runs the vault in its own container. Copy 1 goes on S3 Standard in the node's region. Copy 2, which can be switched off, goes on a cool tier, either Azure Blob Cold or Cool, or S3 Glacier Instant Retrieval or Standard-IA. Each copy is its own place with its own account.
 
 The layout is in SPEC section 14b. While a file uploads, its segments, table and thumbnail wait on the place's own disk (the staging folder). When it completes, all sealed segments go to the bucket as ONE data object (`data/<id>`, written by multipart upload on S3 or a block list on Azure), the table, thumbnail and audit leaves go into ONE small packed object (`aux/<id>`), and the record that changes (history, shares, deletion) is `meta/<id>.json`. Downloads and audits read the data object with HTTP Range requests. Only the data object uses the cool tier; the small objects stay on the hot tier, and a data object under `*_HOT_BELOW_BYTES` (default 128 KiB) stays hot too, so nothing pays the 128 KB minimum or cool-tier write fees for small items.
 
