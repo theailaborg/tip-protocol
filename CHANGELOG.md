@@ -9,6 +9,16 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+**Node 2.9.28: identity search is indexed and shows organizations** (read path only, no consensus change, no activation date)
+
+- `/v1/identity/search` reads prefix indexes (`node/src/services/name-index.js`) instead of walking every identity: O(log n) plus at most 2,000 reads per search, about 1 ms with 2 million people. The whole name is looked up first, so a common name still finds the exact person.
+- A name matches when every query word starts a word of the name, in any order, ignoring accents and case. A piece inside a word no longer matches.
+- The index is built when the service starts (in slices on a big network, with 503 until ready), kept current through `dag.onIdentitySaved` and rebuilt after a snapshot sync through `dag.onIdentitiesReset`. Each search counts as one TIP-ID lookup.
+- Each result lists up to three organizations the person is an active member of, with their published names.
+- Design for billions: `docs/IDENTITY_SEARCH.md`.
+
 ### Fixed
 
 **Node 2.9.27: a review no reviewer decided closes with no penalty** (new tx type, gated

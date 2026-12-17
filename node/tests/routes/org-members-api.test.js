@@ -130,6 +130,9 @@ describe("org roster API", () => {
     members = await request(h.app).get(`/v1/identity/${enc(ORG)}/members`);
     expect(members.body.members).toHaveLength(1);
     expect(members.body.members[0]).toMatchObject({ member_tip_id: ALICE, status: "active", add_tx_id: acc.body.add_tx_id });
+    // Search shows the organizations a person is an active member of.
+    const found = await request(h.app).get(`/v1/identity/search?q=${encodeURIComponent(ALICE)}`);
+    expect(found.body.results[0].orgs.map(o => o.tip_id)).toEqual([ORG]);
     expect(members.body.pending_invites).toHaveLength(0);
 
     const org = await request(h.app).get(`/v1/identity/${enc(ORG)}`);
@@ -330,6 +333,23 @@ describe("GET /v1/identity/search (invite box type-ahead)", () => {
     expect(short.body.error.code).toBe("query_too_short");
     const tooMany = await request(h.app).get("/v1/identity/search?q=al&limit=50");
     expect(tooMany.status).toBe(400);
+
+    // Every query word starts a word of the name, in any order; accents and case do not matter;
+    // a piece from inside a word does not match (bounded lookups, harder to list everyone).
+    const jose = "tip://id/US-1a2b3c4d5e6f7081";
+    h.keys[jose] = generateMLDSAKeypair();
+    h.dag.saveIdentity({
+      tip_id: jose, region: "US", public_key: h.keys[jose].publicKey, root_public_key: "00",
+      vp_id: "tip://vp/v1", verification_tier: "T1", founding: false, status: "active",
+      tip_id_type: "personal", creator_name: "José Smith-Núñez", registered_at: BASE_TS,
+      tx_id: seedAnchorTx(h.dag, "REGISTER_IDENTITY", { tip_id: jose }),
+    });
+    h.dag.setScore(jose, 500, 0, BASE_TS);
+    for (const q of ["jose", "JOSÉ", "smi jo", "nunez", "jose smith nu"]) {
+      expect((await request(h.app).get("/v1/identity/search?q=" + encodeURIComponent(q))).body.results.map(r => r.tip_id)).toEqual([jose]);
+    }
+    expect((await request(h.app).get("/v1/identity/search?q=mith")).body.results).toEqual([]);
+    expect((await request(h.app).get("/v1/identity/search?q=" + encodeURIComponent("jose alice"))).body.results).toEqual([]);
 
     h.dag.addRevocation(named, "REVOKE_VOLUNTARY", BASE_TS + 1, "rev-1");
     expect((await request(h.app).get("/v1/identity/search?q=alice")).body.results).toEqual([]);
