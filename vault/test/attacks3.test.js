@@ -160,13 +160,20 @@ test("R3-6: repeated shares make one notice; one sender cannot push out other no
   assert.equal((await readdir(join(coordDir, "notices"))).length, before, "no notice file for a TIP-ID that does not exist");
 });
 
-test("R3-7: when a place's backup stops qualifying, a one-place file gets a second copy", async () => {
+// R3-7, updated for the founder's decision of 2026-12-15: one place is the owner's choice. When
+// that place's backup stops qualifying, the file stays in the one place the owner chose and its
+// status stops saying it has a locked backup. (The operations switch, which brings a file the
+// owner left at two copies down to one, still restores the second copy: test/copies.test.js.)
+test("R3-7: when a place's backup stops qualifying, a one-place file the owner chose stays in one place and says so", async () => {
   const f = await store(ana, randomBytes(8_000), 1);
   assert.equal(f.r.copies.length, 1);
+  assert.equal(coord.summary(await coord.load(f.id)).copy_state.text, "Kept in 1 place with a locked backup");
   clockOffset = 100 * 86400e3;
   try {
     await coord.auditAll();
     const o = await coord.load(f.id);
-    assert.equal(o.want, 2); assert.equal(o.copies.filter((c) => c.state === "healthy").length, 2, o.events.map((e) => e.what).join("; "));
+    assert.equal(o.want, 1); assert.equal(o.copies.filter((c) => c.state === "healthy").length, 1, o.events.map((e) => e.what).join("; "));
+    const st = coord.summary(o).copy_state;
+    assert.equal(st.text, "Kept in 1 place"); assert.equal(st.backup_locked, false);
   } finally { clockOffset = 0; }
 });
