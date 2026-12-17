@@ -12,7 +12,7 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 **Node 2.9.27: a review no reviewer decided closes with no penalty** (new tx type, gated
-on `PRESCAN_REVIEW_CAP.CLOSE_ACTIVATION_MS` = 2026-12-21 12:00 UTC; every node, partners
+on `PRESCAN_REVIEW_CAP.CLOSE_ACTIVATION_MS` = 2026-12-17 16:08 UTC; every node, partners
 included, on 2.9.27 before it)
 - `PRESCAN_REVIEW_CLOSED`, node-signed, closes a review as "no reviewer decided". From
   activation it replaces the no-show cap's auto-confirm: the post stays `registered` with

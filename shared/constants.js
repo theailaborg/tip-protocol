@@ -1272,7 +1272,7 @@ const PRESCAN_REVIEW_CAP = Object.freeze({
   ACTIVATION_MS: 1793275200000, // 2026-10-29 12:00:00 UTC
   AUTO_DECISION_NOTE: "reviewer_pool_no_show",
   AUTO_SUGGESTED_ORIGIN: "AG",
-  CLOSE_ACTIVATION_MS: 1797854400000, // 2026-12-21 12:00:00 UTC
+  CLOSE_ACTIVATION_MS: 1797523680000, // 2026-12-17 16:08:00 UTC
 });
 
 // Review desk. Roster members of the genesis organization holding ROLE may
