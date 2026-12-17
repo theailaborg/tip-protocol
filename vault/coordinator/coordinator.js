@@ -112,7 +112,7 @@ export async function createCoordinator(cfg) {
     const per = new Map(); for (const t of targets) per.set(t, (per.get(t) ?? 0) + 1);
     for (const [t, n] of per) if ((shares.received[t]?.length ?? 0) + n > MAX_SHARES_RECEIVED) throw HTTPError(429, "This person has been sent too many files today. Try again tomorrow.");
   }
-  // Consent (founder, 2026-12-17: "there should be no gap"). Sharing and making someone an owner
+  // Consent. Sharing and making someone an owner
   // each have an operator switch here, so a hidden button is never the only thing that keeps them
   // off; the entry point keeps both off unless VAULT_SHARING / VAULT_OWNERS say "on". Each person
   // also decides who may put files in their vault: nobody, or anyone but the TIP-IDs they blocked,
