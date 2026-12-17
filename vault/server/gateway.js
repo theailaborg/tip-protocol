@@ -28,7 +28,7 @@ import { AUDIT_BLOCK, createLeafBuilder, levelsFromLeaves, rootOf, prove, segmen
 // place would refuse and stall on (review 2026-12-17, finding 4).
 export const PLACE_FEATURES = ["self-leave"];
 
-export const VERSION = "0.4.0";
+export const VERSION = "0.5.0";
 const HTTPError = (status, message) => Object.assign(new Error(message), { status });
 const isStr = (x, max = 4096) => typeof x === "string" && x.length <= max;
 export const TIP_ID_RE = /^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/;
