@@ -38,9 +38,9 @@ jobs:
             for area in node examples vault image; do echo "$area=true"; done | tee -a "$GITHUB_OUTPUT"
             exit 0
           }
-          # If the diff cannot be read, run everything.
-          files=$(git diff --name-only HEAD^1 HEAD) || run_all
-          printf '%s\n' "$files"
+          # Count a move as a deletion and an addition so both areas are checked.
+          # Git quotes newlines in paths. If the diff fails, run everything.
+          files=$(git diff --no-renames --name-only HEAD^1 HEAD) || run_all
           # Skip work only when every changed file sits inside one area that
           # nothing else depends on. Any other change runs every job.
           only() { ! grep -qvE "$1" <<< "$files"; }
@@ -166,7 +166,7 @@ jobs:
           python -m pytest -q
           node verify_interim_vectors.js
           node verify_vectors.js
-      - name: Interim profile (17 items, 18 checks)
+      - name: Interim profile (18 checks)
         working-directory: examples/agentic-provenance
         run: |
           python interim_conformance.py --json "$RUNNER_TEMP/interim.json"
