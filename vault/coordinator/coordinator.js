@@ -147,12 +147,13 @@ export async function createCoordinator(cfg) {
   }
   // A leave goes out only when every place that keeps the file accepts it, so a place still on an
   // older engine never stalls on it (review 2026-12-17, finding 4). Asked of each place, kept 10 min.
+  // Health is public and carries decimals, so it is read as plain JSON (a failed read retries in a minute).
   const featuresSeen = new Map();
   async function placesAccept(o, feature) {
     for (const c of o.copies.filter((x) => x.state !== "lost")) {
       const pl = places.get(c.place_id); if (!pl) return false;
       let f = featuresSeen.get(pl.id);
-      if (!f || now() - f.at > 600e3) { try { const h = await svc.call(pl, "GET", "/v1/vault/health"); f = { at: now(), list: Array.isArray(h?.features) ? h.features : [] }; } catch { f = { at: now() - 540e3, list: [] }; } featuresSeen.set(pl.id, f); }
+      if (!f || now() - f.at > 600e3) { try { const r = await (cfg.fetch ?? fetch)(String(pl.url).replace(/\/+$/, "") + "/v1/vault/health", { signal: AbortSignal.timeout(10000) }); const h = r.ok ? await r.json() : null; f = { at: now(), list: Array.isArray(h?.features) ? h.features.filter((x) => typeof x === "string") : [] }; } catch { f = { at: now() - 540e3, list: [] }; } featuresSeen.set(pl.id, f); }
       if (!f.list.includes(feature)) return false;
     }
     return true;
