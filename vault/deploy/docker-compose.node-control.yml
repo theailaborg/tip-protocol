@@ -61,6 +61,9 @@ services:
       VAULT_COPIES: "${VAULT_COPIES:-2}"
       VAULT_SECOND_COPY: "${VAULT_SECOND_COPY:-on}"
       VAULT_OPS_TOKEN_SHA256: "${VAULT_OPS_TOKEN_SHA256:-}"
+      # Sharing and making someone an owner (SPEC 13a): off unless "on".
+      VAULT_SHARING: "${VAULT_SHARING:-off}"
+      VAULT_OWNERS: "${VAULT_OWNERS:-off}"
       # Sampled audits (SPEC section 14a): each copy at least once per cycle, plus a sample.
       VAULT_AUDIT_CYCLE_DAYS: "${VAULT_AUDIT_CYCLE_DAYS:-30}"
       VAULT_AUDIT_SAMPLE_RATE: "${VAULT_AUDIT_SAMPLE_RATE:-0.01}"

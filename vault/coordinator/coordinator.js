@@ -10,7 +10,7 @@ import { createClient, unwrapSealKeysForAudit } from "../lib/client.js";
 import { placeSealer } from "../lib/format.js";
 import { createLeafBuilder, levelsFromLeaves, rootOf, challenge, verify as verifyBlock, segmentHash, segmentTableHash } from "../lib/merkle.js";
 import { placeRoot as PLACE, tombstone as TOMB, receipt as RECEIPT, change as CHANGE, selfLock as SELF, headerHash } from "../lib/signed.js";
-import { initialState, apply as applyChange, replay, isOwner, canOpen, summary as stateSummary, StateError, isRemovalOnly, historyRoom, logBytes, entryBytes } from "../lib/state.js";
+import { initialState, apply as applyChange, replay, isOwner, canOpen, isSelfLeave, summary as stateSummary, StateError, isRemovalOnly, historyRoom, logBytes, entryBytes } from "../lib/state.js";
 import { makeEntryVerifier, sequence } from "../lib/history.js";
 import { backupQualifies, copiesWanted, copyStatus, DEFAULT_COPIES } from "../lib/places.js";
 import { createMembershipResolver } from "../server/membership.js";
@@ -111,6 +111,52 @@ export async function createCoordinator(cfg) {
     if ((shares.sent[by]?.length ?? 0) + targets.length > MAX_SHARES_SENT) throw HTTPError(429, "You have shared too many files today. Try again tomorrow.");
     const per = new Map(); for (const t of targets) per.set(t, (per.get(t) ?? 0) + 1);
     for (const [t, n] of per) if ((shares.received[t]?.length ?? 0) + n > MAX_SHARES_RECEIVED) throw HTTPError(429, "This person has been sent too many files today. Try again tomorrow.");
+  }
+  // Consent. Sharing and making someone an owner
+  // each have an operator switch here, so a hidden button is never the only thing that keeps them
+  // off; the entry point keeps both off unless VAULT_SHARING / VAULT_OWNERS say "on". Each person
+  // also decides who may put files in their vault: nobody, or anyone but the TIP-IDs they blocked,
+  // and a file they took out cannot be sent to them again. Kept on disk.
+  const allow = { share: cfg.allowShare ?? true, owners: cfg.allowOwners ?? true };
+  const MAX_BLOCKED = 1000, MAX_LEFT = 5000;
+  const prefsFile = join(dir, "sharing-prefs.json");
+  let prefs; try { prefs = JSON.parse(await readFile(prefsFile, "utf8")); } catch { prefs = {}; }
+  const savePrefs = async () => { await writeFile(prefsFile + ".tmp", JSON.stringify(prefs)); await rename(prefsFile + ".tmp", prefsFile); };
+  const prefsOf = (tip) => ({ nobody: !!prefs[tip]?.nobody, blocked: [...(prefs[tip]?.blocked ?? [])] });
+  function consentFor(o, b) {
+    for (const op of b.ops) {
+      if (!["share", "add-owner"].includes(op?.op) || typeof op.to !== "string") continue;
+      if (op.op === "share" && !allow.share) throw HTTPError(403, "Sharing is switched off right now.");
+      if (op.op === "add-owner" && !allow.owners) throw HTTPError(403, "Adding owners is switched off right now.");
+      const p = prefs[op.to]; if (!p) continue;
+      if (p.nobody || [b.by, b.as].some((t) => t && p.blocked?.includes(t))) throw HTTPError(403, "This person does not take files from you.");
+      if (p.left?.includes(o.object_id)) throw HTTPError(403, "This person took this file out of their vault, so it cannot be sent to them again.");
+    }
+  }
+  async function noteLeft(tip, objectId) {
+    const p = prefs[tip] = prefs[tip] ?? {}; p.left = [...(p.left ?? []).filter((x) => x !== objectId), objectId].slice(-MAX_LEFT); await savePrefs();
+  }
+  async function setPrefs(tip, ch) {
+    if (!ch || typeof ch !== "object") throw HTTPError(400, "Bad request.");
+    const p = prefs[tip] = prefs[tip] ?? {};
+    if (typeof ch.nobody === "boolean") p.nobody = ch.nobody;
+    for (const k of ["block", "unblock"]) if (ch[k] != null && (!TIP_ID_RE.test(ch[k]) || ch[k] === tip)) throw HTTPError(400, "That does not look like another TIP-ID.");
+    if (ch.block) { p.blocked = [...(p.blocked ?? []).filter((x) => x !== ch.block), ch.block]; if (p.blocked.length > MAX_BLOCKED) throw HTTPError(413, "You have blocked as many TIP-IDs as a vault can hold."); }
+    if (ch.unblock) p.blocked = (p.blocked ?? []).filter((x) => x !== ch.unblock);
+    await savePrefs(); return prefsOf(tip);
+  }
+  // A leave goes out only when every place that keeps the file accepts it, so a place still on an
+  // older engine never stalls on it (review 2026-12-17, finding 4). Asked of each place, kept 10 min.
+  // Health is public and carries decimals, so it is read as plain JSON (a failed read retries in a minute).
+  const featuresSeen = new Map();
+  async function placesAccept(o, feature) {
+    for (const c of o.copies.filter((x) => x.state !== "lost")) {
+      const pl = places.get(c.place_id); if (!pl) return false;
+      let f = featuresSeen.get(pl.id);
+      if (!f || now() - f.at > 600e3) { try { const r = await (cfg.fetch ?? fetch)(String(pl.url).replace(/\/+$/, "") + "/v1/vault/health", { signal: AbortSignal.timeout(10000) }); const h = r.ok ? await r.json() : null; f = { at: now(), list: Array.isArray(h?.features) ? h.features.filter((x) => typeof x === "string") : [] }; } catch { f = { at: now() - 540e3, list: [] }; } featuresSeen.set(pl.id, f); }
+      if (!f.list.includes(feature)) return false;
+    }
+    return true;
   }
   async function noteShares(by, targets) {
     if (!targets.length) return; const t = now();
@@ -578,7 +624,16 @@ export async function createCoordinator(cfg) {
       const o = await load(object_id); if (!o) throw HTTPError(404, "Unknown file.");
       const b = ch?.body;
       if (!b || b.by !== tipId || !CHANGE.verify(ch, devicePub)) throw HTTPError(403, "A change must be signed by the owner who sends it.");
-      if (!(await canManage(o, tipId))) throw HTTPError(404, "Unknown file.");
+      // Owners and editors manage a file; a person it was shared with may only take themselves off.
+      const leaving = isSelfLeave(o.state, b);
+      if (!leaving && !(await canManage(o, tipId))) throw HTTPError(404, "Unknown file.");
+      if (leaving && !(await placesAccept(o, "self-leave"))) throw HTTPError(503, "Removing a shared file is not available on every storage place yet. Nothing changed. Try again later.");
+      // The creator always stays an owner (it is billed for the file, and it is the owner every
+      // other owner can leave to): letting go of a file is a deletion. Otherwise a stranger could
+      // make someone an owner, step out, and leave them as the last owner of a file they never
+      // wanted (review 2026-12-17, findings 1 and 9).
+      if (b.ops.some((x) => x?.op === "remove-owner" && x.to === o.state.creator)) throw HTTPError(403, "The creator stays an owner of a file. To let go of it, the creator deletes it.");
+      consentFor(o, b);
       if (!Number.isSafeInteger(b.at) || Math.abs(now() - b.at) > MAX_SKEW_MS) throw HTTPError(400, "A change must be dated now.");
       if (b.seq !== o.state.seq + 1 || b.prev !== o.state.head) throw HTTPError(409, "This file changed meanwhile. Reload and try again.");
       const before = o.state;
@@ -604,6 +659,8 @@ export async function createCoordinator(cfg) {
       o.events.push({ at: now(), what: `change ${b.seq} by ${b.by}: ${b.ops.map((x) => x.op).join(", ")}` }); if (o.events.length > 500) o.events = o.events.slice(-500);
       await save(o);
       await noteShares(b.by, targets);
+      // Took themselves off a share or an ownership: that file is not sent to them again.
+      if (leaving || (b.as == null && b.ops.length <= 2 && b.ops.some((x) => x?.op === "remove-owner" && x.to === b.by))) await noteLeft(b.by, o.object_id);
       await noticesFor(o, before, entry);
       await pushChanges(o);
       return { seq: o.state.seq, head: o.state.head, entry };
@@ -649,20 +706,36 @@ export async function createCoordinator(cfg) {
     list = list.filter((x) => x.id !== n.id);
     const fromSender = list.filter((x) => x.by === n.by);
     if (fromSender.length >= 20) { const drop = new Set(fromSender.slice(19).map((x) => x.id)); list = list.filter((x) => !drop.has(x.id)); }
-    list.unshift(n); list = list.slice(0, 200);
+    list.unshift(n);
+    // A full list loses "shared with you" notices first, so a flood of shares never pushes out a
+    // deletion request or an ownership change (review 2026-12-17, finding 2).
+    while (list.length > 200) { let i = list.findLastIndex((x) => x.kind === "shared_with_you"); if (i < 1) i = list.length - 1; list.splice(i, 1); }
     const f = noticeFile(tip); await writeFile(f + ".tmp", JSON.stringify(list)); await rename(f + ".tmp", f);
+  }
+  async function dropNotices(tip, test) {
+    let list; try { list = JSON.parse(await readFile(noticeFile(tip), "utf8")); } catch { return; }
+    const kept = list.filter((x) => !test(x)); if (kept.length === list.length) return;
+    const f = noticeFile(tip); await writeFile(f + ".tmp", JSON.stringify(kept)); await rename(f + ".tmp", f);
   }
   async function notices(tip) { try { return JSON.parse(await readFile(noticeFile(tip), "utf8")); } catch { return []; } }
   async function noticesFor(o, before, entry) {
     const b = entry.change.body; const after = o.state;
     // Owners, and editors holding a team lock for an owning organization, hear about owners and deletions.
-    const owners = new Set([...Object.keys(before.owners), ...Object.keys(after.owners), ...Object.keys(before.editors ?? {}), ...Object.keys(after.editors ?? {})]);
+    // An editor hears only while still on the organization's team (review 2026-12-17, finding 8).
+    const owners = new Set([...Object.keys(before.owners), ...Object.keys(after.owners)]);
+    for (const [t, e] of [...Object.entries(before.editors ?? {}), ...Object.entries(after.editors ?? {})]) { if (owners.has(t)) continue; try { if (!isEditor || (await isEditor(e.org, t, now()))) owners.add(t); } catch {} }
     const actor = b.as ?? b.by;
     const base = { object_id: o.object_id, by: actor, ...(b.as ? { via: b.by } : {}), at: b.at, seq: b.seq };
     for (const op of b.ops) {
       const kind = { "add-owner": "owner_added", "remove-owner": "owner_removed", "delete-request": after.deleted ? "deleted" : "delete_requested", "delete-approve": "deleted", "delete-cancel": "delete_cancelled" }[op.op];
       if (kind) for (const tip of owners) await addNotice(tip, { id: `vault:${o.object_id}:${b.seq}:${kind}`, kind, about: op.to ?? null, ...base });
       if (op.op === "share") await addNotice(op.to, { id: `vault:${o.object_id}:shared:${actor}`, kind: "shared_with_you", about: op.to, ...base });
+      // Someone took themselves off a file shared with them: its owners hear, and the leaver's
+      // own "shared with you" notice for it goes.
+      if (op.op === "unshare" && op.to === b.by && !isOwner(before, b.by)) {
+        for (const tip of Object.keys(after.owners)) await addNotice(tip, { id: `vault:${o.object_id}:${b.seq}:share_left`, kind: "share_left", about: b.by, ...base });
+        await dropNotices(b.by, (n) => n.object_id === o.object_id && n.kind === "shared_with_you");
+      }
     }
   }
 
@@ -688,7 +761,7 @@ export async function createCoordinator(cfg) {
     try {
       const url = new URL(req.url, "http://x"); const seg = url.pathname.split("/").filter(Boolean);
       rateLimit(req.socket.remoteAddress ?? "", cfg.ipPerMinute ?? 600);
-      if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label, backup_ok: backupQualifies(p, now()).ok, standby: standby(p) })), copies: { target: maxWant, second_copy: ops.second_copy, second_copy_off_for: ops.second_copy_off_for }, audits: { cycle_days: cycleDays, sample_rate: sampleRate, concurrency, requests_per_place_per_day: requestsPerDay, last_pass: lastPass }, kem_pub: b64(cfg.kemPub), sig_pub: b64(signer.pub), sig_keys: ring.toJSON().keys, rotations: ring.rotations });
+      if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, features: { consent: true, sharing: allow.share, owners: allow.owners }, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label, backup_ok: backupQualifies(p, now()).ok, standby: standby(p) })), copies: { target: maxWant, second_copy: ops.second_copy, second_copy_off_for: ops.second_copy_off_for }, audits: { cycle_days: cycleDays, sample_rate: sampleRate, concurrency, requests_per_place_per_day: requestsPerDay, last_pass: lastPass }, kem_pub: b64(cfg.kemPub), sig_pub: b64(signer.pub), sig_keys: ring.toJSON().keys, rotations: ring.rotations });
       // The VP server reads a person's notices for their Inbox with its own token (hash
       // configured here, never the token), only after its own sign-in check for that person.
       if (req.method === "GET" && seg[2] === "notices" && seg[3] && req.headers["x-tip-vault-relay"] != null) {
@@ -729,6 +802,9 @@ export async function createCoordinator(cfg) {
         return send(200, { seq: r.seq, head: r.head });
       }
       if (req.method === "GET" && url.pathname === "/v1/coord/notices") return send(200, { notices: await notices(v.tipId) });
+      // Who may put files in this person's vault (signed in as that person).
+      if (url.pathname === "/v1/coord/sharing" && req.method === "GET") return send(200, prefsOf(v.tipId));
+      if (url.pathname === "/v1/coord/sharing" && req.method === "POST") { rateLimit("prefs|" + v.tipId, 30); return send(200, await setPrefs(v.tipId, parseBody(body))); }
       if (req.method === "POST" && seg[2] === "objects" && seg[4] === "delete") {
         const b = parseBody(body);
         return send(200, { results: await deleteObject({ object_id: seg[3], tombstone: b.tombstone, cert: parseCertHeader(req.headers["x-tip-vault-cert"]) }) });
@@ -771,6 +847,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const c = await createCoordinator({ dataDir: env.VAULT_DATA_DIR ?? "./audit", places, sigSk: unb64(k.sig_sk), sigPub: unb64(k.sig_pub), nextSig: nk ? { sk: unb64(nk.sig_sk), pub: unb64(nk.sig_pub) } : undefined, keylogUrl: env.VAULT_KEYLOG_URL, kemSk: unb64(k.kem_sk), kemPub: unb64(k.kem_pub), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), relayTokenSha256: env.VAULT_RELAY_TOKEN_SHA256, identityUrl: env.VAULT_IDENTITY_URL, port: Number(env.VAULT_PORT ?? 7670), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN, auditEveryMs: Number(env.VAULT_AUDIT_EVERY_MS ?? 24 * 3600 * 1000), copies: env.VAULT_COPIES ? Number(env.VAULT_COPIES) : undefined, opsTokenSha256: env.VAULT_OPS_TOKEN_SHA256, ops: env.VAULT_SECOND_COPY === "off" ? { second_copy: false } : undefined, auditBlocks: Number(env.VAULT_AUDIT_BLOCKS ?? 32), auditCycleDays: env.VAULT_AUDIT_CYCLE_DAYS ? Number(env.VAULT_AUDIT_CYCLE_DAYS) : undefined, auditSampleRate: env.VAULT_AUDIT_SAMPLE_RATE ? Number(env.VAULT_AUDIT_SAMPLE_RATE) : undefined, auditConcurrency: env.VAULT_AUDIT_CONCURRENCY ? Number(env.VAULT_AUDIT_CONCURRENCY) : undefined, placeAuditRequestsPerDay: env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY ? Number(env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY) : undefined,
     billingPub: env.VAULT_BILLING_PUB ? keyBytes(env.VAULT_BILLING_PUB) : undefined, billingDeletions: { dryRun: env.VAULT_BILLING_DELETE_LIVE !== "1" },
     usage: env.VAULT_USAGE_URL ? { url: env.VAULT_USAGE_URL, token: env.VAULT_USAGE_TOKEN, source: env.VAULT_USAGE_SOURCE ?? "audit" } : undefined,
+    allowShare: env.VAULT_SHARING === "on", allowOwners: env.VAULT_OWNERS === "on",
     closedTestBytes: env.VAULT_CLOSED_TEST_BYTES ? Number(env.VAULT_CLOSED_TEST_BYTES) : undefined, paidSafetyCapBytes: env.VAULT_PAID_SAFETY_CAP_BYTES ? Number(env.VAULT_PAID_SAFETY_CAP_BYTES) : undefined, log: (...a) => console.log("[vault audit]", ...a) });
   console.log(`[vault audit] listening on ${c.port}, ${places.length} places`);
 }

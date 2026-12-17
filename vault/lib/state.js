@@ -66,6 +66,21 @@ export const isReader = (st, tip) => !!tip && Object.hasOwn(st.readers, tip);
 // An editor of an organization that owns the file, holding a team lock of their own. Whether
 // they are still an editor right now is checked against the live roster by whoever asks.
 export const teamLock = (st, tip) => { const e = tip && st.editors && Object.hasOwn(st.editors, tip) ? st.editors[tip] : null; return e && isOwner(st, e.org) ? e : null; };
+// A person a file was shared with may take themselves off it: one "unshare" naming themselves,
+// with the header change that drops their own lock, and nothing else (founder, 2026-12-17: nobody
+// keeps a file in their vault that they did not want). Every place and the audit service apply
+// this same rule, so it holds wherever the history is replayed.
+// It carries no header operation: the leaver's own lock stays in the header, marked departed.
+// Nobody but an owner can rewrite a header, because the places cannot check its seal (review
+// 2026-12-17: a reader's rewritten header could lock every owner out). The leaver held the file
+// key already, and places stop serving the file to them once they cannot open it. The change is
+// exactly these fields and small, so it cannot be used to fill a file's history.
+const LEAVE_KEYS = "at,by,object_id,ops,prev,seq,t,v";
+export const isSelfLeave = (st, b) => !!b && b.as == null && isReader(st, b.by) && !isOwner(st, b.by)
+  && Object.keys(b).sort().join(",") === LEAVE_KEYS
+  && Array.isArray(b.ops) && b.ops.length === 1 && b.ops[0] && Object.keys(b.ops[0]).sort().join(",") === "op,to"
+  && b.ops[0].op === "unshare" && b.ops[0].to === b.by
+  && JSON.stringify(b).length <= 2048;
 export const canOpen = (st, tip) => !st.deleted && (isOwner(st, tip) || isReader(st, tip) || !!teamLock(st, tip));
 export const people = (st) => [...Object.keys(st.owners), ...Object.keys(st.readers), ...Object.keys(st.editors ?? {})];
 
@@ -114,7 +129,7 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
     if (!TIP_ID_RE.test(b.as ?? "") || st.owners[b.as]?.kind !== "org" || !isOwner(st, b.as) || b.as === b.by) bad("only an owner, or an editor of an organization that owns it, can change this file");
     if (!(await editorOf(b.as, b.by))) bad("only an owner, or an editor of an organization that owns it, can change this file");
     actor = b.as;
-  } else if (!isOwner(st, b.by)) bad("only an owner, or an editor of an organization that owns it, can change this file");
+  } else if (!isOwner(st, b.by) && !isSelfLeave(st, b)) bad("only an owner, or an editor of an organization that owns it, can change this file");
   const via = b.as != null ? { via: b.by } : {};
   const s = structuredClone(st); s.editors = s.editors ?? {}; s.introduced = s.introduced ?? {};
   // An approval cannot ride with changes to who the owners are (review round 3, finding 1).
@@ -126,11 +141,18 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
       case "share": {
         if (!TIP_ID_RE.test(op.to ?? "") || isOwner(s, op.to) || isReader(s, op.to) || Object.hasOwn(s.editors, op.to)) bad("cannot share with that TIP-ID");
         if (typeof op.kid !== "string" || !op.kid.startsWith("xw:") || op.kid.length > 64) bad("bad lock id");
-        s.readers[op.to] = { by: actor, ...via, kid: op.kid, at: b.at }; named.set(op.kid, op.to); break;
+        s.readers[op.to] = { by: actor, ...via, kid: op.kid, at: b.at }; named.set(op.kid, op.to);
+        // Shared again with someone who left: their departed lock, still in the header, is theirs
+        // again, so no header change is needed (the lock id comes from their key).
+        if (s.departed?.[op.kid] && s.kids[op.kid] === op.to) delete s.departed[op.kid];
+        break;
       }
       case "unshare": {
         if (!isReader(s, op.to)) bad("that TIP-ID has no access");
-        delete s.readers[op.to]; break;
+        delete s.readers[op.to];
+        // Leaving: their lock stays until an owner next rewrites the header.
+        if (op.to === b.by && !isOwner(st, b.by)) { s.departed = s.departed ?? {}; for (const [k, t] of Object.entries(s.kids)) if (t === op.to) s.departed[k] = true; }
+        break;
       }
       case "add-owner": {
         if (!TIP_ID_RE.test(op.to ?? "") || isOwner(s, op.to) || !KINDS.has(op.kind)) bad("cannot add that owner");
@@ -217,13 +239,16 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
     // A header change must add or remove a lock; one that changes nothing only fills the history.
     if (before.size === after.size && [...after].every((k) => before.has(k))) bad("a header change must add or remove a lock");
     for (const kid of after) if (!before.has(kid)) { if (!named.has(kid)) bad("a lock was added for nobody this change names"); s.kids[kid] = named.get(kid); }
-    for (const kid of before) if (!after.has(kid)) delete s.kids[kid];
+    for (const kid of before) if (!after.has(kid)) { delete s.kids[kid]; if (s.departed) delete s.departed[kid]; }
     header = newHeader; s.header_hash = headerOp.header_hash;
   } else if (newHeader) bad("a header was sent without a header operation");
+  // A lock this change names belongs to someone who can open the file again (shared again, made an
+  // owner, given a team lock), so it is no longer marked departed (review 2026-12-17, finding 6).
+  if (s.departed) { for (const [kid, to] of named) if (s.departed[kid] && s.kids[kid] === to) delete s.departed[kid]; if (!Object.keys(s.departed).length) delete s.departed; }
   // The header holds only locks of people who can open the file, and every lock this change
   // names must be in it. Nobody can strip a current owner's or reader's lock.
   const active = (tip) => isOwner(s, tip) || isReader(s, tip) || !!teamLock(s, tip);
-  for (const kid of header.stanzas.map((x) => x.kid)) if (!active(s.kids[kid])) bad("the header still holds a lock for someone who was removed");
+  for (const kid of header.stanzas.map((x) => x.kid)) if (!active(s.kids[kid]) && !s.departed?.[kid]) bad("the header still holds a lock for someone who was removed");
   for (const [kid] of named) if (!header.stanzas.some((x) => x.kid === kid)) bad("the new person's lock is missing from the header");
   const wasActive = (tip) => isOwner(st, tip) || isReader(st, tip) || !!teamLock(st, tip);
   for (const x of prevHeader.stanzas) if (wasActive(st.kids[x.kid]) && active(st.kids[x.kid]) && !header.stanzas.some((y) => y.kid === x.kid)) bad("a current owner's or reader's lock cannot be removed");
@@ -242,5 +267,5 @@ export async function replay({ objectId, creator, firstHeader, log, verifyEntry,
 
 // What the page shows: owners with who added them, readers, a waiting deletion, linked CTIDs.
 export function summary(st) {
-  return { kids: st.kids, creator: st.creator, seq: st.seq, head: st.head, owners: Object.entries(st.owners).map(([tip, o]) => ({ tip_id: tip, kind: o.kind, added_by: o.added_by, ...(o.via ? { via: o.via } : {}), at: o.at })), readers: Object.entries(st.readers).map(([tip, r]) => ({ tip_id: tip, by: r.by, at: r.at })), editors: Object.entries(st.editors ?? {}).map(([tip, e]) => ({ tip_id: tip, org: e.org, by: e.by, at: e.at })), deletion: st.deletion, deleted: st.deleted, ctids: st.ctids };
+  return { kids: st.kids, departed: Object.keys(st.departed ?? {}), creator: st.creator, seq: st.seq, head: st.head, owners: Object.entries(st.owners).map(([tip, o]) => ({ tip_id: tip, kind: o.kind, added_by: o.added_by, ...(o.via ? { via: o.via } : {}), at: o.at })), readers: Object.entries(st.readers).map(([tip, r]) => ({ tip_id: tip, by: r.by, at: r.at })), editors: Object.entries(st.editors ?? {}).map(([tip, e]) => ({ tip_id: tip, org: e.org, by: e.by, at: e.at })), deletion: st.deletion, deleted: st.deleted, ctids: st.ctids };
 }
