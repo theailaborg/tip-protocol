@@ -5288,6 +5288,10 @@ function _noteSealedTx(store, txType, data, txId) {
 // Called by both initDAG (SQLite/Memory) and initDAGAsync (Knex).
 // Returns the public dag API object.
 function _buildDagHandle(store, config) {
+  const identityWatchers = [], resetWatchers = [];
+  const identitiesReset = () => { for (const f of resetWatchers) { try { f(); } catch { /* never blocks a sync */ } } };
+  // Store calls may be sync (Memory, SQLite) or async (Knex): tell watchers once the change is in.
+  const afterReset = (r) => { if (r && typeof r.then === "function") return r.finally(identitiesReset); identitiesReset(); return r; };
   // ── Bootstrap: genesis block + founding VP ────────────────────────────────
   if (store.count() === 0) {
     _writeGenesisBlock(store, config);
@@ -5396,7 +5400,10 @@ function _buildDagHandle(store, config) {
     transactionIdSet: () => store.transactionIdSet(),
 
     // ── Identity ──────────────────────────────────────────────────────────
-    saveIdentity: (rec) => store.saveIdentity(rec),
+    // Readers that keep their own view of identities (the search index) hear of every save.
+    saveIdentity: (rec) => { store.saveIdentity(rec); for (const f of identityWatchers) { try { f(rec?.tip_id); } catch { /* a watcher never blocks a commit */ } } },
+    onIdentitySaved: (f) => { identityWatchers.push(f); },
+    onIdentitiesReset: (f) => { resetWatchers.push(f); },
     getIdentity: (id) => store.getIdentity(id),
     getAllIdentities: () => store.getAllIdentities(),
     identityCount: () => store.identityCount(),
@@ -5439,9 +5446,10 @@ function _buildDagHandle(store, config) {
     // Streaming iterator over all derived-state tables in deterministic
     // order. Consumed by consensus/state-root.js to hash row-by-row.
     iterateCanonicalState: (opts) => store.iterateCanonicalState(opts),
-    clearCanonicalState: () => store.clearCanonicalState(),
-    deleteCanonicalRow: (t, r) => store.deleteCanonicalRow(t, r),
-    pruneCanonicalStateExcept: (keep) => store.pruneCanonicalStateExcept(keep),
+    // Bulk changes outside saveIdentity (snapshot sync) tell identity readers to start over.
+    clearCanonicalState: () => afterReset(store.clearCanonicalState()),
+    deleteCanonicalRow: (t, r) => t === "identities" ? afterReset(store.deleteCanonicalRow(t, r)) : store.deleteCanonicalRow(t, r),
+    pruneCanonicalStateExcept: (keep) => afterReset(store.pruneCanonicalStateExcept(keep)),
     persistenceStats: () => (typeof store.persistenceStats === "function"
       ? store.persistenceStats()
       : { queue_depth: 0, oldest_pending_ms: 0, last_settled_age_ms: 0 }),
