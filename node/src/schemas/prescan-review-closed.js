@@ -22,7 +22,7 @@
 const { schemaError } = require("./_common");
 const { shake256 } = require("../../../shared/crypto");
 const {
-  TX_TYPES, ORIGIN, CONTENT_STATUS, PRESCAN_REVIEW_STATES, PRESCAN_REVIEW_CAP, DISPUTE_REASON,
+  TX_TYPES, ORIGIN, CONTENT_STATUS, PRESCAN_REVIEW_STATES, PRESCAN_REVIEW_CAP,
   SIGNATURE_SCOPE, SIGNED_BY_KIND,
 } = require("../../../shared/constants");
 const { countNoShows } = require("./prescan-review-confirmed");
@@ -83,8 +83,10 @@ function _disputeCase(content, reviews, dag) {
   const slotIds = new Set(reviews.filter(isCapSlot).map(r => r.review_id));
   if (slotIds.size === 0) throw _notCapDispute(content.ctid);
   const disputes = [...(dag.getTxsByTypeAndCtid(TX_TYPES.CONTENT_DISPUTED, content.ctid) || [])].sort(_byTime);
-  const capDisputes = disputes.filter(t => t.data?.auto
-    && t.data.reason === DISPUTE_REASON.CREATOR_WINDOW_EXPIRED && slotIds.has(t.data.source_review_id));
+  // A cap slot has no reviewer, so any auto dispute it is the source of is
+  // jury-less unless a jury was seated since: the window expiring, or the
+  // creator escalating it by hand before this rule existed.
+  const capDisputes = disputes.filter(t => t.data?.auto && slotIds.has(t.data.source_review_id));
   const latest = disputes[disputes.length - 1];
   if (!latest || !capDisputes.includes(latest)) throw _notCapDispute(content.ctid);
   // Duplicate auto disputes for one cap case land seconds apart; the case
