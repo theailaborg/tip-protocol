@@ -197,6 +197,7 @@ function createChunkedUploadService({
     // with the declared size before any bytes move; the same file counts once
     // a month, so re-uploading it is always allowed.
     let quotaHeld = false;
+    const quotaAskedAt = nowMs();
     if (mediaQuota && mediaQuota.enabled) {
       // tip_id_type lets the billing service apply the right monthly upload
       // count (personal or organization).
@@ -232,7 +233,7 @@ function createChunkedUploadService({
       if (hasDocPages) {
         const d = await mediaQuota.checkDocPages({ tip_id: signerTipId, pages: docPages });
         if (d && d.allowed === false) {
-          if (quotaHeld) _releaseQuota(signerTipId, contentHash);
+          if (quotaHeld) _releaseQuota(signerTipId, contentHash, quotaAskedAt);
           throw schemaError(413,
             "This document has more pages than the uploader's plan fingerprints",
             "document_pages_exceed_plan",
@@ -290,7 +291,7 @@ function createChunkedUploadService({
       upload_pass: _passFor(session),
     };
     } catch (err) {
-      if (quotaHeld) _releaseQuota(signerTipId, contentHash);
+      if (quotaHeld) _releaseQuota(signerTipId, contentHash, quotaAskedAt);
       throw err;
     }
   }
@@ -298,9 +299,14 @@ function createChunkedUploadService({
   // The upload ended without a record (cancelled, failed, expired, or refused
   // after the size check): tell the billing service, so the room and any credits
   // it held come back at once. Best effort; never blocks or fails the caller.
-  function _releaseQuota(tipId, contentHash) {
+  // startedAtMs is when this upload was allowed, so the service keeps the hold
+  // of a newer upload of the same file.
+  function _releaseQuota(tipId, contentHash, startedAtMs) {
     if (!mediaQuota || !mediaQuota.enabled || typeof mediaQuota.release !== "function") return;
-    mediaQuota.release({ tip_id: tipId, content_hash: contentHash })
+    // Wrapped so even a release that throws at once can never replace the
+    // caller's own error.
+    Promise.resolve()
+      .then(() => mediaQuota.release({ tip_id: tipId, content_hash: contentHash, started_at_ms: startedAtMs }))
       .catch(e => log.warn?.(`media-quota release failed: ${e.message}`));
   }
 
@@ -497,7 +503,7 @@ function createChunkedUploadService({
       try { await storage.deleteObjectByKey(session.s3_key); }
       catch (e) { log.warn?.(`chunked-upload drop-assembled failed: ${e.message}`); }
       await dag.updateUploadSession(sessionId, { state: FAILED, result: failure, expires_at: nowMs() + CHUNKED_RESULT_TTL_MS });
-      _releaseQuota(session.signer_tip_id, session.content_hash);
+      _releaseQuota(session.signer_tip_id, session.content_hash, session.created_at);
       log.warn?.(`chunked-upload finalize failed: session=${sessionId} ${failure.code}: ${failure.message}`);
       throw _failureError(failure);
     }
@@ -570,7 +576,7 @@ function createChunkedUploadService({
     if (state === FINALIZING) throw schemaError(409, "Upload is finalizing; poll upload-status", "finalizing");
     if (state === UPLOADING) {
       await _abortSession(session);
-      _releaseQuota(session.signer_tip_id, session.content_hash);
+      _releaseQuota(session.signer_tip_id, session.content_hash, session.created_at);
     } else await dag.deleteUploadSession(sessionId);
     return { aborted: true };
   }
@@ -587,7 +593,7 @@ function createChunkedUploadService({
       if ((session.state || UPLOADING) === UPLOADING) {
         try { await storage.abortMultipartUpload(session.upload_id, session.s3_key); }
         catch (e) { log.warn?.(`chunked-upload cleanup abort failed session=${session.session_id}: ${e.message}`); }
-        _releaseQuota(session.signer_tip_id, session.content_hash);
+        _releaseQuota(session.signer_tip_id, session.content_hash, session.created_at);
       }
       try { await storage.deleteObjectByKey(session.s3_key); } catch { /* best effort */ }
       await dag.deleteUploadSession(session.session_id);

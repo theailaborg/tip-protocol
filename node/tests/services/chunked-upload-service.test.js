@@ -1220,7 +1220,7 @@ describe("presigned chunked upload: giving back a held allowance", () => {
       signature: _signAction("MEDIA_UPLOAD_ABORT", init.session_id, ts, TIP, fx.kp.privateKey),
     });
     await flush();
-    expect(quota.calls.release).toEqual([{ tip_id: TIP, content_hash: contentHash }]);
+    expect(quota.calls.release).toEqual([{ tip_id: TIP, content_hash: contentHash, started_at_ms: expect.any(Number) }]);
   });
 
   test("a failed finalize (hash mismatch) releases the hold and records nothing", async () => {
@@ -1238,7 +1238,7 @@ describe("presigned chunked upload: giving back a held allowance", () => {
       signature: _signAction("MEDIA_UPLOAD_COMPLETE", init.session_id, ts, TIP, fx.kp.privateKey),
     })).rejects.toMatchObject({ code: "hash_mismatch" });
     await flush();
-    expect(quota.calls.release).toEqual([{ tip_id: TIP, content_hash: declaredHash }]);
+    expect(quota.calls.release).toEqual([{ tip_id: TIP, content_hash: declaredHash, started_at_ms: expect.any(Number) }]);
     expect(quota.calls.record).toEqual([]);
   });
 
@@ -1251,7 +1251,7 @@ describe("presigned chunked upload: giving back a held allowance", () => {
       signature: _signInit({ contentHash, mime: "image/png", timestamp: ts, signerTipId: TIP }, fx.kp.privateKey),
     })).rejects.toMatchObject({ status: 413, code: "document_pages_exceed_plan" });
     await flush();
-    expect(quota.calls.release).toEqual([{ tip_id: TIP, content_hash: contentHash }]);
+    expect(quota.calls.release).toEqual([{ tip_id: TIP, content_hash: contentHash, started_at_ms: expect.any(Number) }]);
   });
 
   test("a failure after the size check (storage refuses) releases the hold", async () => {
@@ -1264,7 +1264,7 @@ describe("presigned chunked upload: giving back a held allowance", () => {
       signature: _signInit({ contentHash, mime: "image/png", timestamp: ts, signerTipId: TIP }, fx.kp.privateKey),
     })).rejects.toThrow(/S3 unavailable/);
     await flush();
-    expect(quota.calls.release).toEqual([{ tip_id: TIP, content_hash: contentHash }]);
+    expect(quota.calls.release).toEqual([{ tip_id: TIP, content_hash: contentHash, started_at_ms: expect.any(Number) }]);
   });
 
   test("a refusal by the service itself, or a bad signature, releases nothing", async () => {

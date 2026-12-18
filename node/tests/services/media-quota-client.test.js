@@ -240,7 +240,8 @@ describe("media-quota-client checkEmailSigns", () => {
     expect(await c.release({ tip_id: TIP, content_hash: HASH })).toBe(true);
     expect(f.calls[0].url).toBe("https://vp.example/api/media-quota/release");
     expect(f.calls[0].body).toEqual({ tip_id: TIP, content_hash: HASH });
-    expect(await c.release({ tip_id: TIP, content_hash: HASH })).toBe(false);   // a VP without the endpoint
+    expect(await c.release({ tip_id: TIP, content_hash: HASH, started_at_ms: 1765000000000 })).toBe(false);   // a VP without the endpoint
+    expect(f.calls[1].body).toEqual({ tip_id: TIP, content_hash: HASH, started_at_ms: 1765000000000 });
     expect(await c.release({ tip_id: TIP, content_hash: HASH })).toBe(false);   // unreachable: the hold lapses
     expect(f.calls).toHaveLength(3);                                           // one try each, no retries
     const off = createMediaQuotaClient({ url: "", key: "", fetch: f, log: quiet });

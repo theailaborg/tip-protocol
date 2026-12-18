@@ -160,10 +160,12 @@ function createMediaQuotaClient(opts = {}) {
    * and any top-up credits it held for this file. One try, never throws; a
    * service without the endpoint (404) or a lost call just lets the hold lapse.
    */
-  async function release({ tip_id, content_hash }) {
+  async function release({ tip_id, content_hash, started_at_ms }) {
     if (!enabled) return false;
+    const body = { tip_id, content_hash };
+    if (Number.isInteger(started_at_ms) && started_at_ms > 0) body.started_at_ms = started_at_ms;
     try {
-      const answer = await _post("/api/media-quota/release", { tip_id, content_hash });
+      const answer = await _post("/api/media-quota/release", body);
       return !!(answer && answer.released);
     } catch (err) {
       log.warn?.(`media-quota release unavailable for ${tip_id} ${content_hash}: ${err.message}`);
