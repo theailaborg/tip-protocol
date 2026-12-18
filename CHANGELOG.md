@@ -11,6 +11,14 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+**Node 2.9.29: a held media allowance is given back when an upload ends without a record** (upload path only, no consensus change, no activation date)
+
+- The billing service holds an allowed upload's size and any top-up credits until the node records the file. The node now calls `POST /api/media-quota/release` (`media-quota-client.release`) when an upload ends without a record: a signed abort of an uploading session, a failed finalize, an expired session in `cleanupExpired`, a document refused for its pages after the size check, or any other failure in init after an allowed size check.
+- The call names when the upload began (`started_at_ms`), so a newer upload of the same file keeps its own hold. It runs only after the upload's signature or upload pass is verified, is never awaited, never throws into the caller, and an older billing service (404) or an unreachable one just lets the hold lapse after 25 hours.
+- `402 media_quota_exceeded` details also carry `pending_bytes`, the room held by uploads in progress.
+
+### Changed
+
 **Node 2.9.28: identity search is indexed and shows organizations** (read path only, no consensus change, no activation date)
 
 - `/v1/identity/search` reads prefix indexes (`node/src/services/name-index.js`) instead of walking every identity: O(log n) plus at most 2,000 reads per search, about 1 ms with 2 million people. The whole name is looked up first, so a common name still finds the exact person.
