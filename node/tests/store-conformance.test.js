@@ -86,9 +86,43 @@ const STORES = [
 ];
 
 if (process.env.TIP_CONFORMANCE_PG === "1") {
+  const { randomBytes } = require("crypto");
+  const { pg } = require("../knexfile");
+  const admin = require("knex")(pg);
+  const stores = new Map();
+
+  // A new adapter hydrates any rows left by the previous test. Give each
+  // store its own schema, including every connection in its pool.
+  async function makePgDag() {
+    const schema = `tip_conformance_${randomBytes(8).toString("hex")}`;
+    await admin.schema.createSchema(schema);
+    stores.set(schema, null);
+    const dag = await initDAGAsync({
+      dbDriver: "postgres",
+      dbUrl: { ...pg.connection, options: `-c search_path=${schema}` },
+    });
+    stores.set(schema, dag);
+    // Startup can fall back to memory if the adapter fails to load.
+    expect(dag._store.knex).toBeDefined();
+    return dag;
+  }
+
+  afterEach(async () => {
+    for (const [schema, dag] of stores) {
+      try {
+        await dag?.flush();
+      } finally {
+        dag?.close();
+        await admin.schema.dropSchema(schema, true);
+        stores.delete(schema);
+      }
+    }
+  });
+  afterAll(() => admin.destroy());
+
   STORES.push([
     "knex-pg",
-    async () => track(await initDAGAsync({ dbDriver: process.env.DB_DRIVER || "postgres" })),
+    makePgDag,
     { atomicRollback: false },
   ]);
 }
@@ -816,7 +850,8 @@ describe.each(STORES)("store contract: %s", (storeName, makeDag, caps) => {
     ];
     const ct = {};
     for (const [k, at, extras, urls] of rows) {
-      ct[k] = uniq("ct-" + k);
+      // Base-36 timestamps in searchable IDs can match "ab" or "42".
+      ct[k] = `ct-${k}`;
       dag.saveContent(contentRec(ct[k], me, { registered_at: at, extras, registered_urls: urls }));
     }
     dag.saveContent(contentRec(uniq("ct-theirs"), other, { registered_at: NOV1 + H, extras: { email: {} } }));

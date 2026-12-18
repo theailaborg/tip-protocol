@@ -13,6 +13,8 @@
 "use strict";
 
 const path = require("path");
+const { Session } = require("node:inspector");
+const { promisify } = require("node:util");
 const { createOutboundBacklog } = require(path.resolve(__dirname, "../../src/network/outbound-backlog"));
 
 jest.setTimeout(90_000);
@@ -83,9 +85,18 @@ async function publishMany(pub, n) {
   }
 }
 
-function offHeapMB() {
-  const m = process.memoryUsage();
-  return Math.round((m.external + m.arrayBuffers) / 1048576);
+async function retainedMB() {
+  // Collect temporary publish buffers before both readings. A local session
+  // works under npm test without changing the Node flags for every suite.
+  const session = new Session();
+  session.connect();
+  try {
+    await promisify(session.post.bind(session))("HeapProfiler.collectGarbage");
+    // Node already includes ArrayBuffers in external.
+    return process.memoryUsage().external / (1024 * 1024);
+  } finally {
+    session.disconnect();
+  }
 }
 
 describe("process memory towards a peer that stops reading", () => {
@@ -94,11 +105,11 @@ describe("process memory towards a peer that stops reading", () => {
   test("library default: off-heap memory climbs with every megabyte offered to the stalled peer", async () => {
     const pair = await makePair({ cap: 0 });
     try {
-      const before = offHeapMB();
+      const before = await retainedMB();
       await publishMany(pair.publisher, OFFERED);
       await publishMany(pair.publisher, OFFERED);
       await publishMany(pair.publisher, OFFERED);   // 24 MiB offered
-      const grown = offHeapMB() - before;
+      const grown = (await retainedMB()) - before;
       expect(grown).toBeGreaterThanOrEqual(16);     // most of it is still held for the peer
     } finally { await pair.stop(); }
   });
@@ -106,11 +117,11 @@ describe("process memory towards a peer that stops reading", () => {
   test("with the cap: the same 24 MiB offered leaves off-heap memory near flat", async () => {
     const pair = await makePair({ cap: CAP });
     try {
-      const before = offHeapMB();
+      const before = await retainedMB();
       await publishMany(pair.publisher, OFFERED);
       await publishMany(pair.publisher, OFFERED);
       await publishMany(pair.publisher, OFFERED);
-      const grown = offHeapMB() - before;
+      const grown = (await retainedMB()) - before;
       expect(grown).toBeLessThanOrEqual(4);          // at most the cap plus muxer window
     } finally { await pair.stop(); }
   });
