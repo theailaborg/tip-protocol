@@ -154,7 +154,24 @@ function createMediaQuotaClient(opts = {}) {
     }
   }
 
-  return { enabled, check, record, checkDocPages, checkEmailSigns };
+  /**
+   * The upload ended without a record (cancelled, failed at finalize, expired,
+   * or refused after the size check): the billing service gives back the room
+   * and any top-up credits it held for this file. One try, never throws; a
+   * service without the endpoint (404) or a lost call just lets the hold lapse.
+   */
+  async function release({ tip_id, content_hash }) {
+    if (!enabled) return false;
+    try {
+      const answer = await _post("/api/media-quota/release", { tip_id, content_hash });
+      return !!(answer && answer.released);
+    } catch (err) {
+      log.warn?.(`media-quota release unavailable for ${tip_id} ${content_hash}: ${err.message}`);
+      return false;
+    }
+  }
+
+  return { enabled, check, record, release, checkDocPages, checkEmailSigns };
 }
 
 module.exports = { createMediaQuotaClient };

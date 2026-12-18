@@ -196,6 +196,7 @@ function createChunkedUploadService({
     // Monthly media allowance (opt-in, see media-quota-client.js). Checked
     // with the declared size before any bytes move; the same file counts once
     // a month, so re-uploading it is always allowed.
+    let quotaHeld = false;
     if (mediaQuota && mediaQuota.enabled) {
       // tip_id_type lets the billing service apply the right monthly upload
       // count (personal or organization).
@@ -220,14 +221,18 @@ function createChunkedUploadService({
           "This upload would go over your monthly media processing allowance",
           "media_quota_exceeded",
           { size, used_bytes: q.used_bytes, allowance_bytes: q.allowance_bytes,
-            remaining_bytes: q.remaining_bytes, resets_at: q.resets_at });
+            remaining_bytes: q.remaining_bytes, pending_bytes: q.pending_bytes, resets_at: q.resets_at });
       }
+      // An allowed answer from the service holds this file's size there until
+      // it is recorded; anything that stops the upload now gives it back.
+      quotaHeld = !!(q && q.allowed === true && !q.stale);
 
       // Plan page limit for a document. Without doc_pages the file can still
       // be registered by exact hash only, so nothing is asked.
       if (hasDocPages) {
         const d = await mediaQuota.checkDocPages({ tip_id: signerTipId, pages: docPages });
         if (d && d.allowed === false) {
+          if (quotaHeld) _releaseQuota(signerTipId, contentHash);
           throw schemaError(413,
             "This document has more pages than the uploader's plan fingerprints",
             "document_pages_exceed_plan",
@@ -236,6 +241,7 @@ function createChunkedUploadService({
       }
     }
 
+    try {
     const checksum = mediaUploadSchema.validateChecksumMode(reqChecksum);
     const resolvedPartSize = _resolvePartSize(reqPartSize, size);
     const partCount = Math.ceil(size / resolvedPartSize);
@@ -283,6 +289,19 @@ function createChunkedUploadService({
       expires_at: session.expires_at,
       upload_pass: _passFor(session),
     };
+    } catch (err) {
+      if (quotaHeld) _releaseQuota(signerTipId, contentHash);
+      throw err;
+    }
+  }
+
+  // The upload ended without a record (cancelled, failed, expired, or refused
+  // after the size check): tell the billing service, so the room and any credits
+  // it held come back at once. Best effort; never blocks or fails the caller.
+  function _releaseQuota(tipId, contentHash) {
+    if (!mediaQuota || !mediaQuota.enabled || typeof mediaQuota.release !== "function") return;
+    mediaQuota.release({ tip_id: tipId, content_hash: contentHash })
+      .catch(e => log.warn?.(`media-quota release failed: ${e.message}`));
   }
 
   const { UPLOADING, FINALIZING, COMPLETE, FAILED } = UPLOAD_SESSION_STATE;
@@ -478,6 +497,7 @@ function createChunkedUploadService({
       try { await storage.deleteObjectByKey(session.s3_key); }
       catch (e) { log.warn?.(`chunked-upload drop-assembled failed: ${e.message}`); }
       await dag.updateUploadSession(sessionId, { state: FAILED, result: failure, expires_at: nowMs() + CHUNKED_RESULT_TTL_MS });
+      _releaseQuota(session.signer_tip_id, session.content_hash);
       log.warn?.(`chunked-upload finalize failed: session=${sessionId} ${failure.code}: ${failure.message}`);
       throw _failureError(failure);
     }
@@ -548,8 +568,10 @@ function createChunkedUploadService({
     await _verifyOwnerAction("MEDIA_UPLOAD_ABORT", sessionId, session, auth);
     const state = session.state || UPLOADING;
     if (state === FINALIZING) throw schemaError(409, "Upload is finalizing; poll upload-status", "finalizing");
-    if (state === UPLOADING) await _abortSession(session);
-    else await dag.deleteUploadSession(sessionId);
+    if (state === UPLOADING) {
+      await _abortSession(session);
+      _releaseQuota(session.signer_tip_id, session.content_hash);
+    } else await dag.deleteUploadSession(sessionId);
     return { aborted: true };
   }
 
@@ -565,6 +587,7 @@ function createChunkedUploadService({
       if ((session.state || UPLOADING) === UPLOADING) {
         try { await storage.abortMultipartUpload(session.upload_id, session.s3_key); }
         catch (e) { log.warn?.(`chunked-upload cleanup abort failed session=${session.session_id}: ${e.message}`); }
+        _releaseQuota(session.signer_tip_id, session.content_hash);
       }
       try { await storage.deleteObjectByKey(session.s3_key); } catch { /* best effort */ }
       await dag.deleteUploadSession(session.session_id);

@@ -1193,3 +1193,104 @@ describe("presigned chunked upload: document page limits (doc_pages)", () => {
     expect(quota.calls.checkDocPages).toEqual([]);
   });
 });
+
+// An upload the billing service allowed holds its size there until the node
+// records it. When the upload ends without a record, the node gives it back
+// (POST /api/media-quota/release) instead of leaving it held for a day.
+describe("presigned chunked upload: giving back a held allowance", () => {
+  function _q({ check = { allowed: true }, doc = { allowed: true } } = {}) {
+    const calls = { check: [], record: [], release: [], doc: [] };
+    return {
+      calls, enabled: true,
+      async check(a) { calls.check.push(a); return check; },
+      async record(a) { calls.record.push(a); return true; },
+      async release(a) { calls.release.push(a); return true; },
+      async checkDocPages(a) { calls.doc.push(a); return doc; },
+    };
+  }
+  const flush = () => new Promise((r) => setImmediate(r));
+
+  test("a signed abort releases the hold", async () => {
+    const quota = _q();
+    const fx = _setup({ mediaQuota: quota });
+    const { init, contentHash } = await _upload(fx, _png(1024), "image/png");
+    const ts = nowMs();
+    await fx.svc.abort(init.session_id, {
+      signer_tip_id: TIP, timestamp: ts,
+      signature: _signAction("MEDIA_UPLOAD_ABORT", init.session_id, ts, TIP, fx.kp.privateKey),
+    });
+    await flush();
+    expect(quota.calls.release).toEqual([{ tip_id: TIP, content_hash: contentHash }]);
+  });
+
+  test("a failed finalize (hash mismatch) releases the hold and records nothing", async () => {
+    const quota = _q();
+    const fx = _setup({ mediaQuota: quota });
+    const declared = _png(1024);
+    const declaredHash = shake256(declared);
+    const { init } = await _upload(fx, declared, "image/png", { declaredHash });
+    const session = fx.dag.getUploadSession(init.session_id);
+    const wrong = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(1024 - 8, 0x99)]);
+    const parts = [{ part_number: 1, etag: fx.storage._put(session.upload_id, 1, wrong) }];
+    const ts = nowMs();
+    await expect(fx.svc.complete(init.session_id, {
+      signer_tip_id: TIP, timestamp: ts, parts,
+      signature: _signAction("MEDIA_UPLOAD_COMPLETE", init.session_id, ts, TIP, fx.kp.privateKey),
+    })).rejects.toMatchObject({ code: "hash_mismatch" });
+    await flush();
+    expect(quota.calls.release).toEqual([{ tip_id: TIP, content_hash: declaredHash }]);
+    expect(quota.calls.record).toEqual([]);
+  });
+
+  test("a document refused for its pages after the size check releases the hold", async () => {
+    const quota = _q({ doc: { allowed: false, pages: 301, max_pages: 300 } });
+    const fx = _setup({ mediaQuota: quota });
+    const file = _png(1024); const contentHash = shake256(file); const ts = nowMs();
+    await expect(fx.svc.init({
+      mime: "image/png", size: file.length, content_hash: contentHash, signer_tip_id: TIP, timestamp: ts, doc_pages: 301,
+      signature: _signInit({ contentHash, mime: "image/png", timestamp: ts, signerTipId: TIP }, fx.kp.privateKey),
+    })).rejects.toMatchObject({ status: 413, code: "document_pages_exceed_plan" });
+    await flush();
+    expect(quota.calls.release).toEqual([{ tip_id: TIP, content_hash: contentHash }]);
+  });
+
+  test("a failure after the size check (storage refuses) releases the hold", async () => {
+    const quota = _q();
+    const fx = _setup({ mediaQuota: quota });
+    fx.storage.createMultipartUpload = async () => { throw new Error("S3 unavailable"); };
+    const file = _png(1024); const contentHash = shake256(file); const ts = nowMs();
+    await expect(fx.svc.init({
+      mime: "image/png", size: file.length, content_hash: contentHash, signer_tip_id: TIP, timestamp: ts,
+      signature: _signInit({ contentHash, mime: "image/png", timestamp: ts, signerTipId: TIP }, fx.kp.privateKey),
+    })).rejects.toThrow(/S3 unavailable/);
+    await flush();
+    expect(quota.calls.release).toEqual([{ tip_id: TIP, content_hash: contentHash }]);
+  });
+
+  test("a refusal by the service itself, or a bad signature, releases nothing", async () => {
+    const quota = _q({ check: { allowed: false, remaining_bytes: 0 } });
+    const fx = _setup({ mediaQuota: quota });
+    const file = _png(1024); const contentHash = shake256(file); const ts = nowMs();
+    await expect(fx.svc.init({
+      mime: "image/png", size: file.length, content_hash: contentHash, signer_tip_id: TIP, timestamp: ts,
+      signature: _signInit({ contentHash, mime: "image/png", timestamp: ts, signerTipId: TIP }, fx.kp.privateKey),
+    })).rejects.toMatchObject({ status: 402 });
+    await expect(fx.svc.init({
+      mime: "image/png", size: file.length, content_hash: contentHash, signer_tip_id: TIP, timestamp: ts,
+      signature: "00".repeat(3309),
+    })).rejects.toMatchObject({ status: 403 });
+    await flush();
+    expect(quota.calls.release).toEqual([]);
+  });
+
+  test("a completed upload records and never releases", async () => {
+    const quota = _q();
+    const fx = _setup({ mediaQuota: quota });
+    const file = _png(2048);
+    const up = await _upload(fx, file, "image/png");
+    await fx.svc.complete(up.init.session_id, _completeArgs(fx, up.init.session_id, up.parts));
+    await flush();
+    expect(quota.calls.record).toHaveLength(1);
+    expect(quota.calls.release).toEqual([]);
+  });
+});
