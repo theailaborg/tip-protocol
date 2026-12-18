@@ -26,7 +26,14 @@
  *
  * Options:
  *   --name "Legal Name"       Registered legal name (required; orgs must attest one)
- *   --reg-number 16846775     Company registration number (required unless --lab-issued)
+ *   --reg-number 16846775     Company registration number (required unless --lab-issued, or a
+ *                             PAN-only Indian organization)
+ *   --pan ABCFD1234E          India only, required there: the organization's PAN. A company
+ *                             (4th letter C) also passes its CIN and an LLP its LLPIN, which
+ *                             become its identity; any other organization's identity is the PAN.
+ *                             Every number given is checked against the node first
+ *   --partnership-firm        India only: a PAN with 4th letter F is a partnership firm, not an
+ *                             LLP (check "Partnership" on the GST portal). Never a GSTIN
  *   --lab-issued              No registry number yet: generate a Lab-issued org ID, reserve
  *                             it in the VP's ledger, register as lab_issued, confirm the
  *                             TIP-ID to the VP. Needs --vp-url
@@ -84,7 +91,8 @@ const {
   generateTIPID,
 } = require("../shared/crypto");
 const { generateDedupProof } = require("../shared/zk");
-const { resolveIdScheme, generateLabOrgId, parseLabOrgId } = require("../shared/org-id-schemes");
+const { resolveOrgId, generateLabOrgId, parseLabOrgId } = require("../shared/org-id-schemes");
+const { findRegistered } = require("./org-dedup-check");
 const labLedger = require("./vp-lab-ledger");
 const registerIdentitySchema = require("../node/src/schemas/register-identity");
 const { loadVpBackup } = require("./genesis-backups");
@@ -116,6 +124,8 @@ function getArg(name, fallback) {
 
 const orgName = getArg("--name", null);
 const regNumber = getArg("--reg-number", null);
+const pan = getArg("--pan", null);
+const partnershipFirm = args.includes("--partnership-firm");
 const labIssuedFlag = args.includes("--lab-issued");
 const vpUrl = getArg("--vp-url", null);
 const handover = !args.includes("--no-handover");
@@ -175,7 +185,7 @@ async function main() {
   //    here mints an identity that can never be reconciled with the real one.
   const missing = [];
   if (!orgName) missing.push("--name");
-  if (!regNumber && !labIssuedFlag) missing.push("--reg-number (or --lab-issued)");
+  if (!regNumber && !pan && !labIssuedFlag) missing.push("--reg-number (or --pan for India, or --lab-issued)");
   if (labIssuedFlag && !vpUrl) missing.push("--vp-url");
   else if (handover && !vpUrl) missing.push("--vp-url (for the key file handover, or pass --no-handover)");
   if (!incorporated) missing.push("--incorporated");
@@ -184,8 +194,8 @@ async function main() {
     console.log("\n  see the header of this file for usage\n");
     process.exit(1);
   }
-  if (regNumber && labIssuedFlag) {
-    fail("pass --reg-number or --lab-issued, not both: an organization has one identifier at registration");
+  if ((regNumber || pan) && labIssuedFlag) {
+    fail("pass --reg-number / --pan or --lab-issued, not both: an organization has one identifier at registration");
     process.exit(1);
   }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(incorporated)) {
@@ -209,12 +219,16 @@ async function main() {
   // identifier costs nothing; past this point the inputs are permanent.
   let scheme;
   try {
-    scheme = labIssuedFlag ? parseLabOrgId(generateLabOrgId(region), region) : resolveIdScheme(region, regNumber);
+    scheme = labIssuedFlag
+      ? parseLabOrgId(generateLabOrgId(region), region)
+      : resolveOrgId(region, { regNumber, pan, partnershipFirm });
   } catch (err) {
     fail(err.message);
     process.exit(1);
   }
   const labIssued = scheme.key === "lab";
+  // The key file keeps the number as typed; a PAN-only organization typed no --reg-number.
+  const idAsProvided = scheme.key === "pan" ? pan : regNumber;
   ok(`${region} identifier: ${scheme.name} (${labIssued ? scheme.display : scheme.normalized})`);
   if (labIssued) warn("Lab-issued: not a government registration. Reserved in the VP's ledger before registering.");
 
@@ -244,6 +258,26 @@ async function main() {
     await generateDedupProof(scheme.normalized, incorporated, region);
   ok(`Dedup hash: ${String(dedupHash).slice(0, 24)}...`);
 
+  // 4b. None of the organization's numbers may already back an identity.
+  if (!labIssued) {
+    const ids = [scheme.normalized, ...scheme.checkIds];
+    let hits;
+    try {
+      hits = await findRegistered({ ids, incorporated, region, nodeUrl, knownHashes: { [scheme.normalized]: dedupHash } });
+    } catch (err) {
+      if (!dryRun) {
+        fail(`${err.message}; nothing registered`);
+        process.exit(1);
+      }
+      warn(`--dry-run: ${err.message}`);
+    }
+    if (hits && hits.length) {
+      for (const h of hits) fail(`${h.id} already backs ${h.tipId}`);
+      process.exit(1);
+    }
+    if (hits) ok(`Not registered yet: ${ids.join(", ")}`);
+  }
+
   // 5. Canonical payload, attested by the VP.
   const idFields = {
     region,
@@ -266,7 +300,7 @@ async function main() {
   try {
     buildOrgKeyFile({
       tipId, keypair, phrase: generatePhrase(), incorporated, vpId: vp.vp_id, orgName, region,
-      scheme, regNumber, labIssued, vpUrl, dedupHash, registeredAt: nowMs(), registeredOn: nodeUrl, exportedAt: nowIso(),
+      scheme, regNumber: idAsProvided, labIssued, vpUrl, dedupHash, registeredAt: nowMs(), registeredOn: nodeUrl, exportedAt: nowIso(),
     });
   } catch (err) {
     fail(`Key file check failed, nothing registered: ${err.message}`);
@@ -278,6 +312,7 @@ async function main() {
   label("TIP-ID", tipId);
   label("Region", region);
   label("Reg number", `${labIssued ? scheme.display : scheme.normalized} (${scheme.name})`);
+  if (scheme.checkIds && scheme.checkIds.length) label("Also holds", scheme.checkIds.join(", "));
   label(labIssued ? "Founded" : "Incorporated", incorporated);
   if (labIssued) label("On-chain flag", ORG_ID_BASIS.LAB_ISSUED);
   if (labIssued) label("VP ledger", `${vpUrl} (reserve, then confirm the TIP-ID)`);
@@ -354,7 +389,7 @@ async function main() {
     orgName,
     region,
     scheme,
-    regNumber,
+    regNumber: idAsProvided,
     labIssued,
     vpUrl,
     dedupHash,
