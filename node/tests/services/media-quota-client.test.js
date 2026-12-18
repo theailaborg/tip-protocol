@@ -233,4 +233,19 @@ describe("media-quota-client checkEmailSigns", () => {
     expect(warned[0]).toContain("email-signs check unavailable");
     expect(warned[1]).toContain("HTTP 404");
   });
+
+  test("release posts once to /api/media-quota/release and never throws", async () => {
+    const f = _fetch([{ status: 200, body: { released: true } }, { status: 404, body: {} }, new Error("down")]);
+    const c = createMediaQuotaClient({ url: "https://vp.example", key: "k", fetch: f, log: quiet });
+    expect(await c.release({ tip_id: TIP, content_hash: HASH })).toBe(true);
+    expect(f.calls[0].url).toBe("https://vp.example/api/media-quota/release");
+    expect(f.calls[0].body).toEqual({ tip_id: TIP, content_hash: HASH });
+    expect(await c.release({ tip_id: TIP, content_hash: HASH, started_at_ms: 1765000000000 })).toBe(false);   // a VP without the endpoint
+    expect(f.calls[1].body).toEqual({ tip_id: TIP, content_hash: HASH, started_at_ms: 1765000000000 });
+    expect(await c.release({ tip_id: TIP, content_hash: HASH })).toBe(false);   // unreachable: the hold lapses
+    expect(f.calls).toHaveLength(3);                                           // one try each, no retries
+    const off = createMediaQuotaClient({ url: "", key: "", fetch: f, log: quiet });
+    expect(await off.release({ tip_id: TIP, content_hash: HASH })).toBe(false);
+    expect(f.calls).toHaveLength(3);
+  });
 });
