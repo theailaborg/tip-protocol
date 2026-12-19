@@ -437,6 +437,20 @@ Trash for folders: the device moves the folder and every kept version of every f
 
 `GET /v2/coord/children?parent=&after=` lists a folder in pages of 200; `GET /v2/coord/space/changes?after=` gives each changed item once, with the person's change number, so another device catches up; `GET /v2/coord/resources/{kind}/{id}?history=1` returns the signed history. Point-in-time restore is worked out on the device from each file's history (`restorePlan`) and applied as `version-select`; it covers the folder and every folder inside it, and skips items in Trash and versions no longer kept changes; files added after the moment stay.
 
+## 19. Shared folders
+
+A person shares a folder they made with other TIP-IDs. In this release a member is a viewer: they open everything in the folder, the folders inside it and what is added later. The invitation says so before they accept.
+
+Keys. Sharing gives the folder a random 32-byte scope key. The creator keeps it wrapped under their owner key (`owner_wrap`, AES-256-GCM, bound to the folder). Each member receives it in an X-Wing (ML-KEM-768 + X25519) envelope to their sharing key, bound to the folder, the member and the key's epoch. Every folder and logical file inside carries its own item key wrapped under the scope key (`skey`), so a member opens names; the server holds only sealed names and envelopes. File contents reach members through ordinary file shares (sections 4 and 6), which places already enforce: the creator's device shares each kept version with every member and invitee, and takes them back when a member is removed.
+
+Changes on the shared folder (lib/resources.js): `share-open {owner_wrap}`, `share-close`, `member-invite {to, role, wrap}`, `member-remove {to}`, `scope-wrap {skey}` by the creator; `member-accept {future: true}` and `member-leave`, signed by the member about themselves, one per change. At most 256 members; the only role is `viewer`. A shared folder never sits inside another: a folder inside a shared folder cannot be shared, a folder holding a shared folder cannot be shared or moved into one.
+
+Reading (coordinator): the creator reads everything; a person invited to or belonging to the shared folder reads every item in it (`GET /v2/coord/scopes/{root}/items`, `children`, `resources`): an invited person sees what they are asked to accept, and no file opens for them before they accept, since file shares wait for their OK. Histories stay with the creator, and a member sees the member list without anyone's envelope. `GET /v2/coord/scopes` lists a person's invitations and shared folders. Each item records the shared folder it sits in (an indexed column kept on every change and move), so a read checks one row and a membership, never a walk.
+
+Consent. An invitation is refused when the person takes files from nobody or blocked the creator. A member accepts once for the folder; files that arrive in it later are part of that consent, and the per-file "shared with you" notice is replaced by the folder's one invitation notice. A member who leaves is told to the creator.
+
+Limits in this release. Moving a file out of a shared folder takes it out of members' folder view but does not take back the file share; Share on the file does. Removing a member takes back every file in the folder, including one that was also shared with them on its own. Names a member saw stay known to them; the scope key is not rotated on removal.
+
 ## 15. Known limits (alpha)
 
 - The browser vault page receives the TIP-ID identity secret key from the existing key helper to sign the device certificate, as a hex string that cannot be wiped. The spec's target is that the identity side (plugin or app) signs the certificate from the fixed template and the vault page never sees the identity key.
