@@ -21,7 +21,10 @@
  *
  * Options:
  *   --tip-id           The lab_issued organization (required)
- *   --reg-number       The registry number it now has (required)
+ *   --reg-number       The registry number it now has (required, except a PAN-only Indian organization)
+ *   --pan              India only, required there: the organization's PAN; a company (4th letter C)
+ *                      also passes its CIN and an LLP its LLPIN (see register-org.js)
+ *   --partnership-firm India only: the PAN (4th letter F) is a partnership firm's, not an LLP's
  *   --incorporated     Its incorporation date on that registry, YYYY-MM-DD (required)
  *   --region           ISO-3166-1 alpha-2 country of that registry (required)
  *   --org-key-file     The org's .tip.json key file (required; it cosigns)
@@ -47,7 +50,8 @@ const https = require("https");
 
 const { initCrypto } = require("../shared/crypto");
 const { generateDedupProof } = require("../shared/zk");
-const { resolveIdScheme } = require("../shared/org-id-schemes");
+const { resolveOrgId } = require("../shared/org-id-schemes");
+const { findRegistered } = require("./org-dedup-check");
 const { datePassword, readKeyFile } = require("../shared/key-file");
 const attachSchema = require("../node/src/schemas/org-registry-attached");
 
@@ -68,6 +72,8 @@ function getArg(name, fallback = null) {
 
 const tipId = getArg("--tip-id");
 const regNumber = getArg("--reg-number");
+const pan = getArg("--pan");
+const partnershipFirm = args.includes("--partnership-firm");
 const incorporated = getArg("--incorporated");
 const region = (getArg("--region") || "").toUpperCase();
 const orgKeyFile = getArg("--org-key-file");
@@ -108,8 +114,9 @@ function post(url, body) {
 async function main() {
   console.log("\nAttach a registry number to a lab_issued organization\n");
 
-  const missing = ["--tip-id", "--reg-number", "--incorporated", "--region", "--org-key-file", "--vp-file"]
+  const missing = ["--tip-id", "--incorporated", "--region", "--org-key-file", "--vp-file"]
     .filter(f => !getArg(f));
+  if (!regNumber && !pan) missing.push("--reg-number (or --pan for India)");
   if (!orgKeyPhrase && !orgKeyDate) missing.push("--org-key-phrase (or --org-key-date for an older file)");
   if (missing.length) {
     fail(`missing required: ${missing.join(", ")}`);
@@ -127,7 +134,7 @@ async function main() {
   // The new number gets the same jurisdiction gate as a first registration.
   let scheme;
   try {
-    scheme = resolveIdScheme(region, regNumber);
+    scheme = resolveOrgId(region, { regNumber, pan, partnershipFirm });
   } catch (err) {
     fail(err.message);
     process.exit(1);
@@ -151,6 +158,24 @@ async function main() {
   const { dedup_hash: dedupHash, proof: zkProof } = await generateDedupProof(scheme.normalized, incorporated, region);
   ok(`Dedup hash: ${String(dedupHash).slice(0, 24)}...`);
 
+  // None of the organization's numbers may already back an identity.
+  const ids = [scheme.normalized, ...scheme.checkIds];
+  let hits;
+  try {
+    hits = await findRegistered({ ids, incorporated, region, nodeUrl, knownHashes: { [scheme.normalized]: dedupHash } });
+  } catch (err) {
+    if (!dryRun) {
+      fail(`${err.message}; nothing submitted`);
+      process.exit(1);
+    }
+    warn(`--dry-run: ${err.message}`);
+  }
+  if (hits && hits.length) {
+    for (const h of hits) fail(`${h.id} already backs ${h.tipId}`);
+    process.exit(1);
+  }
+  if (hits) ok(`Not registered yet: ${ids.join(", ")}`);
+
   const body = { tip_id: tipId, dedup_hash: dedupHash, vp_id: vp.vp_id, zk_proof: zkProof };
   const payload = attachSchema.buildSigningPayload(body);
   const vpSignature = attachSchema.sign(payload, vp.private_key);
@@ -160,6 +185,7 @@ async function main() {
   console.log("");
   label("Organization", tipId);
   label("Reg number", `${scheme.normalized} (${scheme.name})`);
+  if (scheme.checkIds.length) label("Also holds", scheme.checkIds.join(", "));
   label("Incorporated", incorporated);
   label("Region", region);
   label("Target", nodeUrl);

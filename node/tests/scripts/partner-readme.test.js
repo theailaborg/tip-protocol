@@ -14,9 +14,24 @@
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
-const { PARTNER_README, writePartnerReadme } = require(path.resolve(__dirname, "../../../scripts/partner-readme"));
+const {
+  PARTNER_README, NETWORK_LINE_MAINNET, NETWORK_LINE_TEST, writePartnerReadme,
+} = require(path.resolve(__dirname, "../../../scripts/partner-readme"));
 
 describe("partner bundle README", () => {
+  test("names mainnet, and the bundle script swaps in the test network line for a test bundle", () => {
+    expect(PARTNER_README.split("\n")).toContain(NETWORK_LINE_MAINNET);
+    const bundler = fs.readFileSync(path.resolve(__dirname, "../../../scripts/make-secure-bundle.sh"), "utf8");
+    expect(bundler).toContain(`s/^${NETWORK_LINE_MAINNET}$/${NETWORK_LINE_TEST}/`);
+  });
+
+  test("tells the partner their classifier key is their own and the node key runs on one machine", () => {
+    expect(PARTNER_README).toContain("classifier key in it is\nyours alone");
+    expect(PARTNER_README).toContain("metrics token is shared by every node");
+    expect(PARTNER_README).toContain("Run the node key on one machine at a time");
+    expect(PARTNER_README).toContain("activation\ndate");
+  });
+
   test("renders the reviewed text with its backtick-quoted file names intact", () => {
     expect(PARTNER_README.startsWith("# Your TIP credentials, and how to handle them")).toBe(true);
     expect(PARTNER_README).toContain("The `.tip.json` file in this folder is your organization");

@@ -13,12 +13,38 @@ same hash, so one organization maps to one TIP-ID.
 For an organization the identifier is normally its **registry number**: the one
 number its country's company registry issues (UK Companies House number, Indian
 CIN or LLPIN, US federal EIN, and so on; the accepted schemes per country are in
-`shared/org-id-schemes.js`), with its date of incorporation. Tax numbers (PAN,
-GSTIN, VAT) are never accepted: one company holds several, and each would mint a
-separate identity.
+`shared/org-id-schemes.js`), with its date of incorporation. A number an
+organization can hold several of is never accepted (GSTIN, VAT): each would mint
+a separate identity. India's PAN is the one exception, under the rules below.
 
 The TIP-ID itself comes from the organization's keypair, not from the number, so
 it never changes when the identifier behind it does.
+
+### India
+
+Every Indian organization holds exactly one PAN for life, and its 4th letter
+names the holder type, so the PAN decides which number is the identity:
+
+| PAN 4th letter | Organization | Identity | Also checked |
+|---|---|---|---|
+| C | company | CIN (required) | PAN |
+| F | LLP | LLPIN | PAN |
+| F | partnership firm | PAN (`--partnership-firm`) | |
+| A, B, G, J, L, T | association, body of individuals, government body, juridical person, local authority, trust | PAN | |
+
+- The PAN is required for every Indian organization (`register-org.js --pan`).
+  A person's PAN (P) and a Hindu undivided family's (H) are refused.
+- A firm and an LLP both carry F. An LLP passes its LLPIN; a partnership firm
+  passes `--partnership-firm`, after the GST portal shows its constitution as
+  "Partnership".
+- A GSTIN is refused: a business holds one per state, and a GSTIN can be
+  re-issued. It carries the PAN (characters 3 to 12), which is used instead.
+- Before registering, the script asks the node (`GET
+  /v1/identity/by-dedup-hash/:hash`) whether the hash of **every** number given
+  already backs an identity, and stops if one does. The node itself refuses only
+  a repeat of the hash it is sent, and cannot link a company's PAN to its CIN.
+- Organizations registered before these rules used their CIN or LLPIN, which is
+  still what the table gives them.
 
 ## Organizations without a registry number
 
