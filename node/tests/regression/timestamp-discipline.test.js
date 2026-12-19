@@ -627,59 +627,31 @@ const _shouldRunBigintTest = !!_bigintDriver;
       try { await knex.destroy(); } catch { /* ignore */ }
     });
 
-    // Parse `await ensure("<table>", t => { ... })` blocks in the knex
-    // source and collect (table, [bigintColumns...]) pairs. Same parser
-    // as the cross-store drift section (section 4) but inverted: there
-    // we want column names per table, here we want table → bigint cols.
-    function _parseKnexBigintByTable() {
-      const src = fs.readFileSync(path.join(NODE_SRC, "db", "knex-adapter.js"), "utf8");
-      const out = [];
-      const ensureRe = /await\s+ensure\(\s*["']([a-z_][a-z0-9_]*)["']\s*,\s*\(?t\)?\s*=>\s*\{/g;
-      let m;
-      while ((m = ensureRe.exec(src)) !== null) {
-        const tableName = m[1];
-        let depth = 1;
-        let i = ensureRe.lastIndex;
-        while (i < src.length && depth > 0) {
-          if (src[i] === "{") depth++;
-          else if (src[i] === "}") depth--;
-          i++;
-        }
-        const blockSrc = src.slice(ensureRe.lastIndex, i);
-        const cols = [];
-        const colRe = /t\.bigInteger\(\s*["']([a-z_][a-z0-9_]*)["']/g;
-        let cm;
-        while ((cm = colRe.exec(blockSrc)) !== null) cols.push(cm[1]);
-        if (cols.length > 0) out.push({ table: tableName, cols });
-      }
-      return out;
-    }
-
-    test("every table with bigInteger columns returns them as JS number on SELECT", async () => {
-      const tables = _parseKnexBigintByTable();
-      expect(tables.length).toBeGreaterThan(0);
-
+    test("BIGINT result columns return JS numbers, even on an empty store", async () => {
+      // Use the migration list for table names. Include BIGINT columns
+      // reported by the driver when their names are constants in migrations.
+      let checked = 0;
       const violations = [];
-      for (const { table, cols } of tables) {
-        // SELECT one row from each table — we don't need to write our
-        // own; the test runs against a populated mirror so any existing
-        // row exercises the read path the production code uses.
-        const rows = await knex(table).select("*").limit(1);
-        if (rows.length === 0) {
-          // Empty table — skip but record for visibility. Most schema
-          // tables have at least the genesis row after migrate(), but
-          // a fresh DB might leave some empty.
-          continue;
+      for (const [table, cols] of _parseKnexBigIntegerColumns()) {
+        const info = await knex(table).columnInfo();
+        for (const [name, column] of Object.entries(info)) {
+          if (column.type === "bigint") cols.add(name);
         }
-        const row = rows[0];
+        if (!cols.size) continue;
+
+        // MAX retains the column type. COALESCE supplies a millisecond
+        // value when the migrated table is empty or its values are null.
+        const [row] = await knex(table).select([...cols].map(col =>
+          knex.raw("COALESCE(MAX(??), ?) AS ??", [col, nowMs(), col]),
+        ));
         for (const col of cols) {
-          if (row[col] === null || row[col] === undefined) continue;
-          const t = typeof row[col];
-          if (t !== "number") {
-            violations.push(`  ${table}.${col} returned as ${t} (value=${JSON.stringify(row[col])}, expected number)`);
+          checked++;
+          if (typeof row[col] !== "number") {
+            violations.push(`  ${table}.${col} returned as ${typeof row[col]} (expected number)`);
           }
         }
       }
+      expect(checked).toBeGreaterThan(0);
       if (violations.length > 0) {
         throw new Error(
           `Found ${violations.length} bigInteger column(s) returning non-number type from Knex:\n` +
@@ -691,34 +663,30 @@ const _shouldRunBigintTest = !!_bigintDriver;
       expect(violations).toEqual([]);
     });
 
-    test("INSERT → SELECT round-trip preserves bigint as Number (every bigInteger column)", async () => {
-      // Drives the contract on FRESHLY-inserted rows so we catch the
-      // case where the driver returns Number on hydration of existing
-      // rows but produces strings on RETURNING / SELECT after an
-      // INSERT. Targets `transactions.timestamp` + `transactions.local_inserted_at`
-      // — both bigInteger, both on a table where we can synthesise a
-      // unique row without touching consensus state.
-      const fakeTxId = `test_bigint_${nowMs()}_${Math.random().toString(36).slice(2, 10)}`;
-      const ts = nowMs();
+    test("transaction timestamp and local_inserted_at round-trip as JS numbers", async () => {
+      // Different values catch a swapped column. Roll back even if an assertion fails.
+      const insertedAt = nowMs();
+      const ts = insertedAt - 1;
+      const fakeTxId = `test_bigint_${insertedAt}_${Math.random().toString(36).slice(2, 10)}`;
+      const trx = await knex.transaction();
       try {
-        await knex("transactions").insert({
+        await trx("transactions").insert({
           tx_id: fakeTxId,
           tx_type: "TEST_BIGINT_PROBE",
           data: "{}",
           timestamp: ts,
-          prev: "[]",
           signature: null,
           subject_tip_id: null,
-          local_inserted_at: ts,
+          local_inserted_at: insertedAt,
         });
-        const [row] = await knex("transactions").select("*").where({ tx_id: fakeTxId });
+        const row = await trx("transactions").where({ tx_id: fakeTxId }).first();
         expect(row).toBeTruthy();
         expect(typeof row.timestamp).toBe("number");
         expect(row.timestamp).toBe(ts);
         expect(typeof row.local_inserted_at).toBe("number");
-        expect(row.local_inserted_at).toBe(ts);
+        expect(row.local_inserted_at).toBe(insertedAt);
       } finally {
-        try { await knex("transactions").where({ tx_id: fakeTxId }).delete(); } catch { /* ignore */ }
+        await trx.rollback();
       }
     });
 
