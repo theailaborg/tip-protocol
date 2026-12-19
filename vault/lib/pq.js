@@ -28,6 +28,8 @@ export const CTX = Object.freeze({
   account: "tip-vault-account-v1",
   selfLock: "tip-vault-self-lock-v1",
   change: "tip-vault-change-v1",
+  resourceChange: "tip-vault-resource-change-v1",
+  resourceSeq: "tip-vault-resource-seq-v1",
   seq: "tip-vault-seq-v1",
   rotation: "tip-vault-key-rotation-v1",
   allowance: "tip-vault-allowance-v1",

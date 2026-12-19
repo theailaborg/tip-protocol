@@ -40,6 +40,24 @@ CREATE TABLE IF NOT EXISTS tickets (
 );
 CREATE INDEX IF NOT EXISTS tickets_owner ON tickets (owner, kept_until);
 CREATE INDEX IF NOT EXISTS tickets_kept ON tickets (kept_until);
+CREATE TABLE IF NOT EXISTS resources (
+  kind      TEXT NOT NULL,
+  id        TEXT NOT NULL,
+  creator   TEXT NOT NULL,
+  parent    TEXT,
+  space_seq INTEGER NOT NULL,
+  json      TEXT NOT NULL,
+  PRIMARY KEY (kind, id)
+);
+CREATE INDEX IF NOT EXISTS resources_children ON resources (creator, parent, kind, id);
+CREATE INDEX IF NOT EXISTS resources_changes ON resources (creator, space_seq);
+CREATE TABLE IF NOT EXISTS resource_events (
+  kind TEXT NOT NULL,
+  id   TEXT NOT NULL,
+  seq  INTEGER NOT NULL,
+  json TEXT NOT NULL,
+  PRIMARY KEY (kind, id, seq)
+);
 CREATE TABLE IF NOT EXISTS kv (
   k    TEXT PRIMARY KEY,
   json TEXT NOT NULL
@@ -69,6 +87,12 @@ export function openRepo(dir, { mirrorJson = true } = {}) {
     tDel: q("DELETE FROM tickets WHERE object_id = ?"),
     tCount: q("SELECT SUM(CASE WHEN expires_at >= ? THEN 1 ELSE 0 END) AS open, COUNT(*) AS kept FROM tickets WHERE owner = ? AND kept_until >= ?"),
     tPrune: q("DELETE FROM tickets WHERE kept_until < ?"),
+    rGet: q("SELECT json FROM resources WHERE kind = ? AND id = ?"),
+    rPut: q("INSERT INTO resources (kind, id, creator, parent, space_seq, json) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (kind, id) DO UPDATE SET parent = excluded.parent, space_seq = excluded.space_seq, json = excluded.json"),
+    rChildren: q("SELECT json FROM resources WHERE creator = ? AND parent IS ? AND (kind > ? OR (kind = ? AND id > ?)) ORDER BY kind, id LIMIT ?"),
+    rChanges: q("SELECT json, space_seq FROM resources WHERE creator = ? AND space_seq > ? ORDER BY space_seq LIMIT ?"),
+    rEvAdd: q("INSERT INTO resource_events (kind, id, seq, json) VALUES (?, ?, ?, ?)"),
+    rEvPage: q("SELECT json FROM resource_events WHERE kind = ? AND id = ? AND seq > ? ORDER BY seq LIMIT ?"),
     kvGet: q("SELECT json FROM kv WHERE k = ?"),
     kvPut: q("INSERT INTO kv (k, json) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET json = excluded.json"),
   };
@@ -104,6 +128,28 @@ export function openRepo(dir, { mirrorJson = true } = {}) {
       del(id) { return st.tDel.run(String(id)).changes > 0; },
       counts(owner, t) { const r = st.tCount.get(t, owner, t); return { open: Number(r.open ?? 0), kept: Number(r.kept ?? 0) }; },
       prune(t) { st.tPrune.run(t); },
+    },
+    // Folders and logical files (SPEC section 18): current state indexed by owner and parent, and
+    // each person's changes numbered (space_seq) so a device catches up from where it stopped.
+    resources: {
+      get(kind, id) { const r = st.rGet.get(kind, String(id)); return r ? JSON.parse(r.json) : null; },
+      // The new state and its one event, together; space_seq is the person's next change number.
+      commit(state, event) {
+        return tx(() => {
+          const cur = repo.docs.get("space", state.creator, { seq: 0 }); const n = cur.seq + 1;
+          st.rPut.run(state.kind, state.id, state.creator, state.parent ?? null, n, JSON.stringify(state));
+          st.rEvAdd.run(state.kind, state.id, state.seq, JSON.stringify(event));
+          repo.docs.put("space", state.creator, { seq: n });
+          return n;
+        });
+      },
+      // One page of what a folder holds (parent null: the top level), in kind and id order.
+      children(creator, parent, { after = null, limit = 200 } = {}) {
+        const [ak, ai] = after ? after.split(":") : ["", ""];
+        return st.rChildren.all(creator, parent ?? null, ak, ak, ai, Math.min(limit, 500)).map((r) => JSON.parse(r.json));
+      },
+      changes(creator, after = 0, limit = 500) { return st.rChanges.all(creator, after, Math.min(limit, 1000)).map((r) => ({ space_seq: r.space_seq, state: JSON.parse(r.json) })); },
+      events(kind, id, after = 0, limit = 200) { return st.rEvPage.all(kind, String(id), after, Math.min(limit, 500)).map((r) => JSON.parse(r.json)); },
     },
     kv: {
       get(k, dflt) { const r = st.kvGet.get(k); return r ? JSON.parse(r.json) : dflt; },

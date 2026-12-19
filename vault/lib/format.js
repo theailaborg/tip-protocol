@@ -243,4 +243,5 @@ export async function placeSealer(rawKey) {
   return async (i, bytes) => { const ctr = new Uint8Array(16); ctr.set(nonce(i, false).subarray(0, 11), 1); return ctrXor(k, ctr, bytes); };
 }
 
+export const randomId16 = () => randomBytes(16);
 export { b64, unb64 };

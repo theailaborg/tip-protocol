@@ -421,6 +421,16 @@ An owner's device sends only the first copy, and only with an upload ticket: `PO
 
 The audit service keeps its records in one SQLite database (`audit.db`, Node's built-in `node:sqlite`, WAL) in its data folder, behind `coordinator/repo.js`: files (indexed by owner and by Trash date), per-person documents (notices, sharing choices, recent shares), upload tickets (indexed by owner and expiry) and small service settings. No request reads every file: the audit pass walks files in pages of 1,000 ids, billing notices and orders read one account's files through the owner index. On first start it imports the JSON files of earlier versions once, in one transaction; for one release each file record is also written back to its JSON file, so a rollback to the previous version loses nothing. Moving to PostgreSQL replaces this one module.
 
+## 18. Folders, logical files and versions
+
+A logical file keeps one identity across its versions; each version is an ordinary stored file (an object, sections 2 to 16, billed and copied as before; every version is kept unless the person removes it). A folder holds folders and logical files. Ids are 16 random bytes (base64url).
+
+Each folder and logical file has a random item key. Its name is sealed on the device with AES-256-GCM under that key, padded to 256, 1,024 or 4,096 bytes, bound to its kind and id; the item key is wrapped under the person's owner key (lib/resource-crypto.js). Servers see ids, parents, version ids, sizes and times, never a name. Sharing a folder (next phase) adds an X-Wing wrap of the same key per member.
+
+Changes (`tip-vault-resource-change`, context `tip-vault-resource-change-v1`) are signed by the creator's device, dated within 5 minutes, and put in order by the audit service (`tip-vault-resource-seq`): `create {parent, name, key[, object_id]}`, `rename {name}`, `move {parent}`, `version-add {object_id}`, `version-select {object_id}`, `trash`, `restore` (lib/resources.js). In this phase only the creator changes or reads an item. The audit service checks that a parent is the person's own folder, that no folder goes inside itself or deeper than 64, and that a version is a stored, undeleted file the person created. Adding items is refused during a billing hold; moving, renaming and restoring are not.
+
+`GET /v2/coord/children?parent=&after=` lists a folder in pages of 200; `GET /v2/coord/space/changes?after=` gives each changed item once, with the person's change number, so another device catches up; `GET /v2/coord/resources/{kind}/{id}?history=1` returns the signed history. Point-in-time restore is worked out on the device from each file's history (`restorePlan`) and applied as `version-select` changes; files added after the moment stay.
+
 ## 15. Known limits (alpha)
 
 - The browser vault page receives the TIP-ID identity secret key from the existing key helper to sign the device certificate, as a hex string that cannot be wiped. The spec's target is that the identity side (plugin or app) signs the certificate from the fixed template and the vault page never sees the identity key.

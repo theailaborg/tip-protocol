@@ -20,6 +20,8 @@ import { allowance as ALLOW, serviceDelete as SDEL, deletionReceipt as DRECEIPT,
 import { sha256hex, keyBytes } from "../lib/vpsig.js";
 import { canon } from "../lib/util.js";
 import { openRepo, noticeHash } from "./repo.js";
+import { initialResource, applyResource, resourceSummary, resChangeHash, ResourceError, RES_KINDS, RES_ID_RE, MAX_DEPTH } from "../lib/resources.js";
+import { resourceChange as RCHANGE, resourceSeq as RSEQ } from "../lib/signed.js";
 import { verifyDeviceCert } from "../lib/keys.js";
 import { parseCertHeader, verifyRequestSig, MAX_SKEW_MS } from "../lib/request.js";
 import { b64, unb64, randomBytes, concat, parseStrict, equal } from "../lib/util.js";
@@ -780,6 +782,38 @@ export async function createCoordinator(cfg) {
     for (const { c, m } of metas) for (const [tip, sl] of locks) if (!m.self_locks?.[tip]) await svc.call(places.get(c.place_id), "POST", `/v1/vault/objects/${id}/self-lock`, { lock: sl.lock, cert: sl.cert }).catch(() => {});
   }
 
+  // ---------- folders and logical files (SPEC section 18). Private to their creator in this
+  // phase: only the creator changes or reads them. Each change is signed by the creator's device,
+  // checked here against the folder graph and the stored files, put in order and kept.
+  async function resourceChangeReq({ kind, id, change: ch, cert, devicePub, tipId }) {
+    if (!RES_KINDS.has(kind) || !RES_ID_RE.test(id ?? "")) throw HTTPError(400, "Bad item.");
+    const b = ch?.body;
+    if (!b || b.by !== tipId || !RCHANGE.verify(ch, devicePub)) throw HTTPError(403, "A change must be signed by the person who sends it.");
+    if (!Number.isSafeInteger(b.at) || Math.abs(now() - b.at) > MAX_SKEW_MS) throw HTTPError(400, "A change must be dated now.");
+    const release = await lockFile(`res:${kind}:${id}`);
+    try {
+      let cur = repo.resources.get(kind, id);
+      if (!cur) { if (b.seq !== 1) throw HTTPError(404, "Unknown item."); cur = await initialResource(kind, id, tipId); }
+      if (cur.creator !== tipId) throw HTTPError(404, "Unknown item.");
+      if (b.seq !== cur.seq + 1 || b.prev !== cur.head) throw HTTPError(409, "This item changed meanwhile. Reload and try again.");
+      if (b.ops?.some((x) => ["create", "version-add"].includes(x?.op)) && billing.isHeld(tipId)) throw HTTPError(403, "This vault is read-only while its storage bill is unpaid. You can still open, move and restore.");
+      // The folder graph: a parent is a folder of the same person, and a folder never ends up
+      // inside itself or deeper than MAX_DEPTH.
+      for (const op of b.ops ?? []) {
+        if (!["create", "move"].includes(op?.op) || op.parent == null) continue;
+        const parent = repo.resources.get("folder", op.parent);
+        if (!parent || parent.creator !== tipId) throw HTTPError(400, "That folder does not exist.");
+        let at = parent, depth = 1;
+        while (at) { if (kind === "folder" && at.id === id) throw HTTPError(400, "A folder cannot go inside itself."); if (++depth > MAX_DEPTH) throw HTTPError(400, "Folders go at most 64 deep."); at = at.parent ? repo.resources.get("folder", at.parent) : null; }
+      }
+      const objectOk = async (oid) => { const o = await load(oid); return !!o && o.owner === tipId && !o.tombstoned; };
+      let next; try { next = await applyResource(cur, ch, { objectOk }); } catch (e) { if (e instanceof ResourceError) throw HTTPError(403, "Change refused: " + e.message + "."); throw e; }
+      const seq = RSEQ.sign({ t: "tip-vault-resource-seq", v: 1, kind, id, seq: b.seq, change_hash: await resChangeHash(ch), at: now() }, signer.sk);
+      const space_seq = repo.resources.commit(next, { change: ch, cert, seq });
+      return { ...resourceSummary(next), space_seq };
+    } finally { release(); }
+  }
+
   // ---------- notices for the VP Inbox: owners hear when an owner is added or removed and when
   // a deletion is asked for, approved or cancelled; a person hears when a file is shared with them.
   // Notices, one row per person (keyed by the SHA-256 of the TIP-ID, as the earlier files were).
@@ -873,6 +907,34 @@ export async function createCoordinator(cfg) {
       const v = await ownerAuth(req, url.pathname + url.search, body);
       // The signed-in account's allowance statement, for the page to attach to uploads.
       if (req.method === "GET" && url.pathname === "/v1/coord/allowance") return send(200, { allowance: allowanceFor(v.tipId) });
+      // Folders and logical files (SPEC section 18).
+      if (seg[0] === "v2" && seg[1] === "coord") {
+        rateLimit("res|" + v.tipId, cfg.resourcePerMinute ?? 600);
+        if (req.method === "POST" && seg[2] === "resources" && seg.length === 6 && seg[5] === "changes") {
+          const b = parseBody(body);
+          return send(200, await resourceChangeReq({ kind: seg[3], id: seg[4], change: b.change, cert: parseCertHeader(req.headers["x-tip-vault-cert"]), devicePub: v.devicePub, tipId: v.tipId }));
+        }
+        if (req.method === "GET" && seg[2] === "resources" && seg.length === 5) {
+          const r = RES_KINDS.has(seg[3]) && RES_ID_RE.test(seg[4]) ? repo.resources.get(seg[3], seg[4]) : null;
+          if (!r || r.creator !== v.tipId) throw HTTPError(404, "Unknown item.");
+          const after = Number(url.searchParams.get("after") ?? -1);
+          return send(200, { ...resourceSummary(r), ...(url.searchParams.has("history") ? { history: repo.resources.events(seg[3], seg[4], Number.isSafeInteger(after) ? after : 0), versions_all: r.versions } : {}) });
+        }
+        if (req.method === "GET" && seg[2] === "children" && seg.length === 3) {
+          const parent = url.searchParams.get("parent") || null;
+          if (parent != null && !RES_ID_RE.test(parent)) throw HTTPError(400, "Bad folder.");
+          const after = url.searchParams.get("after") || null;
+          if (after != null && !/^(file|folder):[A-Za-z0-9_-]{22}$/.test(after)) throw HTTPError(400, "Bad cursor.");
+          const items = repo.resources.children(v.tipId, parent, { after, limit: Number(url.searchParams.get("limit") ?? 200) || 200 }).map(resourceSummary);
+          return send(200, { items, next: items.length ? `${items[items.length - 1].kind}:${items[items.length - 1].id}` : null });
+        }
+        if (req.method === "GET" && seg[2] === "space" && seg[3] === "changes" && seg.length === 4) {
+          const after = Number(url.searchParams.get("after") ?? 0);
+          const rows = repo.resources.changes(v.tipId, Number.isSafeInteger(after) && after >= 0 ? after : 0);
+          return send(200, { changes: rows.map((r) => ({ space_seq: r.space_seq, item: resourceSummary(r.state) })), next: rows.length ? rows[rows.length - 1].space_seq : after });
+        }
+        throw HTTPError(404, "Not found.");
+      }
       if (req.method === "POST" && url.pathname === "/v1/coord/ticket") { rateLimit("ticket|" + v.tipId, cfg.ticketsPerMinute ?? 120); const b = parseBody(body); return send(200, { ticket: await issueTicket(v.tipId, b.object_id, b.place_id) }); }
       if (req.method === "POST" && url.pathname === "/v1/coord/objects") {
         const b = parseBody(body);
