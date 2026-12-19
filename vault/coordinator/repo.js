@@ -91,6 +91,9 @@ export function openRepo(dir) {
   // Shared folders (SPEC section 19): each item names the shared folder it sits in, if any.
   if (!db.prepare("PRAGMA table_info(resources)").all().some((c) => c.name === "scope")) db.exec("ALTER TABLE resources ADD COLUMN scope TEXT");
   db.exec("CREATE INDEX IF NOT EXISTS resources_scope ON resources (scope, space_seq) WHERE scope IS NOT NULL");
+  // Items made inside a shared folder by an earlier release (after a rollback) lack the column:
+  // give each the shared folder of its parent, level by level.
+  for (let i = 0; i < 70; i++) if (!db.prepare("UPDATE resources SET scope = (SELECT p.scope FROM resources p WHERE p.kind = 'folder' AND p.id = resources.parent) WHERE scope IS NULL AND parent IS NOT NULL AND EXISTS (SELECT 1 FROM resources p WHERE p.kind = 'folder' AND p.id = resources.parent AND p.scope IS NOT NULL)").run().changes) break;
   const q = (sql) => db.prepare(sql);
   const st = {
     objGet: q("SELECT json FROM objects WHERE object_id = ?"),
