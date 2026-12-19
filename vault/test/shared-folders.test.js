@@ -39,12 +39,12 @@ const notices = async (p) => (await p.client.call(C, "GET", "/v1/coord/notices")
 async function wrapAll(root) {
   const r = await get(ana, "folder", root);
   const K = await ana.client.scopeKeyOf({ ownerKey: owner(ana), root: r });
-  for (const it of await ana.client.scopeItems({ coord: C, id: root })) if (!it.skey) await ana.client.scopeWrap({ coord: C, ownerKey: owner(ana), item: it, root: r, scopeKey: K });
+  for (const it of await ana.client.scopeItems({ coord: C, id: root })) if (it.skey?.epoch !== r.scope.epoch) await ana.client.scopeWrap({ coord: C, ownerKey: owner(ana), item: it, root: r, scopeKey: K });
   return get(ana, "folder", root);
 }
 
 let team, plan, planObj;
-test("share a folder: invited sees its name only, accepts, then opens every name inside; no name in clear on the server", async () => {
+test("share a folder: invited sees what it holds, accepts, then opens every name inside; no name in clear on the server", async () => {
   team = await ana.client.createFolder({ coord: C, ownerKey: owner(ana), name: "Team 2027" });
   const sub = await ana.client.createFolder({ coord: C, ownerKey: owner(ana), parent: team.id, name: "Budgets" });
   planObj = await stored(ana);
@@ -152,4 +152,60 @@ test("at most 256 members, one role, a well-formed envelope", async () => {
   await assert.rejects(applyResource(s, ch([{ op: "member-invite", to: "tip://id/US-ffffffffffffffff", role: "owner", wrap: env }])), /bad role/);
   await assert.rejects(applyResource(s, ch([{ op: "member-invite", to: "tip://id/US-ffffffffffffffff", role: "viewer", wrap: { ...env, kem: "k".repeat(5000) } }])), /bad key envelope/);
   await assert.rejects(applyResource(s, ch([{ op: "member-invite", to: ana.tipId, role: "viewer", wrap: env }])), /bad person/);
+});
+
+test("review fixes: folder shares skip the daily share limits, leave does not block a resend, epochs rise, counters stay with the signer", async () => {
+  const f = await ana.client.createFolder({ coord: C, ownerKey: owner(ana), name: "Limits" });
+  const objs = []; for (let i = 0; i < 3; i++) { const o = await stored(ana); objs.push(o); await ana.client.createFileEntry({ coord: C, ownerKey: owner(ana), parent: f.id, name: "f" + i, objectId: o }); }
+  await ana.client.shareFolder({ coord: C, ownerKey: owner(ana), folder: await get(ana, "folder", f.id) });
+  let root = await wrapAll(f.id);
+  assert.equal(root.scope.epoch, 1);
+  await ana.client.inviteMember({ coord: C, ownerKey: owner(ana), root, tipId: ben.tipId, kemPub: ben.session.shareIdentity.pub });
+  const sentBefore = coord.repo.docs.get("shares-sent", ana.tipId, []).length;
+  for (const o of objs) await ana.client.share({ coord: C, places: P(), id: o, identity: [ana.session.owner, ana.session.shareIdentity], recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
+  assert.equal(coord.repo.docs.get("shares-sent", ana.tipId, []).length, sentBefore, "folder shares are not counted");
+  // Ben's accept is counted for Ben, not Ana.
+  const anaDay = coord.repo.docs.get("res-day", ana.tipId, null).n;
+  await ben.client.acceptFolder({ coord: C, id: f.id });
+  assert.equal(coord.repo.docs.get("res-day", ana.tipId, null).n, anaDay);
+  assert.equal(coord.repo.docs.get("res-day", ben.tipId, null).n >= 1, true);
+  // Ben leaves one file while still in the folder: it can be sent to him again.
+  await ben.client.leave({ coord: C, places: P(), id: objs[0] });
+  assert.ok(!(coord.repo.docs.get("prefs", ben.tipId, null)?.left ?? []).includes(objs[0]));
+  await ana.client.share({ coord: C, places: P(), id: objs[0], identity: [ana.session.owner, ana.session.shareIdentity], recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
+  // Stop and share again: a higher epoch, and members can open names again once wrapped anew.
+  await ana.client.removeMember({ coord: C, id: f.id, tipId: ben.tipId });
+  await ana.client.stopSharing({ coord: C, id: f.id });
+  await ana.client.shareFolder({ coord: C, ownerKey: owner(ana), folder: await get(ana, "folder", f.id) });
+  root = await get(ana, "folder", f.id); assert.equal(root.scope.epoch, 2);
+  root = await wrapAll(f.id);
+  for (const it of await ana.client.scopeItems({ coord: C, id: f.id })) assert.equal(it.skey.epoch, 2);
+  // Sharing and moving in one change is refused.
+  const r = await get(ana, "folder", f.id);
+  const holder = await ana.client.createFolder({ coord: C, ownerKey: owner(ana), name: "H" });
+  const x = await ana.client.createFolder({ coord: C, ownerKey: owner(ana), parent: holder.id, name: "X" });
+  const xr = await get(ana, "folder", x.id);
+  const change = RCHANGE.sign({ t: "tip-vault-resource-change", v: 1, kind: "folder", id: x.id, seq: xr.seq + 1, prev: xr.head, by: ana.tipId, at: Date.now(), ops: [{ op: "move", parent: f.id }, { op: "share-open", owner_wrap: { iv: "a".repeat(16), ct: "b".repeat(64) } }] }, ana.dev.secretKey);
+  await refused(() => ana.client.call(C, "POST", `/v2/coord/resources/folder/${x.id}/changes`, { change }), /change of its own/);
+  assert.ok(r);
+});
+
+test("at most 20 folder invitations a day for one person; a folder moved in shows up in a members' change list", async () => {
+  const dave = await person(book, "tip://id/US-5d00000000000004");
+  for (let i = 0; i < 20; i++) {
+    const f = await ana.client.createFolder({ coord: C, ownerKey: owner(ana), name: "inv" + i });
+    await ana.client.shareFolder({ coord: C, ownerKey: owner(ana), folder: await get(ana, "folder", f.id) });
+    await ana.client.inviteMember({ coord: C, ownerKey: owner(ana), root: await get(ana, "folder", f.id), tipId: dave.tipId, kemPub: dave.session.shareIdentity.pub });
+  }
+  const f = await ana.client.createFolder({ coord: C, ownerKey: owner(ana), name: "inv20" });
+  await ana.client.shareFolder({ coord: C, ownerKey: owner(ana), folder: await get(ana, "folder", f.id) });
+  const f20 = await get(ana, "folder", f.id);
+  await refused(() => ana.client.inviteMember({ coord: C, ownerKey: owner(ana), root: f20, tipId: dave.tipId, kemPub: dave.session.shareIdentity.pub }), /too many folders today/);
+  // Paged changes: a folder moved into the shared folder appears after the last number seen.
+  const seen = (await ana.client.call(C, "GET", `/v2/coord/scopes/${f.id}/items?after=0`)).next;
+  const outside = await ana.client.createFolder({ coord: C, ownerKey: owner(ana), name: "outside" });
+  const inner = await ana.client.createFolder({ coord: C, ownerKey: owner(ana), parent: outside.id, name: "inner" });
+  await ana.client.moveItem({ coord: C, kind: "folder", id: outside.id, parent: f.id });
+  const later = (await ana.client.call(C, "GET", `/v2/coord/scopes/${f.id}/items?after=${seen}`)).items.map((x) => x.item.id);
+  assert.ok(later.includes(outside.id) && later.includes(inner.id));
 });

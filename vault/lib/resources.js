@@ -21,6 +21,7 @@ export const RES_ITEMS_MAX = 200000;                      // folders and logical
 export const RES_DAY_CHANGES = 20000;                     // changes per person per UTC day
 export const RES_DAY_BYTES = 256 * 2 ** 20;               // bytes of changes kept per person per UTC day
 export const MAX_MEMBERS = 256;                           // people a shared folder is shared with
+export const MAX_INVITES_RECEIVED = 20;                   // folder invitations one person receives a day
 export const MAX_ENVELOPE = 4096;                         // a post-quantum key envelope, base64url chars
 export const MEMBER_ROLES = new Set(["viewer"]);          // what a member may do (SPEC section 19)
 // Changes a member signs on a shared folder they were invited to: about themselves only.
@@ -112,9 +113,11 @@ export async function applyResource(st, change, { objectOk = null } = {}) {
         if (st.kind !== "folder") bad("only folders are shared");
         if (s.scope) bad("already shared");
         if (!sealedOk(op.owner_wrap)) bad("bad key wrap");
-        s.scope = { epoch: 1, owner_wrap: op.owner_wrap, opened_at: b.at, members: {} }; break;
+        // Sharing again gets a new key with a higher epoch, so wraps under the old key are redone.
+        if (b.ops.some((x) => x?.op !== "share-open" && x?.op !== "scope-wrap")) bad("share a folder in a change of its own");
+        s.scope = { epoch: (s.last_epoch ?? 0) + 1, owner_wrap: op.owner_wrap, opened_at: b.at, members: {} }; break;
       }
-      case "share-close": { if (!s.scope) bad("not shared"); s.scope = null; break; }
+      case "share-close": { if (!s.scope) bad("not shared"); s.last_epoch = s.scope.epoch; s.scope = null; break; }
       case "member-invite": {
         if (!s.scope) bad("share the folder first");
         if (!TIP_ID_RE.test(op.to ?? "") || op.to === s.creator) bad("bad person");
@@ -160,4 +163,4 @@ export async function resourceAt(kind, id, creator, log, at) {
 // viewer: who asks. The creator sees every member and wrap; a member sees the member list and
 // only their own envelope, and never the creator's own key wraps.
 export const scopeView = (scope, viewer, creator) => !scope ? null : viewer === creator ? scope : { epoch: scope.epoch, opened_at: scope.opened_at, members: Object.fromEntries(Object.entries(scope.members).map(([t, m]) => [t, t === viewer ? m : { role: m.role, status: m.status, at: m.at }])) };
-export const resourceSummary = (s, viewer = s.creator) => ({ kind: s.kind, id: s.id, creator: s.creator, seq: s.seq, head: s.head, parent: s.parent, name: s.name, key: viewer === s.creator ? s.key : null, created_at: s.created_at, trash: s.trash, current: s.current, versions: s.versions.length, scope: scopeView(s.scope ?? null, viewer, s.creator), skey: s.skey ?? null, ...(s.kind === "file" ? { current_at: s.versions.find((v) => v.object_id === s.current)?.at ?? null, version_list: s.versions.map((v) => ({ object_id: v.object_id, at: v.at })) } : {}) });
+export const resourceSummary = (s, viewer = s.creator) => ({ kind: s.kind, id: s.id, creator: s.creator, seq: s.seq, last_epoch: s.last_epoch ?? null, head: s.head, parent: s.parent, name: s.name, key: viewer === s.creator ? s.key : null, created_at: s.created_at, trash: s.trash, current: s.current, versions: s.versions.length, scope: scopeView(s.scope ?? null, viewer, s.creator), skey: s.skey ?? null, ...(s.kind === "file" ? { current_at: s.versions.find((v) => v.object_id === s.current)?.at ?? null, version_list: s.versions.map((v) => ({ object_id: v.object_id, at: v.at })) } : {}) });

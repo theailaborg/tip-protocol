@@ -115,14 +115,17 @@ export function openRepo(dir) {
     rEvPage: q("SELECT json FROM resource_events WHERE kind = ? AND id = ? AND seq > ? ORDER BY seq LIMIT ?"),
     rFolders: q("SELECT id FROM resources WHERE creator = ? AND parent = ? AND kind = 'folder'"),
     rScopeOf: q("SELECT scope FROM resources WHERE kind = 'folder' AND id = ?"),
-    rKids: q("SELECT kind, id, json FROM resources WHERE creator = ? AND parent = ?"),
+    rKids: q("SELECT kind, id FROM resources WHERE creator = ? AND parent = ?"),
+    rScopeGet: q("SELECT scope FROM resources WHERE kind = ? AND id = ?"),
+    rMoveIn: q("UPDATE resources SET scope = ?, space_seq = ? WHERE kind = ? AND id = ?"),
+    rScopeFiles: q("SELECT COUNT(*) AS n FROM resources WHERE scope = ? AND kind = 'file'"),
     rSetScope: q("UPDATE resources SET scope = ? WHERE kind = ? AND id = ?"),
     rScopeItems: q("SELECT json, space_seq FROM resources WHERE scope = ? AND space_seq > ? ORDER BY space_seq LIMIT ?"),
     rScopeCount: q("SELECT COUNT(*) AS n FROM resources WHERE scope = ?"),
     smDel: q("DELETE FROM scope_members WHERE root = ?"),
     smAdd: q("INSERT INTO scope_members (tip, root, owner, status, role) VALUES (?, ?, ?, ?, ?)"),
     smGet: q("SELECT status, role, owner FROM scope_members WHERE tip = ? AND root = ?"),
-    smOf: q("SELECT root, owner, status, role FROM scope_members WHERE tip = ? ORDER BY root LIMIT 1000"),
+    smOf: q("SELECT root, owner, status, role FROM scope_members WHERE tip = ? ORDER BY (status = 'accepted') DESC, root LIMIT 1000"),
     roGet: q("SELECT kind, id FROM resource_objects WHERE object_id = ?"),
     roAdd: q("INSERT INTO resource_objects (object_id, kind, id) VALUES (?, ?, ?)"),
     kvGet: q("SELECT json FROM kv WHERE k = ?"),
@@ -163,7 +166,7 @@ export function openRepo(dir) {
       // The new state and its one event, together; space_seq is the person's next change number.
       // objects: stored files this change makes versions of; each belongs to one item only.
       // day: the person's change count and bytes for today, kept with the change.
-      commit(state, event, { objects = [], day = null } = {}) {
+      commit(state, event, { objects = [], day = null, dayTip = state.creator } = {}) {
         return tx(() => {
           const cur = repo.docs.get("space", state.creator, { seq: 0, items: 0 }); const n = cur.seq + 1;
           for (const oid of objects) st.roAdd.run(oid, state.kind, state.id);
@@ -173,24 +176,29 @@ export function openRepo(dir) {
           // The shared folder this item sits in: itself if it is shared, else its parent's. A
           // folder that changed places or was shared or unshared passes it to everything inside.
           const scope = state.kind === "folder" && state.scope ? state.id : state.parent ? (st.rScopeOf.get(state.parent)?.scope ?? null) : null;
-          const was = before ? (db.prepare("SELECT scope FROM resources WHERE kind = ? AND id = ?").get(state.kind, state.id)?.scope ?? null) : null;
+          const was = before ? (st.rScopeGet.get(state.kind, state.id)?.scope ?? null) : null;
           st.rSetScope.run(scope, state.kind, state.id);
+          // Everything inside gets the new shared folder and a new change number, so a device
+          // reading changes after a number sees what moved in.
+          let last = n;
           if (state.kind === "folder" && scope !== was) {
             const level = [state.id];
-            while (level.length) for (const k of st.rKids.all(state.creator, level.shift())) { st.rSetScope.run(scope, k.kind, k.id); if (k.kind === "folder") level.push(k.id); }
+            while (level.length) for (const k of st.rKids.all(state.creator, level.shift())) { st.rMoveIn.run(scope, ++last, k.kind, k.id); if (k.kind === "folder") level.push(k.id); }
           }
           if (state.kind === "folder") {
             st.smDel.run(state.id);
             for (const [tip, m] of Object.entries(state.scope?.members ?? {})) st.smAdd.run(tip, state.id, state.creator, m.status, m.role);
           }
-          repo.docs.put("space", state.creator, { seq: n, items: (cur.items ?? 0) + (state.seq === 1 ? 1 : 0) });
-          if (day) repo.docs.put("res-day", state.creator, day);
+          repo.docs.put("space", state.creator, { seq: last, items: (cur.items ?? 0) + (state.seq === 1 ? 1 : 0) });
+          // The daily count belongs to whoever made the change (a member accepting is not the creator).
+          if (day) repo.docs.put("res-day", dayTip, day);
           return n;
         });
       },
       space(creator) { return repo.docs.get("space", creator, { seq: 0, items: 0 }); },
       // Shared folders: which one an item sits in, who belongs, and a folder's items in change order.
-      scopeOf(kind, id) { return db.prepare("SELECT scope FROM resources WHERE kind = ? AND id = ?").get(kind, String(id))?.scope ?? null; },
+      scopeOf(kind, id) { return st.rScopeGet.get(kind, String(id))?.scope ?? null; },
+      scopeFiles(root) { return st.rScopeFiles.get(root).n; },
       member(tip, root) { const r = st.smGet.get(tip, root); return r ? { status: r.status, role: r.role, owner: r.owner } : null; },
       memberships(tip) { return st.smOf.all(tip).map((r) => ({ root: r.root, owner: r.owner, status: r.status, role: r.role })); },
       scopeItems(root, after = 0, limit = 500) { return st.rScopeItems.all(root, after, clamp(limit, 1000)).map((r) => ({ space_seq: r.space_seq, state: JSON.parse(r.json) })); },

@@ -362,7 +362,10 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     const K = newItemKey(); const ik = await unwrapItemKey(ownerKey, "folder", folder.id, folder.key);
     try {
       const owner_wrap = await wrapItemKey(ownerKey, "scope", folder.id, K);
-      return await resPropose({ coord, kind: "folder", id: folder.id, ops: [{ op: "share-open", owner_wrap }, { op: "scope-wrap", skey: await skeyFor(K, folder.id, 1, "folder", folder.id, ik) }] });
+      return await resPropose({ coord, kind: "folder", id: folder.id, ops: async (cur) => {
+        const epoch = (cur.last_epoch ?? 0) + 1;
+        return [{ op: "share-open", owner_wrap }, { op: "scope-wrap", skey: await skeyFor(K, folder.id, epoch, "folder", folder.id, ik) }];
+      } });
     } finally { K.fill(0); ik.fill(0); }
   }
   async function inviteMember({ coord, ownerKey, root, tipId: to, kemPub, role = "viewer" }) {
