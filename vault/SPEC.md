@@ -286,6 +286,7 @@ Deleting a file moves it to Trash first. It stays there 30 days (`TRASH_MS`), th
 - In Trash, places serve the file only to its owners and to editors of an owning organization. People it was shared with keep their access, unused, and get it back on restore. Nothing new is added (`share`, `add-owner`, `team-lock`, `ctid` are refused); removals still work.
 - Only the creator deletes a file in Trash for good: a plain `delete-request`.
 - Any change dated at or after `until` is refused. On `until` each place records a tombstone `{ history_seq, trash: true }` and starts its usual purge delay (section 12). The audit service stops repair, records the bytes as removed (`source: "trash"`), tells every owner, and still sends the history to a copy that missed the trash change, so that copy deletes too. No new key is needed: the owner's signed change carries the date.
+- Three days before `until`, every owner gets one notice (`trash_soon`, with `until`).
 - A file in Trash still takes space, so it counts toward storage and the bill until it is deleted.
 - Deletion for an unpaid bill (section 16) skips Trash; the 90-day hold already gave that time.
 

@@ -25,7 +25,8 @@ const net = await startPlaces(3, book, { cfg: () => ({ auditPub: auditSig.public
 const placesCfg = net.places.map((p, i) => ({ id: p.id, url: p.url, region: ["us-e", "us-w", "eu"][i], domain: ["a", "b", "c"][i], org: "lab", account: "acct-" + i }));
 const coordDir = await mkdtemp(join(tmpdir(), "tip-vault-trash-"));
 // Asked for three copies with no code-level cap: the service keeps two.
-const coord = await createCoordinator({ dataDir: coordDir, copies: 3, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, now: clock, eraseFrom: 0, requireTicket: true });
+const RELAY = "relay-token-trash";
+const coord = await createCoordinator({ relayTokenSha256: (await import("node:crypto")).createHash("sha256").update(RELAY).digest("hex"), dataDir: coordDir, copies: 3, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, now: clock, eraseFrom: 0, requireTicket: true });
 const C = { url: `http://127.0.0.1:${coord.port}`, aud: "audit" };
 test.after(async () => { await coord.close(); await net.stop(); await rm(coordDir, { recursive: true, force: true }); });
 
@@ -185,7 +186,13 @@ test("day 30: every place deletes on the signed date by itself, the audit servic
   const id = up.object_id;
   await ana.client.trash({ coord: C, id });
   const until = (await status(ana, id)).file.trash.until;
+  const noticesOf = async (p) => (await (await fetch(`${C.url}/v1/coord/notices/${encodeURIComponent(p.tipId)}`, { headers: { "x-tip-vault-relay": RELAY } })).json()).notices;
   try {
+    // Three days before: one notice to each owner, sent once however many passes run.
+    offset = until - Date.now() - 2 * 86400e3;
+    await coord.auditAll().catch(() => {}); await coord.auditAll().catch(() => {});
+    const soon = (await noticesOf(ana)).filter((n) => n.kind === "trash_soon" && n.object_id === id);
+    assert.equal(soon.length, 1); assert.equal(soon[0].until, until);
     offset = until - Date.now() - 60e3;
     for (const P of places) { await P.gw.sweep(); assert.equal((await P.gw.store.getMeta(id)).state, "stored", "not a minute early"); }
     offset = until - Date.now() + 1000;

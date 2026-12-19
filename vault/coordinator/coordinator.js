@@ -594,6 +594,11 @@ export async function createCoordinator(cfg) {
       // Past its Trash date: deleted on the date the owner's signed change carries. Every place
       // does the same on its own; here repair stops and the bytes leave the bill.
       if (o.state && trashDue(o.state, now())) { await expireTrash(o); return; }
+      // Three days before the Trash date, every owner hears once that the file is about to go.
+      if (o.state?.trash && !o.tombstoned && o.state.trash.until - now() <= TRASH_WARN_MS && o.trash_warned !== o.state.trash.seq) {
+        o.trash_warned = o.state.trash.seq; await save(o);
+        for (const tip of Object.keys(o.state.owners)) await addNotice(tip, { id: `vault:${o.object_id}:${o.state.trash.seq}:trash_soon`, kind: "trash_soon", about: null, object_id: o.object_id, by: o.state.trash.by, at: now(), seq: o.state.trash.seq, until: o.state.trash.until });
+      }
       // Files registered before the usage ledger existed are counted once ("census").
       if (!billing.hasAdd(o.object_id)) { try { const mt = await svc.meta(places.get(o.copies[0]?.place_id), o.object_id); await noteAdd(o, mt.receipt?.body, mt.stored_at, "census"); } catch {} }
       if (o.copies.some((c) => c.state !== "lost" && (c.seq ?? 0) < o.state.seq)) await pushChanges(o);
@@ -644,6 +649,7 @@ export async function createCoordinator(cfg) {
   // The scheduled daily pass: the rotating sample.
   const auditSample = (opts = {}) => pass({ ...opts, kind: "sample", select: dueToday });
 
+  const TRASH_WARN_MS = 3 * 86400e3;
   async function expireTrash(o) {
     if (o.tombstoned) return;
     const tr = o.state.trash;
