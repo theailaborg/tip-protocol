@@ -5,16 +5,17 @@
 // small enough to move to PostgreSQL by replacing this module.
 //
 // On first start it imports the JSON files the earlier versions wrote, once, in one transaction.
-// Each file record is also written back to its JSON file for one release, so rolling back to the
-// previous version loses nothing.
+// Rolling back: run exportLegacy (coordinator/export-legacy.js) before the earlier version starts.
+// It writes every record back to the JSON files that version reads and marks the database; the
+// next start of this version imports those files again, so changes made in either direction stay.
 import { DatabaseSync } from "node:sqlite";
-import { readFileSync, readdirSync, existsSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
+import { readFileSync, readdirSync, existsSync, writeFileSync, renameSync, mkdirSync, fsyncSync, openSync, closeSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 
 const SCHEMA = `
 PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
+PRAGMA synchronous = FULL;
 PRAGMA busy_timeout = 5000;
 CREATE TABLE IF NOT EXISTS objects (
   object_id   TEXT PRIMARY KEY,
@@ -58,6 +59,12 @@ CREATE TABLE IF NOT EXISTS resource_events (
   json TEXT NOT NULL,
   PRIMARY KEY (kind, id, seq)
 );
+CREATE TABLE IF NOT EXISTS resource_objects (
+  object_id TEXT PRIMARY KEY,
+  kind      TEXT NOT NULL,
+  id        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS resources_folders ON resources (creator, parent) WHERE kind = 'folder';
 CREATE TABLE IF NOT EXISTS kv (
   k    TEXT PRIMARY KEY,
   json TEXT NOT NULL
@@ -65,9 +72,10 @@ CREATE TABLE IF NOT EXISTS kv (
 `;
 
 const safeName = (id) => String(id).replace(/[^A-Za-z0-9_-]/g, "");
+const clamp = (n, max) => { n = Math.trunc(Number(n)); return Number.isFinite(n) && n >= 1 ? Math.min(n, max) : max; };
 const readJson = (f, dflt) => { try { return JSON.parse(readFileSync(f, "utf8")); } catch { return dflt; } };
 
-export function openRepo(dir, { mirrorJson = true } = {}) {
+export function openRepo(dir) {
   mkdirSync(dir, { recursive: true });
   const db = new DatabaseSync(join(dir, "audit.db"));
   db.exec(SCHEMA);
@@ -93,22 +101,20 @@ export function openRepo(dir, { mirrorJson = true } = {}) {
     rChanges: q("SELECT json, space_seq FROM resources WHERE creator = ? AND space_seq > ? ORDER BY space_seq LIMIT ?"),
     rEvAdd: q("INSERT INTO resource_events (kind, id, seq, json) VALUES (?, ?, ?, ?)"),
     rEvPage: q("SELECT json FROM resource_events WHERE kind = ? AND id = ? AND seq > ? ORDER BY seq LIMIT ?"),
+    rFolders: q("SELECT id FROM resources WHERE creator = ? AND parent = ? AND kind = 'folder'"),
+    roGet: q("SELECT kind, id FROM resource_objects WHERE object_id = ?"),
+    roAdd: q("INSERT INTO resource_objects (object_id, kind, id) VALUES (?, ?, ?)"),
     kvGet: q("SELECT json FROM kv WHERE k = ?"),
     kvPut: q("INSERT INTO kv (k, json) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET json = excluded.json"),
   };
   const tx = (fn) => { db.exec("BEGIN IMMEDIATE"); try { const r = fn(); db.exec("COMMIT"); return r; } catch (e) { db.exec("ROLLBACK"); throw e; } };
   const objectRow = (o) => [o.object_id, o.owner, o.tombstoned ? 1 : 0, !o.tombstoned && Number.isSafeInteger(o.state?.trash?.until) ? o.state.trash.until : null, JSON.stringify(o)];
-  const mirror = (o) => {
-    if (!mirrorJson) return;
-    const f = join(dir, "objects", safeName(o.object_id) + ".json");
-    try { mkdirSync(join(dir, "objects"), { recursive: true }); writeFileSync(f + ".tmp", JSON.stringify(o)); renameSync(f + ".tmp", f); } catch { /* the database is the record */ }
-  };
 
   const repo = {
     db,
     objects: {
       get(id) { const r = st.objGet.get(String(id)); return r ? JSON.parse(r.json) : null; },
-      put(o) { st.objPut.run(...objectRow(o)); mirror(o); },
+      put(o) { st.objPut.run(...objectRow(o)); },
       // One page of ids in id order: callers walk every file in bounded batches.
       page(after = "", limit = 1000) { return st.objPage.all(after, limit).map((r) => r.object_id); },
       *pages(limit = 1000) { let after = ""; for (;;) { const ids = st.objPage.all(after, limit).map((r) => r.object_id); if (!ids.length) return; yield ids; after = ids[ids.length - 1]; } },
@@ -134,22 +140,30 @@ export function openRepo(dir, { mirrorJson = true } = {}) {
     resources: {
       get(kind, id) { const r = st.rGet.get(kind, String(id)); return r ? JSON.parse(r.json) : null; },
       // The new state and its one event, together; space_seq is the person's next change number.
-      commit(state, event) {
+      // objects: stored files this change makes versions of; each belongs to one item only.
+      // day: the person's change count and bytes for today, kept with the change.
+      commit(state, event, { objects = [], day = null } = {}) {
         return tx(() => {
-          const cur = repo.docs.get("space", state.creator, { seq: 0 }); const n = cur.seq + 1;
+          const cur = repo.docs.get("space", state.creator, { seq: 0, items: 0 }); const n = cur.seq + 1;
+          for (const oid of objects) st.roAdd.run(oid, state.kind, state.id);
           st.rPut.run(state.kind, state.id, state.creator, state.parent ?? null, n, JSON.stringify(state));
           st.rEvAdd.run(state.kind, state.id, state.seq, JSON.stringify(event));
-          repo.docs.put("space", state.creator, { seq: n });
+          repo.docs.put("space", state.creator, { seq: n, items: (cur.items ?? 0) + (state.seq === 1 ? 1 : 0) });
+          if (day) repo.docs.put("res-day", state.creator, day);
           return n;
         });
       },
+      space(creator) { return repo.docs.get("space", creator, { seq: 0, items: 0 }); },
+      objectItem(oid) { const r = st.roGet.get(String(oid)); return r ? { kind: r.kind, id: r.id } : null; },
+      // Folder ids directly inside a folder: the height of a subtree being moved.
+      folderIds(creator, parent) { return st.rFolders.all(creator, parent).map((r) => r.id); },
       // One page of what a folder holds (parent null: the top level), in kind and id order.
       children(creator, parent, { after = null, limit = 200 } = {}) {
         const [ak, ai] = after ? after.split(":") : ["", ""];
-        return st.rChildren.all(creator, parent ?? null, ak, ak, ai, Math.min(limit, 500)).map((r) => JSON.parse(r.json));
+        return st.rChildren.all(creator, parent ?? null, ak, ak, ai, clamp(limit, 500)).map((r) => JSON.parse(r.json));
       },
-      changes(creator, after = 0, limit = 500) { return st.rChanges.all(creator, after, Math.min(limit, 1000)).map((r) => ({ space_seq: r.space_seq, state: JSON.parse(r.json) })); },
-      events(kind, id, after = 0, limit = 200) { return st.rEvPage.all(kind, String(id), after, Math.min(limit, 500)).map((r) => JSON.parse(r.json)); },
+      changes(creator, after = 0, limit = 500) { return st.rChanges.all(creator, after, clamp(limit, 1000)).map((r) => ({ space_seq: r.space_seq, state: JSON.parse(r.json) })); },
+      events(kind, id, after = 0, limit = 200) { return st.rEvPage.all(kind, String(id), after, clamp(limit, 500)).map((r) => JSON.parse(r.json)); },
     },
     kv: {
       get(k, dflt) { const r = st.kvGet.get(k); return r ? JSON.parse(r.json) : dflt; },
@@ -165,12 +179,17 @@ export function openRepo(dir, { mirrorJson = true } = {}) {
 // One-time import of what earlier versions kept in JSON files. Idempotent: it runs only while the
 // database has never been filled, and every file it reads stays where it is.
 function importLegacy(dir, repo) {
-  if (repo.kv.get("imported_v1", null)) return;
+  const again = repo.kv.get("exported", null);
+  if (repo.kv.get("imported_v1", null) && !again) return;
+  let skipped = 0;
   repo.tx(() => {
+    // After a rollback the earlier version ran last, from the files exportLegacy wrote: its files
+    // hold every record, so they replace what this database had for the kinds it knows.
+    if (again) { repo.db.exec("DELETE FROM objects; DELETE FROM tickets; DELETE FROM person_docs WHERE kind IN ('notices-h', 'prefs', 'shares-sent', 'shares-received'); DELETE FROM kv WHERE k IN ('ops', 'hold-notices', 'exported')"); }
     const od = join(dir, "objects");
     if (existsSync(od)) for (const f of readdirSync(od)) {
       if (!f.endsWith(".json")) continue;
-      const o = readJson(join(od, f), null); if (o?.object_id && o.owner) repo.db.prepare("INSERT OR IGNORE INTO objects (object_id, owner, tombstoned, trash_until, json) VALUES (?, ?, ?, ?, ?)").run(o.object_id, o.owner, o.tombstoned ? 1 : 0, !o.tombstoned && Number.isSafeInteger(o.state?.trash?.until) ? o.state.trash.until : null, JSON.stringify(o));
+      const o = readJson(join(od, f), null); if (!o) skipped++; if (o?.object_id && o.owner) repo.db.prepare("INSERT OR IGNORE INTO objects (object_id, owner, tombstoned, trash_until, json) VALUES (?, ?, ?, ?, ?)").run(o.object_id, o.owner, o.tombstoned ? 1 : 0, !o.tombstoned && Number.isSafeInteger(o.state?.trash?.until) ? o.state.trash.until : null, JSON.stringify(o));
     }
     // Notices were kept per person under the SHA-256 of the TIP-ID; each notice names its file,
     // not its person, so they are re-keyed by the hash until the person next reads them.
@@ -187,7 +206,27 @@ function importLegacy(dir, repo) {
     for (const side of ["sent", "received"]) for (const [tip, list] of Object.entries(shares?.[side] ?? {})) if (Array.isArray(list)) repo.docs.put("shares-" + side, tip, list);
     const ops = readJson(join(dir, "ops.json"), null); if (ops) repo.kv.put("ops", ops);
     const hold = readJson(join(dir, "hold-notices.json"), null); if (hold) repo.kv.put("hold-notices", hold);
-    repo.kv.put("imported_v1", { at: Date.now() });
+    repo.kv.put("imported_v1", { at: Date.now(), skipped });
   });
+  if (skipped) console.error(`audit store: ${skipped} file records could not be read and were not imported`);
+}
+
+// Before rolling back to a version that reads JSON files: write every record those versions read,
+// then mark the database so this version imports them again on its next start.
+export function exportLegacy(dir, repo) {
+  const put = (f, v) => { const t = f + ".tmp"; writeFileSync(t, JSON.stringify(v)); const fd = openSync(t, "r"); fsyncSync(fd); closeSync(fd); renameSync(t, f); };
+  mkdirSync(join(dir, "objects"), { recursive: true }); mkdirSync(join(dir, "notices"), { recursive: true });
+  let n = 0;
+  for (const ids of repo.objects.pages(1000)) for (const id of ids) { put(join(dir, "objects", safeName(id) + ".json"), repo.objects.get(id)); n++; }
+  const docs = (kind) => repo.db.prepare("SELECT tip, json FROM person_docs WHERE kind = ?").all(kind);
+  for (const r of docs("notices-h")) put(join(dir, "notices", r.tip + ".json"), JSON.parse(r.json));
+  const tickets = {}; for (const r of repo.db.prepare("SELECT * FROM tickets").all()) tickets[r.object_id] = { owner: r.owner, place_id: r.place_id, expires_at: r.expires_at, kept_until: r.kept_until };
+  put(join(dir, "tickets.json"), tickets);
+  put(join(dir, "sharing-prefs.json"), Object.fromEntries(docs("prefs").map((r) => [r.tip, JSON.parse(r.json)])));
+  put(join(dir, "shares.json"), { sent: Object.fromEntries(docs("shares-sent").map((r) => [r.tip, JSON.parse(r.json)])), received: Object.fromEntries(docs("shares-received").map((r) => [r.tip, JSON.parse(r.json)])) });
+  const ops = repo.kv.get("ops", null); if (ops) put(join(dir, "ops.json"), ops);
+  const hold = repo.kv.get("hold-notices", null); if (hold) put(join(dir, "hold-notices.json"), hold);
+  repo.kv.put("exported", { at: Date.now(), objects: n });
+  return { objects: n };
 }
 export const noticeHash = (tip) => createHash("sha256").update(tip).digest("hex");

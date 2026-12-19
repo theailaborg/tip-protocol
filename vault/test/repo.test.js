@@ -2,11 +2,11 @@
 // records survive a restart, and the questions requests ask stay fast with many files.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, mkdir, writeFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { openRepo } from "../coordinator/repo.js";
+import { openRepo, exportLegacy } from "../coordinator/repo.js";
 
 const tmp = () => mkdtemp(join(tmpdir(), "tip-vault-repo-"));
 const obj = (i, owner, extra = {}) => ({ object_id: "obj" + String(i).padStart(8, "0"), owner, tombstoned: false, copies: [], state: { seq: 0 }, ...extra });
@@ -43,7 +43,7 @@ test("the JSON files of earlier versions import once, and nothing is lost on res
 test("indexed questions stay fast with 100,000 files", async () => {
   const dir = await tmp();
   try {
-    const r = openRepo(dir, { mirrorJson: false });
+    const r = openRepo(dir);
     const owners = Array.from({ length: 1000 }, (_, i) => `tip://id/US-${String(i).padStart(16, "0")}`);
     r.tx(() => { for (let i = 0; i < 100_000; i++) r.objects.put(obj(i, owners[i % owners.length], i % 997 === 0 ? { state: { seq: 1, trash: { until: 1000 + i } } } : {})); });
     let t = performance.now();
@@ -68,9 +68,40 @@ test("indexed questions stay fast with 100,000 files", async () => {
 test("a failed transaction leaves nothing half written", async () => {
   const dir = await tmp();
   try {
-    const r = openRepo(dir, { mirrorJson: false });
+    const r = openRepo(dir);
     assert.throws(() => r.tx(() => { r.objects.put(obj(1, "tip://id/US-a000000000000001")); throw new Error("boom"); }), /boom/);
     assert.equal(r.objects.count(), 0);
     r.close();
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("rollback: the export writes what the earlier version reads, and its changes come back on the next start", async () => {
+  const dir = await tmp();
+  try {
+    const A = "tip://id/US-a000000000000001";
+    let r = openRepo(dir);
+    r.objects.put(obj(1, A, { object_id: "objA" }));
+    r.docs.put("prefs", A, { nobody: true }); r.docs.put("shares-sent", A, [1]);
+    r.tickets.set("objT", { owner: A, place_id: "p0", expires_at: 5, kept_until: 50 });
+    r.kv.put("ops", { second_copy: true });
+    r.docs.put("notices-h", createHash("sha256").update(A).digest("hex"), [{ id: "n" }]);
+    exportLegacy(dir, r); r.close();
+    // What the earlier version reads.
+    const read = async (f) => JSON.parse(await readFile(join(dir, f), "utf8"));
+    assert.equal((await read("objects/objA.json")).owner, A);
+    assert.equal((await read("sharing-prefs.json"))[A].nobody, true);
+    assert.equal((await read("tickets.json")).objT.place_id, "p0");
+    assert.deepEqual((await read("shares.json")).sent[A], [1]);
+    // The earlier version runs and changes things in its files.
+    await writeFile(join(dir, "sharing-prefs.json"), JSON.stringify({ [A]: { nobody: false, blocked: ["x"] } }));
+    await writeFile(join(dir, "objects", "objN.json"), JSON.stringify(obj(3, A, { object_id: "objN" })));
+    await writeFile(join(dir, "tickets.json"), JSON.stringify({}));
+    r = openRepo(dir);
+    assert.equal(r.objects.count(), 2);
+    assert.deepEqual(r.docs.get("prefs", A, null), { nobody: false, blocked: ["x"] });
+    assert.equal(r.tickets.get("objT"), null);
+    assert.equal(r.kv.get("exported", null), null, "imported once more, then back to normal");
+    r.objects.put({ ...r.objects.get("objN"), tombstoned: true }); r.close();
+    r = openRepo(dir); assert.equal(r.objects.get("objN").tombstoned, true); r.close();
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

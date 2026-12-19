@@ -20,7 +20,7 @@ import { allowance as ALLOW, serviceDelete as SDEL, deletionReceipt as DRECEIPT,
 import { sha256hex, keyBytes } from "../lib/vpsig.js";
 import { canon } from "../lib/util.js";
 import { openRepo, noticeHash } from "./repo.js";
-import { initialResource, applyResource, resourceSummary, resChangeHash, ResourceError, RES_KINDS, RES_ID_RE, MAX_DEPTH } from "../lib/resources.js";
+import { initialResource, applyResource, resourceSummary, resChangeHash, ResourceError, RES_KINDS, RES_ID_RE, MAX_DEPTH, RES_ITEMS_MAX, RES_DAY_CHANGES, RES_DAY_BYTES } from "../lib/resources.js";
 import { resourceChange as RCHANGE, resourceSeq as RSEQ } from "../lib/signed.js";
 import { verifyDeviceCert } from "../lib/keys.js";
 import { parseCertHeader, verifyRequestSig, MAX_SKEW_MS } from "../lib/request.js";
@@ -34,7 +34,7 @@ const parseBody = (b) => { try { return parseStrict(b); } catch (e) { throw HTTP
 export async function createCoordinator(cfg) {
   const dir = cfg.dataDir; await mkdir(dir, { recursive: true });
   // Indexed store (coordinator/repo.js): every request asks it an indexed question.
-  const repo = cfg.repo ?? openRepo(dir, { mirrorJson: cfg.mirrorJson ?? true });
+  const repo = cfg.repo ?? openRepo(dir);
   const places = new Map(cfg.places.map((p) => [p.id, p]));
   // Signing keys (lib/rotation.js, SPEC section 8a): the key ring is kept on disk; the key that
   // signs is the configured one until rotateKey() moves to a new one. During the overlap the old
@@ -790,6 +790,9 @@ export async function createCoordinator(cfg) {
     const b = ch?.body;
     if (!b || b.by !== tipId || !RCHANGE.verify(ch, devicePub)) throw HTTPError(403, "A change must be signed by the person who sends it.");
     if (!Number.isSafeInteger(b.at) || Math.abs(now() - b.at) > MAX_SKEW_MS) throw HTTPError(400, "A change must be dated now.");
+    // One person's changes go one at a time: the folder graph checks below read other items, and
+    // two moves at once could otherwise each pass and together make a loop.
+    const releaseSpace = await lockFile(`space:${tipId}`);
     const release = await lockFile(`res:${kind}:${id}`);
     try {
       let cur = repo.resources.get(kind, id);
@@ -797,21 +800,38 @@ export async function createCoordinator(cfg) {
       if (cur.creator !== tipId) throw HTTPError(404, "Unknown item.");
       if (b.seq !== cur.seq + 1 || b.prev !== cur.head) throw HTTPError(409, "This item changed meanwhile. Reload and try again.");
       if (b.ops?.some((x) => ["create", "version-add"].includes(x?.op)) && billing.isHeld(tipId)) throw HTTPError(403, "This vault is read-only while its storage bill is unpaid. You can still open, move and restore.");
+      // Limits per person: how many folders and files, and how much change history a day.
+      if (b.seq === 1 && repo.resources.space(tipId).items >= RES_ITEMS_MAX) throw HTTPError(403, "This vault holds as many folders and files as it can. Contact The AI Lab.");
+      const size = JSON.stringify(ch).length + JSON.stringify(cert ?? null).length;
+      const today = Math.floor(now() / 86400e3);
+      const d0 = repo.docs.get("res-day", tipId, null); const day = d0?.day === today ? { ...d0 } : { day: today, n: 0, bytes: 0 };
+      if (day.n + 1 > RES_DAY_CHANGES || day.bytes + size > RES_DAY_BYTES) throw HTTPError(429, "Too many folder changes today. Try again tomorrow.");
+      day.n += 1; day.bytes += size;
       // The folder graph: a parent is a folder of the same person, and a folder never ends up
-      // inside itself or deeper than MAX_DEPTH.
+      // inside itself or deeper than MAX_DEPTH, counting the folders it already holds.
+      const heightOf = (fid) => { let h = 0, level = [fid], seen = 0; while (level.length) { h++; const next = []; for (const x of level) next.push(...repo.resources.folderIds(tipId, x)); seen += next.length; if (seen > RES_ITEMS_MAX) break; level = next; } return h; };
       for (const op of b.ops ?? []) {
         if (!["create", "move"].includes(op?.op) || op.parent == null) continue;
         const parent = repo.resources.get("folder", op.parent);
         if (!parent || parent.creator !== tipId) throw HTTPError(400, "That folder does not exist.");
-        let at = parent, depth = 1;
-        while (at) { if (kind === "folder" && at.id === id) throw HTTPError(400, "A folder cannot go inside itself."); if (++depth > MAX_DEPTH) throw HTTPError(400, "Folders go at most 64 deep."); at = at.parent ? repo.resources.get("folder", at.parent) : null; }
+        let at = parent, depth = 0;
+        while (at) { if (kind === "folder" && at.id === id) throw HTTPError(400, "A folder cannot go inside itself."); if (++depth > MAX_DEPTH) break; at = at.parent ? repo.resources.get("folder", at.parent) : null; }
+        const own = kind === "folder" ? (op.op === "move" ? heightOf(id) : 1) : 0;
+        if (depth + own > MAX_DEPTH) throw HTTPError(400, "Folders go at most 64 deep.");
       }
-      const objectOk = async (oid) => { const o = await load(oid); return !!o && o.owner === tipId && !o.tombstoned; };
+      // A version is one of this person's own stored files, not in Trash, not being deleted, and
+      // not already a version of another file.
+      const objectOk = async (oid) => {
+        const o = await load(oid);
+        if (!o || o.owner !== tipId || o.tombstoned || o.state?.trash || o.state?.deletion || o.state?.deleted) return false;
+        const used = repo.resources.objectItem(oid); return !used || (used.kind === kind && used.id === id);
+      };
       let next; try { next = await applyResource(cur, ch, { objectOk }); } catch (e) { if (e instanceof ResourceError) throw HTTPError(403, "Change refused: " + e.message + "."); throw e; }
+      const objects = (b.ops ?? []).filter((x) => x?.op === "create" || x?.op === "version-add").map((x) => x.object_id).filter((x) => x && !repo.resources.objectItem(x));
       const seq = RSEQ.sign({ t: "tip-vault-resource-seq", v: 1, kind, id, seq: b.seq, change_hash: await resChangeHash(ch), at: now() }, signer.sk);
-      const space_seq = repo.resources.commit(next, { change: ch, cert, seq });
+      const space_seq = repo.resources.commit(next, { change: ch, cert, seq }, { objects, day });
       return { ...resourceSummary(next), space_seq };
-    } finally { release(); }
+    } finally { release(); releaseSpace(); }
   }
 
   // ---------- notices for the VP Inbox: owners hear when an owner is added or removed and when

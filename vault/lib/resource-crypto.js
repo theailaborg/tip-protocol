@@ -1,12 +1,12 @@
 // Sealing folder and file names on the device (SPEC section 18). Each folder and logical file has
-// its own random item key. The name is AES-256-GCM under that key, padded to 256, 1,024 or 4,096
-// bytes so its length says little. The item key is wrapped under the person's owner key (the
+// its own random item key. The name is AES-256-GCM under that key, padded to 256 or 1,024 bytes so
+// its length says little. The item key is wrapped under the person's owner key (the
 // symmetric key their vault already uses for their own files), bound to the item's kind and id.
 // Sharing a folder later adds a post-quantum (X-Wing) wrap of the same key for each member.
 import { b64, unb64, te, randomBytes, gcmSeal, gcmOpen, wipe } from "./util.js";
 
-const BUCKETS = [256, 1024, 4096];
-const MAX_NAME_BYTES = 1024;
+const BUCKETS = [256, 1024];
+const MAX_NAME_BYTES = 1020;
 const aadOf = (what, kind, id) => te.encode(`tip-vault ${what} v1|${kind}|${id}`);
 
 export const newItemKey = () => randomBytes(32);

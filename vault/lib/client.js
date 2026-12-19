@@ -9,8 +9,8 @@ import { initialState, apply as applyChange, changeHash, startHash, canOpen } fr
 import { te, b64, unb64, sha256, canon, readU64be, parseStrict, concat, equal } from "./util.js";
 import { kem } from "./pq.js";
 import { verifyDeviceCert } from "./keys.js";
-import { resourceChange as RCHANGE } from "./signed.js";
-import { resStartHash, resourceAt } from "./resources.js";
+import { resourceChange as RCHANGE, resourceSeq as RSEQ } from "./signed.js";
+import { resStartHash, resourceAt, resChangeHash } from "./resources.js";
 import { newItemKey, sealName, openName, wrapItemKey, unwrapItemKey } from "./resource-crypto.js";
 
 // keyOf(tipId, at) returns the TIP-ID's identity public key that was valid at time `at` (from a
@@ -291,20 +291,50 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     }
   }
   const spaceChanges = ({ coord, after = 0 }) => call(coord, "GET", `/v2/coord/space/changes?after=${after}`);
-  async function itemHistory({ coord, kind, id }) {
+  // An item's signed history. With audit (the audit service's key ring) every change is checked
+  // here: signed by a device of its author (through keyOf), numbered and countersigned by the
+  // audit service, each one following the last. A history that does not check out is refused.
+  async function itemHistory({ coord, kind, id, audit = null }) {
     const log = []; let after = 0;
-    for (;;) { const r = await resStatus(coord, kind, id, { history: true, after }); log.push(...r.history); if (r.history.length < 200) return { item: r, log }; after = log[log.length - 1].change.body.seq; }
+    for (;;) {
+      const r = await resStatus(coord, kind, id, { history: true, after }); log.push(...r.history);
+      if (r.history.length < 200) { if (audit) await checkHistory(kind, id, r, log, audit); return { item: r, log }; }
+      after = log[log.length - 1].change.body.seq;
+    }
   }
-  // Point-in-time restore of a folder: which files would go back to the version they had at
-  // that moment. Worked out here from each file's signed history; nothing changes until
-  // applyRestorePlan. Files added after the moment are left as they are.
-  async function restorePlan({ coord, parent = null, at }) {
-    const plan = [];
-    for (const it of await children({ coord, parent })) {
-      if (it.kind !== "file" || it.created_at > at) continue;
-      const { item, log } = await itemHistory({ coord, kind: "file", id: it.id });
-      const then = await resourceAt("file", item.id, item.creator, log, at);
-      if (then.current && then.current !== item.current) plan.push({ id: item.id, from: item.current, to: then.current });
+  async function checkHistory(kind, id, item, log, audit) {
+    if (!keyOf) throw new Error("Cannot check this history here.");
+    const ring = asRing("audit", audit);
+    let prev = await resStartHash(kind, id);
+    for (const [i, e] of log.entries()) {
+      const b = e.change?.body;
+      if (!b || b.kind !== kind || b.id !== id || b.seq !== i + 1 || b.prev !== prev) throw new Error("This item's history does not check out.");
+      const v = await verifyDeviceCert(e.cert, await keyOf(b.by, b.at), b.at);
+      if (!v.ok || v.tipId !== b.by || !RCHANGE.verify(e.change, v.devicePub)) throw new Error("This item's history does not check out.");
+      const h = await resChangeHash(e.change);
+      const sb = e.seq?.body;
+      if (!sb || sb.kind !== kind || sb.id !== id || sb.seq !== b.seq || sb.change_hash !== h || !ring.verifyAt(sb.at, (pub) => RSEQ.verify(e.seq, pub))) throw new Error("This item's history does not check out.");
+      prev = h;
+    }
+    if (item.seq !== log.length || item.head !== prev) throw new Error("This item's history does not check out.");
+  }
+  // Point-in-time restore of a folder and every folder inside it: which files would go back to
+  // the version they had at that moment. Worked out here from each file's signed history;
+  // nothing changes until applyRestorePlan. Files added after the moment, and anything in Trash,
+  // are left as they are. isLive(objectId), when given, skips a version that is no longer kept.
+  async function restorePlan({ coord, parent = null, at, audit = null, isLive = null }) {
+    const plan = []; const folders = [parent]; let seen = 0;
+    while (folders.length) {
+      const f = folders.shift();
+      for (const it of await children({ coord, parent: f })) {
+        if (++seen > 100000) throw new Error("This folder holds too much to restore at once. Restore a folder inside it.");
+        if (it.trash) continue;
+        if (it.kind === "folder") { folders.push(it.id); continue; }
+        if (it.created_at > at) continue;
+        const { item, log } = await itemHistory({ coord, kind: "file", id: it.id, audit });
+        const then = await resourceAt("file", item.id, item.creator, log, at);
+        if (then.current && then.current !== item.current && (!isLive || isLive(then.current))) plan.push({ id: item.id, from: item.current, to: then.current });
+      }
     }
     return plan;
   }

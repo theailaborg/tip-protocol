@@ -16,7 +16,10 @@ export const TIP_ID_RE = /^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/;
 export const MAX_RES_LOG = 4096;                          // changes kept per folder or file
 export const MAX_VERSIONS = 1000;                         // versions listed per logical file
 export const MAX_DEPTH = 64;                              // nested folders
-export const MAX_SEALED = 4096;                           // a sealed name or key wrap, base64url chars
+export const MAX_SEALED = 1500;                           // a sealed name or key wrap, base64url chars
+export const RES_ITEMS_MAX = 200000;                      // folders and logical files per person
+export const RES_DAY_CHANGES = 20000;                     // changes per person per UTC day
+export const RES_DAY_BYTES = 256 * 2 ** 20;               // bytes of changes kept per person per UTC day
 export const RES_TRASH_MS = 30 * 86400e3;                 // as files (SPEC section 13a)
 
 export class ResourceError extends Error { constructor(msg) { super(msg); this.status = 400; } }
@@ -44,6 +47,8 @@ export async function applyResource(st, change, { objectOk = null } = {}) {
   if (b.by !== st.creator) bad("only the creator can change this");
   if (!Array.isArray(b.ops) || !b.ops.length || b.ops.length > 8) bad("bad operation list");
   if (st.seq + 1 > MAX_RES_LOG) bad("this item has too many changes");
+  // One sealed name per change at most, so a change stays small.
+  if (b.ops.filter((x) => x?.op === "create" || x?.op === "rename").length > 1) bad("one name per change");
   const s = structuredClone(st);
   for (const op of b.ops) {
     if (st.seq === 0 && op?.op !== "create") bad("an item starts with create");
@@ -85,6 +90,7 @@ export async function applyResource(st, change, { objectOk = null } = {}) {
         // Restore an older version: it becomes current again; nothing is removed.
         if (st.kind !== "file") bad("only files have versions");
         if (!s.versions.some((v) => v.object_id === op.object_id)) bad("that version is not one of this file's");
+        if (objectOk && !(await objectOk(op.object_id))) bad("that version is in Trash or deleted");
         s.current = op.object_id; break;
       }
       case "trash": { if (s.trash) bad("already in Trash"); s.trash = { at: b.at, seq: b.seq, until: b.at + RES_TRASH_MS }; break; }
