@@ -346,3 +346,26 @@ test("round 2: a registration that fails its checks never marks the file taken i
   try { offset = 8 * 86400e3; await net.places[0].gw.sweep(); assert.ok(await net.places[0].gw.store.getMeta(id)); } finally { offset = 0; }
 });
 
+
+test("a place that is briefly busy never switches Trash off; one never seen is asked again in 15 seconds", async () => {
+  let busy = false, skew = 0;
+  const dir5 = await mkdtemp(join(tmpdir(), "tip-vault-trash-busy-"));
+  const fetchImpl = (url, opts) => (busy && String(url).endsWith("/v1/vault/health") ? Promise.resolve(new Response("busy", { status: 503 })) : fetch(url, opts));
+  const c5 = await createCoordinator({ dataDir: dir5, copies: 2, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, fetch: fetchImpl, featuresTtlMs: 60e3, now: () => Date.now() + skew });
+  try {
+    const C5 = { url: `http://127.0.0.1:${c5.port}`, aud: "audit" };
+    const data = randomBytes(3000);
+    const up = await ana.client.upload({ place: net.places[0], slot: 0, length: data.length, readData: rd(data), recipients: [ana.session.owner], getTicket: (id) => ana.client.ticket({ coord: C5, id, placeId: "place-0" }) });
+    await ana.client.call(C5, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-0", slot: 0 }, want: 2, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey, up.object_id, ana.tipId) });
+    const id = up.object_id;
+    // Never seen and busy: refused, and asked again after 15 seconds, not 10 minutes.
+    busy = true;
+    await refused(() => ana.client.trash({ coord: C5, id }), /not available/);
+    busy = false; skew = 20e3;
+    await ana.client.trash({ coord: C5, id });
+    // Seen with Trash, then busy when the answer is old: the last good answer still counts.
+    busy = true; skew = 90e3;
+    await ana.client.restore({ coord: C5, id });
+    assert.equal((await ana.client.status(C5, id)).file.trash, null);
+  } finally { busy = false; await c5.close(); await rm(dir5, { recursive: true, force: true }); }
+});
