@@ -9,6 +9,9 @@ import { initialState, apply as applyChange, changeHash, startHash, canOpen } fr
 import { te, b64, unb64, sha256, canon, readU64be, parseStrict, concat, equal } from "./util.js";
 import { kem } from "./pq.js";
 import { verifyDeviceCert } from "./keys.js";
+import { resourceChange as RCHANGE, resourceSeq as RSEQ } from "./signed.js";
+import { resStartHash, resourceAt, resChangeHash } from "./resources.js";
+import { newItemKey, sealName, openName, wrapItemKey, unwrapItemKey } from "./resource-crypto.js";
 
 // keyOf(tipId, at) returns the TIP-ID's identity public key that was valid at time `at` (from a
 // TIP read replica). Every file a client opens is checked against its creator's signed receipt
@@ -245,6 +248,102 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   const restore = ({ coord, id, requestSeq = null, as = null }) => propose({ coord, id, as, ops: [{ op: "restore", ...(requestSeq != null ? { request_seq: requestSeq } : {}) }], retries: 0 });
   const askRestore = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "restore-request" }], retries: 0 });
   const cancelRestore = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "restore-cancel" }], retries: 0 });
+  // ---------- folders and logical files (SPEC section 18). ownerKey: the vault's owner key (the
+  // symmetric key this person's own locks use); item keys are wrapped under it, names sealed.
+  const newResId = () => b64(F.randomId16());
+  const resStatus = (coord, kind, id, { history = false, after = 0 } = {}) => call(coord, "GET", `/v2/coord/resources/${kind}/${id}${history ? `?history=1&after=${after}` : ""}`);
+  async function resPropose({ coord, kind, id, ops, fresh = false, retries = 2 }) {
+    for (let attempt = 0; ; attempt++) {
+      const cur = fresh ? { seq: 0, head: await resStartHash(kind, id) } : await resStatus(coord, kind, id);
+      const change = RCHANGE.sign({ t: "tip-vault-resource-change", v: 1, kind, id, seq: cur.seq + 1, prev: cur.head, by: tipId, at: Date.now(), ops: typeof ops === "function" ? await ops(cur) : ops }, deviceSk);
+      try { return await call(coord, "POST", `/v2/coord/resources/${kind}/${id}/changes`, { change }); }
+      catch (e) { if (e.status !== 409 || fresh || attempt >= retries) throw e; }
+    }
+  }
+  async function createItem({ coord, ownerKey, kind, parent = null, name, objectId = null }) {
+    const id = newResId(), key = newItemKey();
+    try {
+      const op = { op: "create", parent, name: await sealName(key, kind, id, { name }), key: await wrapItemKey(ownerKey, kind, id, key), ...(kind === "file" ? { object_id: objectId } : {}) };
+      return await resPropose({ coord, kind, id, ops: [op], fresh: true });
+    } finally { key.fill(0); }
+  }
+  const createFolder = ({ coord, ownerKey, parent = null, name }) => createItem({ coord, ownerKey, kind: "folder", parent, name });
+  const createFileEntry = ({ coord, ownerKey, parent = null, name, objectId }) => createItem({ coord, ownerKey, kind: "file", parent, name, objectId });
+  async function itemName({ ownerKey, item }) {
+    const key = await unwrapItemKey(ownerKey, item.kind, item.id, item.key);
+    try { return (await openName(key, item.kind, item.id, item.name)).name; } finally { key.fill(0); }
+  }
+  async function renameItem({ coord, ownerKey, item, name }) {
+    const key = await unwrapItemKey(ownerKey, item.kind, item.id, item.key);
+    try { return await resPropose({ coord, kind: item.kind, id: item.id, ops: [{ op: "rename", name: await sealName(key, item.kind, item.id, { name }) }] }); } finally { key.fill(0); }
+  }
+  const moveItem = ({ coord, kind, id, parent = null }) => resPropose({ coord, kind, id, ops: [{ op: "move", parent }] });
+  const addVersion = ({ coord, id, objectId }) => resPropose({ coord, kind: "file", id, ops: [{ op: "version-add", object_id: objectId }] });
+  const selectVersion = ({ coord, id, objectId }) => resPropose({ coord, kind: "file", id, ops: [{ op: "version-select", object_id: objectId }] });
+  const trashItem = ({ coord, kind, id }) => resPropose({ coord, kind, id, ops: [{ op: "trash" }] });
+  const restoreItem = ({ coord, kind, id }) => resPropose({ coord, kind, id, ops: [{ op: "restore" }] });
+  async function children({ coord, parent = null }) {
+    const out = []; let after = null;
+    for (;;) {
+      const q = new URLSearchParams(); if (parent) q.set("parent", parent); if (after) q.set("after", after);
+      const qs = q.toString(); const r = await call(coord, "GET", "/v2/coord/children" + (qs ? "?" + qs : ""));
+      out.push(...r.items); if (!r.next || r.items.length < 200) return out; after = r.next;
+    }
+  }
+  const spaceChanges = ({ coord, after = 0 }) => call(coord, "GET", `/v2/coord/space/changes?after=${after}`);
+  // An item's signed history. With audit (the audit service's key ring) every change is checked
+  // here: signed by a device of its author (through keyOf), numbered and countersigned by the
+  // audit service, each one following the last. A history that does not check out is refused.
+  async function itemHistory({ coord, kind, id, audit = null }) {
+    const log = []; let after = 0;
+    for (;;) {
+      const r = await resStatus(coord, kind, id, { history: true, after }); log.push(...r.history);
+      if (r.history.length < 200) { if (audit) await checkHistory(kind, id, r, log, audit); return { item: r, log }; }
+      after = log[log.length - 1].change.body.seq;
+    }
+  }
+  async function checkHistory(kind, id, item, log, audit) {
+    if (!keyOf) throw new Error("Cannot check this history here.");
+    const ring = asRing("audit", audit);
+    let prev = await resStartHash(kind, id);
+    for (const [i, e] of log.entries()) {
+      const b = e.change?.body;
+      if (!b || b.kind !== kind || b.id !== id || b.seq !== i + 1 || b.prev !== prev) throw new Error("This item's history does not check out.");
+      const v = await verifyDeviceCert(e.cert, await keyOf(b.by, b.at), b.at);
+      if (!v.ok || v.tipId !== b.by || !RCHANGE.verify(e.change, v.devicePub)) throw new Error("This item's history does not check out.");
+      const h = await resChangeHash(e.change);
+      const sb = e.seq?.body;
+      if (!sb || sb.kind !== kind || sb.id !== id || sb.seq !== b.seq || sb.change_hash !== h || !ring.verifyAt(sb.at, (pub) => RSEQ.verify(e.seq, pub))) throw new Error("This item's history does not check out.");
+      prev = h;
+    }
+    if (item.seq !== log.length || item.head !== prev) throw new Error("This item's history does not check out.");
+  }
+  // Point-in-time restore of a folder and every folder inside it: which files would go back to
+  // the version they had at that moment. Worked out here from each file's signed history;
+  // nothing changes until applyRestorePlan. Files added after the moment, and anything in Trash,
+  // are left as they are. isLive(objectId), when given, skips a version that is no longer kept.
+  async function restorePlan({ coord, parent = null, at, audit = null, isLive = null }) {
+    const plan = []; const folders = [parent]; let seen = 0;
+    while (folders.length) {
+      const f = folders.shift();
+      for (const it of await children({ coord, parent: f })) {
+        if (++seen > 100000) throw new Error("This folder holds too much to restore at once. Restore a folder inside it.");
+        if (it.trash) continue;
+        if (it.kind === "folder") { folders.push(it.id); continue; }
+        if (it.created_at > at) continue;
+        const { item, log } = await itemHistory({ coord, kind: "file", id: it.id, audit });
+        const then = await resourceAt("file", item.id, item.creator, log, at);
+        if (then.current && then.current !== item.current && (!isLive || isLive(then.current))) plan.push({ id: item.id, from: item.current, to: then.current });
+      }
+    }
+    return plan;
+  }
+  async function applyRestorePlan({ coord, plan }) {
+    const done = [];
+    for (const p of plan) { try { await selectVersion({ coord, id: p.id, objectId: p.to }); done.push({ ...p, ok: true }); } catch (e) { done.push({ ...p, ok: false, error: e.message }); } }
+    return done;
+  }
+
   const ticket = async ({ coord, id, placeId }) => (await call(coord, "POST", "/v1/coord/ticket", { object_id: id, place_id: placeId })).ticket;
   // Link a CTID made for this file on the TIP network (media_id is SHAKE-256 of the file).
   const linkCtid = ({ coord, id, ctid, mediaId, as = null }) => propose({ coord, id, as, ops: [{ op: "ctid", ctid, media_id: mediaId }] });
@@ -311,7 +410,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   const sharing = (coord) => call(coord, "GET", "/v1/coord/sharing");
   const setSharing = (coord, change) => call(coord, "POST", "/v1/coord/sharing", change);
 
-  return { call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, trash, askTrash, restore, askRestore, cancelRestore, ticket, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
+  return { call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, trash, askTrash, restore, askRestore, cancelRestore, ticket, createFolder, createFileEntry, itemName, renameItem, moveItem, addVersion, selectVersion, trashItem, restoreItem, children, spaceChanges, itemHistory, restorePlan, applyRestorePlan, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
 }
 
 // The encrypted account record is readable without sign-in (recovery with the code alone).

@@ -45,7 +45,7 @@ export async function startStack({ identity, basePort = 0, host = "127.0.0.1", q
     directory: { url: `http://${host}:${dir.port}`, log_pub: b64(logKey.publicKey), witness_pubs: [b64(witKey.publicKey)] },
     alpha: true,
     // A strict stack wants Trash and upload tickets from the vault page too.
-    features: strict ? { ...features, trash: true, tickets: true } : features,
+    features: strict ? { ...features, trash: true, tickets: true, folders: true } : features,
   };
   return { config, gws, coord, dir, root, async stop() { await coord.close(); await dir.close(); for (const g of gws) await g.close(); await rm(root, { recursive: true, force: true }); } };
 }

@@ -19,6 +19,9 @@ import { createBilling, billedBytes, DAY as DAY_MS, READ_ONLY } from "./billing.
 import { allowance as ALLOW, serviceDelete as SDEL, deletionReceipt as DRECEIPT, uploadTicket as TICKET } from "../lib/signed.js";
 import { sha256hex, keyBytes } from "../lib/vpsig.js";
 import { canon } from "../lib/util.js";
+import { openRepo, noticeHash } from "./repo.js";
+import { initialResource, applyResource, resourceSummary, resChangeHash, ResourceError, RES_KINDS, RES_ID_RE, MAX_DEPTH, RES_ITEMS_MAX, RES_DAY_CHANGES, RES_DAY_BYTES } from "../lib/resources.js";
+import { resourceChange as RCHANGE, resourceSeq as RSEQ } from "../lib/signed.js";
 import { verifyDeviceCert } from "../lib/keys.js";
 import { parseCertHeader, verifyRequestSig, MAX_SKEW_MS } from "../lib/request.js";
 import { b64, unb64, randomBytes, concat, parseStrict, equal } from "../lib/util.js";
@@ -29,7 +32,9 @@ const HTTPError = (status, message) => Object.assign(new Error(message), { statu
 const parseBody = (b) => { try { return parseStrict(b); } catch (e) { throw HTTPError(400, "That request is not valid JSON (" + e.message.replace(/^strict JSON: /, "") + ")."); } };
 
 export async function createCoordinator(cfg) {
-  const dir = cfg.dataDir; await mkdir(join(dir, "objects"), { recursive: true }); await mkdir(join(dir, "notices"), { recursive: true });
+  const dir = cfg.dataDir; await mkdir(dir, { recursive: true });
+  // Indexed store (coordinator/repo.js): every request asks it an indexed question.
+  const repo = cfg.repo ?? openRepo(dir);
   const places = new Map(cfg.places.map((p) => [p.id, p]));
   // Signing keys (lib/rotation.js, SPEC section 8a): the key ring is kept on disk; the key that
   // signs is the configured one until rotateKey() moves to a new one. During the overlap the old
@@ -104,21 +109,18 @@ export async function createCoordinator(cfg) {
     return () => { release(); if (fileLocks.get(id) === chained) fileLocks.delete(id); };
   }
 
-  const file = (id) => join(dir, "objects", id.replace(/[^A-Za-z0-9_-]/g, "") + ".json");
-  async function load(id) { try { return JSON.parse(await readFile(file(id), "utf8")); } catch { return null; } }
-  async function save(o) { const f = file(o.object_id); await writeFile(f + ".tmp", JSON.stringify(o)); await rename(f + ".tmp", f); }
+  async function load(id) { return typeof id === "string" ? repo.objects.get(id) : null; }
+  async function save(o) { repo.objects.put(o); }
   // Unsolicited access: how many files one sender may share with (or add as owner) people in a
   // day, and how many one person may receive, so nobody can flood an Inbox or a key log lookup
   // (review B, CR-B-10). Kept on disk, so a restart does not reset it.
   const MAX_SHARES_SENT = cfg.maxSharesPerSenderPerDay ?? 500, MAX_SHARES_RECEIVED = cfg.maxSharesPerRecipientPerDay ?? 200;
-  const sharesFile = join(dir, "shares.json");
-  let shares; try { shares = JSON.parse(await readFile(sharesFile, "utf8")); } catch { shares = { sent: {}, received: {} }; }
+  // Per person: the times of their shares in the last day (one row each, never a whole-service map).
+  const recent = (side, tip) => repo.docs.get("shares-" + side, tip, []).filter((t) => t > now() - 86400e3);
   function shareRoom(by, targets) {
-    const day = now() - 86400e3;
-    for (const side of ["sent", "received"]) for (const k of Object.keys(shares[side])) { shares[side][k] = shares[side][k].filter((t) => t > day); if (!shares[side][k].length) delete shares[side][k]; }
-    if ((shares.sent[by]?.length ?? 0) + targets.length > MAX_SHARES_SENT) throw HTTPError(429, "You have shared too many files today. Try again tomorrow.");
+    if (recent("sent", by).length + targets.length > MAX_SHARES_SENT) throw HTTPError(429, "You have shared too many files today. Try again tomorrow.");
     const per = new Map(); for (const t of targets) per.set(t, (per.get(t) ?? 0) + 1);
-    for (const [t, n] of per) if ((shares.received[t]?.length ?? 0) + n > MAX_SHARES_RECEIVED) throw HTTPError(429, "This person has been sent too many files today. Try again tomorrow.");
+    for (const [t, n] of per) if (recent("received", t).length + n > MAX_SHARES_RECEIVED) throw HTTPError(429, "This person has been sent too many files today. Try again tomorrow.");
   }
   // Consent. Sharing and making someone an owner
   // each have an operator switch here, so a hidden button is never the only thing that keeps them
@@ -127,31 +129,29 @@ export async function createCoordinator(cfg) {
   // and a file they took out cannot be sent to them again. Kept on disk.
   const allow = { share: cfg.allowShare ?? true, owners: cfg.allowOwners ?? true };
   const MAX_BLOCKED = 1000, MAX_LEFT = 5000;
-  const prefsFile = join(dir, "sharing-prefs.json");
-  let prefs; try { prefs = JSON.parse(await readFile(prefsFile, "utf8")); } catch { prefs = {}; }
-  const savePrefs = async () => { await writeFile(prefsFile + ".tmp", JSON.stringify(prefs)); await rename(prefsFile + ".tmp", prefsFile); };
-  const prefsOf = (tip) => ({ nobody: !!prefs[tip]?.nobody, blocked: [...(prefs[tip]?.blocked ?? [])] });
+  const prefOf = (tip) => repo.docs.get("prefs", tip, null);
+  const prefsOf = (tip) => { const p = prefOf(tip); return { nobody: !!p?.nobody, blocked: [...(p?.blocked ?? [])] }; };
   function consentFor(o, b) {
     for (const op of b.ops) {
       if (!["share", "add-owner"].includes(op?.op) || typeof op.to !== "string") continue;
       if (op.op === "share" && !allow.share) throw HTTPError(403, "Sharing is switched off right now.");
       if (op.op === "add-owner" && !allow.owners) throw HTTPError(403, "Adding owners is switched off right now.");
-      const p = prefs[op.to]; if (!p) continue;
+      const p = prefOf(op.to); if (!p) continue;
       if (p.nobody || [b.by, b.as].some((t) => t && p.blocked?.includes(t))) throw HTTPError(403, "This person does not take files from you.");
       if (p.left?.includes(o.object_id)) throw HTTPError(403, "This person took this file out of their vault, so it cannot be sent to them again.");
     }
   }
   async function noteLeft(tip, objectId) {
-    const p = prefs[tip] = prefs[tip] ?? {}; p.left = [...(p.left ?? []).filter((x) => x !== objectId), objectId].slice(-MAX_LEFT); await savePrefs();
+    const p = prefOf(tip) ?? {}; p.left = [...(p.left ?? []).filter((x) => x !== objectId), objectId].slice(-MAX_LEFT); repo.docs.put("prefs", tip, p);
   }
   async function setPrefs(tip, ch) {
     if (!ch || typeof ch !== "object") throw HTTPError(400, "Bad request.");
-    const p = prefs[tip] = prefs[tip] ?? {};
+    const p = prefOf(tip) ?? {};
     if (typeof ch.nobody === "boolean") p.nobody = ch.nobody;
     for (const k of ["block", "unblock"]) if (ch[k] != null && (!TIP_ID_RE.test(ch[k]) || ch[k] === tip)) throw HTTPError(400, "That does not look like another TIP-ID.");
     if (ch.block) { p.blocked = [...(p.blocked ?? []).filter((x) => x !== ch.block), ch.block]; if (p.blocked.length > MAX_BLOCKED) throw HTTPError(413, "You have blocked as many TIP-IDs as a vault can hold."); }
     if (ch.unblock) p.blocked = (p.blocked ?? []).filter((x) => x !== ch.unblock);
-    await savePrefs(); return prefsOf(tip);
+    repo.docs.put("prefs", tip, p); return prefsOf(tip);
   }
   // A leave goes out only when every place that keeps the file accepts it, so a place still on an
   // older engine never stalls on it (review 2026-12-17, finding 4). Asked of each place, kept 10 min.
@@ -176,17 +176,14 @@ export async function createCoordinator(cfg) {
   }
   async function noteShares(by, targets) {
     if (!targets.length) return; const t = now();
-    shares.sent[by] = [...(shares.sent[by] ?? []), ...targets.map(() => t)].slice(-MAX_SHARES_SENT);
-    for (const x of targets) shares.received[x] = [...(shares.received[x] ?? []), t].slice(-MAX_SHARES_RECEIVED);
-    await writeFile(sharesFile + ".tmp", JSON.stringify(shares)); await rename(sharesFile + ".tmp", sharesFile);
+    repo.docs.put("shares-sent", by, [...recent("sent", by), ...targets.map(() => t)].slice(-MAX_SHARES_SENT));
+    for (const x of new Set(targets)) repo.docs.put("shares-received", x, [...recent("received", x), ...targets.filter((y) => y === x).map(() => t)].slice(-MAX_SHARES_RECEIVED));
   }
   // Operations switch (The AI Lab, not owners): the second copy on or off, for every place or
   // for files whose first copy is in named places, and places on standby (they take no new
   // copies). Places marked `standby: true` or `enabled: false` in places.json are on standby too.
   // Kept on disk, so a restart keeps it.
-  const opsFile = join(dir, "ops.json");
-  let ops = { second_copy: true, second_copy_off_for: [], standby: [], ...(cfg.ops ?? {}) };
-  try { ops = { ...ops, ...JSON.parse(await readFile(opsFile, "utf8")) }; } catch {}
+  let ops = { second_copy: true, second_copy_off_for: [], standby: [], ...(cfg.ops ?? {}), ...repo.kv.get("ops", {}) };
   async function setOps(patch) {
     const next = { ...ops };
     if (patch.second_copy != null) { if (typeof patch.second_copy !== "boolean") throw HTTPError(400, "second_copy must be true or false."); next.second_copy = patch.second_copy; }
@@ -195,7 +192,7 @@ export async function createCoordinator(cfg) {
       next[k] = [...new Set(patch[k])];
     }
     const wasOff = !ops.second_copy || ops.second_copy_off_for.length;
-    ops = next; await writeFile(opsFile + ".tmp", JSON.stringify(ops)); await rename(opsFile + ".tmp", opsFile);
+    ops = next; repo.kv.put("ops", ops);
     log("operations switch", JSON.stringify(ops));
     // Switched back on: the next pass re-copies missing files, at the repair rate limit.
     if (wasOff && ops.second_copy && !ops.second_copy_off_for.length) repairSoon = true;
@@ -209,7 +206,8 @@ export async function createCoordinator(cfg) {
   // cannot flood places or the network; what is left waits for the next pass.
   const repairBudget = () => ({ copies: cfg.repairCopiesPerPass ?? 200, bytes: cfg.repairBytesPerPass ?? 200 * 2 ** 30 });
 
-  async function all() { return (await readdir(join(dir, "objects"))).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)); }
+  // Every file, in pages of ids (the audit pass); nothing else walks all files.
+  function* allPages(limit = 1000) { yield* repo.objects.pages(limit); }
 
   // ---------- placement
   function choosePlaces(o, count) {
@@ -295,22 +293,20 @@ export async function createCoordinator(cfg) {
   // window and the 7 days a place keeps a file nobody registered), so the same file never gets a
   // second place, and a long upload still registers at its own place after the hour.
   const laggingIds = new Set();
-  const TICKET_MS = 3600e3, TICKET_KEEP_MS = 8 * 86400e3, ticketsFile = join(dir, "tickets.json");
-  const tickets = new Map(Object.entries(await readFile(ticketsFile, "utf8").then(JSON.parse).catch(() => ({}))));
-  async function saveTickets() { const t = now(); for (const [k, x] of tickets) if ((x.kept_until ?? x.expires_at) < t) tickets.delete(k); await writeFile(ticketsFile + ".tmp", JSON.stringify(Object.fromEntries(tickets))); await rename(ticketsFile + ".tmp", ticketsFile); }
+  const TICKET_MS = 3600e3, TICKET_KEEP_MS = 8 * 86400e3;
   async function issueTicket(owner, object_id, place_id) {
     if (typeof object_id !== "string" || !/^[A-Za-z0-9_-]{16,64}$/.test(object_id)) throw HTTPError(400, "Bad object id.");
     if (!places.get(place_id)) throw HTTPError(400, "Unknown place.");
     if (billing.isHeld(owner)) throw HTTPError(403, "This vault is read-only while its storage bill is unpaid. Files still open, download and delete.");
     if (await load(object_id)) throw HTTPError(409, "This file is already kept. Its other copy is made by the vault.");
-    const t = now(), cur = tickets.get(object_id);
+    const t = now(), cur = repo.tickets.get(object_id);
     if (cur && (cur.kept_until ?? cur.expires_at) >= t && (cur.owner !== owner || cur.place_id !== place_id)) throw HTTPError(409, "This file already has an upload ticket for another place.");
     if (!cur || cur.expires_at < t) {
-      let open = 0, kept = 0; for (const x of tickets.values()) if (x.owner === owner) { if (x.expires_at >= t) open++; if ((x.kept_until ?? x.expires_at) >= t) kept++; }
+      const { open, kept } = repo.tickets.counts(owner, t);
       if (open >= (cfg.ticketsPerOwner ?? 500) || kept >= (cfg.ticketRecordsPerOwner ?? 5000)) throw HTTPError(429, "Too many uploads waiting. Finish some first.");
     }
     const body = { t: "tip-vault-upload-ticket", v: 1, object_id, place_id, owner, issued_at: t, expires_at: t + TICKET_MS };
-    tickets.set(object_id, { owner, place_id, expires_at: body.expires_at, kept_until: t + TICKET_KEEP_MS }); await saveTickets();
+    repo.tickets.set(object_id, { owner, place_id, expires_at: body.expires_at, kept_until: t + TICKET_KEEP_MS }); repo.tickets.prune(t);
     return TICKET.sign(body, signer.sk);
   }
 
@@ -321,7 +317,7 @@ export async function createCoordinator(cfg) {
     const existing = await load(object_id);
     if (existing) { if (existing.owner !== owner) throw HTTPError(404, "Unknown file."); return existing; }
     // With tickets on, the first copy must sit where its ticket said.
-    const tk = tickets.get(object_id);
+    const tk = repo.tickets.get(object_id);
     if (cfg.requireTicket && (!tk || tk.owner !== owner || tk.place_id !== primary?.place_id)) throw HTTPError(403, "This file was not uploaded with a ticket for that place.");
     if (billing.isHeld(owner)) throw HTTPError(403, "This vault is read-only while its storage bill is unpaid. Files still open, download and delete.");
     const pl = places.get(primary?.place_id); if (!pl) throw HTTPError(400, "Unknown place.");
@@ -343,7 +339,7 @@ export async function createCoordinator(cfg) {
     Object.assign(first, await measure(o, first)); first.signed = signRoot(o, first); first.last_ok = now();
     o.copies.push(first);
     await save(o);
-    if (tickets.delete(object_id)) await saveTickets();
+    repo.tickets.del(object_id);
     // Tell the first place the file is taken in, only now that every check passed (a place erases
     // a ticketed file nobody registered). The audit pass says it again if this fails.
     await svc.call(pl, "POST", `/v1/vault/objects/${object_id}/registered`, {}).catch(() => {});
@@ -470,8 +466,7 @@ export async function createCoordinator(cfg) {
   }
   // Co-owners hear on hold day 1 and day 80 that a file they co-own will be deleted (only this
   // service knows co-owners). When the service was away for days, only the latest due notice goes.
-  const noticesSentFile = join(dir, "hold-notices.json");
-  let holdSent; try { holdSent = JSON.parse(await readFile(noticesSentFile, "utf8")); } catch { holdSent = {}; }
+  const holdSent = repo.kv.get("hold-notices", {});
   async function holdNotices(tips = billing.heldAccounts()) {
     for (const tip of tips) {
       const s = billing.standingOf(tip); if (!s || !READ_ONLY.has(s.state) || !Number.isSafeInteger(s.hold_ends)) continue;
@@ -479,13 +474,13 @@ export async function createCoordinator(cfg) {
       const due = [80, 1].find((d) => day >= d); if (!due) continue;
       const key = `${tip}|${s.hold_ends}|${due}`; if (holdSent[key]) continue;
       const coOwners = new Map();
-      for (const id of await all()) {
-        const o = await load(id); if (!o || o.tombstoned || o.owner !== tip || !o.state) continue;
+      for (const page of repo.objects.byOwner(tip)) for (const o of page) {
+        if (!o.state) continue;
         for (const t of [...Object.keys(o.state.owners ?? {}), ...Object.keys(o.state.editors ?? {})]) if (t !== tip) coOwners.set(t, [...(coOwners.get(t) ?? []), o.object_id]);
       }
       const date = new Date(s.hold_ends).toISOString().slice(0, 10);
       for (const [t, ids] of coOwners) await addNotice(t, { id: `vault-billing:${tip}:${s.hold_ends}:${due}`, kind: "co_owned_file_deletion", by: tip, about: null, at: now(), day: due, delete_on: s.hold_ends, objects: ids.slice(0, 50), count: ids.length, text: `A file you co-own will be deleted on ${date}` });
-      holdSent[key] = now(); await writeFile(noticesSentFile + ".tmp", JSON.stringify(holdSent)); await rename(noticesSentFile + ".tmp", noticesSentFile);
+      holdSent[key] = now(); repo.kv.put("hold-notices", holdSent);
     }
   }
   // VP's deletion order after the 90-day hold. Dry run by default: nothing is deleted, the plan
@@ -501,7 +496,7 @@ export async function createCoordinator(cfg) {
     if (prior && !prior.dry_run) { if (canon(prior.order.body) !== canon(b)) throw HTTPError(409, "Another order with this id was already carried out."); return prior.result; }
     const dry = dryRun(b);
     const affected = [];
-    for (const id of await all()) { const o = await load(id); if (o && !o.tombstoned && o.owner === b.tip_id) affected.push(o); }
+    for (const page of repo.objects.byOwner(b.tip_id)) affected.push(...page);
     const order_sha256 = sha256hex(canon(b)); const perOwner = new Map(); const files = [];
     for (const o of affected) {
       const owners = new Set([o.owner, ...Object.keys(o.state?.owners ?? {})]);
@@ -609,7 +604,7 @@ export async function createCoordinator(cfg) {
     await holdNotices().catch((e) => log("hold notices", e?.message));
     const report = []; const budget = repairBudget(); repairSoon = false;
     const stats = { kind, started: now(), files: 0, audits: 0, deferred: 0, requests: {} };
-    await inPool(await all(), concurrency, async (id) => {
+    for (const ids of allPages()) await inPool(ids, concurrency, async (id) => {
       let o = await load(id); if (!o) return; stats.files++;
       if (o.tombstoned) { if (o.tombstone?.tombstone && o.tombstone_pending?.length) await pushTombstone(o, o.tombstone_pending); if (o.tombstone?.billing && o.tombstone_pending?.length) await pushBillingDelete(o, o.tombstone_pending); if (o.state?.deleted || o.tombstone?.trash) await pushChanges(o); return; }
       // Past its Trash date: deleted on the date the owner's signed change carries. Every place
@@ -787,30 +782,82 @@ export async function createCoordinator(cfg) {
     for (const { c, m } of metas) for (const [tip, sl] of locks) if (!m.self_locks?.[tip]) await svc.call(places.get(c.place_id), "POST", `/v1/vault/objects/${id}/self-lock`, { lock: sl.lock, cert: sl.cert }).catch(() => {});
   }
 
+  // ---------- folders and logical files (SPEC section 18). Private to their creator in this
+  // phase: only the creator changes or reads them. Each change is signed by the creator's device,
+  // checked here against the folder graph and the stored files, put in order and kept.
+  async function resourceChangeReq({ kind, id, change: ch, cert, devicePub, tipId }) {
+    if (!RES_KINDS.has(kind) || !RES_ID_RE.test(id ?? "")) throw HTTPError(400, "Bad item.");
+    const b = ch?.body;
+    if (!b || b.by !== tipId || !RCHANGE.verify(ch, devicePub)) throw HTTPError(403, "A change must be signed by the person who sends it.");
+    if (!Number.isSafeInteger(b.at) || Math.abs(now() - b.at) > MAX_SKEW_MS) throw HTTPError(400, "A change must be dated now.");
+    // One person's changes go one at a time: the folder graph checks below read other items, and
+    // two moves at once could otherwise each pass and together make a loop.
+    const releaseSpace = await lockFile(`space:${tipId}`);
+    const release = await lockFile(`res:${kind}:${id}`);
+    try {
+      let cur = repo.resources.get(kind, id);
+      if (!cur) { if (b.seq !== 1) throw HTTPError(404, "Unknown item."); cur = await initialResource(kind, id, tipId); }
+      if (cur.creator !== tipId) throw HTTPError(404, "Unknown item.");
+      if (b.seq !== cur.seq + 1 || b.prev !== cur.head) throw HTTPError(409, "This item changed meanwhile. Reload and try again.");
+      if (b.ops?.some((x) => ["create", "version-add"].includes(x?.op)) && billing.isHeld(tipId)) throw HTTPError(403, "This vault is read-only while its storage bill is unpaid. You can still open, move and restore.");
+      // Limits per person: how many folders and files, and how much change history a day.
+      if (b.seq === 1 && repo.resources.space(tipId).items >= RES_ITEMS_MAX) throw HTTPError(403, "This vault holds as many folders and files as it can. Contact The AI Lab.");
+      const size = JSON.stringify(ch).length + JSON.stringify(cert ?? null).length;
+      const today = Math.floor(now() / 86400e3);
+      const d0 = repo.docs.get("res-day", tipId, null); const day = d0?.day === today ? { ...d0 } : { day: today, n: 0, bytes: 0 };
+      if (day.n + 1 > RES_DAY_CHANGES || day.bytes + size > RES_DAY_BYTES) throw HTTPError(429, "Too many folder changes today. Try again tomorrow.");
+      day.n += 1; day.bytes += size;
+      // The folder graph: a parent is a folder of the same person, and a folder never ends up
+      // inside itself or deeper than MAX_DEPTH, counting the folders it already holds.
+      const heightOf = (fid) => { let h = 0, level = [fid], seen = 0; while (level.length) { h++; const next = []; for (const x of level) next.push(...repo.resources.folderIds(tipId, x)); seen += next.length; if (seen > RES_ITEMS_MAX) break; level = next; } return h; };
+      for (const op of b.ops ?? []) {
+        if (!["create", "move"].includes(op?.op) || op.parent == null) continue;
+        const parent = repo.resources.get("folder", op.parent);
+        if (!parent || parent.creator !== tipId) throw HTTPError(400, "That folder does not exist.");
+        let at = parent, depth = 0;
+        while (at) { if (kind === "folder" && at.id === id) throw HTTPError(400, "A folder cannot go inside itself."); if (++depth > MAX_DEPTH) break; at = at.parent ? repo.resources.get("folder", at.parent) : null; }
+        const own = kind === "folder" ? (op.op === "move" ? heightOf(id) : 1) : 0;
+        if (depth + own > MAX_DEPTH) throw HTTPError(400, "Folders go at most 64 deep.");
+      }
+      // A version is one of this person's own stored files, not in Trash, not being deleted, and
+      // not already a version of another file.
+      const objectOk = async (oid) => {
+        const o = await load(oid);
+        if (!o || o.owner !== tipId || o.tombstoned || o.state?.trash || o.state?.deletion || o.state?.deleted) return false;
+        const used = repo.resources.objectItem(oid); return !used || (used.kind === kind && used.id === id);
+      };
+      let next; try { next = await applyResource(cur, ch, { objectOk }); } catch (e) { if (e instanceof ResourceError) throw HTTPError(403, "Change refused: " + e.message + "."); throw e; }
+      const objects = (b.ops ?? []).filter((x) => x?.op === "create" || x?.op === "version-add").map((x) => x.object_id).filter((x) => x && !repo.resources.objectItem(x));
+      const seq = RSEQ.sign({ t: "tip-vault-resource-seq", v: 1, kind, id, seq: b.seq, change_hash: await resChangeHash(ch), at: now() }, signer.sk);
+      const space_seq = repo.resources.commit(next, { change: ch, cert, seq }, { objects, day });
+      return { ...resourceSummary(next), space_seq };
+    } finally { release(); releaseSpace(); }
+  }
+
   // ---------- notices for the VP Inbox: owners hear when an owner is added or removed and when
   // a deletion is asked for, approved or cancelled; a person hears when a file is shared with them.
-  const noticeFile = (tip) => join(dir, "notices", createHash("sha256").update(tip).digest("hex") + ".json");
+  // Notices, one row per person (keyed by the SHA-256 of the TIP-ID, as the earlier files were).
+  const getNotices = (tip) => repo.docs.get("notices-h", noticeHash(tip), []);
+  const putNotices = (tip, list) => repo.docs.put("notices-h", noticeHash(tip), list);
   // One notice per (file, sender, kind of share) is kept and moved to the top when repeated; a
   // sender keeps at most 20 notices with one person; files are written only for TIP-IDs that exist
   // (security review round 3, finding 6).
   async function addNotice(tip, n) {
     try { await cfg.identity(tip); } catch { return; }
-    let list = []; try { list = JSON.parse(await readFile(noticeFile(tip), "utf8")); } catch {}
-    list = list.filter((x) => x.id !== n.id);
+    let list = getNotices(tip).filter((x) => x.id !== n.id);
     const fromSender = list.filter((x) => x.by === n.by);
     if (fromSender.length >= 20) { const drop = new Set(fromSender.slice(19).map((x) => x.id)); list = list.filter((x) => !drop.has(x.id)); }
     list.unshift(n);
     // A full list loses "shared with you" notices first, so a flood of shares never pushes out a
     // deletion request or an ownership change (review 2026-12-17, finding 2).
     while (list.length > 200) { let i = list.findLastIndex((x) => x.kind === "shared_with_you"); if (i < 1) i = list.length - 1; list.splice(i, 1); }
-    const f = noticeFile(tip); await writeFile(f + ".tmp", JSON.stringify(list)); await rename(f + ".tmp", f);
+    putNotices(tip, list);
   }
   async function dropNotices(tip, test) {
-    let list; try { list = JSON.parse(await readFile(noticeFile(tip), "utf8")); } catch { return; }
-    const kept = list.filter((x) => !test(x)); if (kept.length === list.length) return;
-    const f = noticeFile(tip); await writeFile(f + ".tmp", JSON.stringify(kept)); await rename(f + ".tmp", f);
+    const list = getNotices(tip); const kept = list.filter((x) => !test(x)); if (kept.length === list.length) return;
+    putNotices(tip, kept);
   }
-  async function notices(tip) { try { return JSON.parse(await readFile(noticeFile(tip), "utf8")); } catch { return []; } }
+  async function notices(tip) { return getNotices(tip); }
   async function noticesFor(o, before, entry) {
     const b = entry.change.body; const after = o.state;
     // Owners, and editors holding a team lock for an owning organization, hear about owners and deletions.
@@ -880,6 +927,34 @@ export async function createCoordinator(cfg) {
       const v = await ownerAuth(req, url.pathname + url.search, body);
       // The signed-in account's allowance statement, for the page to attach to uploads.
       if (req.method === "GET" && url.pathname === "/v1/coord/allowance") return send(200, { allowance: allowanceFor(v.tipId) });
+      // Folders and logical files (SPEC section 18).
+      if (seg[0] === "v2" && seg[1] === "coord") {
+        rateLimit("res|" + v.tipId, cfg.resourcePerMinute ?? 600);
+        if (req.method === "POST" && seg[2] === "resources" && seg.length === 6 && seg[5] === "changes") {
+          const b = parseBody(body);
+          return send(200, await resourceChangeReq({ kind: seg[3], id: seg[4], change: b.change, cert: parseCertHeader(req.headers["x-tip-vault-cert"]), devicePub: v.devicePub, tipId: v.tipId }));
+        }
+        if (req.method === "GET" && seg[2] === "resources" && seg.length === 5) {
+          const r = RES_KINDS.has(seg[3]) && RES_ID_RE.test(seg[4]) ? repo.resources.get(seg[3], seg[4]) : null;
+          if (!r || r.creator !== v.tipId) throw HTTPError(404, "Unknown item.");
+          const after = Number(url.searchParams.get("after") ?? -1);
+          return send(200, { ...resourceSummary(r), ...(url.searchParams.has("history") ? { history: repo.resources.events(seg[3], seg[4], Number.isSafeInteger(after) ? after : 0), versions_all: r.versions } : {}) });
+        }
+        if (req.method === "GET" && seg[2] === "children" && seg.length === 3) {
+          const parent = url.searchParams.get("parent") || null;
+          if (parent != null && !RES_ID_RE.test(parent)) throw HTTPError(400, "Bad folder.");
+          const after = url.searchParams.get("after") || null;
+          if (after != null && !/^(file|folder):[A-Za-z0-9_-]{22}$/.test(after)) throw HTTPError(400, "Bad cursor.");
+          const items = repo.resources.children(v.tipId, parent, { after, limit: Number(url.searchParams.get("limit") ?? 200) || 200 }).map(resourceSummary);
+          return send(200, { items, next: items.length ? `${items[items.length - 1].kind}:${items[items.length - 1].id}` : null });
+        }
+        if (req.method === "GET" && seg[2] === "space" && seg[3] === "changes" && seg.length === 4) {
+          const after = Number(url.searchParams.get("after") ?? 0);
+          const rows = repo.resources.changes(v.tipId, Number.isSafeInteger(after) && after >= 0 ? after : 0);
+          return send(200, { changes: rows.map((r) => ({ space_seq: r.space_seq, item: resourceSummary(r.state) })), next: rows.length ? rows[rows.length - 1].space_seq : after });
+        }
+        throw HTTPError(404, "Not found.");
+      }
       if (req.method === "POST" && url.pathname === "/v1/coord/ticket") { rateLimit("ticket|" + v.tipId, cfg.ticketsPerMinute ?? 120); const b = parseBody(body); return send(200, { ticket: await issueTicket(v.tipId, b.object_id, b.place_id) }); }
       if (req.method === "POST" && url.pathname === "/v1/coord/objects") {
         const b = parseBody(body);
@@ -942,7 +1017,7 @@ export async function createCoordinator(cfg) {
   const lagTimer = setInterval(() => { retryLagging().catch(() => {}); }, cfg.lagRetryMs ?? 300000); lagTimer.unref?.();
   if (cfg.auditEveryMs) { timer = setInterval(() => auditSample().catch((e) => log("audit error", e)), cfg.auditEveryMs); timer.unref?.(); }
   if (cfg.usage?.url && cfg.usage?.everyMs !== 0) { usageTimer = setInterval(() => billing.pushUsage().catch((e) => log("usage push error", e?.message)), cfg.usage.everyMs ?? 600e3); usageTimer.unref?.(); }
-  return { server, port: server.address().port, issueTicket, register, fill, auditAll, auditSample, rotateKey, keyRing: ring, get signingPub() { return signer.pub; }, dueToday, get lastPass() { return lastPass; }, auditOne, deleteObject, setOps, get ops() { return { ...ops }; }, copyState, applyTombstone, learnDeletion, reconcile, change, pushChanges, notices, load, save, summary, choosePlaces, billing, takeStanding, billingDelete, allowanceFor, holdNotices, async close() { clearInterval(timer); clearInterval(usageTimer); clearInterval(lagTimer); await new Promise((r) => server.close(r)); } };
+  return { server, port: server.address().port, repo, issueTicket, register, fill, auditAll, auditSample, rotateKey, keyRing: ring, get signingPub() { return signer.pub; }, dueToday, get lastPass() { return lastPass; }, auditOne, deleteObject, setOps, get ops() { return { ...ops }; }, copyState, applyTombstone, learnDeletion, reconcile, change, pushChanges, notices, load, save, summary, choosePlaces, billing, takeStanding, billingDelete, allowanceFor, holdNotices, async close() { clearInterval(timer); clearInterval(usageTimer); clearInterval(lagTimer); await new Promise((r) => server.close(r)); if (!cfg.repo) repo.close(); } };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
