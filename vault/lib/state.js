@@ -28,7 +28,7 @@ export const CREATOR_RESERVE_BYTES = 512 << 10;
 // removal (review B, CR-B-2).
 const REMOVALS = ["remove-owner", "unshare", "team-unlock", "ctid-unlink"];
 export const isRemovalOnly = (st, b) => Array.isArray(b?.ops) && b.ops.length > 0
-  && b.ops.every((o) => [...REMOVALS, "header", "restore"].includes(o?.op) || (["delete-request", "trash"].includes(o?.op) && (b.as ?? b.by) === st.creator))
+  && b.ops.every((o) => [...REMOVALS, "header", "restore", "restore-request"].includes(o?.op) || (["delete-request", "trash"].includes(o?.op) && (b.as ?? b.by) === st.creator))
   && b.ops.some((o) => o?.op !== "header");
 // History size, counted one way everywhere (places and the audit service): the length of the
 // JSON of every stored entry (change, certificate, order and header) (review B, CR-B-6).

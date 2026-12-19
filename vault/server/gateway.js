@@ -85,6 +85,15 @@ export async function createGateway(cfg) {
   // With tickets on, a file its owner's device stored is kept only once the audit service has
   // taken it in (registered it), so nobody keeps files here that no bill counts (SPEC 16a).
   const unregisteredTtlMs = cfg.unregisteredTtlMs ?? 7 * 86400e3;
+  // One writer at a time per file for the record's history and state: the changes route and the
+  // Trash sweep both read, change and write it (review 2026-12-19 round 2, finding 4).
+  const fileLocks = new Map();
+  async function withFile(id, fn) {
+    const prev = fileLocks.get(id) ?? Promise.resolve(); let release;
+    const mine = new Promise((r) => { release = r; }); const chained = prev.then(() => mine);
+    fileLocks.set(id, chained); await prev;
+    try { return await fn(); } finally { release(); if (fileLocks.get(id) === chained) fileLocks.delete(id); }
+  }
   async function markRegistered(id, mt) { if (mt?.needs_registration && !mt.registered) { mt.registered = true; await store.putMeta(id, mt); } }
   const maxConcurrent = cfg.maxConcurrentUploads ?? 3;
   const maxObjects = cfg.maxObjectsPerOwner ?? 100000;
@@ -403,7 +412,6 @@ export async function createGateway(cfg) {
       }
       if (m === "GET" && seg.length === 4) {
         const mt = await loadMeta(id); await mustRead(a, mt);
-        if (a.service) await markRegistered(id, mt);
         if (mt.state === "deleted" && !a.service) throw HTTPError(410, "This file was deleted.");
         // Owners, the people a file is shared with and the audit service see the whole history,
         // so each of them can check every change themselves. Headers inside it are left out here
@@ -433,14 +441,21 @@ export async function createGateway(cfg) {
       if (m === "GET" && seg[4] === "history" && seg.length === 5) {
         // The full history with headers, for the audit service when it makes a copy.
         if (!a.service) throw HTTPError(403, "Audit service only.");
-        const mt = await loadMeta(id); await markRegistered(id, mt);
+        const mt = await loadMeta(id);
         return json(res, 200, { first_header: mt.first_header, log: mt.log ?? [], self_locks: mt.self_locks ?? {} });
+      }
+      if (m === "POST" && seg[4] === "registered" && seg.length === 5) {
+        // The audit service took the file in, after every check (SPEC section 16a).
+        if (!a.service) throw HTTPError(403, "Audit service only.");
+        const mt = await loadMeta(id); await markRegistered(id, mt);
+        return json(res, 200, { ok: true });
       }
       if (m === "POST" && seg[4] === "changes" && seg.length === 5) {
         // Changes reach a place only from the audit service, which put them in order. Each one is
         // checked again here: the owner's signature at the change's own time, the audit
         // service's countersignature, and every rule in lib/state.js.
         if (!a.service) throw HTTPError(403, "Changes go through the audit service, which puts them in order.");
+        return await withFile(id, async () => {
         const mt = await loadMeta(id); const b = parseJson(body);
         // A new copy may still be uploading while the rest of its history arrives in pages.
         const entries = Array.isArray(b.entries) ? b.entries.slice(0, 64) : [];
@@ -476,6 +491,7 @@ export async function createGateway(cfg) {
           await store.putMeta(id, mt);
         }
         return json(res, 200, { ok: true, seq: st.seq, head: st.head });
+        });
       }
       if (m === "POST" && seg[4] === "self-lock") {
         const mt = await loadMeta(id); const b = parseJson(body);
@@ -552,7 +568,7 @@ export async function createGateway(cfg) {
       // objects: files this TIP-ID owns (made or co-owns). shared_with_me: files it can open.
       for (const x of new Set([...store.ownerObjects(a.tipId).map((e) => e.id), ...store.personObjects(a.tipId)])) {
         const mt = await store.getMeta(x); if (!mt || mt.state === "purged" || !mt.file_state) continue;
-        const row = { object_id: x, owner: mt.owner, header_hash: mt.header_hash, state: mt.state, stored_len: mt.stored_len, created_at: mt.created_at, record: mt.record, slot: mt.slot, places: mt.places, deleted: mt.state === "deleted" || trashDue(mt.file_state, now()), seq: mt.file_state.seq, deletion_waiting: !!mt.file_state.deletion && !mt.file_state.deleted, trash: mt.state === "stored" ? (mt.file_state.trash ?? null) : null, restore_waiting: !!mt.file_state.restore };
+        const row = { object_id: x, owner: mt.owner, header_hash: mt.header_hash, state: mt.state, stored_len: mt.stored_len, created_at: mt.created_at, record: mt.record, slot: mt.slot, places: mt.places, deleted: mt.state === "deleted" || trashDue(mt.file_state, now()), seq: mt.file_state.seq, deletion_waiting: !!mt.file_state.deletion && !mt.file_state.deleted, trash: mt.state === "stored" ? (mt.file_state.trash ?? null) : null, restore_waiting: !!mt.file_state.restore, unregistered: !!(mt.needs_registration && !mt.registered) };
         if (ownerIn(mt.file_state, a.tipId) || (mt.owner === a.tipId && mt.state !== "stored")) out.push({ ...row, role: mt.owner === a.tipId ? "creator" : "owner" });
         else if (mt.state === "stored" && teamLock(mt.file_state, a.tipId) && (await opens(mt.file_state, a.tipId).catch(() => false))) out.push({ ...row, role: "editor", org: teamLock(mt.file_state, a.tipId).org });
         else if (mt.state === "stored" && !mt.file_state.trash && isReader(mt.file_state, a.tipId)) shared.push({ ...row, role: "reader" });
@@ -582,6 +598,7 @@ export async function createGateway(cfg) {
     if (m === "GET" && seg[2] === "audit" && isStr(seg[3], 64)) {
       if (!a.service) throw HTTPError(403, "Audit service only.");
       const id = seg[3]; const mt = await store.getMeta(id);
+      if (mt && mt.state === "stored") await markRegistered(id, mt);
       const tomb = await store.getTombstone(id);
       // The audit service learns about deletions here, even ones made directly at places.
       if (tomb && (!mt || mt.state === "deleted" || mt.state === "purged")) return json(res, 410, { error: "deleted", tombstone: tomb.tombstone ?? null, cert: tomb.cert ?? null, history_seq: tomb.history_seq ?? null });
@@ -641,11 +658,16 @@ export async function createGateway(cfg) {
       if (mt.state === "deleted" && mt.purge_after <= t && !mt.legal_hold) { await store.deleteObjectData(id); levelCache.delete(id); continue; }
       // Past its Trash date: deleted on the date the owner's own signed change carries. No other
       // signature is needed, and a later signed restore would already have cleared it.
-      if (mt.state === "stored" && mt.needs_registration && !mt.registered && mt.unregistered_until <= t) { await store.deleteObjectData(id); levelCache.delete(id); continue; }
+      if (mt.state === "stored" && mt.needs_registration && !mt.registered && mt.unregistered_until <= t && !mt.legal_hold) { await store.deleteObjectData(id); levelCache.delete(id); continue; }
       if (mt.state === "stored" && trashDue(mt.file_state, t - TRASH_GRACE_MS)) {
-        const tr = mt.file_state.trash;
-        await store.putTombstone(id, { history_seq: tr.seq, trash: true, at: t, owner: mt.owner });
-        mt.state = "deleted"; mt.purge_after = t + purgeDelayMs; await store.putMeta(id, mt);
+        await withFile(id, async () => {
+          // Read again inside the lock: a restore may have landed since.
+          const cur = await store.getMeta(id);
+          if (!cur || cur.state !== "stored" || !trashDue(cur.file_state, t - TRASH_GRACE_MS)) return;
+          const tr = cur.file_state.trash;
+          await store.putTombstone(id, { history_seq: tr.seq, trash: true, at: t, owner: cur.owner });
+          cur.state = "deleted"; cur.purge_after = t + purgeDelayMs; await store.putMeta(id, cur);
+        });
       }
     }
   }

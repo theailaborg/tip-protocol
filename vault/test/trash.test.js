@@ -332,3 +332,17 @@ test("finding 6 and 7: a restore uses the creator's reserve; only the asker or t
   assert.equal((await apply(st, ch("tip://id/US-b800000000000002"), null, { headers: false })).state.restore, null);
   assert.equal((await apply(st, ch(st0.creator), null, { headers: false })).state.restore, null);
 });
+
+test("round 2: a registration that fails its checks never marks the file taken in; the library says it is unfinished", async () => {
+  const data = randomBytes(5000);
+  let id = null;
+  await ana.client.upload({ place: net.places[0], slot: 0, length: data.length, readData: rd(data), recipients: [ana.session.owner], getTicket: async (x) => { id = x; return ana.client.ticket({ coord: C, id: x, placeId: "place-0" }); } });
+  await refused(() => ana.client.call(C, "POST", "/v1/coord/objects", { object_id: id, primary: { place_id: "place-0", slot: 0 }, want: 2, seal_keys: { 0: "bad" } }), /seal keys/);
+  assert.ok(!(await net.places[0].gw.store.getMeta(id)).registered, "a failed registration leaves it unregistered");
+  const row = (await ana.client.library(net.places[0])).objects.find((x) => x.object_id === id);
+  assert.equal(row.unregistered, true);
+  // A legal hold keeps an unregistered file past its 7 days.
+  const mt = await net.places[0].gw.store.getMeta(id); mt.legal_hold = true; await net.places[0].gw.store.putMeta(id, mt);
+  try { offset = 8 * 86400e3; await net.places[0].gw.sweep(); assert.ok(await net.places[0].gw.store.getMeta(id)); } finally { offset = 0; }
+});
+

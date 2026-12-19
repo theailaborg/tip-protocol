@@ -297,7 +297,10 @@ export async function createCoordinator(cfg) {
     if (await load(object_id)) throw HTTPError(409, "This file is already kept. Its other copy is made by the vault.");
     const t = now(), cur = tickets.get(object_id);
     if (cur && (cur.kept_until ?? cur.expires_at) >= t && (cur.owner !== owner || cur.place_id !== place_id)) throw HTTPError(409, "This file already has an upload ticket for another place.");
-    if (!cur || cur.expires_at < t) { let open = 0; for (const x of tickets.values()) if (x.owner === owner && x.expires_at >= t) open++; if (open >= (cfg.ticketsPerOwner ?? 500)) throw HTTPError(429, "Too many uploads waiting. Finish some first."); }
+    if (!cur || cur.expires_at < t) {
+      let open = 0, kept = 0; for (const x of tickets.values()) if (x.owner === owner) { if (x.expires_at >= t) open++; if ((x.kept_until ?? x.expires_at) >= t) kept++; }
+      if (open >= (cfg.ticketsPerOwner ?? 500) || kept >= (cfg.ticketRecordsPerOwner ?? 5000)) throw HTTPError(429, "Too many uploads waiting. Finish some first.");
+    }
     const body = { t: "tip-vault-upload-ticket", v: 1, object_id, place_id, owner, issued_at: t, expires_at: t + TICKET_MS };
     tickets.set(object_id, { owner, place_id, expires_at: body.expires_at, kept_until: t + TICKET_KEEP_MS }); await saveTickets();
     return TICKET.sign(body, signer.sk);
@@ -333,6 +336,9 @@ export async function createCoordinator(cfg) {
     o.copies.push(first);
     await save(o);
     if (tickets.delete(object_id)) await saveTickets();
+    // Tell the first place the file is taken in, only now that every check passed (a place erases
+    // a ticketed file nobody registered). The audit pass says it again if this fails.
+    await svc.call(pl, "POST", `/v1/vault/objects/${object_id}/registered`, {}).catch(() => {});
     await noteAdd(o, rc.body, mt.stored_at, "register");
     await fill(o);
     return o;
@@ -600,15 +606,28 @@ export async function createCoordinator(cfg) {
       if (o.tombstoned) { if (o.tombstone?.tombstone && o.tombstone_pending?.length) await pushTombstone(o, o.tombstone_pending); if (o.tombstone?.billing && o.tombstone_pending?.length) await pushBillingDelete(o, o.tombstone_pending); if (o.state?.deleted || o.tombstone?.trash) await pushChanges(o); return; }
       // Past its Trash date: deleted on the date the owner's signed change carries. Every place
       // does the same on its own; here repair stops and the bytes leave the bill.
-      if (o.state && trashDue(o.state, now())) { await expireTrash(o); return; }
-      // Three days before the Trash date, every owner hears once that the file is about to go.
-      if (o.state?.trash && !o.tombstoned && o.state.trash.until - now() <= TRASH_WARN_MS && o.trash_warned !== o.state.trash.seq) {
-        o.trash_warned = o.state.trash.seq; await save(o);
-        for (const tip of Object.keys(o.state.owners)) await addNotice(tip, { id: `vault:${o.object_id}:${o.state.trash.seq}:trash_soon`, kind: "trash_soon", about: null, object_id: o.object_id, by: o.state.trash.by, at: now(), seq: o.state.trash.seq, until: o.state.trash.until });
+      // Both write the file's record, so each takes its lock and reads the record again inside
+      // it: a restore made meanwhile is never overwritten (review 2026-12-19 round 2, finding 1).
+      if (o.state?.trash && (trashDue(o.state, now()) || (o.state.trash.until - now() <= TRASH_WARN_MS && o.trash_warned !== o.state.trash.seq))) {
+        const release = await lockFile(id);
+        try {
+          o = await load(id);
+          if (o?.state?.trash && !o.tombstoned && trashDue(o.state, now())) { await expireTrash(o); return; }
+          // Three days before the Trash date, every owner hears once that the file is about to go.
+          if (o?.state?.trash && !o.tombstoned && o.state.trash.until - now() <= TRASH_WARN_MS && o.trash_warned !== o.state.trash.seq) {
+            o.trash_warned = o.state.trash.seq; await save(o);
+            for (const tip of Object.keys(o.state.owners)) await addNotice(tip, { id: `vault:${o.object_id}:${o.state.trash.seq}:trash_soon`, kind: "trash_soon", about: null, object_id: o.object_id, by: o.state.trash.by, at: now(), seq: o.state.trash.seq, until: o.state.trash.until });
+          }
+        } finally { release(); }
+        if (!o) return;
       }
       // Files registered before the usage ledger existed are counted once ("census").
       if (!billing.hasAdd(o.object_id)) { try { const mt = await svc.meta(places.get(o.copies[0]?.place_id), o.object_id); await noteAdd(o, mt.receipt?.body, mt.stored_at, "census"); } catch {} }
-      if (o.copies.some((c) => c.state !== "lost" && (c.seq ?? 0) < o.state.seq)) await pushChanges(o);
+      if (o.copies.some((c) => c.state !== "lost" && (c.seq ?? 0) < o.state.seq)) {
+        const release = await lockFile(id);
+        try { o = await load(id); if (o) await pushChanges(o); } finally { release(); }
+        if (!o) return;
+      }
       const results = [];
       for (const c of o.copies.filter((x) => x.state !== "lost")) {
         if (!select(o, c)) continue;
@@ -700,7 +719,9 @@ export async function createCoordinator(cfg) {
       const before = o.state;
       // Limits that keep one owner from freezing a file: a daily count per signer and a size cap
       // on the history. Changes that only remove people are exempt, up to a reserve.
-      const removal = isRemovalOnly(o.state, b);
+      // Trash and restore may use a full history's reserve, but they count toward the daily limit,
+      // so nobody can churn them to fill a history or flood the owners' Inbox.
+      const removal = isRemovalOnly(o.state, b) && !b.ops.some((x) => ["trash", "restore", "restore-request"].includes(x?.op));
       const day = now() - 86400e3; o.recent = o.recent ?? {}; const mine = (o.recent[b.by] ?? []).filter((t) => t > day);
       if (!removal && mine.length >= MAX_CHANGES_PER_DAY) throw HTTPError(429, "Too many changes to this file today. Try again tomorrow.");
       // A held account is read-only (SPEC section 16): no new shares, owners, team locks or CTID
@@ -898,7 +919,19 @@ export async function createCoordinator(cfg) {
   await new Promise((r) => server.listen(cfg.port ?? 0, cfg.host ?? "127.0.0.1", r));
   if (cfg.nextSig && !equal(signer.pub, cfg.nextSig.pub)) await rotateKey({ newSk: cfg.nextSig.sk, newPub: cfg.nextSig.pub }).catch((e) => log("key rotation failed", e?.message));
   let timer = null, usageTimer = null;
-  const lagTimer = setInterval(async () => { for (const id of [...laggingIds]) { try { const o = await load(id); if (o) await pushChanges(o); else laggingIds.delete(id); } catch (e) { log("lag retry", id, e?.message); } } }, cfg.lagRetryMs ?? 300000); lagTimer.unref?.();
+  let lagRunning = false;
+  async function retryLagging() {
+    if (lagRunning) return; lagRunning = true;
+    try {
+      for (const id of [...laggingIds]) {
+        const release = await lockFile(id);
+        try { const o = await load(id); if (o) await pushChanges(o); else laggingIds.delete(id); }
+        catch (e) { log("lag retry", id, e?.message); }
+        finally { release(); }
+      }
+    } finally { lagRunning = false; }
+  }
+  const lagTimer = setInterval(() => { retryLagging().catch(() => {}); }, cfg.lagRetryMs ?? 300000); lagTimer.unref?.();
   if (cfg.auditEveryMs) { timer = setInterval(() => auditSample().catch((e) => log("audit error", e)), cfg.auditEveryMs); timer.unref?.(); }
   if (cfg.usage?.url && cfg.usage?.everyMs !== 0) { usageTimer = setInterval(() => billing.pushUsage().catch((e) => log("usage push error", e?.message)), cfg.usage.everyMs ?? 600e3); usageTimer.unref?.(); }
   return { server, port: server.address().port, issueTicket, register, fill, auditAll, auditSample, rotateKey, keyRing: ring, get signingPub() { return signer.pub; }, dueToday, get lastPass() { return lastPass; }, auditOne, deleteObject, setOps, get ops() { return { ...ops }; }, copyState, applyTombstone, learnDeletion, reconcile, change, pushChanges, notices, load, save, summary, choosePlaces, billing, takeStanding, billingDelete, allowanceFor, holdNotices, async close() { clearInterval(timer); clearInterval(usageTimer); clearInterval(lagTimer); await new Promise((r) => server.close(r)); } };
