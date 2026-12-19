@@ -13,10 +13,17 @@
 const fs = require("fs");
 const path = require("path");
 
+// make-secure-bundle.sh swaps the first line for the second when it packs a
+// test bundle (one carrying genesis.json); keep both in step with the script.
+const NETWORK_LINE_MAINNET = "Network: TIP production (mainnet)";
+const NETWORK_LINE_TEST = "Network: TIP test network (the genesis.json in this bundle)";
+
 const PARTNER_README = `# Your TIP credentials, and how to handle them
 
-Everything in this bundle proves your organization and your node on the
-TIP network (the test network or production, as our email says). Treat each file the way you treat a signing
+${NETWORK_LINE_MAINNET}
+
+Everything in this bundle proves your organization and your node on that
+network. Treat each file the way you treat a signing
 certificate or an HSM-backed key: these are not credentials we can
 reissue on request. Take an offline backup of both key files before you
 deploy, store the backups with your company signing material, and tell
@@ -53,10 +60,22 @@ node host and is read by the node process at boot. File mode 0600,
 owned by the container user (uid 1001).
 
 The \`.env\` file is your node configuration. It carries live
-credentials, including the content classifier key and the metrics
-token, so the same rules apply: file mode 0600, never committed, and
-used only from this node. The classifier key is shared infrastructure;
-a leak forces a rotation for every operator on the network.
+credentials, so the same rules apply: file mode 0600, never committed,
+and used only from this node. The content classifier key in it is
+yours alone; if it leaks we revoke it and issue you a new one. The
+metrics token is shared by every node on the network, so a leak forces
+a rotation for every operator.
+
+## Running your node
+
+Run the node key on one machine at a time. Two machines running the
+same key sign conflicting data and the network removes that node. To
+move to a new host, stop the old node completely before starting the
+new one.
+
+We announce every node release by email. A release with an activation
+date changes the network rules at that moment: install it before then,
+or your node stops agreeing with the network and drops out of it.
 
 ## If something goes wrong
 
@@ -70,4 +89,4 @@ function writePartnerReadme(partnerRoot) {
   fs.writeFileSync(path.join(partnerRoot, "README.md"), PARTNER_README);
 }
 
-module.exports = { PARTNER_README, writePartnerReadme };
+module.exports = { PARTNER_README, NETWORK_LINE_MAINNET, NETWORK_LINE_TEST, writePartnerReadme };

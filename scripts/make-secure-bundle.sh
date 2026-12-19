@@ -61,6 +61,11 @@ if [ -d "$PARTNER/org" ] || [ -d "$PARTNER/node" ]; then
   # Mainnet bundles carry no genesis: the partner's clone already has it. A test
   # bundle ships the test genesis that staff place in the partner folder.
   [ -f "$PARTNER/genesis.json" ] && cp "$PARTNER/genesis.json" "$STAGE/$ORG/genesis.json" && echo "  genesis.json included (test bundle)"
+  # The README is written naming mainnet; same strings as scripts/partner-readme.js.
+  if [ -f "$STAGE/$ORG/genesis.json" ] && [ -f "$STAGE/$ORG/README.md" ]; then
+    sed 's/^Network: TIP production (mainnet)$/Network: TIP test network (the genesis.json in this bundle)/' \
+      "$STAGE/$ORG/README.md" > "$STAGE/README.tmp" && mv "$STAGE/README.tmp" "$STAGE/$ORG/README.md"
+  fi
   [ -n "$missing" ] && echo "  WARNING: not in this bundle:$missing" >&2
   # nothing sensitive at all -> refuse, an empty bundle helps nobody
   [ -z "$envf$nkey$okey" ] && { echo "no credentials found under $PARTNER/{org,node}" >&2; exit 1; }
