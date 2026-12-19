@@ -24,7 +24,7 @@ const LAYOUT = [
 const net = await startPlaces(4, book, { cfg: (i) => ({ auditPub: auditSig.publicKey, region: LAYOUT[i].region, domain: LAYOUT[i].domain }) });
 const placesCfg = net.places.map((p, i) => ({ id: p.id, url: p.url, ...LAYOUT[i] }));
 const coordDir = await mkdtemp(join(tmpdir(), "tip-vault-attack3-"));
-const coord = await createCoordinator({ dataDir: coordDir, copies: 3, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, maxChangesPerDay: 120, now: () => Date.now() + clockOffset });
+const coord = await createCoordinator({ dataDir: coordDir, copies: 3, copiesCap: 3, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, maxChangesPerDay: 120, now: () => Date.now() + clockOffset });
 const C = { url: `http://127.0.0.1:${coord.port}`, aud: "audit" };
 test.after(async () => { await coord.close(); await net.stop(); await rm(coordDir, { recursive: true, force: true }); });
 

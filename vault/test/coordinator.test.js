@@ -23,7 +23,7 @@ const LAYOUT = [
 const net = await startPlaces(5, book, { cfg: (i) => ({ auditPub: auditSig.publicKey, region: LAYOUT[i].region, domain: LAYOUT[i].domain }) });
 const coordDir = await mkdtemp(join(tmpdir(), "tip-vault-coord-"));
 const placesCfg = net.places.map((p, i) => ({ id: p.id, url: p.url, ...LAYOUT[i] }));
-const coord = await createCoordinator({ dataDir: coordDir, copies: 3, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true });
+const coord = await createCoordinator({ dataDir: coordDir, copies: 3, copiesCap: 3, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true });
 const C = { url: `http://127.0.0.1:${coord.port}`, aud: "audit" };
 test.after(async () => { await coord.close(); await net.stop(); await rm(coordDir, { recursive: true, force: true }); });
 
@@ -234,8 +234,8 @@ test("operator switches: sharing and owners off at the audit service refuse them
     const places = reg.copies.map((c) => net.places.find((p) => p.id === c.place_id));
     await assert.rejects(ana.client.share({ coord: C2, places, id: up.object_id, identity: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub }), /Sharing is switched off/);
     // Health says which switches are on, so a deploy can be checked from outside.
-    assert.deepEqual((await (await fetch(C2.url + "/v1/coord/health")).json()).features, { consent: true, sharing: false, owners: false });
-    assert.deepEqual((await (await fetch(C.url + "/v1/coord/health")).json()).features, { consent: true, sharing: true, owners: true });
+    assert.deepEqual((await (await fetch(C2.url + "/v1/coord/health")).json()).features, { consent: true, sharing: false, owners: false, trash: true, upload_ticket: false, max_copies: 2 });
+    assert.deepEqual((await (await fetch(C.url + "/v1/coord/health")).json()).features, { consent: true, sharing: true, owners: true, trash: true, upload_ticket: false, max_copies: 3 });
     await assert.rejects(ana.client.addOwner({ coord: C2, places, id: up.object_id, identity: ana.session.owner, ownerTipId: ben.tipId, ownerKemPub: ben.session.shareIdentity.pub }), /Adding owners is switched off/);
   } finally { await c2.close(); await rm(dir2, { recursive: true, force: true }); }
 });

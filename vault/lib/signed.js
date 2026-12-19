@@ -20,6 +20,7 @@ export const selfLock = make("tip-vault-self-lock", CTX.selfLock);   // reader o
 export const change = make("tip-vault-change", CTX.change);          // an owner: one change to a file's history
 export const seqSig = make("tip-vault-seq", CTX.seq);                // audit service: puts a change in order
 export const allowance = make("tip-vault-allowance", CTX.allowance);  // audit service: what one account may store
+export const uploadTicket = make("tip-vault-upload-ticket", CTX.uploadTicket); // audit service: one file's first copy, at one place
 export const serviceDelete = make("tip-vault-service-delete", CTX.serviceDelete); // audit service: countersigns a billing deletion per file
 export const deletionReceipt = make("tip-vault-deletion-receipt", CTX.deletionReceipt); // audit service: tells an owner what was deleted
 

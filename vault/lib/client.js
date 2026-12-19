@@ -29,13 +29,16 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   // plaintext; it is called segment by segment so a 25 GB file never sits in memory.
   // allowance: the account's signed allowance statement from the audit service
   // (GET /v1/coord/allowance), which the place checks before it takes the file (SPEC section 16).
-  async function upload({ place, slot = 0, length, readData, recipients, meta, thumb, onProgress, places = [], allowance = null, now = Date.now() }) {
+  // getTicket(objectId): the audit service's upload ticket for this file at this place
+  // (POST /v1/coord/ticket, SPEC section 16a), needed where places require one.
+  async function upload({ place, slot = 0, length, readData, recipients, meta, thumb, onProgress, places = [], allowance = null, getTicket = null, now = Date.now() }) {
     const { header, ctx, plan: p } = await F.createFile(length, recipients, { owner: tipId });
     try {
       const id = await F.objectId(header);
       const sealer = await F.placeSealer(await F.placeKeyRaw(ctx, slot));
       const record = await F.sealRecord(ctx, meta ?? {});
-      await call(place, "POST", "/v1/vault/objects", { object_id: id, header, record, slot, n: p.n, stored_len: p.storedLen, places, ...(allowance ? { allowance } : {}) });
+      const ticket = getTicket ? await getTicket(id) : null;
+      await call(place, "POST", "/v1/vault/objects", { object_id: id, header, record, slot, n: p.n, stored_len: p.storedLen, places, ...(allowance ? { allowance } : {}), ...(ticket ? { ticket } : {}) });
       // One pass: lock, seal for this place, hash, send, drop. Memory stays at one segment
       // plus 32 bytes per 64 KiB, so a 25 GB file never sits in memory.
       const unsealedLeaves = createLeafBuilder(), storedLeaves = createLeafBuilder(), table = new Uint8Array(32 * p.n);
@@ -233,6 +236,16 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   const requestDelete = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "delete-request" }] });
   const approveDelete = ({ coord, id, requestSeq, as = null }) => propose({ coord, id, as, ops: [{ op: "delete-approve", request_seq: requestSeq }], retries: 0 });
   const cancelDelete = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "delete-cancel" }], retries: 0 });
+  // Trash (SPEC section 13a). The creator moves a file to Trash; any other owner asks, and a
+  // second owner approves with approveDelete. Restore: the creator directly, or one owner asks
+  // and a second approves. Deleting for good is requestDelete signed under an erase
+  // certificate (a client made with the short certificate from a fresh check).
+  const trash = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "trash" }], retries: 0 });
+  const askTrash = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "delete-request", trash: true }], retries: 0 });
+  const restore = ({ coord, id, requestSeq = null, as = null }) => propose({ coord, id, as, ops: [{ op: "restore", ...(requestSeq != null ? { request_seq: requestSeq } : {}) }], retries: 0 });
+  const askRestore = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "restore-request" }], retries: 0 });
+  const cancelRestore = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "restore-cancel" }], retries: 0 });
+  const ticket = async ({ coord, id, placeId }) => (await call(coord, "POST", "/v1/coord/ticket", { object_id: id, place_id: placeId })).ticket;
   // Link a CTID made for this file on the TIP network (media_id is SHAKE-256 of the file).
   const linkCtid = ({ coord, id, ctid, mediaId, as = null }) => propose({ coord, id, as, ops: [{ op: "ctid", ctid, media_id: mediaId }] });
   const unlinkCtid = ({ coord, id, ctid, as = null }) => propose({ coord, id, as, ops: [{ op: "ctid-unlink", ctid }], retries: 0 });
@@ -298,7 +311,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   const sharing = (coord) => call(coord, "GET", "/v1/coord/sharing");
   const setSharing = (coord, change) => call(coord, "POST", "/v1/coord/sharing", change);
 
-  return { call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
+  return { call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, trash, askTrash, restore, askRestore, cancelRestore, ticket, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
 }
 
 // The encrypted account record is readable without sign-in (recovery with the code alone).

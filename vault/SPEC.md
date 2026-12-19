@@ -276,6 +276,24 @@ The audit service keeps notices per TIP-ID for the VP Inbox, only for TIP-IDs th
 - The vault page keeps a file someone else put in a vault under "Waiting for your OK" (no tile, no preview, nothing opened) until the person accepts it, which writes their own lock beside the file. Decline is a leave, or removing oneself as an owner.
 - Operator switches: `VAULT_SHARING=on` and `VAULT_OWNERS=on` on the audit service. Both are off when unset, so a hidden button is never the only thing that keeps them off.
 
+## 13a. Trash, restore, and deleting for good
+
+Deleting a file moves it to Trash first. It stays there 30 days (`TRASH_MS`), then every place deletes it on its own.
+
+- `trash`: the creator moves the file to Trash at once. The change sets `trash = { by, at, seq, until }` with `until = at + 30 days`, worked out by lib/state.js from the change's own date, so nobody chooses or later moves the date.
+- `delete-request {trash: true}`: any other owner asks; `delete-approve` by a second, independent owner (the same rules as section 13) moves it to Trash. A request without `trash` keeps its old meaning, deletion for good.
+- `restore`: the creator restores at once. Another owner sends `restore-request`, and a second, independent owner approves with `restore {request_seq}`. `restore-cancel` withdraws a waiting request. A restore must be dated at least an hour before `until` (`RESTORE_CUTOFF_MS`), so a place whose clock runs a little ahead never deletes a file that was just restored.
+- In Trash, places serve the file only to its owners and to editors of an owning organization. People it was shared with keep their access, unused, and get it back on restore. Nothing new is added (`share`, `add-owner`, `team-lock`, `ctid` are refused); removals still work.
+- Only the creator deletes a file in Trash for good: a plain `delete-request`.
+- Any change dated at or after `until` is refused. From `until` nobody is served the file. Each place keeps the bytes one more day (`TRASH_GRACE_MS`), then records a tombstone `{ history_seq, trash: true }` and starts its usual purge delay (section 12). A restore made before the cutoff that reaches a place after that tombstone brings the file back there, while its bytes remain. The audit service retries a copy that is behind the history every few minutes, not only on its audit pass.
+- Every Trash operation is refused (503) unless every place that keeps the file lists `trash` in its health features, so an older place never turns a Trash approval into a deletion for good. Health reports `features.trash` only when every place has it.
+- Only the owner who asked, or the creator, cancels a waiting restore. The creator's restore, and an approved restore, may use the reserve of a full history (section 13), like a removal. The audit service stops repair, records the bytes as removed (`source: "trash"`), tells every owner, and still sends the history to a copy that missed the trash change, so that copy deletes too. No new key is needed: the owner's signed change carries the date.
+- Three days before `until`, every owner gets one notice (`trash_soon`, with `until`).
+- A file in Trash still takes space, so it counts toward storage and the bill until it is deleted.
+- Deletion for an unpaid bill (section 16) skips Trash; the 90-day hold already gave that time.
+
+Deleting for good needs a fresh fingerprint or face check. A change that erases (the creator's plain `delete-request`, or `delete-approve` of a request without `trash`) and a direct tombstone (section 12) must be signed under a device certificate with the `erase` scope; a device's own tombstone must also be dated within 5 minutes of now, and the audit service accepts a tombstone learnt from a place only on the same terms. The TIP-ID side issues it only right after that check (lib/keys.js `eraseCertBody`), for the device key already in use, for at most 10 minutes; `verifyDeviceCert` refuses any certificate with that scope that lasts longer. The rule applies to changes dated from `VAULT_ERASE_CHECK_FROM` (an ISO date or milliseconds, set to the same value on every place and the audit service once VP issues these certificates; the code default `ERASE_CHECK_FROM` in lib/state.js is null, not enforced). Set it on the audit service no later than on the places, so a place never refuses a change the audit service took. So a stolen 12-hour session can move files to Trash, which is undone in one step, but cannot delete them for good.
+
 ## 14. Where copies live
 
 A file is kept in two places by default (the target is the audit service's `copies` setting, `VAULT_COPIES`). An owner may ask for fewer, never more. One copy is the owner's choice, on any place; two copies is the most for now, at the same price. The audit service keeps the number the owner asked for, and a one-copy file is shown as "Kept in 1 place". A place that also keeps a separate backup meeting every rule in lib/places.js (another region, another account, deletion locked for at least 7 days, a restore tested within 92 days) is shown as "Kept in 1 place with a locked backup".
@@ -364,7 +382,7 @@ Usage ledger. An append-only file (`usage.jsonl`) with one global series of seqs
 
 ```
 E = { seq, at_ms, tip_id, object_id, kind: "add" | "remove", bytes, source, plain_len_declared }
-source = "register" | "census" | "history-delete" | "tombstone" | "billing-delete"
+source = "register" | "census" | "history-delete" | "tombstone" | "billing-delete" | "trash"
 ```
 
 `bytes` is the plaintext size the creator's receipt declares in `plain_len` (receipt v2 now carries it) when `Padme(plain_len + 8)` equals the stored body size, else the smallest plaintext size that pads to that body size, so a creator can under-declare by at most the Padme rounding (about 12%). An add is dated at the place's completion time (never before the receipt, never after now); a remove at the tombstone's acceptance, the history order's time, or the billing deletion. Files registered before the ledger existed are added once by the audit pass (`census`).
@@ -392,6 +410,12 @@ order_sha256 = SHA-256 hex of canon(order body)
 and sends `DELETE /v1/vault/objects/{id}` with `{ billing_order, service_delete }` to every place holding it. A place deletes only with both: VP's order (VP's billing key, `VAULT_BILLING_PUB` at the place, signed with `dry_run: false`, for this file's creator, a hold of at least 90 days that has ended) and the audit service's countersignature for this file and this order, dated now; it keeps both as the tombstone and purges after the usual delay. Places that missed it are retried every pass. Every owner of an affected file gets a signed deletion receipt (`{ t: "tip-vault-deletion-receipt", v: 1, order_id, owner, billed_tip_id, reason, objects, count, dry_run, at }`, context `tip-vault-deletion-receipt-v1`) as a notice and in the answer. The same order again returns the same answer and does nothing twice; another order under a used id is refused.
 
 Co-owner notices. On hold day 1 and day 80 (day 1 starts at `hold_ends - 90 days`) every co-owner and team editor of a file the held account created gets a notice `co_owned_file_deletion` ("A file you co-own will be deleted on YYYY-MM-DD"), once per hold; after a gap only the latest due one is sent.
+
+## 16a. Two copies at most, and upload tickets
+
+The price pays for two copies, so a file is kept in at most two places. The audit service caps the copies it makes at two (`COPIES_CAP`); its environment cannot raise that, only code that builds the service (the tests use three to exercise repair). Health reports `features.max_copies`. A paid third copy needs a price first; until then the vault page offers a way to contact The AI Lab.
+
+An owner's device sends only the first copy, and only with an upload ticket: `POST /v1/coord/ticket {object_id, place_id}` returns `{ t: "tip-vault-upload-ticket", v: 1, object_id, place_id, owner, issued_at, expires_at }` signed by the audit service (context `tip-vault-upload-ticket-v1`), for one hour. One file gets one place: the record of a ticket stays 8 days (past a place's 24-hour upload window and the 7 days below), so asking for another place in that time is refused (409), and so is a ticket for a file already kept; registering at the ticket's place still works after its hour. Records are kept on disk, so a restart cannot hand out a second place. With tickets on, a place keeps a file its owner's device stored only once the audit service has read it in (registration); one nobody registered within 7 days is erased, so no place keeps files that no bill counts. A place with `VAULT_REQUIRE_TICKET=1` refuses a direct upload without a valid ticket for that file and that place, and an audit service with the same switch registers a file only at its ticket's place. Every other copy comes from the audit service. Turn the switch on at the places and the audit service only after the vault page sends tickets.
 
 ## 15. Known limits (alpha)
 
