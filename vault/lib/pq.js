@@ -31,6 +31,7 @@ export const CTX = Object.freeze({
   seq: "tip-vault-seq-v1",
   rotation: "tip-vault-key-rotation-v1",
   allowance: "tip-vault-allowance-v1",
+  uploadTicket: "tip-vault-upload-ticket-v1",
   // Billing with VP (VP's server/vault_billing.py AUDIT_SERVICE_CONTRACT).
   usage: "tip-vault-usage-v1",
   usageMonth: "tip-vault-usage-month-v1",

@@ -81,7 +81,7 @@ function lru(maxBytes) {
 export function createObjectStore(backend, { stagingDir, hotBelowBytes = 128 * 1024, metaCacheBytes = 64 << 20, auxCacheBytes = 32 << 20, log = () => {} } = {}) {
   if (!stagingDir) throw new Error("stagingDir is required");
   const ix = createIndex();
-  const sweepInfo = new Map(); // id -> { state, expires_at, purge_after, legal_hold }
+  const sweepInfo = new Map(); // id -> { state, expires_at, purge_after, legal_hold, trash_until }
   const metaCache = lru(metaCacheBytes), auxCache = lru(auxCacheBytes);
   const sp = (id, ...a) => join(stagingDir, safeId(id), ...a);
   const K = { meta: (id) => `meta/${id}.json`, aux: (id) => `aux/${id}`, data: (id) => `data/${id}`, acct: (t) => `acct/${acctKey(t)}.json`, tomb: (id) => `tomb/${id}.json` };
@@ -98,7 +98,7 @@ export function createObjectStore(backend, { stagingDir, hotBelowBytes = 128 * 1
   async function stagedSegs(id) { try { return (await readdir(sp(id, "seg"))).filter((f) => /^\d+$/.test(f)).map(Number).sort((a, b) => a - b); } catch { return []; } }
   function track(id, m) {
     ix.index(id, m);
-    if (m) sweepInfo.set(id, { state: m.state, expires_at: m.expires_at ?? 0, purge_after: m.purge_after ?? 0, legal_hold: !!m.legal_hold }); else sweepInfo.delete(id);
+    if (m) sweepInfo.set(id, { state: m.state, expires_at: m.expires_at ?? 0, purge_after: m.purge_after ?? 0, legal_hold: !!m.legal_hold, trash_until: m.state === "stored" ? (m.file_state?.trash?.until ?? 0) : 0 }); else sweepInfo.delete(id);
   }
   const getJson = async (key) => { const b = await backend.get(key); return b ? JSON.parse(new TextDecoder().decode(b)) : null; };
   const putJson = (key, v) => backend.putSmall(key, new TextEncoder().encode(typeof v === "string" ? v : JSON.stringify(v)), "application/json");
@@ -225,7 +225,7 @@ export function createObjectStore(backend, { stagingDir, hotBelowBytes = 128 * 1
     // minute-by-minute sweep does not read every record from the bucket.
     sweepCandidates(t) {
       const out = [];
-      for (const [id, e] of sweepInfo) if ((e.state === "uploading" && e.expires_at < t) || (e.state === "deleted" && e.purge_after <= t && !e.legal_hold)) out.push(id);
+      for (const [id, e] of sweepInfo) if ((e.state === "uploading" && e.expires_at < t) || (e.state === "deleted" && e.purge_after <= t && !e.legal_hold) || (e.trash_until && e.trash_until <= t)) out.push(id);
       return out;
     },
     async getAccount(tipId) { return getJson(K.acct(tipId)); },

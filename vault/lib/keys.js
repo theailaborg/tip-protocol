@@ -133,6 +133,19 @@ export function deviceCertBody({ tipId, devicePub, identityPub, now, ttlMs = DEV
   if (ttlMs > DEVICE_CERT_MAX_MS) throw new Error("a device certificate lasts at most 12 hours");
   return { t: "tip-vault-device-cert", v: 1, tip_id: tipId, device_pub: b64(devicePub), identity_pub_sha256: null, not_before: now, not_after: now + ttlMs, scope: ["requests", "receipts", "grants", "library", "tombstones", "headers", "vault-key"], _identity_pub: identityPub };
 }
+// A short certificate for deleting for good. The TIP-ID side issues it only right after a fresh
+// fingerprint or face check, for the device key already in use, for at most 10 minutes. It
+// carries the usual scopes plus "erase", which lib/state.js requires for a deletion for good.
+export const ERASE_CERT_MAX_MS = 10 * 60 * 1000;
+export function eraseCertBody({ tipId, devicePub, identityPub, now, ttlMs = ERASE_CERT_MAX_MS }) {
+  if (ttlMs > ERASE_CERT_MAX_MS) throw new Error("an erase certificate lasts at most 10 minutes");
+  const b = deviceCertBody({ tipId, devicePub, identityPub, now, ttlMs });
+  return { ...b, scope: [...b.scope, "erase"] };
+}
+export async function certifyErase({ tipId, devicePub, identityPub, identitySk, now, ttlMs }) {
+  const body = await finalizeDeviceCertBody(eraseCertBody({ tipId, devicePub, identityPub, now, ttlMs }));
+  return { body, sig: b64(sig.sign(te.encode(canon(body)), identitySk, CTX.deviceCert)) };
+}
 export async function finalizeDeviceCertBody(body) {
   const b = { ...body, identity_pub_sha256: b64(await sha256(body._identity_pub)) }; delete b._identity_pub; return b;
 }
@@ -145,6 +158,8 @@ export async function verifyDeviceCert(cert, identityPub, now) {
   if (!b || b.t !== "tip-vault-device-cert" || b.v !== 1) return { ok: false, why: "not a device certificate" };
   if (!equal(unb64(b.identity_pub_sha256), await sha256(identityPub))) return { ok: false, why: "certificate is for another key" };
   if (!(now >= b.not_before - 60000 && now <= b.not_after) || b.not_after - b.not_before > DEVICE_CERT_MAX_MS) return { ok: false, why: "certificate expired" };
+  // The erase scope is only ever short (a fresh check): a long certificate carrying it is refused.
+  if (Array.isArray(b.scope) && b.scope.includes("erase") && b.not_after - b.not_before > ERASE_CERT_MAX_MS) return { ok: false, why: "an erase certificate lasts at most 10 minutes" };
   if (!sig.verify(unb64(cert.sig), te.encode(canon(b)), identityPub, CTX.deviceCert)) return { ok: false, why: "bad certificate signature" };
   return { ok: true, devicePub: unb64(b.device_pub), tipId: b.tip_id, scope: b.scope };
 }
