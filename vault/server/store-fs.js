@@ -70,6 +70,7 @@ export function createFsStore(dataDir) {
     async putAccount(tipId, rec) { await atomicWrite(p("accounts", acctFile(tipId)), JSON.stringify(rec)); },
     async getTombstone(id) { try { return JSON.parse(await readFile(p("tombstones", safeId(id) + ".json"), "utf8")); } catch { return null; } },
     async putTombstone(id, t) { await atomicWrite(p("tombstones", safeId(id) + ".json"), JSON.stringify(t)); },
+    async deleteTombstone(id) { await rm(p("tombstones", safeId(id) + ".json"), { force: true }); },
     async usedBytes(tipId) { return this.ownerObjects(tipId).reduce((a, e) => a + e.bytes, 0); },
     async exists(id) { try { await stat(p("objects", safeId(id), "meta.json")); return true; } catch { return false; } },
   };

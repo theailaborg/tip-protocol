@@ -26,6 +26,7 @@
 // write and writes it again.
 //
 // One gateway process owns a prefix. The caches below assume no other writer.
+import { TRASH_GRACE_MS } from "../lib/state.js";
 import { mkdir, readFile, writeFile, rm, readdir, rename } from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import { Readable } from "node:stream";
@@ -98,7 +99,7 @@ export function createObjectStore(backend, { stagingDir, hotBelowBytes = 128 * 1
   async function stagedSegs(id) { try { return (await readdir(sp(id, "seg"))).filter((f) => /^\d+$/.test(f)).map(Number).sort((a, b) => a - b); } catch { return []; } }
   function track(id, m) {
     ix.index(id, m);
-    if (m) sweepInfo.set(id, { state: m.state, expires_at: m.expires_at ?? 0, purge_after: m.purge_after ?? 0, legal_hold: !!m.legal_hold, trash_until: m.state === "stored" ? (m.file_state?.trash?.until ?? 0) : 0 }); else sweepInfo.delete(id);
+    if (m) sweepInfo.set(id, { state: m.state, expires_at: m.expires_at ?? 0, purge_after: m.purge_after ?? 0, legal_hold: !!m.legal_hold, trash_until: m.state === "stored" && m.file_state?.trash ? m.file_state.trash.until + TRASH_GRACE_MS : 0, unreg_until: m.state === "stored" && m.needs_registration && !m.registered ? m.unregistered_until ?? 0 : 0 }); else sweepInfo.delete(id);
   }
   const getJson = async (key) => { const b = await backend.get(key); return b ? JSON.parse(new TextDecoder().decode(b)) : null; };
   const putJson = (key, v) => backend.putSmall(key, new TextEncoder().encode(typeof v === "string" ? v : JSON.stringify(v)), "application/json");
@@ -225,13 +226,14 @@ export function createObjectStore(backend, { stagingDir, hotBelowBytes = 128 * 1
     // minute-by-minute sweep does not read every record from the bucket.
     sweepCandidates(t) {
       const out = [];
-      for (const [id, e] of sweepInfo) if ((e.state === "uploading" && e.expires_at < t) || (e.state === "deleted" && e.purge_after <= t && !e.legal_hold) || (e.trash_until && e.trash_until <= t)) out.push(id);
+      for (const [id, e] of sweepInfo) if ((e.state === "uploading" && e.expires_at < t) || (e.state === "deleted" && e.purge_after <= t && !e.legal_hold) || (e.trash_until && e.trash_until <= t) || (e.unreg_until && e.unreg_until <= t)) out.push(id);
       return out;
     },
     async getAccount(tipId) { return getJson(K.acct(tipId)); },
     async putAccount(tipId, rec) { await putJson(K.acct(tipId), rec); },
     async getTombstone(id) { return getJson(K.tomb(safeId(id))); },
     async putTombstone(id, t) { await putJson(K.tomb(safeId(id)), t); },
+    async deleteTombstone(id) { await backend.del(K.tomb(safeId(id))); },
     async usedBytes(tipId) { return ix.ownerObjects(tipId).reduce((a, e) => a + e.bytes, 0); },
     async exists(id) { return !!(await this.getMeta(id)); },
   };

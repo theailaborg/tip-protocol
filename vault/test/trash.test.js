@@ -15,7 +15,7 @@ import { change as CHANGE } from "../lib/signed.js";
 import { initialState, apply, TRASH_MS, RESTORE_CUTOFF_MS, servesTo, erases } from "../lib/state.js";
 import { randomBytes } from "../lib/util.js";
 
-let offset = 0;
+let offset = 0, coordOffset = 0;
 const clock = () => Date.now() + offset;
 const book = identityBook();
 const auditSig = sig.keygen(), auditKem = kem.keygen();
@@ -26,7 +26,7 @@ const placesCfg = net.places.map((p, i) => ({ id: p.id, url: p.url, region: ["us
 const coordDir = await mkdtemp(join(tmpdir(), "tip-vault-trash-"));
 // Asked for three copies with no code-level cap: the service keeps two.
 const RELAY = "relay-token-trash";
-const coord = await createCoordinator({ relayTokenSha256: (await import("node:crypto")).createHash("sha256").update(RELAY).digest("hex"), dataDir: coordDir, copies: 3, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, now: clock, eraseFrom: 0, requireTicket: true });
+const coord = await createCoordinator({ relayTokenSha256: (await import("node:crypto")).createHash("sha256").update(RELAY).digest("hex"), dataDir: coordDir, copies: 3, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, now: () => clock() + coordOffset, eraseFrom: 0, requireTicket: true });
 const C = { url: `http://127.0.0.1:${coord.port}`, aud: "audit" };
 test.after(async () => { await coord.close(); await net.stop(); await rm(coordDir, { recursive: true, force: true }); });
 
@@ -193,12 +193,12 @@ test("day 30: every place deletes on the signed date by itself, the audit servic
     await coord.auditAll().catch(() => {}); await coord.auditAll().catch(() => {});
     const soon = (await noticesOf(ana)).filter((n) => n.kind === "trash_soon" && n.object_id === id);
     assert.equal(soon.length, 1); assert.equal(soon[0].until, until);
-    offset = until - Date.now() - 60e3;
+    offset = until - Date.now() + TRASH_GRACE_MS - 60e3;
     for (const P of places) { await P.gw.sweep(); assert.equal((await P.gw.store.getMeta(id)).state, "stored", "not a minute early"); }
-    offset = until - Date.now() + 1000;
+    offset = until - Date.now() + TRASH_GRACE_MS + 1000;
     for (const P of places) {
       await P.gw.sweep(); await P.gw.sweep();
-      const mt = await P.gw.store.getMeta(id); assert.equal(mt.state, "deleted"); assert.ok(mt.purge_after > until);
+      const mt = await P.gw.store.getMeta(id); assert.equal(mt.state, "deleted"); assert.ok(mt.purge_after > until + TRASH_GRACE_MS);
       const t = await P.gw.store.getTombstone(id); assert.equal(t.trash, true);
     }
     await coord.auditAll().catch(() => {});
@@ -226,4 +226,109 @@ test("a forged trash change sent straight to a place is refused (changes come on
   await shareTo(ana, places, id, eve);
   await refused(() => eve.client.trash({ coord: C, id }), /.+/);
   assert.equal((await status(ana, id)).file.trash, null);
+});
+
+// ---- Review 2026-12-19: each finding is tried as an attack.
+import { tombstone as TOMB } from "../lib/signed.js";
+import { isRemovalOnly, TRASH_GRACE_MS } from "../lib/state.js";
+import { PLACE_FEATURES } from "../server/gateway.js";
+
+test("finding 1: a backdated or undated direct deletion with a normal session is refused at every place", async () => {
+  const { up, places } = await store(ana, randomBytes(7000));
+  const id = up.object_id;
+  for (const at of [-1, 0, Date.now() - 3600e3, Date.now() + 3600e3, "now"]) {
+    const t = TOMB.sign({ t: "tip-vault-tombstone", v: 1, object_id: id, owner: ana.tipId, at }, ana.dev.secretKey);
+    for (const P of places) await refused(() => ana.client.call(P, "DELETE", `/v1/vault/objects/${id}`, { tombstone: t }), /dated now|fresh fingerprint/);
+  }
+  for (const P of places) assert.equal((await P.gw.store.getMeta(id)).state, "stored");
+  // Even with the fresh check, a deletion must be dated now.
+  const er = await eraser(ana);
+  for (const at of [Date.now() - 3600e3, Date.now() + 3600e3]) {
+    const t = TOMB.sign({ t: "tip-vault-tombstone", v: 1, object_id: id, owner: ana.tipId, at }, ana.dev.secretKey);
+    for (const P of places) await refused(() => er.call(P, "DELETE", `/v1/vault/objects/${id}`, { tombstone: t }), /dated now/);
+  }
+  for (const P of places) assert.equal((await P.gw.store.getMeta(id)).state, "stored");
+});
+
+test("finding 2: a restore that reaches a place after its sweep brings the file back there", async () => {
+  const data = randomBytes(12_000);
+  const { up, places } = await store(ana, data);
+  const id = up.object_id;
+  await ana.client.trash({ coord: C, id });
+  // As if this place's sweep had already run (its clock ahead, or the restore late).
+  const P = places[0], mt = await P.gw.store.getMeta(id);
+  await P.gw.store.putTombstone(id, { history_seq: mt.file_state.trash.seq, trash: true, at: Date.now(), owner: mt.owner });
+  mt.state = "deleted"; mt.purge_after = Date.now() + 7 * 86400e3; await P.gw.store.putMeta(id, mt);
+  assert.equal(await reads(ana, P, id, ana.session.owner), false);
+  await ana.client.restore({ coord: C, id });
+  const back = await P.gw.store.getMeta(id);
+  assert.equal(back.state, "stored"); assert.equal(back.purge_after, undefined); assert.equal(await P.gw.store.getTombstone(id), null);
+  assert.ok(await reads(ana, P, id, ana.session.owner));
+});
+
+test("finding 2 and 7: places keep the bytes a day past the date, but serve nobody once it passes", async () => {
+  const { up, places } = await store(ana, randomBytes(5000));
+  const id = up.object_id;
+  await ana.client.trash({ coord: C, id });
+  const st = (await places[0].gw.store.getMeta(id)).file_state, until = st.trash.until;
+  assert.equal(servesTo(st, ana.tipId, until - 1), true);
+  assert.equal(servesTo(st, ana.tipId, until), false, "the owner is not served once the date passes");
+  try {
+    offset = until - Date.now() + TRASH_GRACE_MS - 60e3;
+    for (const P of places) { await P.gw.sweep(); assert.equal((await P.gw.store.getMeta(id)).state, "stored", "kept through the grace day"); }
+    offset = until - Date.now() + TRASH_GRACE_MS + 1000;
+    for (const P of places) { await P.gw.sweep(); assert.equal((await P.gw.store.getMeta(id)).state, "deleted"); }
+  } finally { offset = 0; }
+});
+
+test("finding 3: Trash is refused while any copy sits on a place that does not know it", async () => {
+  const saved = [...PLACE_FEATURES]; PLACE_FEATURES.splice(PLACE_FEATURES.indexOf("trash"), 1);
+  const dir3 = await mkdtemp(join(tmpdir(), "tip-vault-trash-old-"));
+  const c3 = await createCoordinator({ dataDir: dir3, copies: 2, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, eraseFrom: 0 });
+  try {
+    const C3 = { url: `http://127.0.0.1:${c3.port}`, aud: "audit" };
+    const data = randomBytes(4000);
+    const up = await ana.client.upload({ place: net.places[1], slot: 0, length: data.length, readData: rd(data), recipients: [ana.session.owner], getTicket: (id) => ana.client.ticket({ coord: C3, id, placeId: "place-1" }) });
+    await ana.client.call(C3, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-1", slot: 0 }, want: 2, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey, up.object_id, ana.tipId) });
+    await refused(() => ana.client.trash({ coord: C3, id: up.object_id }), /not available on every storage place/);
+    assert.equal((await (await fetch(C3.url + "/v1/coord/health")).json()).features.trash, false);
+  } finally { PLACE_FEATURES.length = 0; PLACE_FEATURES.push(...saved); await c3.close(); await rm(dir3, { recursive: true, force: true }); }
+});
+
+test("finding 4: a tombstone learnt from a place counts only with the erase scope", async () => {
+  const { up } = await store(ana, randomBytes(3000));
+  const o = await coord.load(up.object_id);
+  const t = TOMB.sign({ t: "tip-vault-tombstone", v: 1, object_id: up.object_id, owner: ana.tipId, at: Date.now() }, ana.dev.secretKey);
+  await assert.rejects(coord.applyTombstone(o, t, ana.cert), /Tombstone refused/);
+  assert.equal((await coord.load(up.object_id)).tombstoned, false);
+});
+
+test("finding 5: an expired ticket never opens a second place, a long upload still registers, an unregistered file expires", async () => {
+  const data = randomBytes(6000);
+  let id = null;
+  const up = await ana.client.upload({ place: net.places[0], slot: 0, length: data.length, readData: rd(data), recipients: [ana.session.owner], getTicket: async (x) => { id = x; return ana.client.ticket({ coord: C, id: x, placeId: "place-0" }); } });
+  try {
+    coordOffset = 2 * 3600e3; // the ticket's hour is over
+    await assert.rejects(coord.issueTicket(ana.tipId, id, "place-1"), /another place/);
+    const o = await coord.register({ owner: ana.tipId, object_id: id, primary: { place_id: "place-0", slot: 0 }, want: 2, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey, id, ana.tipId) });
+    assert.equal(o.copies.length, 2);
+  } finally { coordOffset = 0; }
+  assert.equal((await net.places[0].gw.store.getMeta(id)).registered, true);
+  // Uploaded with a ticket and never registered: the place lets it go after 7 days.
+  let id2 = null;
+  await ana.client.upload({ place: net.places[2], slot: 0, length: data.length, readData: rd(data), recipients: [ana.session.owner], getTicket: async (x) => { id2 = x; return ana.client.ticket({ coord: C, id: x, placeId: "place-2" }); } });
+  try {
+    offset = 6 * 86400e3; await net.places[2].gw.sweep(); assert.ok(await net.places[2].gw.store.getMeta(id2));
+    offset = 7 * 86400e3 + 60e3; await net.places[2].gw.sweep(); assert.equal(await net.places[2].gw.store.getMeta(id2), null);
+  } finally { offset = 0; }
+});
+
+test("finding 6 and 7: a restore uses the creator's reserve; only the asker or the creator cancels a restore", async () => {
+  const st0 = await initialState({ objectId: "obj-2", creator: "tip://id/US-a800000000000001", header: { stanzas: [] } });
+  assert.equal(isRemovalOnly(st0, { by: st0.creator, ops: [{ op: "restore" }] }), true);
+  const st = { ...st0, owners: { ...st0.owners, "tip://id/US-b800000000000002": { added_by: st0.creator, kind: "person", at: 1 }, "tip://id/US-d800000000000004": { added_by: st0.creator, kind: "person", at: 1 } }, trash: { by: st0.creator, at: 10, seq: 1, until: 10 + TRASH_MS }, restore: { requested_by: "tip://id/US-b800000000000002", seq: 2, at: 20 }, seq: 2 };
+  const ch = (by) => ({ change: { body: { t: "tip-vault-change", v: 1, object_id: "obj-2", seq: 3, prev: st.head, by, at: 30, ops: [{ op: "restore-cancel" }] } } });
+  await assert.rejects(apply(st, ch("tip://id/US-d800000000000004"), null, { headers: false }), /only the owner who asked/);
+  assert.equal((await apply(st, ch("tip://id/US-b800000000000002"), null, { headers: false })).state.restore, null);
+  assert.equal((await apply(st, ch(st0.creator), null, { headers: false })).state.restore, null);
 });

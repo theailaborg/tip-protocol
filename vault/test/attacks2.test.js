@@ -72,10 +72,14 @@ test("R2-H2: an expired device key cannot backdate a deletion or a change", asyn
   await assert.rejects(svc.call(P, "POST", `/v1/vault/objects/${up.object_id}/changes`, { entries: [{ change: ch, cert: oldCert, seq: await sequence(ch, auditSig.secretKey, Date.now()) }] }), /long after it was made/);
   // Even ordered at its own (old) time, it predates the file, so it is refused.
   await assert.rejects(svc.call(P, "POST", `/v1/vault/objects/${up.object_id}/changes`, { entries: [{ change: ch, cert: oldCert, seq: await sequence(ch, auditSig.secretKey, longAgo + 1000) }] }), /before the file was stored/);
-  // A real deletion dated 6 days back: the purge clock still starts when the place receives it.
+  // A device's own deletion dated 6 days back is refused (review 2026-12-19, finding 1: a
+  // backdated deletion could slip under the date the fresh check starts).
   const before = Date.now();
   const back = TOMB.sign({ t: "tip-vault-tombstone", v: 1, object_id: up.object_id, owner: ana.tipId, at: before - 6 * 24 * 3600e3 }, ana.dev.secretKey);
-  const res = await ana.client.call(P, "DELETE", `/v1/vault/objects/${up.object_id}`, { tombstone: back });
+  await assert.rejects(ana.client.call(P, "DELETE", `/v1/vault/objects/${up.object_id}`, { tombstone: back }), /dated now/);
+  // One dated now: the purge clock starts when the place receives it, a full delay.
+  const fresh = TOMB.sign({ t: "tip-vault-tombstone", v: 1, object_id: up.object_id, owner: ana.tipId, at: Date.now() }, ana.dev.secretKey);
+  const res = await ana.client.call(P, "DELETE", `/v1/vault/objects/${up.object_id}`, { tombstone: fresh });
   assert.ok(res.purge_after >= before + 6.9 * 24 * 3600e3, "purge is a full delay after the place got it");
 });
 

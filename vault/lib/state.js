@@ -28,7 +28,7 @@ export const CREATOR_RESERVE_BYTES = 512 << 10;
 // removal (review B, CR-B-2).
 const REMOVALS = ["remove-owner", "unshare", "team-unlock", "ctid-unlink"];
 export const isRemovalOnly = (st, b) => Array.isArray(b?.ops) && b.ops.length > 0
-  && b.ops.every((o) => [...REMOVALS, "header"].includes(o?.op) || (["delete-request", "trash"].includes(o?.op) && (b.as ?? b.by) === st.creator))
+  && b.ops.every((o) => [...REMOVALS, "header", "restore"].includes(o?.op) || (["delete-request", "trash"].includes(o?.op) && (b.as ?? b.by) === st.creator))
   && b.ops.some((o) => o?.op !== "header");
 // History size, counted one way everywhere (places and the audit service): the length of the
 // JSON of every stored entry (change, certificate, order and header) (review B, CR-B-6).
@@ -47,6 +47,10 @@ export function historyRoom(st, b, bytes) {
 // clock runs a little ahead never deletes a file the audit service has just restored.
 export const TRASH_MS = 30 * 86400e3;
 export const RESTORE_CUTOFF_MS = 3600e3;
+// Places keep the bytes this long after the Trash date before they erase them, so a restore made
+// before the cutoff that reached a place late still brings the file back there. Nobody is served
+// the file in that time (servesTo below).
+export const TRASH_GRACE_MS = 86400e3;
 // Deleting for good needs a fresh fingerprint or face check: the change must be signed under a
 // short certificate with the "erase" scope, which the TIP-ID side issues only after that check
 // (lib/keys.js eraseCertBody). Enforced for changes dated from this time; null means not yet
@@ -98,7 +102,7 @@ export const canOpen = (st, tip) => !st.deleted && (isOwner(st, tip) || isReader
 // Who a place serves the file to right now. While it is in Trash only its owners (and editors of
 // an owning organization) can open it; people it was shared with keep their access, unused,
 // until it is restored. canOpen still decides whose own locks are kept.
-export const servesTo = (st, tip) => canOpen(st, tip) && (!st.trash || isOwner(st, tip) || !!teamLock(st, tip));
+export const servesTo = (st, tip, now = null) => canOpen(st, tip) && (!st.trash || ((isOwner(st, tip) || !!teamLock(st, tip)) && !(now != null && now >= st.trash.until)));
 // A change that deletes a file for good: the creator's own deletion, or a second owner's approval
 // of a request that did not ask for Trash.
 export const erases = (st, b) => Array.isArray(b?.ops) && b.ops.some((o) => (o?.op === "delete-request" && !o.trash && (b.as ?? b.by) === st.creator)
@@ -249,6 +253,8 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
       }
       case "restore-cancel": {
         if (!s.restore) bad("no restore is waiting");
+        // The owner who asked, or the creator; nobody else can keep blocking a restore.
+        if (actor !== s.restore.requested_by && actor !== s.creator) bad("only the owner who asked, or the creator, can cancel a restore");
         s.restore = null; break;
       }
       case "delete-approve": {
