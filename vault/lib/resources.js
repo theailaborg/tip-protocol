@@ -105,4 +105,4 @@ export async function resourceAt(kind, id, creator, log, at) {
 }
 
 // What a list shows: never the history, only the current state.
-export const resourceSummary = (s) => ({ kind: s.kind, id: s.id, creator: s.creator, seq: s.seq, head: s.head, parent: s.parent, name: s.name, key: s.key, created_at: s.created_at, trash: s.trash, current: s.current, versions: s.versions.length, ...(s.kind === "file" ? { current_at: s.versions.find((v) => v.object_id === s.current)?.at ?? null } : {}) });
+export const resourceSummary = (s) => ({ kind: s.kind, id: s.id, creator: s.creator, seq: s.seq, head: s.head, parent: s.parent, name: s.name, key: s.key, created_at: s.created_at, trash: s.trash, current: s.current, versions: s.versions.length, ...(s.kind === "file" ? { current_at: s.versions.find((v) => v.object_id === s.current)?.at ?? null, version_list: s.versions.map((v) => ({ object_id: v.object_id, at: v.at })) } : {}) });
