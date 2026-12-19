@@ -10,6 +10,11 @@ and how (content), and which agent acted on whose authority (the agent example).
 This example adds a fourth: **did the person shown or heard in this content
 agree to it?**
 
+The specification already draws this line. Section 24 rules a consent-based
+voice clone of a real person differently from a deepfake of a real person
+without consent. Nothing on a content record lets a checker tell the two apart.
+This example is one way to make that checkable.
+
 It uses two small signed records, both signed by a person's own TIP-ID key:
 
 | Record | What the person is saying |

@@ -6,6 +6,23 @@ The envelope, canonical JSON, digest and signature follow
 [`examples/agentic-provenance/SPEC.md`](../agentic-provenance/SPEC.md)
 sections 1 and 2, with TIP's own `shared/crypto.js`.
 
+## Where this meets the specification
+
+The specification already treats consent as something that matters. Section 24
+(Edge Case Rulings for Origin Classification) has these two rows:
+
+| Case | Recommended origin |
+|---|---|
+| AI voice cloning of a real person (consent-based) | AA |
+| Deepfake of a real person without consent | AG, and a prohibited use |
+
+Today that consent is a rule for people to follow. A content record carries
+nothing a checker can test, so the two rows cannot be told apart from the
+record. A consent record is one way to make that difference checkable.
+
+The `making` table in section 2 follows the same rulings: consent to a
+synthetic depiction fits AA, and consent to a recording does not fit AG.
+
 ## 1. Envelope
 
 ```json
@@ -243,9 +260,14 @@ exists cannot be attached to it. The same lookup as 7.4 would cover this.
 2. Should an objection need a minimum verification tier from the objector?
 3. People who cannot sign for themselves: children, people who have died,
    people with no TIP-ID.
-4. A content record can name another person as an author without that person
-   signing. A real co-signature on content records would serve both authorship
-   and consent.
+4. Author co-signatures are specified (`docs/CONTENT_SIGNING.md` sections 5
+   and 10: `signed: true` with `co_signatures[]`) but, as the changelog says,
+   not implemented. The node refuses an author entry that claims one
+   (`author_cosignature_missing`), so today a content record names other people
+   as authors without their signature. Once co-signatures exist, a person shown
+   could co-sign the content record the same way, which would also bind their
+   consent to the origin code. It would still need a role that means "shown"
+   and not "author", and a way to withdraw.
 5. Whether an objection should be able to start a dispute.
 
 ## 9. Test vectors
