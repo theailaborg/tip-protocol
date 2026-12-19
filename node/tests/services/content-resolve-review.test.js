@@ -28,6 +28,7 @@ const { createContentService } = require(path.join(SRC, "services", "content-ser
 const {
   TX_TYPES, PRESCAN_REVIEW_STATES, CONTENT_STATUS,
 } = require(path.join(SHARED, "constants"));
+const { CONTENT_GRACE } = require(path.join(SHARED, "protocol-constants"));
 
 beforeAll(async () => { await initCrypto(); });
 
@@ -63,7 +64,10 @@ function _setup() {
   return { dag, service };
 }
 
-function _seedContent(dag, { status = CONTENT_STATUS.REGISTERED, origin_code = "OH", ctid = CTID } = {}) {
+function _seedContent(dag, {
+  status = CONTENT_STATUS.REGISTERED, origin_code = "OH", ctid = CTID,
+  prescan_tier = "high", registeredAtMs = nowMs(), prescanCompletedAtMs,
+} = {}) {
   dag.saveContent({
     ctid, origin_code,
     content_hash: "ab".repeat(32),
@@ -71,8 +75,11 @@ function _seedContent(dag, { status = CONTENT_STATUS.REGISTERED, origin_code = "
     authors: [{ tip_id: CREATOR, tip_id_type: "personal" }],
     attribution_mode: "self", extras: {}, cna_version: "CNA-2.2",
     status,
-    prescan_flagged: true, prescan_probability: 0.95, prescan_tier: "high", override: true,
-    registered_at: nowMs(),
+    prescan_flagged: true, prescan_probability: 0.95, prescan_tier, override: true,
+    ...(prescanCompletedAtMs !== undefined
+      ? { prescan_status: "completed", prescan_completed_at: prescanCompletedAtMs }
+      : {}),
+    registered_at: registeredAtMs,
     registered_urls: [], tx_id: shake256(`c:${CTID}`),
   });
 }
@@ -214,5 +221,33 @@ describe("content-service.resolve — review_history + consensus", () => {
     _seedContent(fx.dag, { origin_code: "OH" });
     const out = await fx.service.resolve(CTID);
     expect(out.prescan.review_applicable).toBe(true);
+  });
+
+  // The window the content page shows must be the one the reviewer trigger
+  // and canUpdateOrigin count: from the scan verdict, not from registration.
+  test("slow scan, HIGH: decision_window_ends_at is prescan_completed_at + 48h", async () => {
+    const fx = _setup();
+    const registeredAtMs = nowMs() - 10 * 3600000;
+    const prescanCompletedAtMs = nowMs() - 2 * 3600000;
+    _seedContent(fx.dag, { registeredAtMs, prescanCompletedAtMs });
+    const out = await fx.service.resolve(CTID);
+    expect(out.prescan.decision_window_ends_at).toBe(prescanCompletedAtMs + CONTENT_GRACE.FLAGGED_MS);
+  });
+
+  test("slow scan, ELEVATED: decision_window_ends_at is prescan_completed_at + 24h", async () => {
+    const fx = _setup();
+    const registeredAtMs = nowMs() - 10 * 3600000;
+    const prescanCompletedAtMs = nowMs() - 2 * 3600000;
+    _seedContent(fx.dag, { registeredAtMs, prescanCompletedAtMs, prescan_tier: "elevated" });
+    const out = await fx.service.resolve(CTID);
+    expect(out.prescan.decision_window_ends_at).toBe(prescanCompletedAtMs + CONTENT_GRACE.UNFLAGGED_MS);
+  });
+
+  test("no verdict time on the row: decision_window_ends_at falls back to registered_at + 48h", async () => {
+    const fx = _setup();
+    const registeredAtMs = nowMs() - 10 * 3600000;
+    _seedContent(fx.dag, { registeredAtMs });
+    const out = await fx.service.resolve(CTID);
+    expect(out.prescan.decision_window_ends_at).toBe(registeredAtMs + CONTENT_GRACE.FLAGGED_MS);
   });
 });

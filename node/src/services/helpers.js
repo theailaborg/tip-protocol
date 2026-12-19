@@ -320,6 +320,10 @@ function createTxSubmitter(consensusRef) {
  * @param {Object} preScan         Output of preScanContent().
  * @param {string} originCode      The declared origin (OH / AA / AG / MX).
  * @param {string} registeredAt    ISO timestamp of registration.
+ * @param {number} [prescanCompletedAt]  When the scan verdict landed. The
+ *                                 window runs from it, as the reviewer
+ *                                 trigger and canUpdateOrigin count it;
+ *                                 from registeredAt when absent.
  * @param {boolean} [originChanged]  True if the creator has already
  *                                 updated the origin since registration —
  *                                 we drop CHANGE_ORIGIN from
@@ -327,7 +331,7 @@ function createTxSubmitter(consensusRef) {
  *                                 suppress the prescan warning banner.
  * @returns {Object} structured descriptor (see fields above).
  */
-function buildPrescanDescriptor({ preScan, originCode, registeredAt, originChanged = false }) {
+function buildPrescanDescriptor({ preScan, originCode, registeredAt, prescanCompletedAt, originChanged = false }) {
   const tier = preScan?.tier || PRESCAN_TIERS.LOW;
   // Only a post still declared human-made can be sent to a reviewer; the
   // scan of a self-disclosed AA/AG/MX post is information, never a warning.
@@ -353,6 +357,8 @@ function buildPrescanDescriptor({ preScan, originCode, registeredAt, originChang
   }
 
   const registeredMs = registeredAt ? registeredAt : nowMs();
+  // A slow scan lands well after registration; the window starts then.
+  const windowStartMs = Number.isFinite(prescanCompletedAt) ? prescanCompletedAt : registeredMs;
 
   // Helper — once the creator has already self-corrected, change_origin
   // is no longer a meaningful action (you can keep updating origins, but
@@ -372,7 +378,7 @@ function buildPrescanDescriptor({ preScan, originCode, registeredAt, originChang
     return {
       ...base,
       decision_window_ms: ms,
-      decision_window_ends_at: registeredMs + ms,
+      decision_window_ends_at: windowStartMs + ms,
       actions_available: buildActions([PRESCAN_ACTIONS.KEEP, PRESCAN_ACTIONS.CHANGE_ORIGIN]),
       consequence_if_confirmed: PRESCAN_CONSEQUENCES.NONE,
       next_step_if_kept: PRESCAN_NEXT_STEPS.NONE,
@@ -384,7 +390,7 @@ function buildPrescanDescriptor({ preScan, originCode, registeredAt, originChang
   return {
     ...base,
     decision_window_ms: ms,
-    decision_window_ends_at: registeredMs + ms,
+    decision_window_ends_at: windowStartMs + ms,
     actions_available: buildActions([PRESCAN_ACTIONS.KEEP, PRESCAN_ACTIONS.CHANGE_ORIGIN, PRESCAN_ACTIONS.RETRACT]),
     consequence_if_confirmed: tier === PRESCAN_TIERS.CRITICAL
       ? PRESCAN_CONSEQUENCES.SIGNIFICANT_PENALTY
