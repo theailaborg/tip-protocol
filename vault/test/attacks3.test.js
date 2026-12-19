@@ -155,9 +155,9 @@ test("R3-6: repeated shares make one notice; one sender cannot push out other no
   const list = await coord.notices(h2.tipId);
   assert.ok(list.filter((n) => n.by === mal.tipId).length <= 20);
   assert.ok(list.some((n) => n.by === ana.tipId && n.object_id === a.id), "Ana's notice is still there");
-  const before = (await readdir(join(coordDir, "notices"))).length;
+  const before = coord.repo.db.prepare("SELECT COUNT(*) AS n FROM person_docs WHERE kind = 'notices-h'").get().n;
   await mal.client.share({ coord: C, places: m.places, id: m.id, identity: mal.session.owner, recipientTipId: "tip://id/US-0000000000000bad", recipientKemPub: kem.keygen().publicKey });
-  assert.equal((await readdir(join(coordDir, "notices"))).length, before, "no notice file for a TIP-ID that does not exist");
+  assert.equal(coord.repo.db.prepare("SELECT COUNT(*) AS n FROM person_docs WHERE kind = 'notices-h'").get().n, before, "no notices kept for a TIP-ID that does not exist");
 });
 
 // R3-7: one place is the owner's choice. When
