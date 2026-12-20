@@ -229,6 +229,10 @@ describe("committee-change window", () => {
     expect(2 * top(0) + 2).toBe(20 + LEAD - ((20 + LEAD) % 2));
     expect(det.canDecideWave((40 + LEAD - 2) / 2, 40)).toBe(true);
     expect(det.canDecideWave((40 + LEAD) / 2, 40)).toBe(false);
+    // An odd committed round (markOrderedUpTo can set one): the vote round, not the propose
+    // round, must fit. A rotation committed at 42 takes effect at 42 + LEAD at the earliest.
+    expect(det.canDecideWave((40 + LEAD) / 2, 41)).toBe(false);
+    expect(det.canDecideWave((40 + LEAD) / 2 - 1, 41)).toBe(true);
   });
 });
 
