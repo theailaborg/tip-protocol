@@ -24,6 +24,7 @@ const { generatePhrase, encryptPrivateKey, datePassword } = require(path.join(SH
 const { initCrypto, generateMLDSAKeypair } = require(path.join(SHARED, "crypto"));
 const { verifyPayload } = require(path.resolve(__dirname, "../../src/schemas/_common"));
 const { KEY_FILE_EXPORT } = require(path.join(SHARED, "constants"));
+const { writePartnerReadme, NETWORK_LINE_MAINNET, NETWORK_LINE_TEST } = require(path.join(SCRIPTS, "partner-readme"));
 
 const TIP_ID = "tip://id/IN-0123456789abcdef";
 const VP_ID = "tip://vp/US-fedcba9876543210";
@@ -195,7 +196,11 @@ describe("org-key-handover, with the node's files on the same link", () => {
     await expect(handOverKeyFile(withNode(), { lookup: onChain(), lookupNode: nodeOnChain(), send }))
       .rejects.toThrow(/test-network metrics token/);
     fs.writeFileSync(path.join(dir, "genesis.json"), "{\"genesis_hash\":\"1b8e44f3\"}");
+    writePartnerReadme(dir);
     const r = await handOverKeyFile(withNode(), { lookup: onChain(), lookupNode: nodeOnChain(), send });
     expect(r.nodeFiles).toContain("genesis.json");
+    const readme = send.mock.calls[0][1].node_files.find((f) => f.name === "README.md").content;
+    expect(readme.split("\n")).toContain(NETWORK_LINE_TEST);
+    expect(readme.split("\n")).not.toContain(NETWORK_LINE_MAINNET);
   });
 });

@@ -39,6 +39,7 @@ const { readKeyFile, isPhraseKeyFile } = require("../shared/key-file");
 const { toIso } = require("../shared/time");
 const recoveryHandover = require("./vp-recovery-handover");
 const { getJson } = require("./vp-lab-ledger");
+const { NETWORK_LINE_MAINNET, NETWORK_LINE_TEST } = require("./partner-readme");
 
 const NODE_KEY_RE = /^tip-node-[0-9a-f]{16}\.tip\.json$/;
 
@@ -81,7 +82,13 @@ function collectNodeFiles(nodeDir) {
     const p = path.join(root, name);
     if (fs.existsSync(p)) files.push({ name, content: fs.readFileSync(p, "utf8") });
   }
-  return { files, nodeId, envText, test: files.some((f) => f.name === "genesis.json") };
+  const test = files.some((f) => f.name === "genesis.json");
+  // The README is written naming mainnet; a test handover carries the test genesis.
+  const readme = files.find((f) => f.name === "README.md");
+  if (test && readme) {
+    readme.content = readme.content.split("\n").map((l) => (l === NETWORK_LINE_MAINNET ? NETWORK_LINE_TEST : l)).join("\n");
+  }
+  return { files, nodeId, envText, test };
 }
 
 function checkNodeEnv(envText, test) {
