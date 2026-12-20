@@ -32,8 +32,10 @@ consensus, schema or node change)
   with `--node-dir`, the node key, node.env and the partner README, never a genesis (VP 3.36.0 carries
   them). It tells mainnet from the test network by the chain's genesis hash, which sets the README's
   network line and keeps a test metrics token off mainnet. It checks the words, the organization and
-  its node on chain and the node.env secrets first, then deletes the local key file; `register-org.js --no-handover` prints the next commands. The
-  partner README says everything arrives on that link and nothing is to be shared with anyone.
+  its node on chain, and that node.env names this node, reads its key from `genesis-data/backups/`
+  (`register-node.js --production`) and carries its secrets, then deletes the local key file;
+  `register-org.js --no-handover` prints the next commands, `--partner` included. The partner README
+  says everything arrives on that link and nothing is to be shared with anyone.
 
 **Node 2.9.29: a held media allowance is given back when an upload ends without a record** (upload path only, no consensus change, no activation date)
 
