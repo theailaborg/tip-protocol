@@ -44,6 +44,7 @@ const {
 } = require("./certificate-codec");
 const { encode, decode, bytesToHex, hexToBytes } = require("../network/proto");
 const { createCertGate } = require("./cert-gate");
+const { hasParentQuorum } = require("./parent-quorum");
 const { getLogger } = require("../logger");
 
 const log = getLogger("tip.narwhal");
@@ -538,12 +539,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   // Bullshark's safety rests on every cert referencing a quorum of the previous round's committee:
   // that overlap is what lets each later anchor reach every anchor some node committed directly.
   function _hasParentQuorum(round, parents) {
-    const committee = new Set(_getCommittee(round - 1));
-    const authors = new Set();
-    for (const p of parents) {
-      if (p && p.round === round - 1 && committee.has(p.author_node_id)) authors.add(p.author_node_id);
-    }
-    return authors.size >= computeQuorum(committee.size);
+    return hasParentQuorum(round, parents, _getCommittee);
   }
 
   // Newest round this node can seal in: one past the newest round holding a committee quorum of certs.
@@ -1325,7 +1321,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       _roundCertificates.set(cert.author_node_id, cert);
       _tryAdvanceRound();
     } else if (cert.round < _currentRound && cert.round > 0 && onCommit) {
-      if (cert.round === _currentRound - 1) _tryCreateCertificate();
+      // A parent for our own waiting seal (the parent wait exists only from the activation).
+      if (cert.round === _currentRound - 1 && _roundRulesActive()) _tryCreateCertificate();
       // Late-cert anchor re-trigger.
       //
       // Quorum for round-advance (2f+1 of committee) can be met before all

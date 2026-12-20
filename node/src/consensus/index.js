@@ -24,6 +24,7 @@ const { createRotationCoordinator } = require("./rotation-coordinator");
 const { createCommitHandler } = require("./commit-handler");
 const { createSyncHandler } = require("../sync/sync-handler");
 const { createCertGate } = require("./cert-gate");
+const { parentQuorumRefusal } = require("./parent-quorum");
 const { createBackfill } = require("./backfill");
 const { createCryptoPool } = require("../lib/crypto-pool");
 const { collectTxSignatureInputs } = require("../schemas/_common");
@@ -43,7 +44,7 @@ const { createPrescanReviewTrigger } = require("./prescan-review-trigger");
 const { createPrescanCompletionTrigger } = require("./prescan-completion-trigger");
 const { createTxSubmitter } = require("../services/helpers");
 const { nowMs } = require("../../../shared/time");
-const { LOCALLY_VERIFIED_TX_CACHE_CAP, STATE_ROOT_INTEGRITY_CHECK_MS } = require("../../../shared/constants");
+const { LOCALLY_VERIFIED_TX_CACHE_CAP, STATE_ROOT_INTEGRITY_CHECK_MS, DETERMINISTIC_COMMIT_ACTIVATION_MS } = require("../../../shared/constants");
 const jury = require("../jury");
 const { CONSENSUS } = require("../../../shared/protocol-constants");
 const { encode, decode } = require("../network/proto");
@@ -206,6 +207,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
     preVerifyTxs: (txs) => _preVerifyIncomingTxs(txs),
     onCertSyncRequest: (peerId, fromRound) => { if (snapshotHandlerForRetention) snapshotHandlerForRetention.advanceCertPin(peerId, fromRound); },
     verifyCert: (cert) => certGate.verify(cert),
+    admitCert: (cert) => _admitCert(cert),
   });
 
   // ── Create snapshot handler (§14 state-snapshot fast-sync) ─────────────────
@@ -318,6 +320,14 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
     getNodeKey: (nId) => getNodeKey(dag, nId),
     cryptoPool,
   });
+  // The parent-quorum rule gossip applies (narwhal), applied on the pulled paths too.
+  const _parentRuleFromMs = Number.isFinite(config.deterministicCommitActivationMs)
+    ? config.deterministicCommitActivationMs : DETERMINISTIC_COMMIT_ACTIVATION_MS;
+  const _admitCert = (cert) => parentQuorumRefusal(cert, {
+    getCertificate: (h) => dag.getCertificate(h),
+    committeeAt: getCommittee,
+    activationMs: _parentRuleFromMs,
+  });
 
   // Pre-verify gossip-batch txs on the pool at arrival (a round before commit),
   // feeding the API path's consume-once registry. Sync verify was 98% of per-tx
@@ -388,6 +398,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
   const snapshotHandler = createSnapshotHandler({
     dag, network, isAuthorizedPeer, bullshark, narwhal,
     verifyCert: (cert) => certGate.verify(cert),
+    admitCert: (cert) => _admitCert(cert),
     // Called synchronously inside snapshot-handler, right after narwhal.markSnapshotInstalled,
     // so alignToSnapshot + resetBftTimeFloor fire before any anti-entropy tick can
     // re-detect a stale deferred commit or BFT-time violation (SI-2 / CI-1). The boundary is
