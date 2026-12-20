@@ -62,6 +62,7 @@ function loadTree(repoRoot) {
   };
 }
 
+let _dbSeq = 0;   // unique SQLite file names within a run
 const T0 = require("../../../shared/protocol-constants").CONSENSUS.BFT_TIME_GENESIS_MS + 1000; // just past the genesis floor
 const getNodeKey = (dag, nodeId) => (dag.getNode(nodeId)?.public_key || null);
 
@@ -351,7 +352,7 @@ function createInProcessCluster({ nodeCount = 3, committeeSize = nodeCount, acti
   const committeeIds = all.slice(0, committeeSize).map((m) => m.nodeId);
   const optsFor = (i) => ({
     activationMs, committee,
-    dbPath: dbDir ? path.join(dbDir, `n${i}-${Date.now()}-${Math.random().toString(36).slice(2)}.db`) : null,
+    dbPath: dbDir ? path.join(dbDir, `n${i}-${++_dbSeq}-${Math.random().toString(36).slice(2)}.db`) : null,
   });
   const nodes = all.map((m, i) => makeNode(m.nodeId, m, all, committeeIds, bus, rejections,
     (modsFor && modsFor(i)) || THIS_TREE, optsFor(i)));
@@ -478,7 +479,7 @@ function createInProcessCluster({ nodeCount = 3, committeeSize = nodeCount, acti
     try { old.dag.close(); } catch (_e) { /* ignore */ }
     const boundary = src.bullshark.lastCommittedRound();
     const index = src.bullshark.stats().consensusIndex;
-    const file = path.join(dbDir, `n${i}-snap-${Date.now()}-${Math.random().toString(36).slice(2)}.db`);
+    const file = path.join(dbDir, `n${i}-snap-${++_dbSeq}-${Math.random().toString(36).slice(2)}.db`);
     src.dag._store.db.prepare("VACUUM INTO ?").run(file);
     const db = new Database(file);
     const from = Math.max(1, boundary - (CONSENSUS.GC_DEPTH || 500));

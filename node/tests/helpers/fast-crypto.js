@@ -47,7 +47,7 @@ module.exports = function fastCrypto(actual) {
     verifyWithAlgorithm: (message, sig, pub) => verify(message, sig, pub),
     signWithAlgorithm: (message, priv) => sign(message, priv),
     signTransaction(tx, privateKeyHex) {
-      const t = tx.timestamp ? tx : { ...tx, timestamp: Date.now() };
+      const t = tx.timestamp ? tx : { ...tx, timestamp: require("../../../shared/time").nowMs() };
       const signed = { ...t, signature: sign(canonicalTx(t), privateKeyHex) };
       if (!signed.tx_id) signed.tx_id = computeTxId(signed);
       return signed;

@@ -35,6 +35,7 @@ const SRC = path.resolve(__dirname, "../../src");
 
 const { shake256, mldsaSign, canonicalJson, signTransaction, computeTxId } = require(path.join(SHARED, "crypto"));
 const { TX_TYPES } = require(path.join(SHARED, "constants"));
+const { nowMs } = require(path.join(SHARED, "time"));
 const { CONSENSUS } = require(path.join(SHARED, "protocol-constants"));
 const { thresholds } = require(path.join(SHARED, "quorum"));
 const { encode, decode } = require(path.join(SRC, "network", "proto"));
@@ -148,7 +149,7 @@ function endpointTx(cluster, i) {
   const data = { node_id: id, api_endpoint: `https://n${i}-${k}.example.com` };
   const body = {
     tx_type: TX_TYPES.NODE_ENDPOINT_UPDATED,
-    timestamp: Date.now() + (k % 1000),
+    timestamp: nowMs() + (k % 1000),
     prev: node.dag.prevFor(TX_TYPES.NODE_ENDPOINT_UPDATED, data),
     data,
   };
