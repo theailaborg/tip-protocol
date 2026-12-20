@@ -63,9 +63,10 @@ function createShadowDecider({
   // of a later certificate) needs both sets drawn from the same committee.
   votesAtVoteRound = false,
   maxWalkWaves = null,           // null: the shadow's stall bound; live use passes Infinity
-  // (anchorHash) => true when committing this anchor's chain commits no
-  // committee change (live use): lets the rule decide past canDecide's window
-  // when nothing inside the window can commit, instead of waiting forever.
+  // (anchorHash, wave) => true when committing this anchor's chain changes no
+  // committee the decision reads (live use): lets the rule decide past
+  // canDecide's window when nothing inside it can commit, instead of waiting
+  // for ever.
   extendWindow = null,
 }) {
   // wave -> { anchor: hash | null, leader, direct: boolean }
@@ -238,7 +239,7 @@ function createShadowDecider({
           if (undecided) { _metrics.shadow_undecided_waits++; return "wait"; }
           // Past the window only when the chain commits no committee change.
           if (gate) {
-            if (!gate(anchor.hash)) { _metrics.shadow_undecided_waits++; return "wait"; }
+            if (!gate(anchor.hash, w)) { _metrics.shadow_undecided_waits++; return "wait"; }
             _metrics.shadow_window_extensions++;
           }
           for (const sk of skipped) _record(sk.w, { anchor: null, leader: sk.leader, direct: false });

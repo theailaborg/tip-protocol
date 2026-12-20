@@ -90,8 +90,8 @@ const MUTATIONS = [
   ["seal-filter-off", "proposer references certificates that fail the parent rule", N,
     "      parentCerts = parentCerts.filter(p => parentQuorumRefusal(p, {", "      parentCerts = parentCerts.filter(p => true || parentQuorumRefusal(p, {"],
   ["anchor-parents-off", "decider accepts an anchor short of a parent quorum", B, "      requireParentQuorum: true,\n", "      requireParentQuorum: false,\n"],
-  ["window-extension-off", "no decision past the window when nothing inside it commits", B, "      extendWindow: (anchorHash) => _chainIsRotationFree(anchorHash),\n", "\n"],
-  ["window-extension-ungated", "past the window even when the chain commits a rotation", B, "        if (tx && tx.tx_type === TX_TYPES.COMMITTEE_ROTATION) return false;", "        if (false) return false;"],
+  ["window-extension-off", "no decision past the window when nothing inside it commits", B, "      extendWindow: (anchorHash, w) => _chainIsRotationFree(anchorHash, w),\n", "\n"],
+  ["window-extension-ungated", "past the window even when the chain commits a rotation", B, "        if (eff < earliestCommit + CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS) continue;\n        return false;", "        continue;"],
   ["park-no-gap", "a parked decided anchor hides its gap from the back-fill", B, "      _pendingAnchorCommit = { voteRound, anchorCert: leaderCert, missingHashes, timer, missingMinRound, parkedAt: nowMs(), det: true };", "      _pendingAnchorCommit = { voteRound, anchorCert: leaderCert, missingHashes, timer, det: true };"],
   ["restart-below-too", "restart also marks every certificate below the last old-rule anchor", B, "    _rebuildOrdered(anchor);\n    _lastCommittedRound = resumeRound;", "    _rebuildOrdered(anchor);\n    if (!underRule) for (let r = 1; r <= anchor.round; r++) for (const c of dag.getCertificatesByRound(r)) _orderedCertHashes.add(c.hash);\n    _lastCommittedRound = resumeRound;"],
 ];

@@ -206,7 +206,7 @@ describe("committee-change window", () => {
 describe("past the committee-change window", () => {
   // Waves 0 to 5: the vote-round certificates of waves 0 to 3 leave the anchor out (no votes);
   // waves 4 and 5 vote normally. The window allows deciding waves 0 to 2 only.
-  function build(rotationAt = null) {
+  function build(rotationAt = null, effective = 60) {
     const certs = new Map();
     const byRound = [[]];
     for (let r = 1; r <= 12; r++) {
@@ -216,7 +216,7 @@ describe("past the committee-change window", () => {
       const prev = byRound[r - 1];
       const row = NODES.map(a => {
         const parents = suppressed && a !== leaderPrev ? prev.filter(c => c.author_node_id !== leaderPrev) : prev;
-        const txs = rotationAt === r && a === NODES[1] ? [{ tx_id: "rot", tx_type: "COMMITTEE_ROTATION" }] : [];
+        const txs = rotationAt === r && a === NODES[1] ? [{ tx_id: "rot", tx_type: "COMMITTEE_ROTATION", data: { effective_round: effective } }] : [];
         const c = cert(r, a, parents, undefined, txs);
         certs.set(c.hash, c);
         return c;
@@ -285,6 +285,17 @@ describe("past the committee-change window", () => {
     const certs2 = build(null);
     for (const c of certs2.values()) dag2.saveCertificate(c);
     expect(b2._chainIsRotationFree([...certs2.values()].find(c => c.round === 11 && c.author_node_id === NODES[1]).hash)).toBe(true);
+    // A rotation the lead rule refuses (sooner than LEAD rounds after any round the chain can
+    // commit it), or one taking effect after every round the decision reads, changes nothing.
+    const LEAD = CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS;
+    for (const [eff, w, expected] of [[LEAD - 5, 5, true], [LEAD + 40, 5, true], [LEAD + 5, 40, false]]) {
+      const dag3 = initDAG({ dbPath: ":memory:" });
+      const b3 = makeBullshark(dag3).b;
+      const certs3 = build(7, eff);
+      for (const c of certs3.values()) dag3.saveCertificate(c);
+      const top = [...certs3.values()].find(c => c.round === 11 && c.author_node_id === NODES[1]).hash;
+      expect({ eff, w, free: b3._chainIsRotationFree(top, w) }).toEqual({ eff, w, free: expected });
+    }
   });
 });
 

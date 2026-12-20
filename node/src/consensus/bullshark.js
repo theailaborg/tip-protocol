@@ -179,20 +179,24 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       // unless nothing inside that window can commit and the chain past it
       // commits no committee change (else the rule would wait forever).
       canDecide: (w) => canDecideWave(w, _lastCommittedRound),
-      extendWindow: (anchorHash) => _chainIsRotationFree(anchorHash),
+      extendWindow: (anchorHash, w) => _chainIsRotationFree(anchorHash, w),
     });
   }
 
   /**
-   * True when every certificate this anchor would order (its stored history
-   * not yet ordered) is present and carries no COMMITTEE_ROTATION record:
-   * committing the chain then changes no committee, so the committees the
-   * decider read past its window are the ones in force. Any missing
-   * certificate or any rotation record: false (wait).
+   * True when committing this anchor's chain cannot change a committee the
+   * decision for wave `w` reads (rounds up to 2w + 2): every certificate it
+   * would order (its stored history not yet ordered) is present, and no
+   * COMMITTEE_ROTATION record in them could take effect by then. A rotation
+   * whose effective round is past 2w + 2 cannot matter, and one taking effect
+   * fewer than LEAD rounds after the earliest round the chain can commit it
+   * is refused by the lead rule (business-rules). Anything else: false (wait).
    */
-  function _chainIsRotationFree(anchorHash) {
+  function _chainIsRotationFree(anchorHash, w) {
     const start = dag.getCertificate(anchorHash);
     if (!start) return false;
+    const readsUpTo = Number.isFinite(w) ? 2 * w + 2 : Infinity;
+    const earliestCommit = _lastCommittedRound + 1;
     const seen = new Set();
     const stack = [start];
     while (stack.length > 0) {
@@ -200,7 +204,12 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       if (seen.has(c.hash) || _orderedCertHashes.has(c.hash)) continue;
       seen.add(c.hash);
       for (const tx of (c.batch && c.batch.txs) || []) {
-        if (tx && tx.tx_type === TX_TYPES.COMMITTEE_ROTATION) return false;
+        if (!tx || tx.tx_type !== TX_TYPES.COMMITTEE_ROTATION) continue;
+        const eff = Number(tx.data && tx.data.effective_round);
+        if (!Number.isFinite(eff)) return false;
+        if (eff > readsUpTo) continue;
+        if (eff < earliestCommit + CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS) continue;
+        return false;
       }
       for (const h of c.parent_hashes || []) {
         if (seen.has(h) || _orderedCertHashes.has(h)) continue;
