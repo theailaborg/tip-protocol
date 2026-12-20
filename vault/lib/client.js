@@ -12,6 +12,8 @@ import { verifyDeviceCert } from "./keys.js";
 import { resourceChange as RCHANGE, resourceSeq as RSEQ } from "./signed.js";
 import { resStartHash, resourceAt, resChangeHash } from "./resources.js";
 import { newItemKey, sealName, openName, wrapItemKey, unwrapItemKey } from "./resource-crypto.js";
+import { readObject, linkKeys, newLinkId, newLinkSecret, sealLinkPackage, LINK_MAX_MS } from "./links.js";
+import { linkStatement as LINKST } from "./signed.js";
 
 // keyOf(tipId, at) returns the TIP-ID's identity public key that was valid at time `at` (from a
 // TIP read replica). Every file a client opens is checked against its creator's signed receipt
@@ -111,30 +113,10 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     const mt = await meta(place, id);
     const ctx = await openMeta(mt, identity, id);
     try {
-      const rc = mt.receipt.body;
-      const table = await call(place, "GET", `/v1/vault/objects/${id}/table`, null, { raw: true });
-      if (table.length !== 32 * rc.n || (await segmentTableHash(rc.n, table)) !== rc.seg_table) throw new Error("The segment table does not match its creator's receipt.");
-      const unseal = await F.placeSealer(await F.placeKeyRaw(ctx, mt.slot));
-      const unsealedLeaves = createLeafBuilder();
-      let L = -1, out = null, written = 0, first = null, last = null, total = 0;
-      for (let i = 0; i < mt.n; i++) {
-        const stored = await call(place, "GET", `/v1/vault/objects/${id}/segments/${i}`, null, { raw: true });
-        const ct = await unseal(i, stored);
-        if (!equal(await segmentHash(i, ct), table.subarray(32 * i, 32 * i + 32))) throw new Error(`Segment ${i} does not match its creator's receipt.`);
-        total += ct.length; await unsealedLeaves.push(ct);
-        const pt = await F.openSegment(ctx, i, mt.n, ct);
-        if (i === 0) { first = pt; L = readU64be(pt, 0); if (L > mt.n * ctx.seg) throw new Error("bad length"); if (!sink) out = new Uint8Array(L); }
-        if (i === mt.n - 1) last = pt;
-        F.checkPadding(i, pt, L, ctx.seg);
-        const start = i * ctx.seg, from = Math.max(0, 8 - start), to = Math.min(pt.length, L + 8 - start);
-        if (to > from) { const chunk = pt.subarray(from, to); if (sink) await sink(chunk); else out.set(chunk, written); written += chunk.length; }
-        onProgress?.({ done: i + 1, total: mt.n });
-      }
-      if (F.finish(first, last, mt.n, ctx.seg) !== L || written !== L) throw new Error("length mismatch");
-      if (total !== rc.stored_len || b64(await rootOf(await levelsFromLeaves(await unsealedLeaves.finish()))) !== rc.unsealed_root) throw new Error("The file does not match its creator's receipt.");
+      const r = await readObject({ get: (path, raw) => call(place, "GET", path, null, { raw }), id, mt, ctx, onProgress, sink });
       const record = await F.openRecord(ctx, mt.record);
       const thumb = await thumbOf(place, id, mt, ctx);
-      return { data: out, length: L, record, thumb, meta: mt };
+      return { data: r.data, length: r.length, record, thumb, meta: mt };
     } finally { F.wipeContext(ctx); }
   }
 
@@ -397,6 +379,28 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     return done;
   }
 
+  // ---------- share links (SPEC section 20). The creator's device opens the file, seals its key
+  // with name, type and size under the link key, and signs the link's terms. Returns the link
+  // id and the secret for the part of the URL after "#".
+  async function createLink({ coord, places, id, identity, days = 30, maxDownloads = null, password = null }) {
+    const linkId = newLinkId(), secret = newLinkSecret();
+    const { key, check } = await linkKeys(secret, linkId, password);
+    try {
+      return await withKey(places[0], id, identity, async (ctx, mt) => {
+        const rec = await F.openRecord(ctx, mt.record);
+        const pkg = { v: 1, fk: b64(ctx.fk), name: String(rec.name ?? "file").slice(0, 300), mime: String(rec.mime ?? "application/octet-stream").slice(0, 200), size: Number(rec.size) || 0 };
+        const at = Date.now();
+        const statement = LINKST.sign({ t: "tip-vault-link", v: 1, op: "create", link_id: linkId, object_id: id, by: tipId, at, expires_at: at + Math.min(Math.max(1, days), 30) * 86400e3, max_downloads: maxDownloads, check, package: await sealLinkPackage(key, linkId, id, pkg) }, deviceSk);
+        const r = await call(coord, "POST", "/v1/coord/links", { statement });
+        return { ...r, link_id: linkId, secret: b64(secret) };
+      });
+    } finally { key.fill(0); secret.fill(0); }
+  }
+  async function revokeLink({ coord, linkId, objectId }) {
+    const statement = LINKST.sign({ t: "tip-vault-link", v: 1, op: "revoke", link_id: linkId, object_id: objectId, by: tipId, at: Date.now() }, deviceSk);
+    return call(coord, "POST", "/v1/coord/links", { statement });
+  }
+  const links = async ({ coord, id }) => (await call(coord, "GET", `/v1/coord/links?object_id=${encodeURIComponent(id)}`)).links;
   const ticket = async ({ coord, id, placeId }) => (await call(coord, "POST", "/v1/coord/ticket", { object_id: id, place_id: placeId })).ticket;
   // Link a CTID made for this file on the TIP network (media_id is SHAKE-256 of the file).
   const linkCtid = ({ coord, id, ctid, mediaId, as = null }) => propose({ coord, id, as, ops: [{ op: "ctid", ctid, media_id: mediaId }] });
@@ -463,7 +467,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   const sharing = (coord) => call(coord, "GET", "/v1/coord/sharing");
   const setSharing = (coord, change) => call(coord, "POST", "/v1/coord/sharing", change);
 
-  return { call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, trash, askTrash, restore, askRestore, cancelRestore, ticket, createFolder, createFileEntry, itemName, renameItem, moveItem, addVersion, selectVersion, trashItem, restoreItem, children, spaceChanges, itemHistory, restorePlan, applyRestorePlan, shareFolder, inviteMember, removeMember, stopSharing, acceptFolder, leaveFolder, scopeWrap, scopes, scopeItems, scopeKeyOf, memberScopeKey, scopedName, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
+  return { call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, trash, askTrash, restore, askRestore, cancelRestore, ticket, createFolder, createFileEntry, itemName, renameItem, moveItem, addVersion, selectVersion, trashItem, restoreItem, children, spaceChanges, itemHistory, restorePlan, applyRestorePlan, shareFolder, inviteMember, removeMember, stopSharing, acceptFolder, leaveFolder, scopeWrap, scopes, scopeItems, scopeKeyOf, memberScopeKey, scopedName, createLink, revokeLink, links, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
 }
 
 // The encrypted account record is readable without sign-in (recovery with the code alone).

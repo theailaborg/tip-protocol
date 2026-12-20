@@ -128,6 +128,8 @@ export async function openHeader(h, me, { extra = [] } = {}) {
 }
 
 export function wipeContext(ctx) { wipe(ctx.fk); }
+// A file's context from its file key alone (a share link carries the key, not a lock).
+export async function contextFromKey(h, fk) { checkHeaderShape(h); return fileContext(h, fk); }
 
 // Plaintext of segment i is a slice of body = u64 length || data || zero padding.
 export async function bodySegment(p, i, plainLen, readData) {
