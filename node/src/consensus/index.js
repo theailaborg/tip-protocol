@@ -24,6 +24,7 @@ const { createRotationCoordinator } = require("./rotation-coordinator");
 const { createCommitHandler } = require("./commit-handler");
 const { createSyncHandler } = require("../sync/sync-handler");
 const { createCertGate } = require("./cert-gate");
+const { parentQuorumRefusal } = require("./parent-quorum");
 const { createBackfill } = require("./backfill");
 const { createCryptoPool } = require("../lib/crypto-pool");
 const { collectTxSignatureInputs } = require("../schemas/_common");
@@ -206,6 +207,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
     preVerifyTxs: (txs) => _preVerifyIncomingTxs(txs),
     onCertSyncRequest: (peerId, fromRound) => { if (snapshotHandlerForRetention) snapshotHandlerForRetention.advanceCertPin(peerId, fromRound); },
     verifyCert: (cert) => certGate.verify(cert),
+    admitCert: (cert) => _admitCert(cert),
   });
 
   // ── Create snapshot handler (§14 state-snapshot fast-sync) ─────────────────
@@ -317,6 +319,12 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
     getNodeKey: (nId) => getNodeKey(dag, nId),
     cryptoPool,
   });
+  // The parent-quorum rule gossip applies (narwhal), applied on the pulled
+  // paths too, from the deterministic-commit activation round.
+  const _admitCert = (cert) => parentQuorumRefusal(cert, {
+    getCertificate: (h) => dag.getCertificate(h),
+    committeeAt: getCommittee,
+  });
 
   // Pre-verify gossip-batch txs on the pool at arrival (a round before commit),
   // feeding the API path's consume-once registry. Sync verify was 98% of per-tx
@@ -387,6 +395,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
   const snapshotHandler = createSnapshotHandler({
     dag, network, isAuthorizedPeer, bullshark, narwhal,
     verifyCert: (cert) => certGate.verify(cert),
+    admitCert: (cert) => _admitCert(cert),
     // Called synchronously inside snapshot-handler, right after narwhal.markSnapshotInstalled,
     // so alignToSnapshot + resetBftTimeFloor fire before any anti-entropy tick can
     // re-detect a stale deferred commit or BFT-time violation (SI-2 / CI-1). The boundary is
