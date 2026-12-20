@@ -8,7 +8,8 @@ export const COMMENT_TEXT_MAX = 4000;           // characters (Unicode code poin
 export const COMMENT_CT_MAX = 24 * 1024;       // bytes of iv || ciphertext
 export const COMMENTS_PER_FILE = 500;          // live comments on one file
 export const COMMENTS_PER_DAY = 200;           // comments one person adds in one UTC day
-export const COMMENT_ROWS_PER_FILE = 2000;     // every comment a file keeps, removed ones included
+export const COMMENT_TOMBSTONES_PER_FILE = 1000; // removed comments a file keeps as tombstones (the oldest go)
+export const COMMENTS_PAGE = 200, COMMENTS_PAGE_MAX = 1000; // comments in one answer
 
 export const newCommentId = () => b64(randomBytes(16));
 

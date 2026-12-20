@@ -10,7 +10,7 @@ import { createClient, unwrapSealKeysForAudit } from "../lib/client.js";
 import { placeSealer } from "../lib/format.js";
 import { createLeafBuilder, levelsFromLeaves, rootOf, challenge, verify as verifyBlock, segmentHash, segmentTableHash } from "../lib/merkle.js";
 import { placeRoot as PLACE, tombstone as TOMB, receipt as RECEIPT, change as CHANGE, selfLock as SELF, headerHash } from "../lib/signed.js";
-import { initialState, apply as applyChange, replay, isOwner, canOpen, isSelfLeave, summary as stateSummary, StateError, isRemovalOnly, historyRoom, logBytes, entryBytes, trashDue, ERASE_CHECK_FROM, people } from "../lib/state.js";
+import { initialState, apply as applyChange, replay, isOwner, canOpen, isSelfLeave, summary as stateSummary, StateError, isRemovalOnly, historyRoom, logBytes, entryBytes, trashDue, ERASE_CHECK_FROM, people, servesTo, isReader, teamLock } from "../lib/state.js";
 import { makeEntryVerifier, sequence } from "../lib/history.js";
 import { backupQualifies, copiesWanted, copyStatus, DEFAULT_COPIES } from "../lib/places.js";
 import { createMembershipResolver } from "../server/membership.js";
@@ -27,7 +27,7 @@ import { initialResource, applyResource, resourceSummary, resChangeHash, Resourc
 import { resourceChange as RCHANGE, resourceSeq as RSEQ } from "../lib/signed.js";
 import { verifyDeviceCert } from "../lib/keys.js";
 import { comment as COMMENT } from "../lib/signed.js";
-import { COMMENT_ID_RE, COMMENT_CT_MAX, COMMENTS_PER_FILE, COMMENTS_PER_DAY, COMMENT_ROWS_PER_FILE, COMMENT_TEXT_MAX, commentCtBytes } from "../lib/comments.js";
+import { COMMENT_ID_RE, COMMENT_CT_MAX, COMMENTS_PER_FILE, COMMENTS_PER_DAY, COMMENT_TOMBSTONES_PER_FILE, COMMENT_TEXT_MAX, COMMENTS_PAGE, COMMENTS_PAGE_MAX, commentCtBytes } from "../lib/comments.js";
 import { parseCertHeader, verifyRequestSig, MAX_SKEW_MS } from "../lib/request.js";
 import { b64, unb64, randomBytes, concat, parseStrict, equal } from "../lib/util.js";
 
@@ -133,7 +133,7 @@ export async function createCoordinator(cfg) {
   // off; the entry point keeps both off unless VAULT_SHARING / VAULT_OWNERS say "on". Each person
   // also decides who may put files in their vault: nobody, or anyone but the TIP-IDs they blocked,
   // and a file they took out cannot be sent to them again. Kept on disk.
-  const allow = { share: cfg.allowShare ?? true, owners: cfg.allowOwners ?? true, links: cfg.allowLinks ?? true, comments: cfg.allowComments ?? true };
+  const allow = { share: cfg.allowShare ?? true, owners: cfg.allowOwners ?? true, links: cfg.allowLinks ?? true, comments: cfg.allowComments ?? false };
   const MAX_BLOCKED = 1000, MAX_LEFT = 5000;
   const prefOf = (tip) => repo.docs.get("prefs", tip, null);
   const prefsOf = (tip) => { const p = prefOf(tip); return { nobody: !!p?.nobody, blocked: [...(p?.blocked ?? [])] }; };
@@ -414,38 +414,59 @@ export async function createCoordinator(cfg) {
   // ---------- comments (SPEC section 23). People who can open a file add comments sealed under a
   // key made from its file key, signed by their device. This service keeps the sealed text, who
   // and when, checks who may comment and the limits, and tells the file's other people.
-  const PER_FILE = cfg.commentsPerFile ?? COMMENTS_PER_FILE, PER_DAY = cfg.commentsPerDay ?? COMMENTS_PER_DAY, ROWS_PER_FILE = cfg.commentRowsPerFile ?? COMMENT_ROWS_PER_FILE;
+  const PER_FILE = cfg.commentsPerFile ?? COMMENTS_PER_FILE, PER_DAY = cfg.commentsPerDay ?? COMMENTS_PER_DAY, TOMBS_PER_FILE = cfg.commentTombstonesPerFile ?? COMMENT_TOMBSTONES_PER_FILE;
   const commentView = (c) => ({ comment_id: c.id, object_id: c.object_id, by: c.by, at: c.at, parent: c.parent ?? null, ...(c.removed_at == null ? { statement: c.statement } : {}), device_cert: c.removed_at == null ? c.device_cert : null, removed_at: c.removed_at ?? null, removed_by: c.removed_by ?? null });
   const commentLimits = (oid) => ({ per_file: PER_FILE, per_person_per_day: PER_DAY, live: repo.comments.liveForObject(oid), text_max: COMMENT_TEXT_MAX, ct_max_bytes: COMMENT_CT_MAX });
+  // Who takes part in a file's comments: the people a place serves the file to right now (gateway
+  // opens()). Owners and readers from its history; an editor only while their team lock stands and
+  // the live roster still lists them as an editor of an owning organization. An organization's
+  // own TIP-ID is not a person. `strict`: a roster that cannot be read is an error, not a no.
+  async function inComments(o, tip, strict = true) {
+    const st = o?.state;
+    if (!st || !tip || o.tombstoned || !servesTo(st, tip, now())) return false;
+    if (isOwner(st, tip)) return st.owners[tip]?.kind !== "org";
+    if (isReader(st, tip)) return true;
+    const t = teamLock(st, tip); if (!t || !membership) return false;
+    try { return !!(await membership.isEditor(t.org, tip, now())); } catch { if (strict) throw HTTPError(503, "The organization's team could not be checked right now."); return false; }
+  }
+  // Adds per person per UTC day, kept apart from the comments so deleting a file never resets it.
+  const dayOf = (t) => Math.floor(t / 86400e3);
+  const addsToday = (tip) => { const d = repo.docs.get("comment-adds", tip, null); return d?.day === dayOf(now()) ? d.n : 0; };
+  const noteCommentAdd = (tip) => repo.docs.put("comment-adds", tip, { day: dayOf(now()), n: addsToday(tip) + 1 });
   async function commentReq(tipId, devicePub, cert, s) {
     const b = s?.body;
     if (!b || b.t !== "tip-vault-comment" || b.v !== 1 || b.by !== tipId || !COMMENT.verify(s, devicePub)) throw HTTPError(403, "A comment must be signed by the person who sends it.");
     if (!Number.isSafeInteger(b.at) || Math.abs(now() - b.at) > MAX_SKEW_MS) throw HTTPError(400, "A comment must be dated now.");
     if (!COMMENT_ID_RE.test(b.comment_id ?? "") || typeof b.object_id !== "string" || b.object_id.length > 200) throw HTTPError(400, "Bad comment.");
-    const release = await lockFile("comments:" + b.object_id);
+    // The file's own lock, so a comment is never stored beside a change that deletes the file.
+    const release = await lockFile(b.object_id);
+    let o, c;
     try {
-      const o = await load(b.object_id);
+      o = await load(b.object_id);
       if (b.op === "remove") {
         if (Object.keys(b).some((k) => !["t", "v", "op", "comment_id", "object_id", "by", "at"].includes(k))) throw HTTPError(400, "Bad comment.");
-        const c = repo.comments.get(b.comment_id);
+        c = repo.comments.get(b.comment_id);
         if (!o || !c || c.object_id !== b.object_id) throw HTTPError(404, "Unknown comment.");
         // The author, or an owner of the file. Allowed with comments switched off.
         if (c.by !== tipId && !(await canManage(o, tipId))) throw HTTPError(403, "Only the person who wrote a comment or an owner of the file can remove it.");
         if (c.removed_at == null) {
-          const gone = { removed_at: b.at, removed_by: tipId };
+          const gone = { removed_at: b.at, removed_by: tipId, statement: null, device_cert: null };
           repo.tx(() => {
-            repo.comments.put({ ...c, ...gone, statement: null, removal: s });
+            repo.comments.put({ ...c, ...gone, removal: s });
             // Replies go with the comment they answer.
-            if (c.parent == null) for (const r of repo.comments.replies(c.id)) if (r.removed_at == null) repo.comments.put({ ...r, ...gone, statement: null });
+            if (c.parent == null) for (const r of repo.comments.replies(c.id)) if (r.removed_at == null) repo.comments.put({ ...r, ...gone });
+            // Removed comments stay as tombstones, the newest TOMBS_PER_FILE of them.
+            repo.comments.pruneRemoved(b.object_id, TOMBS_PER_FILE);
           });
         }
-        return commentView(repo.comments.get(c.id));
+        return commentView(repo.comments.get(c.id) ?? { ...c, removed_at: b.at, removed_by: tipId });
       }
       if (b.op !== "add") throw HTTPError(400, "Bad comment.");
       if (Object.keys(b).some((k) => !["t", "v", "op", "comment_id", "object_id", "by", "at", "parent", "ct"].includes(k))) throw HTTPError(400, "Bad comment.");
       if (!allow.comments) throw HTTPError(403, "Comments are switched off right now.");
       if (!o?.state || !people(o.state).includes(tipId)) throw HTTPError(404, "Unknown file.");
       if (!linkLive(o)) throw HTTPError(409, "This file is in Trash or being deleted.");
+      if (!(await inComments(o, tipId))) throw HTTPError(404, "Unknown file.");
       const n = commentCtBytes(b.ct);
       if (n < 12 + 16 + 1) throw HTTPError(400, "Bad comment.");
       if (n > COMMENT_CT_MAX) throw HTTPError(413, "This comment is too long.");
@@ -456,20 +477,39 @@ export async function createCoordinator(cfg) {
       }
       if (repo.comments.get(b.comment_id)) throw HTTPError(409, "That comment id is taken.");
       if (repo.comments.liveForObject(b.object_id) >= PER_FILE) throw HTTPError(429, "This file has as many comments as it can take. Remove some first.");
-      if (repo.comments.allForObject(b.object_id) >= ROWS_PER_FILE) throw HTTPError(429, "This file has as many comments as it can keep.");
-      const day = Math.floor(now() / 86400e3) * 86400e3;
-      if (repo.comments.byPerson(tipId, day, day + 86400e3) >= PER_DAY) throw HTTPError(429, "You have added as many comments as you can today. Try again tomorrow.");
-      const c = { id: b.comment_id, object_id: b.object_id, by: tipId, at: b.at, parent: b.parent ?? null, statement: s, device_cert: cert, removed_at: null, removed_by: null };
-      repo.comments.put(c);
-      // One notice per file and commenter, replaced by the newest; no email.
-      for (const tip of new Set(people(o.state))) if (tip !== tipId) await addNotice(tip, { id: `vault-comment:${o.object_id}:${tipId}`, kind: "comment", object_id: o.object_id, by: tipId, about: null, at: b.at, comment_id: c.id });
-      return commentView(c);
+      if (addsToday(tipId) >= PER_DAY) throw HTTPError(429, "You have added as many comments as you can today. Try again tomorrow.");
+      c = { id: b.comment_id, object_id: b.object_id, by: tipId, at: b.at, parent: b.parent ?? null, statement: s, device_cert: cert, removed_at: null, removed_by: null };
+      // Checked again with nothing awaited in between, so a deletion saved meanwhile is seen.
+      if (!linkLive(repo.objects.get(b.object_id))) throw HTTPError(409, "This file is in Trash or being deleted.");
+      repo.tx(() => { repo.comments.put(c); noteCommentAdd(tipId); });
     } finally { release(); }
+    // One notice per file and commenter, replaced by the newest; no email. Not to the author, to
+    // anyone who no longer opens the file, or to someone who blocked the author.
+    for (const tip of new Set(people(o.state))) {
+      if (tip === tipId || prefOf(tip)?.blocked?.includes(tipId) || !(await inComments(o, tip, false))) continue;
+      await addNotice(tip, { id: `vault-comment:${o.object_id}:${tipId}`, kind: "comment", object_id: o.object_id, by: tipId, about: null, at: b.at, comment_id: c.id });
+    }
+    return commentView(c);
   }
-  async function commentsReq(tipId, objectId) {
+  // A page of a file's comments: the newest `limit` before the cursor ("<at>.<comment id>"),
+  // returned oldest first, and whether earlier ones remain.
+  async function commentsReq(tipId, objectId, { limit = null, before = null } = {}) {
     const o = await load(objectId);
-    if (!o?.state || o.tombstoned || !people(o.state).includes(tipId)) throw HTTPError(404, "Unknown file.");
-    return { comments: repo.comments.byObject(objectId).map(commentView), limits: commentLimits(objectId) };
+    if (!(await inComments(o, tipId))) throw HTTPError(404, "Unknown file.");
+    const n = Math.min(Math.max(1, Number.isSafeInteger(limit) ? limit : COMMENTS_PAGE), COMMENTS_PAGE_MAX);
+    let cur = null;
+    if (before != null) { const m = /^(\d{1,16})\.([A-Za-z0-9_-]{22})$/.exec(before); if (!m) throw HTTPError(400, "Bad cursor."); cur = { at: Number(m[1]), id: m[2] }; }
+    const rows = repo.comments.page(objectId, n + 1, cur);
+    const more = rows.length > n, page = rows.slice(0, n).reverse();
+    return { comments: page.map(commentView), more, before: more && page.length ? `${page[0].at}.${page[0].id}` : null, limits: commentLimits(objectId) };
+  }
+  // Live comment counts for many files at once, for the files this person takes part in, so a page
+  // asks for comments only where there are some.
+  async function commentCountsReq(tipId, ids) {
+    if (!Array.isArray(ids) || ids.length > 200 || ids.some((x) => typeof x !== "string" || x.length > 200)) throw HTTPError(400, "Up to 200 file ids.");
+    const counts = {};
+    for (const id of new Set(ids)) { const o = await load(id); if (await inComments(o, tipId, false)) counts[id] = repo.comments.liveForObject(id); }
+    return { counts };
   }
   // ---------- request links (SPEC section 22): people without a TIP-ID upload files to a person,
   // encrypted on their device to that person's sharing key. The person signs the request's terms;
@@ -1409,10 +1449,15 @@ export async function createCoordinator(cfg) {
         rateLimit("comments|" + v.tipId, cfg.commentPerMinute ?? 60);
         return send(200, await commentReq(v.tipId, v.devicePub, parseCertHeader(req.headers["x-tip-vault-cert"]), parseBody(body).statement));
       }
+      if (url.pathname === "/v1/coord/comments/counts" && req.method === "POST") {
+        rateLimit("comments-read|" + v.tipId, cfg.commentReadPerMinute ?? 300);
+        return send(200, await commentCountsReq(v.tipId, parseBody(body).object_ids));
+      }
       if (seg[1] === "coord" && seg[2] === "comments" && seg.length === 4 && req.method === "GET") {
         rateLimit("comments-read|" + v.tipId, cfg.commentReadPerMinute ?? 300);
         let oid; try { oid = decodeURIComponent(seg[3]); } catch { throw HTTPError(400, "Bad file id."); }
-        return send(200, await commentsReq(v.tipId, oid));
+        const lim = url.searchParams.get("limit");
+        return send(200, await commentsReq(v.tipId, oid, { limit: lim == null ? null : Number(lim), before: url.searchParams.get("before") }));
       }
       if (url.pathname === "/v1/coord/links") {
         rateLimit("links|" + v.tipId, cfg.linkMakePerMinute ?? 30);
@@ -1431,7 +1476,8 @@ export async function createCoordinator(cfg) {
       }
       if (req.method === "GET" && seg[1] === "coord" && seg[2] === "objects" && seg[3]) {
         const o = await load(seg[3]); if (!o || !(o.owner === v.tipId || (await canManage(o, v.tipId)))) throw HTTPError(404, "Unknown file.");
-        return send(200, summary(o));
+        // Live comments, for people who take part in them, so the page can skip asking for none.
+        return send(200, { ...summary(o), ...((await inComments(o, v.tipId, false)) ? { comments: repo.comments.liveForObject(o.object_id) } : {}) });
       }
       if (req.method === "POST" && seg[2] === "objects" && seg[3] && seg[4] === "changes") {
         const b = parseBody(body);
