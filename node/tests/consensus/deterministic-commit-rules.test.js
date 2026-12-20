@@ -126,6 +126,10 @@ describe("never a commit over a missing certificate", () => {
     }
     expect(b.stats().metrics.det_anchors_applied).toBe(0);
     expect(b.stats().deterministic.queued).toBeGreaterThan(0);
+    // The gap is visible to the restart back-fill, which pulls it from a peer.
+    const gap = b.parkedAnchorGap();
+    expect(gap).not.toBeNull();
+    expect(gap.round).toBeLessThanOrEqual(4);
     // The certificate arrives: everything commits, nothing twice, the late record once.
     dag.saveCertificate(late);
     b.onCertSaved(late.hash);
@@ -151,6 +155,67 @@ describe("never a commit over a missing certificate", () => {
     b.driveCommit(6);
     expect(b.stats().metrics.anchors_committed).toBe(before);
     expect(b.lastCommittedRound()).toBe(lc);
+  });
+});
+
+describe("an anchor needs a parent quorum", () => {
+  test("an anchor naming fewer than Q previous-round committee parents is skipped, not committed", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "3";                          // W* = 1
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b } = makeBullshark(dag);
+    const byRound = [[]];
+    for (let r = 1; r <= 14; r++) {
+      const prev = byRound[r - 1];
+      byRound.push(NODES.map(a => {
+        // Wave 3's anchor (round 7, leader NODES[3]) names a single parent (it could only
+        // enter a DAG through a pull that could not check it).
+        if (r === 7 && a === NODES[3]) return cert(r, a, prev.slice(0, 1));
+        return cert(r, a, prev);
+      }));
+    }
+    feed(dag, b, byRound);
+    const waves = b.detAppliedAnchors().map(x => x.wave);
+    expect(waves).toContain(2);
+    expect(waves).toContain(4);
+    expect(waves).not.toContain(3);
+  });
+});
+
+describe("restart before the rule's first anchor", () => {
+  test("a straggler below the last old-rule anchor stays unordered and commits as on a node without the restart", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "15";                         // the old rule throughout
+    // d's round-3 certificate is a straggler: no round-4 certificate but d's own names it, and
+    // d's round-4 certificate reaches the others only at round 5. Wave 1 (anchor b at 3) commits
+    // without it; wave 2 (anchor c at 5) commits it.
+    const r1 = NODES.map(a => cert(1, a, []));
+    const r2 = NODES.map(a => cert(2, a, r1));
+    const r3 = NODES.map(a => cert(3, a, r2, undefined, [{ tx_id: `t3${a.slice(-1)}` }]));
+    const S = r3[3];
+    const r4 = NODES.map(a => cert(4, a, a === NODES[3] ? r3 : r3.slice(0, 3)));
+    const r5 = NODES.map(a => cert(5, a, r4, undefined, [{ tx_id: `t5${a.slice(-1)}` }]));
+    const r6 = NODES.map(a => cert(6, a, r5));
+    const order = [r1, r2, r3, r4.slice(0, 3), r5, r6];
+    const run = (restart) => {
+      const dag = initDAG({ dbPath: ":memory:" });
+      const applied = [];
+      const mk = () => createBullshark({ dag, getNodeIds: () => NODES, onOrderedTxs: (txs) => { applied.push(...txs.map(t => t.tx_id)); return { committed: txs.length, dropped: 0 }; } });
+      let b = mk();
+      for (const [i, row] of order.entries()) {
+        if (i === 4) {
+          dag.saveCertificate(r4[3]);                 // d's late round-4 certificate
+          if (restart) b = mk();                     // restart after wave 1, before wave 2
+        }
+        for (const c of row) dag.saveCertificate(c);
+        if (row[0].round % 2 === 0) b.onRoundComplete(row, row[0].round);
+      }
+      return applied;
+    };
+    const straight = run(false);
+    const restarted = run(true);
+    expect(straight).toContain(S.batch.txs[0].tx_id);
+    expect(restarted).toEqual(straight);
   });
 });
 

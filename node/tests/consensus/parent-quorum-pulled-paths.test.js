@@ -145,5 +145,7 @@ describe("the node wires the rule into both pulled paths", () => {
       const s = indexSrc.slice(indexSrc.indexOf(ctor));
       expect(s.slice(0, s.indexOf("});"))).toMatch(/admitCert:\s*\(cert\)\s*=>\s*_admitCert\(cert\)/);
     }
+    // and _admitCert is the parent-quorum rule itself.
+    expect(indexSrc).toMatch(/const _admitCert = \(cert\) => parentQuorumRefusal\(cert, \{/);
   });
 });
