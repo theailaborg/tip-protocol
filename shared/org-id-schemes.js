@@ -25,6 +25,7 @@ const { ISO_3166_ALPHA2, US_STATE_CODES, LAB_ORG_ID } = require("./constants");
 // So: exactly one accepted identifier per jurisdiction, and reject anything
 // that does not match its shape. A wrong value here cannot be detected later
 // (the hash is one-way) and cannot be corrected (the entry is committed).
+// India goes through resolveOrgId, which picks the CIN or the PAN from the PAN.
 const ORG_ID_SCHEMES = Object.freeze({
   GB: [{ key: "company", name: "company number (Companies House)", re: /^[A-Z0-9]{8}$/,
          hint: "8 characters, keep leading zeros (e.g. 01234567). Not the VAT or UTR number" }],
@@ -80,6 +81,83 @@ function resolveIdScheme(country, regNumber) {
   return { ...scheme, normalized };
 }
 
+// Every Indian organization holds exactly one PAN for life; its 4th letter is
+// the holder type. P (a person) and H (a Hindu undivided family) are not organizations.
+const IN_PAN_RE = /^[A-Z]{3}([A-Z])[A-Z]\d{4}[A-Z]$/;
+const IN_PAN_ORG_HOLDERS = Object.freeze({
+  C: "company", F: "firm or LLP", A: "association of persons", T: "trust",
+  B: "body of individuals", L: "local authority", J: "artificial juridical person", G: "government body",
+});
+// State code, PAN, entity number, Z, check character: one per state per PAN.
+const IN_GSTIN_RE = /^\d{2}([A-Z]{5}\d{4}[A-Z])[A-Z0-9]Z[A-Z0-9]$/;
+
+function _refuseGstin(value) {
+  const m = IN_GSTIN_RE.exec(value);
+  if (m) {
+    throw new Error(
+      `"${value}" is a GSTIN, a state tax registration (one per state, and it can be re-issued).\n` +
+      `    Pass the PAN inside it instead: --pan ${m[1]}`);
+  }
+}
+
+// A company's identity is its CIN, every other organization's its PAN, so a firm and an LLP
+// (both 4th letter F) can never come back as each other. checkIds must not be registered either.
+function _resolveIndia(regNumber, pan, partnershipFirm) {
+  const panNorm = pan ? canonicalizeGovId(pan) : "";
+  _refuseGstin(panNorm);
+  if (regNumber) {
+    const regNorm = canonicalizeGovId(regNumber);
+    _refuseGstin(regNorm);
+    if (IN_PAN_RE.test(regNorm)) throw new Error(`"${regNumber}" is a PAN: pass it as --pan, not --reg-number.`);
+  }
+  if (!panNorm) {
+    throw new Error("IN needs the organization's PAN (--pan): every Indian organization holds exactly one, for life.");
+  }
+  const m = IN_PAN_RE.exec(panNorm);
+  if (!m) throw new Error(`"${pan}" is not a PAN: 5 letters, 4 digits, 1 letter (e.g. ABCDE1234F).`);
+  const holder = m[1];
+  const kind = IN_PAN_ORG_HOLDERS[holder];
+  if (!kind) {
+    const who = { P: "belongs to a person", H: "belongs to a Hindu undivided family" }[holder];
+    throw new Error(who
+      ? `PAN ${panNorm} ${who}, not an organization.`
+      : `PAN ${panNorm} has holder type ${holder}, which is not an organization type we accept (4th letter C, F, A, B, G, J, L or T). Check the PAN.`);
+  }
+  if (partnershipFirm && holder !== "F") {
+    throw new Error(`--partnership-firm fits a firm's PAN (4th letter F); ${panNorm} is a ${kind}'s.`);
+  }
+  const reg = regNumber ? resolveIdScheme("IN", regNumber) : null;
+  if (holder === "C") {
+    if (!reg || reg.key !== "company") {
+      throw new Error(`PAN ${panNorm} is a company's: pass its CIN (--reg-number) too. A company's identity is its CIN.`);
+    }
+    return { ...reg, checkIds: [panNorm] };
+  }
+  if (holder === "F") {
+    if (reg && reg.key === "llp") {
+      if (partnershipFirm) throw new Error("an LLPIN means an LLP: drop --partnership-firm.");
+      return { key: "pan", name: "PAN (LLP)", normalized: panNorm, checkIds: [reg.normalized] };
+    }
+    if (reg) throw new Error(`PAN ${panNorm} is a firm's or an LLP's, which has no CIN.`);
+    if (!partnershipFirm) {
+      throw new Error(
+        `PAN ${panNorm} is a firm's or an LLP's, and the PAN cannot tell them apart.\n` +
+        `    An LLP passes its LLPIN (--reg-number). A partnership firm passes --partnership-firm\n` +
+        `    after the GST portal shows its constitution as "Partnership".`);
+    }
+    return { key: "pan", name: "PAN (partnership firm)", normalized: panNorm, checkIds: [] };
+  }
+  if (reg) throw new Error(`PAN ${panNorm} is a ${kind}'s, which has no CIN or LLPIN: pass the PAN alone.`);
+  return { key: "pan", name: `PAN (${kind})`, normalized: panNorm, checkIds: [] };
+}
+
+// The identity number for an organization, plus the other numbers it holds.
+function resolveOrgId(country, { regNumber = null, pan = null, partnershipFirm = false } = {}) {
+  if (country === "IN") return _resolveIndia(regNumber, pan, partnershipFirm);
+  if (pan || partnershipFirm) throw new Error("--pan and --partnership-firm apply to India (IN) only.");
+  return { ...resolveIdScheme(country, regNumber), checkIds: [] };
+}
+
 const LAB_SCHEME = Object.freeze({ key: "lab", name: "Lab-issued org ID" });
 const LAB_RE = new RegExp(
   `^${LAB_ORG_ID.PREFIX}([A-Z]{2})([${LAB_ORG_ID.ALPHABET}]{${LAB_ORG_ID.RANDOM_CHARS}})(\\d{2})$`);
@@ -131,4 +209,4 @@ function parseLabOrgId(value, region) {
   return { ...LAB_SCHEME, normalized, display: `${LAB_ORG_ID.PREFIX}-${m[1]}-${m[2]}-${m[3]}` };
 }
 
-module.exports = { ORG_ID_SCHEMES, resolveIdScheme, generateLabOrgId, parseLabOrgId, LAB_SCHEME };
+module.exports = { ORG_ID_SCHEMES, resolveIdScheme, resolveOrgId, generateLabOrgId, parseLabOrgId, LAB_SCHEME };

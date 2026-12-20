@@ -13,33 +13,48 @@
 const fs = require("fs");
 const path = require("path");
 
+// org-key-handover.js and make-secure-bundle.sh swap the first line for the
+// second for the test network; keep both in step with the bundle script.
+const NETWORK_LINE_MAINNET = "Network: TIP production (mainnet)";
+const NETWORK_LINE_TEST = "Network: TIP test network";
+
 const PARTNER_README = `# Your TIP credentials, and how to handle them
 
-Everything in this bundle proves your organization and your node on the
-TIP network (the test network or production, as our email says). Treat each file the way you treat a signing
+${NETWORK_LINE_MAINNET}
+
+Everything here proves your organization and your node on that
+network. Treat each file the way you treat a signing
 certificate or an HSM-backed key: these are not credentials we can
 reissue on request. Take an offline backup of both key files before you
 deploy, store the backups with your company signing material, and tell
 us immediately if any file here is ever lost or exposed, so we can act
 on it with you.
 
-In the zip the files sit side by side: ORG-IDENTITY__...tip.json is the
-org/ file below, NODE-KEY__...tip.json and node.env are the node/ files.
-A test bundle also holds genesis.json, the test network's genesis. The
-setup commands come from us in a separate message.
+Everything reaches the key holder you named through one private link
+from the TIP VP, which expires after 72 hours: the organization key
+file and its 12 recovery words and, if you run a node, the node key
+(NODE-KEY__...tip.json), node.env and this README. The setup commands,
+and on the test network its genesis.json, come from us in a separate
+message.
+
+## Do not share anything
+
+Do not share the link, any file from it or the 12 recovery words with
+anyone, inside or outside your organization.
+Nobody from The AI Lab will ever ask you for them. If anyone does, do
+not answer, and tell us at tip@theailab.org.
 
 ## org/ : your organization identity
 
-The \`.tip.json\` file in this folder is your organization on the
-network. It signs content as you.
+Your organization key is a \`.tip.json\` file that signs content as
+you, locked with its 12-word recovery phrase. If we ever send it as an
+ORG-IDENTITY__...tip.json file instead of on the link, the 12 words
+reach your key holder separately.
 
 It is not needed to run your node. Keep it off the node host entirely,
 stored wherever you keep company signing material. File mode 0600,
 never committed to version control, never sent over an unencrypted
-channel. The private key inside is locked with a 12-word recovery
-phrase. We hand the file and the 12 words to your registered approver
-through a handover link that expires, so the file may not be in this
-bundle. Import the file into the TIP VP app and enter the 12 words to
+channel. Import the file into the TIP VP app and enter the 12 words to
 sign as your organization. Write the words down and keep them apart
 from the file. Anyone with both can sign as you, and without the words
 the file can never be opened. A file issued before the recovery phrase
@@ -48,15 +63,27 @@ hold a Lab-issued ID, MM/DD/YYYY) instead.
 
 ## node/ : your node identity and configuration
 
-The \`.tip.json\` file in this folder runs your node. It lives on the
+The node key (NODE-KEY__...tip.json) runs your node. It lives on the
 node host and is read by the node process at boot. File mode 0600,
 owned by the container user (uid 1001).
 
 The \`.env\` file is your node configuration. It carries live
-credentials, including the content classifier key and the metrics
-token, so the same rules apply: file mode 0600, never committed, and
-used only from this node. The classifier key is shared infrastructure;
-a leak forces a rotation for every operator on the network.
+credentials, so the same rules apply: file mode 0600, never committed,
+and used only from this node. The content classifier key in it is
+yours alone; if it leaks we revoke it and issue you a new one. The
+metrics token is shared by every node on the network, so a leak forces
+a rotation for every operator.
+
+## Running your node
+
+Run the node key on one machine at a time. Two machines running the
+same key sign conflicting data and the network removes that node. To
+move to a new host, stop the old node completely before starting the
+new one.
+
+We announce every node release by email. A release with an activation
+date changes the network rules at that moment: install it before then,
+or your node stops agreeing with the network and drops out of it.
 
 ## If something goes wrong
 
@@ -70,4 +97,4 @@ function writePartnerReadme(partnerRoot) {
   fs.writeFileSync(path.join(partnerRoot, "README.md"), PARTNER_README);
 }
 
-module.exports = { PARTNER_README, writePartnerReadme };
+module.exports = { PARTNER_README, NETWORK_LINE_MAINNET, NETWORK_LINE_TEST, writePartnerReadme };

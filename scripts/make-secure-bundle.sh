@@ -56,7 +56,8 @@ if [ -d "$PARTNER/org" ] || [ -d "$PARTNER/node" ]; then
   okey=$(ls "$PARTNER"/org/*.tip.json 2>/dev/null | head -1)
   [ -n "$envf" ] && cp "$envf" "$STAGE/$ORG/node.env"           || missing="$missing node.env"
   [ -n "$nkey" ] && cp "$nkey" "$STAGE/$ORG/NODE-KEY__$(basename "$nkey")" || missing="$missing node-key"
-  [ -n "$okey" ] && cp "$okey" "$STAGE/$ORG/ORG-IDENTITY__$(basename "$okey")" || missing="$missing org-identity"
+  # The organization key normally goes by VP link (org-key-handover.js), so its absence is not a gap.
+  [ -n "$okey" ] && cp "$okey" "$STAGE/$ORG/ORG-IDENTITY__$(basename "$okey")"
   [ -f "$PARTNER/README.md" ] && cp "$PARTNER/README.md" "$STAGE/$ORG/README.md"
   # Mainnet bundles carry no genesis: the partner's clone already has it. A test
   # bundle ships the test genesis that staff place in the partner folder.
@@ -72,10 +73,16 @@ if [ -d "$PARTNER/org" ] || [ -d "$PARTNER/node" ]; then
   fi
 else
   cp -R "$PARTNER"/. "$STAGE/$ORG/"
-  for pat in "node.env" "NODE-KEY__*.tip.json" "ORG-IDENTITY__*.tip.json" "genesis.json" "README.md"; do
+  for pat in "node.env" "NODE-KEY__*.tip.json" "README.md"; do
     compgen -G "$STAGE/$ORG/$pat" >/dev/null \
       || { echo "missing from bundle: $pat" >&2; exit 1; }
   done
+fi
+
+# The README is written naming mainnet; same strings as scripts/partner-readme.js.
+if [ -f "$STAGE/$ORG/genesis.json" ] && [ -f "$STAGE/$ORG/README.md" ]; then
+  sed 's/^Network: TIP production (mainnet)$/Network: TIP test network/' \
+    "$STAGE/$ORG/README.md" > "$STAGE/README.tmp" && mv "$STAGE/README.tmp" "$STAGE/$ORG/README.md"
 fi
 
 ( cd "$STAGE" && "$SEVENZIP" a -tzip -mem=AES256 -p"$PASS" -bso0 -bsp0 "$ZIP" "$ORG" >/dev/null )

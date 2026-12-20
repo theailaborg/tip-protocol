@@ -63,8 +63,8 @@ describe("resolveIdScheme , punctuation is presentation, not identity", () => {
   });
 
   test("Indian CIN accepted, spacing ignored", () => {
-    const spaced = resolveIdScheme("IN", "U72900 MH2021 PTC362851");
-    const bare = resolveIdScheme("IN", "U72900MH2021PTC362851");
+    const spaced = resolveIdScheme("IN", "U72900 KA2019 PTC104729");
+    const bare = resolveIdScheme("IN", "U72900KA2019PTC104729");
     expect(spaced.name).toBe("CIN");
     expect(spaced.normalized).toBe(bare.normalized);
   });
@@ -138,7 +138,7 @@ describe("the validator and the ZK encoder agree", () => {
     ["US", "320727201"],
     ["US", "US-VA-1234567"],
     ["DE", "DE-HRB-12345-MUC"],
-    ["IN", "U72900MH2021PTC362851"],
+    ["IN", "U72900KA2019PTC104729"],
     ["GB", "01234567"],
   ])("%s %s hashes the canonical value the validator returned", (country, input) => {
     const { normalized } = resolveIdScheme(country, input);
@@ -150,7 +150,7 @@ describe("the validator and the ZK encoder agree", () => {
   });
 
   test("resolveIdScheme returns exactly canonicalizeGovId's output", () => {
-    for (const [c, v] of [["US", "32-0727201"], ["IN", "U72900MH2021PTC362851"]]) {
+    for (const [c, v] of [["US", "32-0727201"], ["IN", "U72900KA2019PTC104729"]]) {
       expect(resolveIdScheme(c, v).normalized).toBe(canonicalizeGovId(v));
     }
   });
@@ -263,8 +263,84 @@ describe("Lab-issued org IDs", () => {
   });
 
   test("no registry scheme shape can be mistaken for a Lab-issued ID", () => {
-    for (const v of ["320727201", "US-MI-800123456", "U72900MH2021PTC362851", "01234567"]) {
+    for (const v of ["320727201", "US-MI-800123456", "U72900KA2019PTC104729", "01234567"]) {
       expect(() => parseLabOrgId(v, "US")).toThrow(/not a Lab-issued org ID/);
     }
+  });
+});
+
+describe("resolveOrgId , India follows the PAN", () => {
+  const { resolveOrgId } = require(path.join(SHARED, "org-id-schemes"));
+  const CIN = "U72900KA2019PTC104729";
+  const COMPANY_PAN = "ABCCD1234E";
+  const FIRM_PAN = "ABCFD1234E";
+
+  test("a company's identity is its CIN, and its PAN is checked too", () => {
+    const r = resolveOrgId("IN", { pan: COMPANY_PAN, regNumber: CIN });
+    expect(r.name).toBe("CIN");
+    expect(r.normalized).toBe(CIN);
+    expect(r.checkIds).toEqual([COMPANY_PAN]);
+  });
+
+  test("a company cannot leave out its CIN, or pass an LLPIN", () => {
+    expect(() => resolveOrgId("IN", { pan: COMPANY_PAN })).toThrow(/pass its CIN/);
+    expect(() => resolveOrgId("IN", { pan: COMPANY_PAN, regNumber: "AAB-1234" })).toThrow(/pass its CIN/);
+  });
+
+  test("an LLP's identity is its PAN, like a firm's, and its LLPIN is checked too", () => {
+    const r = resolveOrgId("IN", { pan: FIRM_PAN, regNumber: "AAB-1234" });
+    expect(r.key).toBe("pan");
+    expect(r.name).toBe("PAN (LLP)");
+    expect(r.normalized).toBe(FIRM_PAN);
+    expect(r.checkIds).toEqual(["AAB1234"]);
+  });
+
+  // An LLP registered first must stop the same PAN coming back as a partnership firm.
+  test("an LLP and a partnership firm with the same PAN resolve to the same identity number", () => {
+    const llp = resolveOrgId("IN", { pan: FIRM_PAN, regNumber: "AAB-1234" });
+    const firm = resolveOrgId("IN", { pan: FIRM_PAN, partnershipFirm: true });
+    expect(llp.normalized).toBe(firm.normalized);
+  });
+
+  test("a firm's PAN alone needs --partnership-firm, since an LLP's PAN looks the same", () => {
+    expect(() => resolveOrgId("IN", { pan: FIRM_PAN })).toThrow(/cannot tell them apart/);
+    const r = resolveOrgId("IN", { pan: FIRM_PAN, partnershipFirm: true });
+    expect(r.key).toBe("pan");
+    expect(r.normalized).toBe(FIRM_PAN);
+    expect(r.checkIds).toEqual([]);
+  });
+
+  test("--partnership-firm fits only a firm's PAN, and not beside an LLPIN", () => {
+    expect(() => resolveOrgId("IN", { pan: COMPANY_PAN, regNumber: CIN, partnershipFirm: true })).toThrow(/fits a firm's PAN/);
+    expect(() => resolveOrgId("IN", { pan: FIRM_PAN, regNumber: "AAB-1234", partnershipFirm: true })).toThrow(/drop --partnership-firm/);
+  });
+
+  test("a trust's identity is its PAN, with no other number", () => {
+    expect(resolveOrgId("IN", { pan: "ABCTD1234E" }).name).toBe("PAN (trust)");
+    expect(() => resolveOrgId("IN", { pan: "ABCTD1234E", regNumber: CIN })).toThrow(/pass the PAN alone/);
+  });
+
+  test("the PAN is required, written any way, and must be an organization's", () => {
+    expect(() => resolveOrgId("IN", { regNumber: CIN })).toThrow(/needs the organization's PAN/);
+    expect(resolveOrgId("IN", { pan: "abcfd 1234 e", partnershipFirm: true }).normalized).toBe(FIRM_PAN);
+    expect(() => resolveOrgId("IN", { pan: "ABCPD1234E" })).toThrow(/a person, not an organization/);
+    expect(() => resolveOrgId("IN", { pan: "ABCHD1234E" })).toThrow(/Hindu undivided family/);
+    expect(() => resolveOrgId("IN", { pan: "ABCXD1234E" })).toThrow(/holder type X/);
+    expect(() => resolveOrgId("IN", { pan: "ABCXD1234E" })).not.toThrow(/Hindu undivided family/);
+    expect(() => resolveOrgId("IN", { pan: "ABCF1234E" })).toThrow(/is not a PAN/);
+  });
+
+  test("a GSTIN is refused wherever it is passed, naming the PAN inside it", () => {
+    expect(() => resolveOrgId("IN", { pan: "27ABCFD1234E1Z5" })).toThrow(/is a GSTIN[\s\S]*--pan ABCFD1234E/);
+    expect(() => resolveOrgId("IN", { pan: FIRM_PAN, regNumber: "27ABCFD1234E1Z5" })).toThrow(/is a GSTIN/);
+  });
+
+  test("a PAN typed as --reg-number is pointed at --pan", () => {
+    expect(() => resolveOrgId("IN", { pan: FIRM_PAN, regNumber: FIRM_PAN })).toThrow(/pass it as --pan/);
+  });
+
+  test("other countries are unchanged, and take no PAN", () => {
+    expect(resolveOrgId("GB", { regNumber: "01234567" })).toEqual({ ...resolveIdScheme("GB", "01234567"), checkIds: [] });
+    expect(() => resolveOrgId("GB", { regNumber: "01234567", pan: FIRM_PAN })).toThrow(/India \(IN\) only/);
   });
 });

@@ -12,13 +12,41 @@ same hash, so one organization maps to one TIP-ID.
 
 For an organization the identifier is normally its **registry number**: the one
 number its country's company registry issues (UK Companies House number, Indian
-CIN or LLPIN, US federal EIN, and so on; the accepted schemes per country are in
-`shared/org-id-schemes.js`), with its date of incorporation. Tax numbers (PAN,
-GSTIN, VAT) are never accepted: one company holds several, and each would mint a
-separate identity.
+CIN, US federal EIN, and so on; the accepted schemes per country are in
+`shared/org-id-schemes.js`), with its date of incorporation. A number an
+organization can hold several of is never accepted (GSTIN, VAT): each would mint
+a separate identity. India's PAN is the one exception, under the rules below.
 
 The TIP-ID itself comes from the organization's keypair, not from the number, so
 it never changes when the identifier behind it does.
+
+### India
+
+Every Indian organization holds exactly one PAN for life, and its 4th letter
+names the holder type, so the PAN decides which number is the identity:
+
+| PAN 4th letter | Organization | Identity | Also checked |
+|---|---|---|---|
+| C | company | CIN (required) | PAN |
+| F | LLP | PAN | LLPIN (required) |
+| F | partnership firm | PAN (`--partnership-firm`) | |
+| A, B, G, J, L, T | association, body of individuals, government body, juridical person, local authority, trust | PAN | |
+
+- The PAN is required for every Indian organization (`register-org.js --pan`).
+  A person's PAN (P) and a Hindu undivided family's (H) are refused.
+- A firm and an LLP both carry F, and both are kept under the PAN, so one can
+  never be registered again as the other. An LLP also passes its LLPIN, which is
+  checked too; a partnership firm passes `--partnership-firm`, after the GST
+  portal shows its constitution as "Partnership".
+- A GSTIN is refused: a business holds one per state, and a GSTIN can be
+  re-issued. It carries the PAN (characters 3 to 12), which is used instead.
+- Before registering, the script asks the node (`GET
+  /v1/identity/by-dedup-hash/:hash`) whether the hash of **every** number given
+  already backs an identity, and stops if one does. The node itself refuses only
+  a repeat of the hash it is sent, and cannot link a company's PAN to its CIN.
+- Organizations registered before these rules used their CIN or LLPIN. A
+  company's CIN is still its identity; an LLP's LLPIN is now checked beside its
+  PAN, so an LLP registered before cannot come back under its PAN.
 
 ## Organizations without a registry number
 
@@ -95,6 +123,25 @@ flow in one run, signed with the approving VP's key:
    key file. The file never carries the founding date. `--no-handover` keeps the
    file and prints the words once instead; every registration, Lab-issued or not,
    takes the same handover step.
+
+An organization that also runs a node keeps its file until the node is
+registered, because the node registration is cosigned with the organization's
+key: run `register-org.js` with `--no-handover`, then `register-node.js` with
+the same `--partner` and `--operated-by`, `--operator-key-file` and
+`--operator-key-phrase`, fill the
+node's `node.env`, then `scripts/org-key-handover.js --key-file <file> --phrase
+"<12 words>" --node-dir generated/<partner>/node --vp-url <VP> --vp-file <VP key>
+--node-url <node>`. That script puts everything on one handover link: the
+organization key file and its words, and the node key, `node.env` and the
+partner README. It never sends a genesis: a partner's clone carries mainnet's,
+and a test-network partner gets the test `genesis.json` with the setup
+commands. It sends only after checking
+that the words open the file, that the chain shows the organization active with
+the same public key, that the node is registered and operated by that
+organization, and that `node.env` carries its classifier key and metrics token.
+It prints the link for the key holder and deletes the local organization key
+file. An organization that runs no node passes `--org-only` (or simply registers
+without `--no-handover`).
 
 `scripts/lab-org-id.js` checks an ID (`--check`), re-sends a lost confirmation
 after checking the chain (`--confirm`, from the key file or from `--lab-id`,

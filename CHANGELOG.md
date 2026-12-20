@@ -11,6 +11,32 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+**Indian organizations register with their PAN; a company's identity stays its CIN** (scripts only; no
+consensus, schema or node change)
+- `register-org.js` and `attach-org-registry.js` take `--pan`, required for India. Its 4th
+  letter decides the identity: a company (C) also passes its CIN, which stays its identity;
+  a firm and an LLP (both F) are identified by the PAN, so one can never return as the
+  other: an LLP also passes its LLPIN, which is checked too, and a partnership firm passes
+  `--partnership-firm`; a trust or any other organization type is identified by its PAN. A person's or a Hindu
+  undivided family's PAN is refused, and so is a GSTIN, naming the PAN inside it.
+- Before registering, the scripts check every number the organization holds (a company's
+  CIN and PAN, for example) against `GET /v1/identity/by-dedup-hash/:hash` and stop if one
+  already backs an identity (`scripts/org-dedup-check.js`). Rules in
+  `docs/ORGANIZATION_IDS.md`, section India.
+- The partner bundle README states the network (mainnet; `make-secure-bundle.sh` switches it
+  for a test bundle), says the classifier key is the partner's own while the metrics token
+  is shared, and adds running the node key on one machine only and installing releases
+  before their activation date.
+- `scripts/org-key-handover.js` (new) puts an organization's credentials on one VP handover link once
+  its node is registered: the key file kept with `register-org.js --no-handover` and its 12 words and,
+  with `--node-dir`, the node key, node.env and the partner README, never a genesis (VP 3.36.0 carries
+  them). It tells mainnet from the test network by the chain's genesis hash, which sets the README's
+  network line and keeps a test metrics token off mainnet. It checks the words, the organization and
+  its node on chain, and that node.env names this node, reads its key from `genesis-data/backups/`
+  (`register-node.js --production`) and carries its secrets, then deletes the local key file;
+  `register-org.js --no-handover` prints the next commands, `--partner` included. The partner README
+  says everything arrives on that link and nothing is to be shared with anyone.
+
 **Node 2.9.29: a held media allowance is given back when an upload ends without a record** (upload path only, no consensus change, no activation date)
 
 - The billing service holds an allowed upload's size and any top-up credits until the node records the file. The node now calls `POST /api/media-quota/release` (`media-quota-client.release`) when an upload ends without a record: a signed abort of an uploading session, a failed finalize, an expired session in `cleanupExpired`, a document refused for its pages after the size check, or any other failure in init after an allowed size check.
