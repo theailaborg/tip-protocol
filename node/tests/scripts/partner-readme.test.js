@@ -34,7 +34,9 @@ describe("partner bundle README", () => {
 
   test("renders the reviewed text with its backtick-quoted file names intact", () => {
     expect(PARTNER_README.startsWith("# Your TIP credentials, and how to handle them")).toBe(true);
-    expect(PARTNER_README).toContain("The `.tip.json` file in this folder is your organization");
+    expect(PARTNER_README).toContain("Your organization key is a `.tip.json` file that signs content as\nyou");
+    expect(PARTNER_README).toContain("## Do not share anything");
+    expect(PARTNER_README).toContain("Nobody from The AI Lab will ever ask you for them");
     expect(PARTNER_README).toContain("The `.env` file is your node configuration");
     expect(PARTNER_README).toContain("## If something goes wrong");
     expect(PARTNER_README).toContain("tip@theailab.org");

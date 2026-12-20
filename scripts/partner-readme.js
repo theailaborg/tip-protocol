@@ -30,23 +30,31 @@ deploy, store the backups with your company signing material, and tell
 us immediately if any file here is ever lost or exposed, so we can act
 on it with you.
 
-In the zip the files sit side by side: ORG-IDENTITY__...tip.json is the
-org/ file below, NODE-KEY__...tip.json and node.env are the node/ files.
-A test bundle also holds genesis.json, the test network's genesis. The
-setup commands come from us in a separate message.
+In the zip the files sit side by side: NODE-KEY__...tip.json and
+node.env are the node/ files below. A test bundle also holds
+genesis.json, the test network's genesis. The setup commands come from
+us in a separate message.
+
+## Do not share anything
+
+Do not share any file here, the zip password, the handover link or the
+12 recovery words with anyone, inside or outside your organization.
+Nobody from The AI Lab will ever ask you for them. If anyone does, do
+not answer, and tell us at tip@theailab.org.
 
 ## org/ : your organization identity
 
-The \`.tip.json\` file in this folder is your organization on the
-network. It signs content as you.
+Your organization key is a \`.tip.json\` file that signs content as
+you. It is normally not in this bundle: we hand it, with its 12-word
+recovery phrase, to the key holder you named, through a private link
+from the TIP VP that expires after 72 hours. If this bundle does hold
+an ORG-IDENTITY__...tip.json file, the 12 words reach your key holder
+separately.
 
 It is not needed to run your node. Keep it off the node host entirely,
 stored wherever you keep company signing material. File mode 0600,
 never committed to version control, never sent over an unencrypted
-channel. The private key inside is locked with a 12-word recovery
-phrase. We hand the file and the 12 words to your registered approver
-through a handover link that expires, so the file may not be in this
-bundle. Import the file into the TIP VP app and enter the 12 words to
+channel. Import the file into the TIP VP app and enter the 12 words to
 sign as your organization. Write the words down and keep them apart
 from the file. Anyone with both can sign as you, and without the words
 the file can never be opened. A file issued before the recovery phrase
