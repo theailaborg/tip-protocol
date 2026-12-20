@@ -63,8 +63,8 @@ describe("resolveIdScheme , punctuation is presentation, not identity", () => {
   });
 
   test("Indian CIN accepted, spacing ignored", () => {
-    const spaced = resolveIdScheme("IN", "U72900 MH2021 PTC362851");
-    const bare = resolveIdScheme("IN", "U72900MH2021PTC362851");
+    const spaced = resolveIdScheme("IN", "U72900 KA2019 PTC104729");
+    const bare = resolveIdScheme("IN", "U72900KA2019PTC104729");
     expect(spaced.name).toBe("CIN");
     expect(spaced.normalized).toBe(bare.normalized);
   });
@@ -138,7 +138,7 @@ describe("the validator and the ZK encoder agree", () => {
     ["US", "320727201"],
     ["US", "US-VA-1234567"],
     ["DE", "DE-HRB-12345-MUC"],
-    ["IN", "U72900MH2021PTC362851"],
+    ["IN", "U72900KA2019PTC104729"],
     ["GB", "01234567"],
   ])("%s %s hashes the canonical value the validator returned", (country, input) => {
     const { normalized } = resolveIdScheme(country, input);
@@ -150,7 +150,7 @@ describe("the validator and the ZK encoder agree", () => {
   });
 
   test("resolveIdScheme returns exactly canonicalizeGovId's output", () => {
-    for (const [c, v] of [["US", "32-0727201"], ["IN", "U72900MH2021PTC362851"]]) {
+    for (const [c, v] of [["US", "32-0727201"], ["IN", "U72900KA2019PTC104729"]]) {
       expect(resolveIdScheme(c, v).normalized).toBe(canonicalizeGovId(v));
     }
   });
@@ -263,7 +263,7 @@ describe("Lab-issued org IDs", () => {
   });
 
   test("no registry scheme shape can be mistaken for a Lab-issued ID", () => {
-    for (const v of ["320727201", "US-MI-800123456", "U72900MH2021PTC362851", "01234567"]) {
+    for (const v of ["320727201", "US-MI-800123456", "U72900KA2019PTC104729", "01234567"]) {
       expect(() => parseLabOrgId(v, "US")).toThrow(/not a Lab-issued org ID/);
     }
   });
@@ -271,7 +271,7 @@ describe("Lab-issued org IDs", () => {
 
 describe("resolveOrgId , India follows the PAN", () => {
   const { resolveOrgId } = require(path.join(SHARED, "org-id-schemes"));
-  const CIN = "U72900MH2021PTC362851";
+  const CIN = "U72900KA2019PTC104729";
   const COMPANY_PAN = "ABCCD1234E";
   const FIRM_PAN = "ABCFD1234E";
 

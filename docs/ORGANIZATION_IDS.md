@@ -12,7 +12,7 @@ same hash, so one organization maps to one TIP-ID.
 
 For an organization the identifier is normally its **registry number**: the one
 number its country's company registry issues (UK Companies House number, Indian
-CIN or LLPIN, US federal EIN, and so on; the accepted schemes per country are in
+CIN, US federal EIN, and so on; the accepted schemes per country are in
 `shared/org-id-schemes.js`), with its date of incorporation. A number an
 organization can hold several of is never accepted (GSTIN, VAT): each would mint
 a separate identity. India's PAN is the one exception, under the rules below.
@@ -127,12 +127,15 @@ flow in one run, signed with the approving VP's key:
 An organization that also runs a node keeps its file until the node is
 registered, because the node registration is cosigned with the organization's
 key: run `register-org.js` with `--no-handover`, then `register-node.js` with
-`--operated-by`, `--operator-key-file` and `--operator-key-phrase`, fill the
+the same `--partner` and `--operated-by`, `--operator-key-file` and
+`--operator-key-phrase`, fill the
 node's `node.env`, then `scripts/org-key-handover.js --key-file <file> --phrase
 "<12 words>" --node-dir generated/<partner>/node --vp-url <VP> --vp-file <VP key>
 --node-url <node>`. That script puts everything on one handover link: the
-organization key file and its words, and the node key, `node.env`, the partner
-README and, on the test network, `genesis.json`. It sends only after checking
+organization key file and its words, and the node key, `node.env` and the
+partner README. It never sends a genesis: a partner's clone carries mainnet's,
+and a test-network partner gets the test `genesis.json` with the setup
+commands. It sends only after checking
 that the words open the file, that the chain shows the organization active with
 the same public key, that the node is registered and operated by that
 organization, and that `node.env` carries its classifier key and metrics token.

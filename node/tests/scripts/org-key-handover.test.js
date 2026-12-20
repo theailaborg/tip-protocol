@@ -47,8 +47,11 @@ beforeAll(async () => {
   vp = { vp_id: VP_ID, public_key: kp.publicKey, private_key: kp.privateKey };
 });
 
+// The two lines register-node.js --production writes for this key.
+const ENV_HEAD = `TIP_NODE_ID=${NODE_ID}\nTIP_NODE_CREDENTIALS_FILE=genesis-data/backups/${NODE_KEY_NAME}\n`;
+
 function writeEnv(text) {
-  fs.writeFileSync(path.join(nodeDir, "acme-node.env"), text, { mode: 0o600 });
+  fs.writeFileSync(path.join(nodeDir, "acme-node.env"), ENV_HEAD + text, { mode: 0o600 });
 }
 
 beforeEach(() => {
@@ -67,7 +70,7 @@ beforeEach(() => {
   keyFile = path.join(dir, "org", "id-IN-0123456789abcdef.tip.json");
   fs.writeFileSync(keyFile, keyFileText, { mode: 0o600 });
   fs.writeFileSync(path.join(nodeDir, NODE_KEY_NAME), JSON.stringify({ node_id: NODE_ID, private_key: "ab", public_key: "cd" }));
-  writeEnv("TIP_NODE_ID=tip://node/0123456789abcdef\nTIP_CLASSIFIER_KEY=ck_1234abcd.secret\nTIP_METRICS_TOKEN=prod-token\n");
+  writeEnv("TIP_CLASSIFIER_KEY=ck_1234abcd.secret\nTIP_METRICS_TOKEN=prod-token\n");
   fs.writeFileSync(path.join(dir, "README.md"), "# Your TIP credentials\n");
 });
 
@@ -191,7 +194,23 @@ describe("org-key-handover, with the node's files on the same link", () => {
     writeEnv("TIP_CLASSIFIER_KEY=ck_1234abcd.secret\n");
     await expect(handOverKeyFile(withNode(), { lookup: onChain(), lookupNode: nodeOnChain(), send }))
       .rejects.toThrow(/TIP_METRICS_TOKEN/);
+    writeEnv("TIP_CLASSIFIER_KEY=ck_1234abcd.secret\nTIP_METRICS_TOKEN=prod-token\nTIP_CLASSIFIER_KEY=\n");
+    await expect(handOverKeyFile(withNode(), { lookup: onChain(), lookupNode: nodeOnChain(), send }))
+      .rejects.toThrow(/TIP_CLASSIFIER_KEY/);
     expect(send).not.toHaveBeenCalled();
+  });
+
+  test("refuses a node.env for another node, or one written without --production", async () => {
+    const send = jest.fn();
+    writeEnv("TIP_CLASSIFIER_KEY=ck_1234abcd.secret\nTIP_METRICS_TOKEN=prod-token\nTIP_NODE_ID=tip://node/ffffffffffffffff\n");
+    await expect(handOverKeyFile(withNode(), { lookup: onChain(), lookupNode: nodeOnChain(), send }))
+      .rejects.toThrow(/not this node key's/);
+    writeEnv("TIP_CLASSIFIER_KEY=ck_1234abcd.secret\nTIP_METRICS_TOKEN=prod-token\n" +
+      `TIP_NODE_CREDENTIALS_FILE=generated/acme/node/${NODE_KEY_NAME}\n`);
+    await expect(handOverKeyFile(withNode(), { lookup: onChain(), lookupNode: nodeOnChain(), send }))
+      .rejects.toThrow(/register the node with --production/);
+    expect(send).not.toHaveBeenCalled();
+    expect(fs.existsSync(keyFile)).toBe(true);
   });
 
   test("tells the test network by the chain's genesis: its token is allowed and its README says so", async () => {

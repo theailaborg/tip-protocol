@@ -38,6 +38,7 @@ const { initCrypto } = require("../shared/crypto");
 const { readKeyFile, isPhraseKeyFile } = require("../shared/key-file");
 const { toIso } = require("../shared/time");
 const { MAINNET_GENESIS_HASH } = require("../shared/constants");
+const { PRODUCTION_PATHS } = require("./node-env-template");
 const recoveryHandover = require("./vp-recovery-handover");
 const { getJson } = require("./vp-lab-ledger");
 const { NETWORK_LINE_MAINNET, NETWORK_LINE_TEST } = require("./partner-readme");
@@ -46,7 +47,9 @@ const NODE_KEY_RE = /^tip-node-[0-9a-f]{16}\.tip\.json$/;
 
 async function fetchIdentity(nodeUrl, tipId) {
   const r = await getJson(`${String(nodeUrl).replace(/\/+$/, "")}/v1/identity/${encodeURIComponent(tipId)}`);
-  return r.status === 200 && r.body && r.body.tip_id === tipId ? r.body : null;
+  if (r.status === 404) return null;
+  if (r.status !== 200 || !r.body) throw new Error(`could not read ${tipId} at ${nodeUrl} (HTTP ${r.status})`);
+  return r.body.tip_id === tipId ? r.body : null;
 }
 
 async function fetchNode(nodeUrl, nodeId) {
@@ -57,9 +60,10 @@ async function fetchNode(nodeUrl, nodeId) {
   return { node, genesisHash: r.body.genesis_hash || null };
 }
 
+// The last line wins, as with node --env-file and docker compose.
 function envValue(envText, key) {
-  const m = new RegExp(`^${key}=(.*)$`, "m").exec(envText);
-  return m ? m[1].trim().replace(/^["']|["']$/g, "") : "";
+  const all = [...envText.matchAll(new RegExp(`^${key}=(.*)$`, "gm"))];
+  return all.length ? all[all.length - 1][1].trim().replace(/^["']|["']$/g, "") : "";
 }
 
 // The node's files under the names the partner sees; the README sits in the
@@ -81,12 +85,21 @@ function collectNodeFiles(nodeDir) {
   ];
   const readme = path.join(path.dirname(path.resolve(nodeDir)), "README.md");
   if (fs.existsSync(readme)) files.push({ name: "README.md", content: fs.readFileSync(readme, "utf8") });
-  return { files, nodeId, envText };
+  return { files, nodeId, keyName: keys[0], envText };
 }
 
-function checkNodeEnv(envText, testNetwork) {
+function checkNodeEnv({ envText, nodeId, keyName }, testNetwork) {
   for (const key of ["TIP_CLASSIFIER_KEY", "TIP_METRICS_TOKEN"]) {
     if (!envValue(envText, key)) throw new Error(`node.env has no ${key}; fill it before handing over`);
+  }
+  if (envValue(envText, "TIP_NODE_ID") !== nodeId) {
+    throw new Error(`node.env names TIP_NODE_ID ${envValue(envText, "TIP_NODE_ID") || "(none)"}, not this node key's ${nodeId}`);
+  }
+  // The partner places the key here; a node.env written without --production points elsewhere and cannot start.
+  const credFile = `${PRODUCTION_PATHS.CREDENTIALS_DIR}/${keyName}`;
+  if (envValue(envText, "TIP_NODE_CREDENTIALS_FILE") !== credFile) {
+    throw new Error(`node.env reads the node key from ${envValue(envText, "TIP_NODE_CREDENTIALS_FILE") || "(nowhere)"}, ` +
+      `not ${credFile}; register the node with --production`);
   }
   if (!testNetwork && envValue(envText, "TIP_METRICS_TOKEN").startsWith("certtest")) {
     throw new Error("node.env carries a test-network metrics token, and the node is on mainnet");
@@ -143,7 +156,7 @@ async function handOverKeyFile({ keyFile, phrase, vpUrl, vp, nodeUrl, nodeDir = 
     }
     if (!genesisHash) throw new Error(`${nodeUrl} does not report its genesis_hash, so its network is unknown`);
     testNetwork = genesisHash !== MAINNET_GENESIS_HASH;
-    checkNodeEnv(node.envText, testNetwork);
+    checkNodeEnv(node, testNetwork);
     if (testNetwork) nameTestNetwork(node.files);
   }
 
@@ -212,7 +225,7 @@ async function main() {
   label("Handover link", r.url);
   label("Link expires", `${toIso(r.expires_at * 1000)} (UTC)`);
   warn("Send this link only to the organization's registered key holder, and to no one else.");
-  warn("It opens everything: the organization key, its 12 words and the node's files.");
+  warn(`It opens everything: the organization key and its 12 words${r.nodeId ? ", and the node's files" : ""}.`);
   if (r.deleted) {
     ok(`Local organization key file deleted: ${keyFile}`);
   } else {

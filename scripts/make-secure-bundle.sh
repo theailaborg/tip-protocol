@@ -73,7 +73,7 @@ if [ -d "$PARTNER/org" ] || [ -d "$PARTNER/node" ]; then
   fi
 else
   cp -R "$PARTNER"/. "$STAGE/$ORG/"
-  for pat in "node.env" "NODE-KEY__*.tip.json" "ORG-IDENTITY__*.tip.json" "genesis.json" "README.md"; do
+  for pat in "node.env" "NODE-KEY__*.tip.json" "README.md"; do
     compgen -G "$STAGE/$ORG/$pat" >/dev/null \
       || { echo "missing from bundle: $pat" >&2; exit 1; }
   done

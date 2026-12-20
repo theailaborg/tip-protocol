@@ -25,7 +25,7 @@ const { ISO_3166_ALPHA2, US_STATE_CODES, LAB_ORG_ID } = require("./constants");
 // So: exactly one accepted identifier per jurisdiction, and reject anything
 // that does not match its shape. A wrong value here cannot be detected later
 // (the hash is one-way) and cannot be corrected (the entry is committed).
-// India goes through resolveOrgId, which picks CIN, LLPIN or PAN from the PAN.
+// India goes through resolveOrgId, which picks the CIN or the PAN from the PAN.
 const ORG_ID_SCHEMES = Object.freeze({
   GB: [{ key: "company", name: "company number (Companies House)", re: /^[A-Z0-9]{8}$/,
          hint: "8 characters, keep leading zeros (e.g. 01234567). Not the VAT or UTR number" }],
@@ -100,10 +100,8 @@ function _refuseGstin(value) {
   }
 }
 
-// India's identity number follows from the PAN: a company's is its CIN, every
-// other organization's the PAN. A firm and an LLP share the 4th letter F, so both
-// are kept under the PAN: one of them can never come back as the other. checkIds
-// are the organization's other numbers, whose hashes must not already be registered either.
+// A company's identity is its CIN, every other organization's its PAN, so a firm and an LLP
+// (both 4th letter F) can never come back as each other. checkIds must not be registered either.
 function _resolveIndia(regNumber, pan, partnershipFirm) {
   const panNorm = pan ? canonicalizeGovId(pan) : "";
   _refuseGstin(panNorm);

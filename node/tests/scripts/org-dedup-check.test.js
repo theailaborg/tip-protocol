@@ -29,15 +29,15 @@ const base = { incorporated: "2021-04-01", region: "IN", nodeUrl: "http://node" 
 describe("findRegistered", () => {
   test("a company whose PAN already backs an identity is refused, though its CIN is new", async () => {
     const n = node({ "h-ABCCD1234E": "tip://id/IN-0123456789abcdef" });
-    const hits = await findRegistered({ ...base, ids: ["U72900MH2021PTC362851", "ABCCD1234E"], hashOf, lookup: n.lookup });
+    const hits = await findRegistered({ ...base, ids: ["U72900KA2019PTC104729", "ABCCD1234E"], hashOf, lookup: n.lookup });
     expect(hits).toEqual([{ id: "ABCCD1234E", tipId: "tip://id/IN-0123456789abcdef" }]);
   });
 
   test("nothing registered: no hits, every number asked once", async () => {
     const n = node({});
-    const hits = await findRegistered({ ...base, ids: ["U72900MH2021PTC362851", "ABCCD1234E"], hashOf, lookup: n.lookup });
+    const hits = await findRegistered({ ...base, ids: ["U72900KA2019PTC104729", "ABCCD1234E"], hashOf, lookup: n.lookup });
     expect(hits).toEqual([]);
-    expect(n.asked).toEqual(["h-U72900MH2021PTC362851", "h-ABCCD1234E"]);
+    expect(n.asked).toEqual(["h-U72900KA2019PTC104729", "h-ABCCD1234E"]);
   });
 
   test("a hash already computed is reused, not rebuilt", async () => {

@@ -489,8 +489,10 @@ async function main() {
   console.log("");
   const keyRel = path.relative(process.cwd(), credPath);
   const nodeRel = path.join(path.dirname(path.dirname(keyRel)), "node");
+  // register-node.js writes into generated/<--partner>/node, so it needs the same --partner.
+  const partnerFlag = outDirOverride ? "" : ` --partner ${path.basename(partnerRoot)}`;
   info("If the organization runs a node, register it with these flags:");
-  console.log(`    --operated-by "${finalTipId}" --operator-key-file ${keyRel} --operator-key-phrase "<the 12 words>"`);
+  console.log(`   ${partnerFlag} --operated-by "${finalTipId}" --operator-key-file ${keyRel} --operator-key-phrase "<the 12 words>"`);
   info("Then fill node.env and hand everything to the VP on one link for the key holder:");
   console.log(`    node scripts/org-key-handover.js --key-file ${keyRel} --phrase "<the 12 words>" \\`);
   console.log(`      --node-dir ${nodeRel} --vp-url ${vpUrl || "<VP_URL>"} --vp-file <VP_KEY_FILE> --node-url ${nodeUrl}`);
