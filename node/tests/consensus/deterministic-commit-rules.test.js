@@ -191,6 +191,35 @@ describe("votes on the vote round's committee", () => {
   });
 });
 
+describe("votes on the vote round's committee, in bullshark", () => {
+  test("at a rotation wave a vote from a member who left does not make a direct commit", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "3";                          // W* = 1
+    const C0 = ["tip://node/a", "tip://node/b", "tip://node/c", "tip://node/d"];
+    const C1 = ["tip://node/a", "tip://node/b", "tip://node/c", "tip://node/e"];
+    const committeeAt = (r) => (r >= 6 ? C1 : C0);   // a rotation takes effect at vote round 6
+    const dag = initDAG({ dbPath: ":memory:" });
+    const b = createBullshark({ dag, getNodeIds: (r) => committeeAt(r == null ? 99 : r), onOrderedTxs: () => ({ committed: 0, dropped: 0 }) });
+    const byRound = [[]];
+    for (let r = 1; r <= 12; r++) {
+      const prev = byRound[r - 1];
+      const authors = committeeAt(r);
+      byRound.push(authors.map(a => {
+        let parents = prev.filter(p => committeeAt(r - 1).includes(p.author_node_id));
+        // Wave 2 (anchor by c at round 5): at vote round 6 only a votes among the new committee.
+        if (r === 6 && a !== "tip://node/a") parents = parents.filter(p => p.author_node_id !== "tip://node/c");
+        return cert(r, a, parents);
+      }));
+      // d (left at round 6) still makes a round-6 certificate that votes for the anchor.
+      if (r === 6) byRound[6].push(cert(6, "tip://node/d", byRound[5]));
+    }
+    feed(dag, b, byRound);
+    const w2 = b.detAppliedAnchors().find(a => a.wave === 2);
+    expect(w2).toBeTruthy();
+    expect(w2.direct).toBe(false);               // committed through wave 3's path, not by d's vote
+  });
+});
+
 describe("committee-change window", () => {
   test("a wave is decidable only while its vote round is within LEAD rounds of the last applied anchor", () => {
     process.env[ENV] = "21";

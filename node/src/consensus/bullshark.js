@@ -245,7 +245,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       if (r !== "applied") return;
       _detQueue.shift();
       _detLastAppliedWave = a.wave;
-      _detApplied.push({ wave: a.wave, anchor: a.anchor, index: _consensusIndex, time: _lastAnchorTimestamp });
+      _detApplied.push({ wave: a.wave, anchor: a.anchor, index: _consensusIndex, time: _lastAnchorTimestamp, direct: !!a.direct });
       if (_detApplied.length > DET_APPLIED_KEPT) _detApplied.shift();
       _metrics.det_anchors_applied++;
       if (!a.direct) _metrics.anchors_committed_linked++;
