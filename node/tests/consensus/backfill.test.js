@@ -183,7 +183,9 @@ describe("parked certificates and a parked anchor resume after a back-fill", () 
     narwhal.start();
     narwhal.exitSyncMode(999);
     const parent = cert(50, A, []);
-    const child = cert(51, B, [parent.hash]);
+    const held = cert(50, C, []);                  // already stored: with it the child has a parent quorum
+    dag.saveCertificate(held);
+    const child = cert(51, B, [parent.hash, held.hash]);
     await narwhal.handleIncomingCertificate(encode("Certificate", serializeCertificate(child)));
     expect(narwhal.pendingCertCount()).toBe(1);
     expect(narwhal.oldestPendingCert().round).toBe(51);
