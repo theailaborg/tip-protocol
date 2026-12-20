@@ -74,6 +74,16 @@ CREATE TABLE IF NOT EXISTS scope_members (
   PRIMARY KEY (tip, root)
 );
 CREATE INDEX IF NOT EXISTS scope_members_root ON scope_members (root);
+CREATE TABLE IF NOT EXISTS links (
+  id         TEXT PRIMARY KEY,
+  owner      TEXT NOT NULL,
+  object_id  TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  live       INTEGER NOT NULL DEFAULT 1,
+  json       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS links_object ON links (object_id, live);
+CREATE INDEX IF NOT EXISTS links_owner ON links (owner, live, expires_at);
 CREATE TABLE IF NOT EXISTS kv (
   k    TEXT PRIMARY KEY,
   json TEXT NOT NULL
@@ -131,6 +141,11 @@ export function openRepo(dir) {
     smOf: q("SELECT root, owner, status, role FROM scope_members WHERE tip = ? ORDER BY (status = 'accepted') DESC, root LIMIT 1000"),
     roGet: q("SELECT kind, id FROM resource_objects WHERE object_id = ?"),
     roAdd: q("INSERT INTO resource_objects (object_id, kind, id) VALUES (?, ?, ?)"),
+    lGet: q("SELECT json FROM links WHERE id = ?"),
+    lPut: q("INSERT INTO links (id, owner, object_id, expires_at, live, json) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET live = excluded.live, json = excluded.json"),
+    lByObject: q("SELECT json FROM links WHERE object_id = ? ORDER BY expires_at DESC LIMIT 100"),
+    lLiveObject: q("SELECT COUNT(*) AS n FROM links WHERE object_id = ? AND live = 1 AND expires_at > ?"),
+    lLiveOwner: q("SELECT COUNT(*) AS n FROM links WHERE owner = ? AND live = 1 AND expires_at > ?"),
     kvGet: q("SELECT json FROM kv WHERE k = ?"),
     kvPut: q("INSERT INTO kv (k, json) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET json = excluded.json"),
   };
@@ -216,6 +231,14 @@ export function openRepo(dir) {
       },
       changes(creator, after = 0, limit = 500) { return st.rChanges.all(creator, after, clamp(limit, 1000)).map((r) => ({ space_seq: r.space_seq, state: JSON.parse(r.json) })); },
       events(kind, id, after = 0, limit = 200) { return st.rEvPage.all(kind, String(id), after, clamp(limit, 500)).map((r) => JSON.parse(r.json)); },
+    },
+    // Share links (SPEC section 20): live means not revoked, not used up and not disabled.
+    links: {
+      get(id) { const r = st.lGet.get(String(id)); return r ? JSON.parse(r.json) : null; },
+      put(l) { st.lPut.run(l.id, l.owner, l.object_id, l.expires_at, l.revoked_at || l.disabled_at || (l.max_downloads != null && l.downloads >= l.max_downloads) ? 0 : 1, JSON.stringify(l)); },
+      byObject(oid) { return st.lByObject.all(String(oid)).map((r) => JSON.parse(r.json)); },
+      liveForObject(oid, t) { return st.lLiveObject.get(String(oid), t).n; },
+      liveForOwner(owner, t) { return st.lLiveOwner.get(owner, t).n; },
     },
     kv: {
       get(k, dflt) { const r = st.kvGet.get(k); return r ? JSON.parse(r.json) : dflt; },

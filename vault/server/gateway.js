@@ -19,16 +19,17 @@ import { join as joinPath } from "node:path";
 import { makeEntryVerifier } from "../lib/history.js";
 import { asRing } from "../lib/rotation.js";
 import { chargeOf } from "./store-fs.js";
-import { allowance as ALLOW, serviceDelete as SDEL } from "../lib/signed.js";
+import { allowance as ALLOW, serviceDelete as SDEL, linkPass as LINKPASS } from "../lib/signed.js";
+import { headerCore } from "../lib/format.js";
 import { verifyStd, sha256hex, keyBytes } from "../lib/vpsig.js";
 import { CTX } from "../lib/pq.js";
 import { AUDIT_BLOCK, createLeafBuilder, levelsFromLeaves, rootOf, prove, segmentTableHash } from "../lib/merkle.js";
 
 // What this place's history rules accept, so the audit service never sends a change an older
 // place would refuse and stall on (review 2026-12-17, finding 4).
-export const PLACE_FEATURES = ["self-leave", "trash", "upload-ticket"];
+export const PLACE_FEATURES = ["self-leave", "trash", "upload-ticket", "link-pass"];
 
-export const VERSION = "0.6.0";
+export const VERSION = "0.7.0";
 const HTTPError = (status, message) => Object.assign(new Error(message), { status });
 const isStr = (x, max = 4096) => typeof x === "string" && x.length <= max;
 export const TIP_ID_RE = /^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/;
@@ -233,7 +234,7 @@ export async function createGateway(cfg) {
     const url = new URL(req.url, "http://x"); const path = url.pathname; const m = req.method;
     const seg = path.split("/").filter(Boolean);
     if (seg[0] !== "v1" || seg[1] !== "vault") throw HTTPError(404, "Not found.");
-    const ip = req.socket.remoteAddress ?? "";
+    const ip = clientIp(req);
     // Every request counts against its address before any lookup or signature check.
     rateLimit("ip|" + ip, cfg.ipPerMinute ?? 2400);
 
@@ -252,6 +253,21 @@ export async function createGateway(cfg) {
       return json(res, 200, { record: pub });
     }
 
+    // A share link (SPEC section 20): reads of one file with the audit service's short pass for
+    // this file at this place, no TIP-ID. Only while the file is stored and not in Trash or
+    // being deleted; only what decrypting it needs.
+    if (m === "GET" && req.headers["x-tip-vault-link-pass"] != null && seg[2] === "objects" && (seg.length === 4 || (seg.length === 5 && seg[4] === "table") || (seg.length === 6 && seg[4] === "segments"))) {
+      rateLimit("lp|" + ip, cfg.linkReadsPerMinute ?? 3000);
+      let pass; try { pass = JSON.parse(new TextDecoder().decode(unb64(String(req.headers["x-tip-vault-link-pass"])))); } catch { throw HTTPError(401, "Bad link pass."); }
+      const pb = pass?.body, id = seg[3], t = now();
+      if (!pb || pb.t !== "tip-vault-link-pass" || pb.v !== 1 || pb.object_id !== id || pb.place_id !== placeId || !Number.isSafeInteger(pb.issued_at) || !Number.isSafeInteger(pb.expires_at) || pb.expires_at <= t || pb.issued_at > t + MAX_SKEW_MS || pb.expires_at - pb.issued_at > 15 * 60e3 + MAX_SKEW_MS || !auditPub || !auditPub.verifyAt([pb.issued_at], (pub) => LINKPASS.verify(pass, pub))) throw HTTPError(403, "This link pass is not valid. Open the link again.");
+      const mt = await loadMeta(id);
+      const fs = mt.file_state;
+      if (mt.state !== "stored" || fs?.trash || fs?.deletion || fs?.deleted) throw HTTPError(410, "This file is no longer shared by this link.");
+      if (seg.length === 4) return json(res, 200, { object_id: id, owner: mt.owner, header: headerCore(mt.header), receipt: mt.receipt, owner_cert: mt.owner_cert, record: mt.record, slot: mt.slot, n: mt.n, stored_len: mt.stored_len });
+      if (seg[4] === "table") { const tb = await store.getTable(id); if (!tb) throw HTTPError(404, "No segment table."); return bytes(res, tb); }
+      const sg = await store.getSegment(id, Number(seg[5])); if (!sg) throw HTTPError(404, "No such segment."); return bytes(res, sg);
+    }
     // Cheap checks before reading any body (security review M12).
     if (m !== "GET") { const why = precheck(req.headers, now()); if (why) throw HTTPError(401, "Request refused: " + why + "."); }
     const isSegPut = m === "PUT" && seg[2] === "objects" && seg[4] === "segments";
@@ -672,12 +688,16 @@ export async function createGateway(cfg) {
     }
   }
 
+  // Behind the Cloudflare tunnel every request comes from the tunnel's address; with
+  // trustCfIp (ports on loopback only, so nothing else reaches them) the visitor's address from
+  // Cloudflare's header is used for limits instead.
+  const clientIp = (req) => { const h = cfg.trustCfIp ? String(req.headers["cf-connecting-ip"] ?? "") : ""; return /^[0-9a-fA-F:.]{3,45}$/.test(h) ? h : (req.socket.remoteAddress ?? ""); };
   const server = http.createServer(async (req, res) => {
     res.setHeader("access-control-allow-origin", cfg.corsOrigin ?? "*");
-    res.setHeader("access-control-allow-headers", "content-type, x-tip-vault-cert, x-tip-vault-ts, x-tip-vault-nonce, x-tip-vault-sig, x-tip-vault-aud, x-tip-vault-body");
+    res.setHeader("access-control-allow-headers", "content-type, x-tip-vault-cert, x-tip-vault-ts, x-tip-vault-nonce, x-tip-vault-sig, x-tip-vault-aud, x-tip-vault-body, x-tip-vault-link-pass");
     res.setHeader("access-control-allow-methods", "GET, PUT, POST, DELETE, OPTIONS");
     if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
-    const ip = req.socket.remoteAddress ?? "";
+    const ip = clientIp(req);
     const mine = (inflight.get(ip) ?? 0);
     if (mine >= maxInflightPerIp || inflightAll >= maxInflight) { res.writeHead(503, { "retry-after": "5", "content-type": "application/json" }); return res.end('{"error":"This place is busy. Try again shortly."}'); }
     inflight.set(ip, mine + 1); inflightAll++;
@@ -711,7 +731,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     allow: (env.VAULT_ALLOW ?? "").split(",").map((x) => x.trim()).filter(Boolean).map((x) => { const [tip_id, kind = "person"] = x.split("|"); return { tip_id, kind }; }),
     auditPub: env.VAULT_AUDIT_PUB ? unb64(env.VAULT_AUDIT_PUB) : null,
     adminTokenSha256: env.VAULT_ADMIN_TOKEN_SHA256, quotaBytes: env.VAULT_QUOTA_BYTES ? Number(env.VAULT_QUOTA_BYTES) : undefined,
-    defaultAllowanceBytes: env.VAULT_DEFAULT_ALLOWANCE_BYTES ? Number(env.VAULT_DEFAULT_ALLOWANCE_BYTES) : undefined, requireAllowance: env.VAULT_REQUIRE_ALLOWANCE === "1", requireTicket: env.VAULT_REQUIRE_TICKET === "1", ...(env.VAULT_ERASE_CHECK_FROM ? { eraseFrom: eraseFromEnv(env.VAULT_ERASE_CHECK_FROM) } : {}),
+    defaultAllowanceBytes: env.VAULT_DEFAULT_ALLOWANCE_BYTES ? Number(env.VAULT_DEFAULT_ALLOWANCE_BYTES) : undefined, requireAllowance: env.VAULT_REQUIRE_ALLOWANCE === "1", trustCfIp: env.VAULT_TRUST_CF_IP === "on", requireTicket: env.VAULT_REQUIRE_TICKET === "1", ...(env.VAULT_ERASE_CHECK_FROM ? { eraseFrom: eraseFromEnv(env.VAULT_ERASE_CHECK_FROM) } : {}),
     placeBudgetBytes: env.VAULT_PLACE_BUDGET_BYTES ? Number(env.VAULT_PLACE_BUDGET_BYTES) : undefined, billingPub: env.VAULT_BILLING_PUB ? keyBytes(env.VAULT_BILLING_PUB) : undefined,
     purgeDelayMs: env.VAULT_PURGE_DELAY_MS ? Number(env.VAULT_PURGE_DELAY_MS) : undefined, corsOrigin: env.VAULT_CORS_ORIGIN,
   });

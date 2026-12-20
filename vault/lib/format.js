@@ -128,6 +128,20 @@ export async function openHeader(h, me, { extra = [] } = {}) {
 }
 
 export function wipeContext(ctx) { wipe(ctx.fk); }
+// A file's context from its file key and the header's core alone (a share link carries the key,
+// not a lock, and places serve link holders no locks). The caller checks objectId(h) against
+// the expected file id first: that binds the core, key commitment included.
+export async function contextFromKey(h, fk) {
+  if (!h || h.v !== VERSION || SUITES[h.seg] !== h.suite) throw new Error("unsupported header");
+  if (unb64(h.salt).length !== 32 || unb64(h.fid).length !== 16 || unb64(h.kc).length !== 32) throw new Error("bad header field length");
+  if (h.owner != null && (typeof h.owner !== "string" || h.owner.length > 128)) throw new Error("bad owner");
+  const salt = unb64(h.salt);
+  if (!equal(await hkdf(fk, salt, "tip-vault commit v1"), unb64(h.kc))) throw new Error("key commitment mismatch");
+  const pk = await hkdf(fk, salt, "tip-vault payload v1");
+  const payloadKey = await gcmKey(pk); wipe(pk);
+  return { header: h, salt, fk, payloadKey, aad: await coreHash(h), seg: h.seg };
+}
+export const headerCore = (h) => coreOf(h);
 
 // Plaintext of segment i is a slice of body = u64 length || data || zero padding.
 export async function bodySegment(p, i, plainLen, readData) {
