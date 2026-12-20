@@ -49,16 +49,17 @@ const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
 const START_MS = Date.UTC(2026, 11, 20, 12, 0, 0);
 const SCENARIOS = [
   "normal", "far", "oneway", "cutoff_replay", "cutoff_sync", "cutoff_snapshot",
-  "restart_one", "restart_all", "crash", "byz_withhold", "byz_short", "rotation", "heavy",
+  "restart_one", "restart_all", "crash", "byz_withhold", "byz_short", "rotation", "heavy", "suppress",
 ];
 // Not part of the pass set: a Byzantine node that gossips rewritten
 // certificates and serves its own originals to catch-up pulls, so two valid
 // certificates exist for one author and round (acks sign the batch, not the
 // parents). Run by the sweep to measure, see the PR's risk list.
-// "suppress": a network that holds every wave's leader certificate back
-// (three ticks on its certificates) for SUPPRESS_ROUNDS rounds, so no anchor
-// gathers V votes, then releases it. Measures how the rule recovers.
-const EXTRA_SCENARIOS = ["byz_equivocate", "suppress"];
+// "suppress" (in the pass set): a network that holds every wave's leader
+// certificate back (8 ticks) for 70 rounds, so hardly an anchor gathers V
+// votes, then releases it: the rule must resume (no anchor is possible while
+// it lasts, so the stall limit there is the suppression plus 20 rounds).
+const EXTRA_SCENARIOS = ["byz_equivocate"];
 
 function rng(seed) {
   let a = seed >>> 0;
@@ -522,7 +523,8 @@ async function runScenario(name, o = {}) {
     }
     info.max_stall_rounds = stall;
     info.newest_round = newest;
-    if (stall > 40) fail("live", `no new anchor for ${stall} rounds`);
+    const stallLimit = name === "suppress" ? (o.suppressRounds || 70) + 20 : 40;
+    if (stall > stallLimit) fail("live", `no new anchor for ${stall} rounds`);
 
     // ── rotation ──
     if (rotation) {
