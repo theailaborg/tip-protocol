@@ -13,7 +13,7 @@ import { resourceChange as RCHANGE, resourceSeq as RSEQ } from "./signed.js";
 import { resStartHash, resourceAt, resChangeHash } from "./resources.js";
 import { newItemKey, sealName, openName, wrapItemKey, unwrapItemKey } from "./resource-crypto.js";
 import { readObject, linkKeys, newLinkId, newLinkSecret, sealLinkPackage, LINK_MAX_MS } from "./links.js";
-import { linkStatement as LINKST } from "./signed.js";
+import { linkStatement as LINKST, dropRequest as DROPREQ } from "./signed.js";
 
 // keyOf(tipId, at) returns the TIP-ID's identity public key that was valid at time `at` (from a
 // TIP read replica). Every file a client opens is checked against its creator's signed receipt
@@ -400,6 +400,33 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     const statement = LINKST.sign({ t: "tip-vault-link", v: 1, op: "revoke", link_id: linkId, object_id: objectId, by: tipId, at: Date.now() }, deviceSk);
     return call(coord, "POST", "/v1/coord/links", { statement });
   }
+  // ---------- request links (SPEC section 22). sharePub: this person's sharing key (X-Wing),
+  // which senders encrypt to; the request's terms are signed here so a sender's page can check
+  // that key against this TIP-ID before it encrypts anything.
+  async function createDropRequest({ coord, sharePub, days = 7, budgetBytes = 2 ** 30, maxFileBytes = null, maxFiles = 50, title = "", folderId = null }) {
+    const request_id = b64(F.randomId16()), at = Date.now();
+    const statement = DROPREQ.sign({ t: "tip-vault-drop-request", v: 1, op: "create", request_id, by: tipId, at, expires_at: at + Math.min(Math.max(1, days), 30) * 86400e3, budget_bytes: budgetBytes, max_file_bytes: maxFileBytes ?? budgetBytes, max_files: maxFiles, title: String(title).slice(0, 120), folder_id: folderId, owner_kem: b64(sharePub) }, deviceSk);
+    return call(coord, "POST", "/v1/coord/drop-requests", { statement });
+  }
+  async function revokeDropRequest({ coord, requestId }) {
+    const statement = DROPREQ.sign({ t: "tip-vault-drop-request", v: 1, op: "revoke", request_id: requestId, by: tipId, at: Date.now() }, deviceSk);
+    return call(coord, "POST", "/v1/coord/drop-requests", { statement });
+  }
+  const dropRequests = async ({ coord }) => (await call(coord, "GET", "/v1/coord/drop-requests")).requests;
+  const waitingDrops = async ({ coord }) => (await call(coord, "GET", "/v1/coord/drops")).uploads;
+  const settleDrop = ({ coord, objectId, op }) => call(coord, "POST", `/v1/coord/drops/${objectId}`, { op });
+  // Open an upload waiting in quarantine with this person's sharing key: its name, type, size
+  // and note, and the bytes, every segment checked against the table that came with it.
+  async function openDrop({ place, id, shareIdentity, onProgress = null, sink = null }) {
+    const mt = await call(place, "GET", `/v1/vault/drops/${id}`);
+    if (mt.object_id !== id || (await F.objectId(mt.header)) !== id || mt.header.owner !== tipId) throw new Error("This upload is not the one it claims to be.");
+    const ctx = await F.openHeader(mt.header, shareIdentity);
+    try {
+      const record = await F.openRecord(ctx, mt.record);
+      const r = await readObject({ get: (path, raw) => call(place, "GET", path, null, { raw }), id, mt, ctx, onProgress, sink, base: "/v1/vault/drops" });
+      return { data: r.data, length: r.length, record, request_id: mt.request_id };
+    } finally { F.wipeContext(ctx); }
+  }
   const links = async ({ coord, id }) => (await call(coord, "GET", `/v1/coord/links?object_id=${encodeURIComponent(id)}`)).links;
   const ticket = async ({ coord, id, placeId }) => (await call(coord, "POST", "/v1/coord/ticket", { object_id: id, place_id: placeId })).ticket;
   // Link a CTID made for this file on the TIP network (media_id is SHAKE-256 of the file).
@@ -467,7 +494,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   const sharing = (coord) => call(coord, "GET", "/v1/coord/sharing");
   const setSharing = (coord, change) => call(coord, "POST", "/v1/coord/sharing", change);
 
-  return { call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, trash, askTrash, restore, askRestore, cancelRestore, ticket, createFolder, createFileEntry, itemName, renameItem, moveItem, addVersion, selectVersion, trashItem, restoreItem, children, spaceChanges, itemHistory, restorePlan, applyRestorePlan, shareFolder, inviteMember, removeMember, stopSharing, acceptFolder, leaveFolder, scopeWrap, scopes, scopeItems, scopeKeyOf, memberScopeKey, scopedName, createLink, revokeLink, links, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
+  return { call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, trash, askTrash, restore, askRestore, cancelRestore, ticket, createFolder, createFileEntry, itemName, renameItem, moveItem, addVersion, selectVersion, trashItem, restoreItem, children, spaceChanges, itemHistory, restorePlan, applyRestorePlan, shareFolder, inviteMember, removeMember, stopSharing, acceptFolder, leaveFolder, scopeWrap, scopes, scopeItems, scopeKeyOf, memberScopeKey, scopedName, createLink, revokeLink, links, createDropRequest, revokeDropRequest, dropRequests, waitingDrops, settleDrop, openDrop, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
 }
 
 // The encrypted account record is readable without sign-in (recovery with the code alone).

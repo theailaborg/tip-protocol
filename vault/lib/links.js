@@ -49,15 +49,17 @@ export async function openLinkPackage(key, linkId, objectId, blob) {
 
 // Read and decrypt one stored file, checking every segment against its creator's receipt.
 // get(path, raw) fetches from the place. Shared by the vault client and the link page.
-export async function readObject({ get, id, mt, ctx, onProgress = null, sink = null }) {
-  const rc = mt.receipt.body;
-  const table = await get(`/v1/vault/objects/${id}/table`, true);
-  if (table.length !== 32 * rc.n || (await segmentTableHash(rc.n, table)) !== rc.seg_table) throw new Error("The segment table does not match its creator's receipt.");
+// base: where the place serves it. A file from a request link has no signed receipt yet: its
+// segments are checked against the table that came with it, and the sizes against its record.
+export async function readObject({ get, id, mt, ctx, onProgress = null, sink = null, base = "/v1/vault/objects" }) {
+  const rc = mt.receipt?.body ?? { n: mt.n, stored_len: mt.stored_len, seg_table: null, unsealed_root: null };
+  const table = await get(`${base}/${id}/table`, true);
+  if (table.length !== 32 * rc.n || (rc.seg_table && (await segmentTableHash(rc.n, table)) !== rc.seg_table)) throw new Error("The segment table does not match its creator's receipt.");
   const unseal = await F.placeSealer(await F.placeKeyRaw(ctx, mt.slot));
   const unsealedLeaves = createLeafBuilder();
   let L = -1, out = null, written = 0, first = null, last = null, total = 0;
   for (let i = 0; i < mt.n; i++) {
-    const stored = await get(`/v1/vault/objects/${id}/segments/${i}`, true);
+    const stored = await get(`${base}/${id}/segments/${i}`, true);
     const ct = await unseal(i, stored);
     if (!equal(await segmentHash(i, ct), table.subarray(32 * i, 32 * i + 32))) throw new Error(`Segment ${i} does not match its creator's receipt.`);
     total += ct.length; await unsealedLeaves.push(ct);
@@ -70,7 +72,8 @@ export async function readObject({ get, id, mt, ctx, onProgress = null, sink = n
     onProgress?.({ done: i + 1, total: mt.n });
   }
   if (F.finish(first, last, mt.n, ctx.seg) !== L || written !== L) throw new Error("length mismatch");
-  if (total !== rc.stored_len || b64(await rootOf(await levelsFromLeaves(await unsealedLeaves.finish()))) !== rc.unsealed_root) throw new Error("The file does not match its creator's receipt.");
+  const uroot = b64(await rootOf(await levelsFromLeaves(await unsealedLeaves.finish())));
+  if (total !== rc.stored_len || (rc.unsealed_root && uroot !== rc.unsealed_root)) throw new Error("The file does not match its creator's receipt.");
   return { data: out, length: L };
 }
 

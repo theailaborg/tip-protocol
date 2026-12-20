@@ -179,7 +179,8 @@ export function createObjectStore(backend, { stagingDir, hotBelowBytes = 128 * 1
       return withLock(id, async () => {
         // A file that just completed: its staged segments become one data object first, so a
         // record never says "stored" before the bytes are in the bucket.
-        const sealing = meta.state === "stored" && (await staged(id));
+        // An upload from a request link waits in quarantine sealed the same way (SPEC section 22).
+        const sealing = (meta.state === "stored" || meta.state === "quarantined") && (await staged(id));
         if (sealing) await seal(id);
         const s = JSON.stringify(meta);
         await putJson(K.meta(id), s); metaCache.set(id, s); track(id, meta);
@@ -226,7 +227,7 @@ export function createObjectStore(backend, { stagingDir, hotBelowBytes = 128 * 1
     // minute-by-minute sweep does not read every record from the bucket.
     sweepCandidates(t) {
       const out = [];
-      for (const [id, e] of sweepInfo) if ((e.state === "uploading" && e.expires_at < t) || (e.state === "deleted" && e.purge_after <= t && !e.legal_hold) || (e.trash_until && e.trash_until <= t) || (e.unreg_until && e.unreg_until <= t)) out.push(id);
+      for (const [id, e] of sweepInfo) if ((e.state === "uploading" && e.expires_at < t) || (e.state === "quarantined" && e.expires_at < t) || (e.state === "deleted" && e.purge_after <= t && !e.legal_hold) || (e.trash_until && e.trash_until <= t) || (e.unreg_until && e.unreg_until <= t)) out.push(id);
       return out;
     },
     async getAccount(tipId) { return getJson(K.acct(tipId)); },
