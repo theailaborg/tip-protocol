@@ -584,11 +584,18 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     return proposed;
   }
 
-  // From the activation the round's certificate set is exactly the stored
+  // The round rules (#369, #378) start one round before the activation round
+  // R*: a node leaves R* - 1 only on a quorum of R* - 1 committee
+  // certificates, which is exactly what sealing at R* needs. Starting them at
+  // R* let a fleet leave R* - 1 on leftovers or outsiders' certificates and
+  // then wait at R* for parents nobody would make (seen in the simulation).
+  const _roundRulesAt = (r) => activeAtRound(r + 1);
+
+  // From then on the round's certificate set is exactly the stored
   // certificates of the current round: leftovers of the previous round are
   // dropped and certificates that landed before we reached this round count.
   function _reloadRoundCertificates() {
-    if (!activeAtRound(_currentRound)) return;
+    if (!_roundRulesAt(_currentRound)) return;
     for (const [author, c] of _roundCertificates) {
       if (!c || c.round !== _currentRound) _roundCertificates.delete(author);
     }
@@ -605,7 +612,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   // only this round's certificates from committee members count (#369, #378);
   // before it every entry counts, as before.
   function _roundQuorumCount() {
-    if (!activeAtRound(_currentRound)) return _roundCertificates.size;
+    if (!_roundRulesAt(_currentRound)) return _roundCertificates.size;
     const committee = new Set(_getCommittee(_currentRound));
     let counted = 0;
     for (const [author, c] of _roundCertificates) {
