@@ -173,3 +173,23 @@ test("The AI Lab can stop one person's links; links switched off stop opening bu
     assert.equal((await fetch(`${C2.url}/v1/link/${"b".repeat(22)}`, { headers: { "cf-connecting-ip": "203.0.113.2" } })).status, 403);
   } finally { await c2.close(); await rm(dir2, { recursive: true, force: true }); }
 });
+
+test("share emails: VP is told who shared with whom, never a name; nothing for others' notices", async () => {
+  const http = await import("node:http");
+  const got = [];
+  const srv = http.createServer((req, res) => { let b = ""; req.on("data", (c) => (b += c)); req.on("end", () => { got.push({ token: req.headers["x-tip-vault-notify"], body: JSON.parse(b) }); res.end("{}"); }); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const dir3 = await mkdtemp(join(tmpdir(), "tip-vault-notify-"));
+  const c3 = await createCoordinator({ dataDir: dir3, copies: 2, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, notifyUrl: `http://127.0.0.1:${srv.address().port}/api/vault/notify`, notifyToken: "tok-123" });
+  try {
+    const C3 = { url: `http://127.0.0.1:${c3.port}`, aud: "audit" };
+    const d = randomBytes(3000); const up = await ana.client.upload({ place: net.places[0], slot: 0, length: d.length, readData: rd(d), recipients: [ana.session.owner], meta: { name: "secret-name.pdf" } });
+    await ana.client.call(C3, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-0", slot: 0 }, want: 2, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey, up.object_id, ana.tipId) });
+    await ana.client.share({ coord: C3, places: P(), id: up.object_id, identity: [ana.session.owner, ana.session.shareIdentity], recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
+    for (let i = 0; i < 50 && !got.length; i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(got.length, 1);
+    assert.equal(got[0].token, "tok-123");
+    assert.deepEqual({ tip_id: got[0].body.tip_id, kind: got[0].body.kind, by: got[0].body.by }, { tip_id: ben.tipId, kind: "shared_with_you", by: ana.tipId });
+    assert.ok(!JSON.stringify(got).includes("secret-name"));
+  } finally { await c3.close(); await rm(dir3, { recursive: true, force: true }); srv.close(); }
+});

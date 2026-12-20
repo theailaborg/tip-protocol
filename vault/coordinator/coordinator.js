@@ -1003,8 +1003,28 @@ export async function createCoordinator(cfg) {
     list.unshift(n);
     // A full list loses "shared with you" notices first, so a flood of shares never pushes out a
     // deletion request or an ownership change (review 2026-12-17, finding 2).
-    while (list.length > 200) { let i = list.findLastIndex((x) => x.kind === "shared_with_you"); if (i < 1) i = list.length - 1; list.splice(i, 1); }
+    while (list.length > 200) { let i = list.findLastIndex((x) => x.kind === "shared_with_you" || x.kind === "folder_shared"); if (i < 1) i = list.length - 1; list.splice(i, 1); }
     putNotices(tip, list);
+    notifyVp(tip, n);
+  }
+  // Share emails (SPEC section 21): for a file or folder shared with someone, or someone made an
+  // owner, VP is told who and by whom (never a file or folder name, which this service does not
+  // have), and emails the person if they have an address on their TIP-ID and have not turned
+  // these emails off. Best effort, a few tries; the Inbox notice is the record.
+  const NOTIFY_KINDS = new Set(["shared_with_you", "folder_shared", "owner_added"]);
+  function notifyVp(tip, n) {
+    if (!cfg.notifyUrl || !cfg.notifyToken || !NOTIFY_KINDS.has(n.kind)) return;
+    if (n.kind === "owner_added" && n.about !== tip) return;
+    if (!n.by || n.by === tip) return;
+    const body = JSON.stringify({ tip_id: tip, kind: n.kind, by: n.by, at: n.at ?? now(), id: String(n.id ?? "").slice(0, 200) });
+    const send = async (tries) => {
+      try {
+        const r = await fetch(cfg.notifyUrl, { method: "POST", headers: { "content-type": "application/json", "x-tip-vault-notify": cfg.notifyToken }, body, signal: AbortSignal.timeout(5000) });
+        if (r.ok || (r.status >= 400 && r.status < 500 && r.status !== 429)) return;
+      } catch {}
+      if (tries < 3) setTimeout(() => send(tries + 1), 2000 * 4 ** tries).unref?.();
+    };
+    send(0);
   }
   // Whether a file sits in a shared folder that `tip` was invited to or belongs to, and (with
   // actor) whether the one acting is that folder's creator.
@@ -1252,7 +1272,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const c = await createCoordinator({ dataDir: env.VAULT_DATA_DIR ?? "./audit", places, sigSk: unb64(k.sig_sk), sigPub: unb64(k.sig_pub), nextSig: nk ? { sk: unb64(nk.sig_sk), pub: unb64(nk.sig_pub) } : undefined, keylogUrl: env.VAULT_KEYLOG_URL, kemSk: unb64(k.kem_sk), kemPub: unb64(k.kem_pub), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), relayTokenSha256: env.VAULT_RELAY_TOKEN_SHA256, identityUrl: env.VAULT_IDENTITY_URL, port: Number(env.VAULT_PORT ?? 7670), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN, auditEveryMs: Number(env.VAULT_AUDIT_EVERY_MS ?? 24 * 3600 * 1000), copies: env.VAULT_COPIES ? Number(env.VAULT_COPIES) : undefined, opsTokenSha256: env.VAULT_OPS_TOKEN_SHA256, ops: env.VAULT_SECOND_COPY === "off" ? { second_copy: false } : undefined, auditBlocks: Number(env.VAULT_AUDIT_BLOCKS ?? 32), auditCycleDays: env.VAULT_AUDIT_CYCLE_DAYS ? Number(env.VAULT_AUDIT_CYCLE_DAYS) : undefined, auditSampleRate: env.VAULT_AUDIT_SAMPLE_RATE ? Number(env.VAULT_AUDIT_SAMPLE_RATE) : undefined, auditConcurrency: env.VAULT_AUDIT_CONCURRENCY ? Number(env.VAULT_AUDIT_CONCURRENCY) : undefined, placeAuditRequestsPerDay: env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY ? Number(env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY) : undefined,
     billingPub: env.VAULT_BILLING_PUB ? keyBytes(env.VAULT_BILLING_PUB) : undefined, billingDeletions: { dryRun: env.VAULT_BILLING_DELETE_LIVE !== "1" },
     usage: env.VAULT_USAGE_URL ? { url: env.VAULT_USAGE_URL, token: env.VAULT_USAGE_TOKEN, source: env.VAULT_USAGE_SOURCE ?? "audit" } : undefined,
-    allowShare: env.VAULT_SHARING === "on", allowOwners: env.VAULT_OWNERS === "on", allowLinks: env.VAULT_LINKS === "on", trustCfIp: env.VAULT_TRUST_CF_IP === "on", requireTicket: env.VAULT_REQUIRE_TICKET === "1", ...(env.VAULT_ERASE_CHECK_FROM ? { eraseFrom: eraseFromEnv(env.VAULT_ERASE_CHECK_FROM) } : {}),
+    allowShare: env.VAULT_SHARING === "on", allowOwners: env.VAULT_OWNERS === "on", allowLinks: env.VAULT_LINKS === "on", notifyUrl: env.VAULT_NOTIFY_URL || null, notifyToken: env.VAULT_NOTIFY_TOKEN || null, trustCfIp: env.VAULT_TRUST_CF_IP === "on", requireTicket: env.VAULT_REQUIRE_TICKET === "1", ...(env.VAULT_ERASE_CHECK_FROM ? { eraseFrom: eraseFromEnv(env.VAULT_ERASE_CHECK_FROM) } : {}),
     closedTestBytes: env.VAULT_CLOSED_TEST_BYTES ? Number(env.VAULT_CLOSED_TEST_BYTES) : undefined, paidSafetyCapBytes: env.VAULT_PAID_SAFETY_CAP_BYTES ? Number(env.VAULT_PAID_SAFETY_CAP_BYTES) : undefined, log: (...a) => console.log("[vault audit]", ...a) });
   console.log(`[vault audit] listening on ${c.port}, ${places.length} places`);
 }
