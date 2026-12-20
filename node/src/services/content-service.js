@@ -1367,8 +1367,13 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
   // Read-only: nothing is written, indexed or logged. Exact answers come from
   // consensus state (the same on every node); near answers come from this
   // node's perceptual index, read through capped candidate queries.
-  let _lookupsInFlight = 0;
-  const LOOKUP_MAX_IN_FLIGHT = Math.max(1, Number(process.env.TIP_LOOKUP_MAX_IN_FLIGHT) || 8);
+  // Separate budgets so a flood of anonymous lookups never starves the portal,
+  // and together they stay below the database pool (10) shared with writes.
+  const _inFlight = { open: 0, trusted: 0 };
+  const LOOKUP_MAX_IN_FLIGHT = {
+    open: Math.max(1, Number(process.env.TIP_LOOKUP_MAX_IN_FLIGHT) || 3),
+    trusted: Math.max(1, Number(process.env.TIP_LOOKUP_TRUSTED_MAX_IN_FLIGHT) || 4),
+  };
 
   function _lookupCard(rec, match, similarity) {
     const author = dag.getIdentity(rec.author_tip_id);
@@ -1405,12 +1410,13 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     return [...out.values()].sort((a, b) => _oldestFirst(a.rec, b.rec));
   }
 
-  async function lookup(body) {
+  async function lookup(body, { trusted = false } = {}) {
     const { items, limit } = parseLookupRequest(body);
-    if (_lookupsInFlight >= LOOKUP_MAX_IN_FLIGHT) {
+    const lane = trusted ? "trusted" : "open";
+    if (_inFlight[lane] >= LOOKUP_MAX_IN_FLIGHT[lane]) {
       throw schemaError(503, "Too many lookups at once. Try again in a moment.", "lookup_busy");
     }
-    _lookupsInFlight++;
+    _inFlight[lane]++;
     try {
       const out = [];
       for (let i = 0; i < items.length; i++) {
@@ -1456,7 +1462,7 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
       }
       return { items: out };
     } finally {
-      _lookupsInFlight--;
+      _inFlight[lane]--;
     }
   }
 

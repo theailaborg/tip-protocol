@@ -149,8 +149,16 @@ async function main() {
   networkUp();
   // 32-bit picture keys for public content lookups: fill keys for older rows in
   // the background. Lookups use the 16-bit index until this finishes.
-  Promise.resolve(dag.backfillPhashKey32 ? dag.backfillPhashKey32() : null)
-    .catch((err) => log.warn(`phash_key32 backfill stopped: ${err.message || err}; lookups keep the 16-bit index`));
+  // A failed pass resumes from its saved cursor after a growing pause (1 to 30 min).
+  (function backfillKey32(attempt) {
+    Promise.resolve(dag.backfillPhashKey32 ? dag.backfillPhashKey32() : null)
+      .catch((err) => {
+        const waitMs = Math.min(30, 2 ** attempt) * 60 * 1000;
+        log.warn(`phash_key32 backfill stopped: ${err.message || err}; lookups keep the 16-bit index, retrying in ${waitMs / 60000} min`);
+        const t = setTimeout(() => backfillKey32(attempt + 1), waitMs);
+        if (t.unref) t.unref();
+      });
+  })(0);
   networkRef.current = network;
   consensusRef.current = consensus;
   if (consensus && consensus.cryptoPool && app.locals.mediaService) {

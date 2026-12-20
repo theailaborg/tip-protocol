@@ -19,7 +19,7 @@
 // MemoryStore is exported from dag.js. dag.js does NOT require knex-adapter at
 // load time (only inside initDAGAsync), so by the time knex-adapter.js first
 // loads, dag.js is fully cached — no circular-dep hazard.
-const { storeKeys32 } = require("../perceptual/key32");
+const { key32Rows } = require("../perceptual/key32");
 const { MemoryStore, _computePrevFor, _computeExpectedOwnerHead, _noteSealedTx } = require("../dag");
 const { subjectTipId } = require("../tx-attribution");
 const { nowMs } = require("../../../shared/time");
@@ -1119,20 +1119,22 @@ class KnexAdapter {
     // same content (frames fixed per ctid) is skipped, not duplicated.
     this._ff(() => this._chunkedInsertIgnore("phash_code", mapped,
       ["tip_ctid", "component_idx", "frame"]));
-    const keys = [];
-    for (const r of rows) {
-      for (const k of storeKeys32(r.pdq)) {
-        keys.push({ profile: r.profile, modality: r.modality, key: k, tip_ctid: r.ctid, component_idx: r.component_idx, frame: r.frame });
-      }
-    }
+    const keys = key32Rows(rows.map(({ ctid, ...rest }) => ({ tip_ctid: ctid, ...rest })));
     if (keys.length) {
-      this._ff(() => this._chunkedInsertIgnore("phash_key32", keys,
-        ["profile", "modality", "key", "tip_ctid", "component_idx", "frame"]));
+      // Advisory, node-local index: never on the fail-stop persistence chain.
+      // Written once the chain has saved the codes above; a failure only warns
+      // (the record is still found by the register-time check and /similar).
+      const after = this._ffChain || Promise.resolve();
+      after.then(() => this._chunkedInsertIgnore("phash_key32", keys,
+        ["profile", "modality", "key", "tip_ctid", "component_idx", "frame"]))
+        .catch((err) => this.log.warn(`phash_key32 write failed (lookups may miss ${keys.length / 8} codes): ${err.message}`));
     }
   }
   // 32-bit key candidate-gen for public lookups (see perceptual/key32.js): one
   // primary-key range read per key, then the matching codes, at most `limit`.
-  async findPhashKey32Candidates(profile, modality, keys, limit) {
+  // No DISTINCT or ORDER BY, so the LIMIT stops the read early and bounds the
+  // work; duplicates (a code holding several probed keys) are dropped here.
+  async findPhashKey32Candidates(profile, modality, keys, limit, opts = {}) {
     if (!keys || !keys.length) return [];
     let q = this.knex("phash_key32 as k")
       .join("phash_code as p", function () {
@@ -1140,11 +1142,19 @@ class KnexAdapter {
       })
       .where({ "k.profile": profile, "k.modality": modality })
       .whereIn("k.key", keys)
-      .distinct("p.tip_ctid", "p.component_idx", "p.profile", "p.modality", "p.frame", "p.ts", "p.quality", "p.pdq")
-      .orderBy([{ column: "p.tip_ctid" }, { column: "p.frame" }]);
+      .select("p.tip_ctid", "p.component_idx", "p.profile", "p.modality", "p.frame", "p.ts", "p.quality", "p.pdq");
+    if (opts.minQuality != null) q = q.andWhere("p.quality", ">=", opts.minQuality);
     if (limit) q = q.limit(Math.floor(limit));
-    const rows = await q;
-    return rows.map(({ tip_ctid, ...rest }) => ({ ctid: tip_ctid, ...rest }));
+    if (opts.timeoutMs) q = q.timeout(opts.timeoutMs, { cancel: true });
+    const seen = new Set();
+    const out = [];
+    for (const { tip_ctid, ...rest } of await q) {
+      const id = `${tip_ctid}|${rest.component_idx}|${rest.frame}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push({ ctid: tip_ctid, ...rest });
+    }
+    return out;
   }
   phashKey32Ready() { return this._phashKey32Ready === true; }
   // Keys for phash_code rows written before phash_key32 existed, in batches off
@@ -1162,10 +1172,12 @@ class KnexAdapter {
     let after = st.after_ctid != null ? [st.after_ctid, st.after_component_idx, st.after_frame] : null;
     let total = Number(st.rows_done) || 0;
     for (;;) {
-      let q = k("phash_code").select("tip_ctid", "component_idx", "frame", "profile", "modality", "pdq")
+      let q = k("phash_code").select("tip_ctid", "component_idx", "frame", "profile", "modality", "quality", "pdq")
         .orderBy([{ column: "tip_ctid" }, { column: "component_idx" }, { column: "frame" }]).limit(batch);
       if (after) {
-        q = q.where(function () {
+        // The leading tip_ctid >= bound lets every driver use the primary key
+        // as a range; without it each batch rescanned the table from the start.
+        q = q.where("tip_ctid", ">=", after[0]).andWhere(function () {
           this.where("tip_ctid", ">", after[0])
             .orWhere(function () { this.where("tip_ctid", after[0]).andWhere("component_idx", ">", after[1]); })
             .orWhere(function () { this.where("tip_ctid", after[0]).andWhere("component_idx", after[1]).andWhere("frame", ">", after[2]); });
@@ -1173,10 +1185,7 @@ class KnexAdapter {
       }
       const rows = await q;
       if (!rows.length) break;
-      const keys = [];
-      for (const r of rows) {
-        for (const key of storeKeys32(r.pdq)) keys.push({ profile: r.profile, modality: r.modality, key, tip_ctid: r.tip_ctid, component_idx: r.component_idx, frame: r.frame });
-      }
+      const keys = key32Rows(rows);
       await this._chunkedInsertIgnore("phash_key32", keys, ["profile", "modality", "key", "tip_ctid", "component_idx", "frame"]);
       const last = rows[rows.length - 1];
       after = [last.tip_ctid, last.component_idx, last.frame];
@@ -1292,25 +1301,34 @@ class KnexAdapter {
   }
   // One round trip for every band: a seek per band in sequence cost a Postgres
   // round trip each, inside record fetches and registrations.
-  async findMinhashCandidates(profile, bandHashes, limit) {
+  async findMinhashCandidates(profile, bandHashes, limit, opts = {}) {
     if (!bandHashes.length) return [];
     let q = this.knex("minhash_band")
       .where({ profile })
       .whereIn(["band_idx", "band_hash"], bandHashes.map((h, i) => [i, h]))
       .distinct("tip_ctid");
     if (limit) q = q.limit(Math.floor(limit));
+    if (limit && opts.timeoutMs) q = q.timeout(opts.timeoutMs, { cancel: true });
     const rows = await q;
     return rows.map((r) => r.tip_ctid);
   }
-  async findPhashCandidates(profile, modality, queryKeys, limit) {
+  async findPhashCandidates(profile, modality, queryKeys, limit, opts = {}) {
     let q = this.knex("phash_code")
       .where({ profile, modality })
       .andWhere(function () {
         for (let i = 0; i < 16; i++) this.orWhereIn(`c${i}`, queryKeys[i]);
       })
-      .distinct("tip_ctid", "component_idx", "profile", "modality", "frame", "ts", "quality", "pdq")
-      .orderBy([{ column: "tip_ctid" }, { column: "frame" }, { column: "pdq" }]);
-    if (limit) q = q.limit(Math.floor(limit));
+      ;
+    // A bounded (lookup) read takes rows in index order and stops at the limit;
+    // the register path keeps its full, ordered, de-duplicated read.
+    if (limit) {
+      q = q.select("tip_ctid", "component_idx", "profile", "modality", "frame", "ts", "quality", "pdq").limit(Math.floor(limit));
+      if (opts.minQuality != null) q = q.andWhere("quality", ">=", opts.minQuality);
+      if (opts.timeoutMs) q = q.timeout(opts.timeoutMs, { cancel: true });
+    } else {
+      q = q.distinct("tip_ctid", "component_idx", "profile", "modality", "frame", "ts", "quality", "pdq")
+        .orderBy([{ column: "tip_ctid" }, { column: "frame" }, { column: "pdq" }]);
+    }
     const rows = await q;
     return rows.map(({ tip_ctid, ...rest }) => ({ ctid: tip_ctid, ...rest }));
   }
@@ -1333,12 +1351,18 @@ class KnexAdapter {
     this._ff(() => this._chunkedInsertIgnore("audio_landmark", rows,
       ["profile", "hash", "clip_id", "t"]));
   }
-  async findAudioCandidates(profile, hashes, limit) {
+  async findAudioCandidates(profile, hashes, limit, opts = {}) {
     if (!hashes || !hashes.length) return [];
     let q = this.knex("audio_landmark").where({ profile }).whereIn("hash", hashes)
-      .select("clip_id", "hash", "t")
-      .orderBy([{ column: "clip_id" }, { column: "t" }]);
-    if (limit) q = q.limit(Math.floor(limit));
+      .select("clip_id", "hash", "t");
+    // Bounded (lookup) reads follow the (profile, hash) index and stop at the
+    // limit, so a cap thins every clip alike instead of keeping the oldest.
+    if (limit) {
+      q = q.limit(Math.floor(limit));
+      if (opts.timeoutMs) q = q.timeout(opts.timeoutMs, { cancel: true });
+    } else {
+      q = q.orderBy([{ column: "clip_id" }, { column: "t" }]);
+    }
     return q;
   }
   async getAudioClip(clipId) {

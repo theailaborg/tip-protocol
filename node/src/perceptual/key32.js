@@ -55,4 +55,31 @@ function mergedQueryKeys32(pdqs) {
   return [...set];
 }
 
-module.exports = { storeKeys32, queryKeys32, mergedQueryKeys32, KEY32_RECALL_DISTANCE: 15 };
+// Codes below the match quality floor never match (the matchers drop them), and
+// blank or flat frames below it all share the same keys: they are left out of
+// this index so one key can never point at millions of rows.
+const MIN_QUALITY = Object.freeze({ image: 49, video: 50 });
+
+function usableForKey32(modality, quality) {
+  const floor = MIN_QUALITY[modality];
+  return floor != null && Number.isFinite(Number(quality)) && Number(quality) >= floor;
+}
+
+/** phash_key32 rows for phash_code rows ({ tip_ctid, component_idx, frame, profile, modality, quality, pdq }). */
+function key32Rows(codes) {
+  const out = [];
+  for (const r of codes) {
+    if (!usableForKey32(r.modality, r.quality)) continue;
+    for (const key of storeKeys32(r.pdq)) {
+      out.push({ profile: r.profile, modality: r.modality, key, tip_ctid: r.tip_ctid, component_idx: r.component_idx, frame: r.frame });
+    }
+  }
+  return out;
+}
+
+module.exports = {
+  storeKeys32, queryKeys32, mergedQueryKeys32, key32Rows, usableForKey32, MIN_QUALITY,
+  // Complete recall up to this Hamming distance; further out a copy is usually,
+  // not always, a candidate. The match threshold itself stays the matcher's.
+  KEY32_RECALL_DISTANCE: 15,
+};

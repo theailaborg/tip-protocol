@@ -75,8 +75,41 @@ async function main() {
     a._phashKey32Ready = true;
   }
 
+  // The backfill cursor must be an index range, not a scan from the start.
+  const mid = (await k.raw("SELECT tip_ctid, component_idx, frame FROM phash_code ORDER BY tip_ctid, component_idx, frame OFFSET $1 LIMIT 1".replace("$1", String(Math.floor(N / 2))))).rows[0];
+  const cursorSql = k("phash_code").select("tip_ctid", "component_idx", "frame", "profile", "modality", "quality", "pdq")
+    .where("tip_ctid", ">=", mid.tip_ctid).andWhere(function () {
+      this.where("tip_ctid", ">", mid.tip_ctid)
+        .orWhere(function () { this.where("tip_ctid", mid.tip_ctid).andWhere("component_idx", ">", mid.component_idx); })
+        .orWhere(function () { this.where("tip_ctid", mid.tip_ctid).andWhere("component_idx", mid.component_idx).andWhere("frame", ">", mid.frame); });
+    }).orderBy([{ column: "tip_ctid" }, { column: "component_idx" }, { column: "frame" }]).limit(5000).toSQL();
+  const plan = (await k.raw("EXPLAIN (ANALYZE, BUFFERS) " + cursorSql.sql, cursorSql.bindings)).rows.map((r) => r["QUERY PLAN"]).join("\n");
+  const execMs = /Execution Time: ([\d.]+)/.exec(plan);
+  console.log(`backfill cursor at the midpoint: ${/Index Cond/.test(plan) ? "index range" : "NO INDEX RANGE"}, ${execMs ? execMs[1] : "?"} ms per 5,000-row batch${/Rows Removed by Filter: (\d+)/.test(plan) ? ", rows removed by filter " + /Rows Removed by Filter: (\d+)/.exec(plan)[1] : ""}`);
+
+  // Attack: many identical black video frames (quality 0) all share the same keys.
+  if (process.env.SIM_BLACK) {
+    const nb = Number(process.env.SIM_BLACK);
+    await k.raw(`INSERT INTO phash_code (tip_ctid, component_idx, frame, profile, modality, ts, quality, pdq,
+        c0,c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,c12,c13,c14,c15)
+      SELECT 'OH-black-' || lpad(to_hex(g / 3000), 8, '0'), 0, g % 3000, 'cf-video-1', 'video', g % 3000, 0, repeat('0', 64),
+        0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 FROM generate_series(1, ${nb}) g ON CONFLICT DO NOTHING`);
+    // Keys as a node writes them: none for codes below the quality floor.
+    a.savePhashCodes([]);
+    const { key32Rows } = require("../../src/perceptual/key32");
+    const blackRows = (await k("phash_code").where({ modality: "video" }).select("tip_ctid", "component_idx", "frame", "profile", "modality", "quality", "pdq").limit(5)).map((r) => r);
+    console.log(`black frames: ${nb.toLocaleString()} stored, key rows a node writes for them: ${key32Rows(blackRows).length} (of the first 5)`);
+    const q = require("../../src/perceptual/key32").queryKeys32("00".repeat(32));
+    const t0 = performance.now();
+    const rows = await a.findPhashKey32Candidates("cf-video-1", "video", q, LOOKUP.MAX_ROWS.video, { minQuality: 50, timeoutMs: 1500 });
+    console.log(`lookup for a black frame claiming quality 100: ${rows.length} rows, ${(performance.now() - t0).toFixed(1)} ms`);
+    const t1 = performance.now();
+    const old = await a.findPhashCandidates("cf-video-1", "video", require("tip-content-fingerprint/src/image/mih").queryKeys("00".repeat(32)), LOOKUP.MAX_ROWS.video, { minQuality: 50, timeoutMs: 1500 });
+    console.log(`same on the 16-bit index (bounded read): ${old.length} rows, ${(performance.now() - t1).toFixed(1)} ms`);
+  }
+
   const sample = async (hot) => (await k.raw(
-    `SELECT pdq FROM phash_code WHERE ${hot ? "c0 = 0" : "c0 <> 0"} ORDER BY random() LIMIT ${RUNS}`)).rows.map((r) => r.pdq);
+    `SELECT pdq FROM phash_code WHERE modality = 'image' AND ${hot ? "c0 = 0" : "c0 <> 0"} ORDER BY random() LIMIT ${RUNS}`)).rows.map((r) => r.pdq);
   const crypto = require("crypto");
   function flipBits(hex, n) {
     const b = Buffer.from(hex, "hex");

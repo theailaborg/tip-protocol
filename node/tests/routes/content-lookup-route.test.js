@@ -91,54 +91,87 @@ test("a caller with an API key (such as the Verification Portal) uses the key's 
 });
 
 describe("trusted callers (the Verification Portal on the private network)", () => {
-  const { parseTrustedCallers, isTrustedCaller } = require(path.join(SRC, "middleware", "trusted-caller"));
+  const { parseTrustedCallers, parseTrustedSecret, isTrustedCaller, clientKey } = require(path.join(SRC, "middleware", "trusted-caller"));
+  const SECRET = "s".repeat(40);
+  const hash = parseTrustedSecret(SECRET);
 
-  test("parsing refuses junk and ranges that are too wide", () => {
+  test("parsing refuses junk, ranges that are too wide and weak secrets", () => {
     expect(parseTrustedCallers("")).toBeNull();
     expect(() => parseTrustedCallers("not-an-ip")).toThrow();
     expect(() => parseTrustedCallers("0.0.0.0/0")).toThrow();
     expect(() => parseTrustedCallers("10.0.0.0/4")).toThrow();
     expect(() => parseTrustedCallers("::/0")).toThrow();
-    const l = parseTrustedCallers("172.31.5.9, 10.1.0.0/16");
-    const req = (a, headers = {}) => ({ socket: { remoteAddress: a }, headers });
-    expect(isTrustedCaller(l, req("172.31.5.9"))).toBe(true);
-    expect(isTrustedCaller(l, req("::ffff:10.1.2.3"))).toBe(true);
-    expect(isTrustedCaller(l, req("172.31.5.10"))).toBe(false);
-    expect(isTrustedCaller(l, req("172.31.5.9", { "cf-ray": "x" }))).toBe(false);
-    expect(isTrustedCaller(l, req("172.31.5.9", { "cf-connecting-ip": "1.2.3.4" }))).toBe(false);
-    // X-Forwarded-For never makes a caller trusted.
-    expect(isTrustedCaller(l, req("203.0.113.9", { "x-forwarded-for": "172.31.5.9" }))).toBe(false);
+    expect(parseTrustedSecret("")).toBeNull();
+    expect(() => parseTrustedSecret("short")).toThrow();
+    expect(() => parseTrustedSecret("x".repeat(40) + " ")).toThrow();
   });
 
-  function trustedApp(raw) {
+  test("trust needs the listed address AND the secret, never through Cloudflare or X-Forwarded-For", () => {
+    const l = parseTrustedCallers("172.31.5.9, 10.1.0.0/16");
+    const req = (a, headers = {}) => ({ socket: { remoteAddress: a }, headers: { "x-tip-lookup-key": SECRET, ...headers } });
+    expect(isTrustedCaller(l, req("172.31.5.9"), hash)).toBe(true);
+    expect(isTrustedCaller(l, req("::ffff:10.1.2.3"), hash)).toBe(true);
+    expect(isTrustedCaller(l, req("172.31.5.9"), null)).toBe(false);                          // no secret configured
+    expect(isTrustedCaller(l, req("172.31.5.9", { "x-tip-lookup-key": "t".repeat(40) }), hash)).toBe(false);
+    expect(isTrustedCaller(l, { socket: { remoteAddress: "172.31.5.9" }, headers: {} }, hash)).toBe(false);
+    expect(isTrustedCaller(l, req("172.31.5.10"), hash)).toBe(false);
+    expect(isTrustedCaller(l, req("172.31.5.9", { "cf-ray": "x" }), hash)).toBe(false);
+    expect(isTrustedCaller(l, req("172.31.5.9", { "cf-connecting-ip": "1.2.3.4" }), hash)).toBe(false);
+    expect(isTrustedCaller(l, req("203.0.113.9", { "x-forwarded-for": "172.31.5.9" }), hash)).toBe(false);
+  });
+
+  test("keyless callers are counted per IPv4 address and per IPv6 /64", () => {
+    expect(clientKey("203.0.113.9")).toBe("203.0.113.9");
+    expect(clientKey("::ffff:203.0.113.9")).toBe("203.0.113.9");
+    expect(clientKey("2001:db8:1:2:aaaa::1")).toBe(clientKey("2001:db8:1:2:bbbb:cccc:dddd:eeee"));
+    expect(clientKey("2001:db8:1:2::1")).not.toBe(clientKey("2001:db8:1:3::1"));
+  });
+
+  function trustedApp(raw, secret = SECRET) {
     const nodeKp = generateMLDSAKeypair();
     const config = {
       nodeId: "test-node-lookup", nodeRegisteredId: "test-node-lookup", nodeVersion: "test", nodeType: "full",
       region: "US", publicUrl: "http://localhost:4000", peers: [], chainId: "tip-testnet", corsOrigins: "*",
       nodePrivateKey: nodeKp.privateKey, nodePublicKey: nodeKp.publicKey,
       rateLimitWindow: 60 * 1000, rateLimitMax: 2, apiKeyRateLimitMax: 6000, lookupRateLimitMax: 1,
-      lookupTrustedCallers: parseTrustedCallers(raw), lookupTrustedRateMax: 50,
+      lookupTrustedCallers: parseTrustedCallers(raw), lookupTrustedSecret: parseTrustedSecret(secret), lookupTrustedRateMax: 50,
       mediaLimits: require(path.join(SHARED, "constants")).MEDIA_LIMITS,
     };
     const dag = initDAG({ dbPath: ":memory:" });
     return createApp({ dag, scoring: initScoring(dag, config), config });
   }
+  const send = (app, headers = {}) => request(app).post("/v1/content/lookup").set(headers).send({ items: [{ exact: FILE }] });
 
-  test("a trusted address gets its own higher limit and skips the global per-IP one", async () => {
+  test("the trusted caller gets its own higher limit and skips the global per-IP one", async () => {
     const app = trustedApp("127.0.0.1,::1");
-    for (let i = 0; i < 10; i++) expect((await post(app, { items: [{ exact: FILE }] })).status).toBe(200);
+    for (let i = 0; i < 10; i++) expect((await send(app, { "X-TIP-Lookup-Key": SECRET })).status).toBe(200);
   });
 
-  test("the same address through Cloudflare is an ordinary caller", async () => {
+  test("the right address without the secret, or through Cloudflare, is an ordinary caller", async () => {
     const app = trustedApp("127.0.0.1,::1");
-    const viaCf = () => request(app).post("/v1/content/lookup").set("cf-ray", "abc").send({ items: [{ exact: FILE }] });
-    expect((await viaCf()).status).toBe(200);
-    expect((await viaCf()).status).toBe(429);
+    expect((await send(app)).status).toBe(200);
+    expect((await send(app)).status).toBe(429);
+    const app2 = trustedApp("127.0.0.1,::1");
+    expect((await send(app2, { "X-TIP-Lookup-Key": SECRET, "cf-ray": "abc" })).status).toBe(200);
+    expect((await send(app2, { "X-TIP-Lookup-Key": SECRET, "cf-ray": "abc" })).status).toBe(429);
   });
 
-  test("without a trusted list nothing changes", async () => {
-    const app = trustedApp("");
-    expect((await post(app, { items: [{ exact: FILE }] })).status).toBe(200);
-    expect((await post(app, { items: [{ exact: FILE }] })).status).toBe(429);
+  test("without a secret configured nobody is trusted", async () => {
+    const app = trustedApp("127.0.0.1,::1", "");
+    expect((await send(app, { "X-TIP-Lookup-Key": SECRET })).status).toBe(200);
+    expect((await send(app, { "X-TIP-Lookup-Key": SECRET })).status).toBe(429);
   });
+});
+
+test("a lookup stays open while consensus is halted; writes do not", () => {
+  const { createConsensusGate } = require(path.join(SRC, "middleware", "consensus-gate"));
+  const gate = createConsensusGate({ consensusRef: { current: { isConsensusHalted: () => ({ halted: true, reason: "test" }) } } });
+  const run = (method, p) => {
+    let passed = false; let status = null;
+    const res = { status(c) { status = c; return this; }, json() { return this; }, set() { return this; }, setHeader() {} };
+    gate({ method, path: p, headers: {} }, res, () => { passed = true; });
+    return passed ? "next" : status;
+  };
+  expect(run("POST", "/content/lookup")).toBe("next");
+  expect(run("POST", "/content/register")).toBe(503);
 });

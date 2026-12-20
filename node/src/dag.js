@@ -26,7 +26,7 @@
 
 "use strict";
 
-const { storeKeys32 } = require("./perceptual/key32");
+const { storeKeys32, usableForKey32 } = require("./perceptual/key32");
 const path = require("path");
 const fs = require("fs");
 const { randomUUID } = require("crypto");
@@ -2465,6 +2465,7 @@ class MemoryStore {
       have.add(key);
       const row = { ...r };
       this._phashCodes.push(row);
+      if (!usableForKey32(r.modality, r.quality)) continue;
       for (const k of storeKeys32(r.pdq)) {
         const kk = `${r.profile}|${r.modality}|${k}`;
         const list = this._phashKey32.get(kk);
@@ -2474,11 +2475,12 @@ class MemoryStore {
   }
   // 32-bit key candidate-gen for public lookups (see perceptual/key32.js):
   // codes holding any of the keys, each once, at most `limit` rows.
-  findPhashKey32Candidates(profile, modality, keys, limit) {
+  findPhashKey32Candidates(profile, modality, keys, limit, opts = {}) {
     const out = [];
     const seen = new Set();
     for (const k of keys) {
       for (const row of this._phashKey32.get(`${profile}|${modality}|${k}`) || []) {
+        if (opts.minQuality != null && !(row.quality >= opts.minQuality)) continue;
         const id = `${row.ctid}|${row.component_idx}|${row.frame}`;
         if (seen.has(id)) continue;
         seen.add(id);
@@ -5131,32 +5133,38 @@ class SQLiteStore {
         r.c0, r.c1, r.c2, r.c3, r.c4, r.c5, r.c6, r.c7,
         r.c8, r.c9, r.c10, r.c11, r.c12, r.c13, r.c14, r.c15,
       );
-      for (const k of storeKeys32(r.pdq)) this._stmts.savePhashKey32.run(r.profile, r.modality, k, r.ctid, r.component_idx, r.frame);
+      if (usableForKey32(r.modality, r.quality)) {
+        for (const k of storeKeys32(r.pdq)) this._stmts.savePhashKey32.run(r.profile, r.modality, k, r.ctid, r.component_idx, r.frame);
+      }
     }
   }
   // 32-bit key candidate-gen for public lookups (see perceptual/key32.js).
-  findPhashKey32Candidates(profile, modality, keys, limit) {
+  findPhashKey32Candidates(profile, modality, keys, limit, opts = {}) {
     if (!keys || !keys.length) return [];
     this._backfillPhashKey32();
+    const minQ = opts.minQuality != null ? " AND p.quality >= " + Math.floor(opts.minQuality) : "";
     const sql =
       `SELECT DISTINCT p.tip_ctid AS ctid, p.component_idx, p.profile, p.modality, p.frame, p.ts, p.quality, p.pdq
          FROM phash_key32 k
          JOIN phash_code p ON p.tip_ctid = k.tip_ctid AND p.component_idx = k.component_idx AND p.frame = k.frame
-        WHERE k.profile=? AND k.modality=? AND k.key IN (${keys.map(() => "?").join(",")})
+        WHERE k.profile=? AND k.modality=? AND k.key IN (${keys.map(() => "?").join(",")})${minQ}
         ORDER BY p.tip_ctid, p.frame${limit ? " LIMIT " + Math.floor(limit) : ""}`;
     return this.db.prepare(sql).all(profile, modality, ...keys);
   }
   // A file-SQLite node (dev and tests) fills keys for older rows in one pass.
   _backfillPhashKey32() {
     if (this._phashKey32Filled) return;
-    this._phashKey32Filled = true;
     const missing = this.db.prepare(
-      `SELECT p.tip_ctid AS ctid, p.component_idx, p.frame, p.profile, p.modality, p.pdq FROM phash_code p
+      `SELECT p.tip_ctid AS ctid, p.component_idx, p.frame, p.profile, p.modality, p.quality, p.pdq FROM phash_code p
         WHERE NOT EXISTS (SELECT 1 FROM phash_key32 k WHERE k.tip_ctid=p.tip_ctid AND k.component_idx=p.component_idx AND k.frame=p.frame)`).all();
     const fill = this.db.transaction((rows) => {
-      for (const r of rows) for (const k of storeKeys32(r.pdq)) this._stmts.savePhashKey32.run(r.profile, r.modality, k, r.ctid, r.component_idx, r.frame);
+      for (const r of rows) {
+        if (!usableForKey32(r.modality, r.quality)) continue;
+        for (const k of storeKeys32(r.pdq)) this._stmts.savePhashKey32.run(r.profile, r.modality, k, r.ctid, r.component_idx, r.frame);
+      }
     });
     fill(missing);
+    this._phashKey32Filled = true;
   }
   phashKey32Ready() { return true; }
   getPerceptualFingerprint(ctid, componentIdx = 0) {
@@ -5768,15 +5776,15 @@ function _buildDagHandle(store, config) {
     countDocumentPassageOwners: (profile, keys, excludeOwner) => store.countDocumentPassageOwners(profile, keys, excludeOwner),
     findDocumentPassageCandidates: (profile, keys) => store.findDocumentPassageCandidates(profile, keys),
     getDocumentTextsByCtids: (ctids) => store.getDocumentTextsByCtids(ctids),
-    findMinhashCandidates: (profile, bandHashes, limit) => store.findMinhashCandidates(profile, bandHashes, limit),
-    findPhashCandidates: (profile, modality, queryKeys, limit) => store.findPhashCandidates(profile, modality, queryKeys, limit),
-    findPhashKey32Candidates: (profile, modality, keys, limit) => (typeof store.findPhashKey32Candidates === "function" ? store.findPhashKey32Candidates(profile, modality, keys, limit) : []),
+    findMinhashCandidates: (profile, bandHashes, limit, opts) => store.findMinhashCandidates(profile, bandHashes, limit, opts),
+    findPhashCandidates: (profile, modality, queryKeys, limit, opts) => store.findPhashCandidates(profile, modality, queryKeys, limit, opts),
+    findPhashKey32Candidates: (profile, modality, keys, limit, opts) => (typeof store.findPhashKey32Candidates === "function" ? store.findPhashKey32Candidates(profile, modality, keys, limit, opts) : []),
     phashKey32Ready: () => (typeof store.phashKey32Ready === "function" ? !!store.phashKey32Ready() : false),
     backfillPhashKey32: (opts) => (typeof store.backfillPhashKey32 === "function" ? store.backfillPhashKey32(opts) : Promise.resolve({ done: true })),
     getPhashCodesByCtid: (ctid) => store.getPhashCodesByCtid(ctid),
     getOrCreateAudioClip: (ctid, idx, landmarkCount) => store.getOrCreateAudioClip(ctid, idx, landmarkCount),
     saveAudioLandmarks: (rows) => store.saveAudioLandmarks(rows),
-    findAudioCandidates: (profile, hashes, limit) => store.findAudioCandidates(profile, hashes, limit),
+    findAudioCandidates: (profile, hashes, limit, opts) => store.findAudioCandidates(profile, hashes, limit, opts),
     getAudioClip: (clipId) => store.getAudioClip(clipId),
     getPrescanJob: (jobId) => store.getPrescanJob(jobId),
     getPrescanJobByCtid: (ctid) => store.getPrescanJobByCtid(ctid),

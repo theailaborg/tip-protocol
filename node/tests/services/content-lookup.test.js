@@ -180,16 +180,20 @@ describe("lookup request validation", () => {
     expect(items[0].perceptual).toEqual({ kind: "image", profile: "cf-image-1", pdq: PDQ, quality: 95 });
   });
 
-  test("audio is cut to one middle window, short text matches by exact hash only", () => {
-    const landmarks = Array.from({ length: 20000 }, (_, t) => ({ hash: t % 1000, t }));
+  test("audio is cut to its densest window, short text matches by exact hash only", () => {
+    // 40 s of silence (no landmarks), then dense music: the window lands on the music.
+    const landmarks = Array.from({ length: 6000 }, (_, k) => ({ hash: k % 1000, t: 900 + k }));
     const { items } = parseLookupRequest({ items: [{ perceptual: { kind: "audio", profile: "cf-audio-landmark-1", landmarks } }] });
     const ts = items[0].perceptual.landmarks.map((l) => l.t);
     expect(ts.length).toBe(LOOKUP.AUDIO_WINDOW_FRAMES);
-    expect(Math.min(...ts)).toBeGreaterThan(0);
-    expect(Math.max(...ts)).toBeLessThan(19999);
+    expect(Math.min(...ts)).toBeGreaterThanOrEqual(900);
 
     const micro = parseLookupRequest({ items: [{ exact: "b".repeat(64), perceptual: { kind: "text", profile: "cf-text-3", tier: "micro", exact: "c".repeat(64) } }] });
     expect(micro.items[0].perceptual).toBeNull();
+  });
+
+  test("an image with no quality is refused", () => {
+    expect(() => parseLookupRequest({ items: [{ perceptual: { kind: "image", profile: "cf-image-1", pdq: PDQ } }] })).toThrow();
   });
 });
 
@@ -211,5 +215,39 @@ describe("busy guard", () => {
     expect(refused.length).toBeGreaterThan(0);
     expect(refused[0].reason.code || refused[0].reason.error).toBe("lookup_busy");
     await expect(svc.lookup(body)).resolves.toBeDefined();
+  });
+});
+
+
+describe("lookup answers are the same on every index", () => {
+  const { storeKeys32 } = require(path.join(SRC, "perceptual", "key32"));
+  function flipBits(hex, n) {
+    const b = Buffer.from(hex, "hex");
+    for (let i = 0; i < n; i++) b[i >> 3] ^= 1 << (i & 7);
+    return b.toString("hex");
+  }
+  test("a copy within 15 bits is found on both indexes, and the threshold is the same on both", async () => {
+    const fx = _service();
+    const base = "3c".repeat(32);
+    _record(fx.dag, { ctid: "OH-0000000000009a-0001" });
+    await ingestFingerprint(fx.dag, mkImg(base), { ctid: "OH-0000000000009a-0001", componentIdx: 0, createdAt: T0 });
+    const real = fx.dag.phashKey32Ready;
+    for (const ready of [true, false]) {
+      fx.dag.phashKey32Ready = () => ready;     // false: the 16-bit index, as on a node mid-backfill
+      const near = await fx.contentService.lookup({ items: [{ perceptual: mkImg(flipBits(base, 12)) }] });
+      const far = await fx.contentService.lookup({ items: [{ perceptual: mkImg(flipBits(base, 40)) }] });
+      expect(near.items[0].near.map((c) => c.ctid)).toEqual(["OH-0000000000009a-0001"]);
+      expect(far.items[0].near).toEqual([]);     // beyond the 31-bit threshold on both
+    }
+    fx.dag.phashKey32Ready = real;
+    expect(storeKeys32(base)).toHaveLength(8);
+  });
+
+  test("pictures below the quality floor never enter the key index", async () => {
+    const { MemoryStore } = require(path.join(SRC, "dag"));
+    const store = new MemoryStore();
+    await ingestFingerprint(store, mkImg("ab".repeat(32), 10), { ctid: "OH-flat" });
+    await ingestFingerprint(store, mkImg("cd".repeat(32), 90), { ctid: "OH-good" });
+    expect(store._phashKey32.size).toBe(8);
   });
 });

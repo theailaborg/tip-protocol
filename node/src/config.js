@@ -141,6 +141,7 @@ function loadConfig() {
     // Callers (address or CIDR) that answer for many visitors, such as the
     // Verification Portal on the private network: their own higher limit.
     lookupTrustedCallers: require("./middleware/trusted-caller").parseTrustedCallers(process.env.TIP_LOOKUP_TRUSTED_CALLERS),
+    lookupTrustedSecret: require("./middleware/trusted-caller").parseTrustedSecret(process.env.TIP_LOOKUP_TRUSTED_SECRET),
     lookupTrustedRateMax: parseInt(process.env.TIP_LOOKUP_TRUSTED_RATE_MAX || "30000", 10),
     trustProxy: _trustProxy(process.env.TIP_TRUST_PROXY),
     // API keys for automated lookups (optional billing service, same channel

@@ -128,9 +128,11 @@ async function _matchImages(dag, queryFp, exclude, add, opts = {}) {
   // A public lookup bounds this query (opts.maxRows.image) and reports a full one.
   const maxRows = opts.maxRows ? opts.maxRows.image : undefined;
   const key32 = opts.key32 && typeof dag.phashKey32Ready === "function" && dag.phashKey32Ready();
+  const bounded = opts.key32 ? { minQuality: MIN_QUALITY, timeoutMs: 1500 } : undefined;
   const rows = key32
-    ? await dag.findPhashKey32Candidates(IMAGE_PROFILE, "image", mergedQueryKeys32(probes.map((p) => p.pdq)), maxRows)
-    : await dag.findPhashCandidates(IMAGE_PROFILE, "image", mergedProbeKeys(probes.map((p) => p.pdq)), maxRows);
+    ? await dag.findPhashKey32Candidates(IMAGE_PROFILE, "image", mergedQueryKeys32(probes.map((p) => p.pdq)), maxRows, bounded)
+    : await dag.findPhashCandidates(IMAGE_PROFILE, "image", mergedProbeKeys(probes.map((p) => p.pdq)), maxRows, bounded);
+  const maxDistance = DISTANCE_THRESHOLD;
   if (maxRows && rows.length >= maxRows && opts.stats) opts.stats.truncated = true;
   for (const c of rows) {
     if (c.ctid === exclude || c.quality < MIN_QUALITY) continue;
@@ -139,9 +141,9 @@ async function _matchImages(dag, queryFp, exclude, add, opts = {}) {
     for (const p of probes) {
       const d = hammingHex(p.pdq, c.pdq);
       if (d < distance) distance = d;
-      if (p.page && d <= DISTANCE_THRESHOLD) page = true;
+      if (p.page && d <= maxDistance) page = true;
     }
-    if (distance > DISTANCE_THRESHOLD) continue;
+    if (distance > maxDistance) continue;
     const key = `${c.ctid}|${c.component_idx}`;
     const b = best.get(key);
     if (!b) best.set(key, { ctid: c.ctid, component_idx: c.component_idx, distance, page });

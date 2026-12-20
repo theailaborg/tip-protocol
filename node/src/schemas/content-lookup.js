@@ -58,8 +58,10 @@ function _validatePerceptual(p, i) {
   }
   if (p.kind === "image") {
     if (typeof p.pdq !== "string" || !HEX64.test(p.pdq)) throw _bad(i, "image pdq must be 64 lowercase hex characters");
-    if (p.quality != null && !_int(p.quality, 0, 100)) throw _bad(i, "image quality must be 0 to 100");
-    return { kind: "image", profile: p.profile, pdq: p.pdq, quality: p.quality == null ? null : p.quality };
+    // Required: the match quality floor is enforced on it, and a code with no
+    // quality would skip the floor and reach the flat-picture keys.
+    if (!_int(p.quality, 0, 100)) throw _bad(i, "image quality must be an integer 0 to 100");
+    return { kind: "image", profile: p.profile, pdq: p.pdq, quality: p.quality };
   }
   if (p.kind === "video") {
     const f = p.features;
@@ -82,15 +84,19 @@ function _validatePerceptual(p, i) {
   if (!Array.isArray(l) || l.length === 0 || l.length > LOOKUP.MAX_AUDIO_LANDMARKS) {
     throw _bad(i, `audio landmarks must be 1 to ${LOOKUP.MAX_AUDIO_LANDMARKS}`);
   }
-  let tMax = 0;
   for (const x of l) {
     if (!x || !_int(x.hash, 0, 0xffffff) || !_int(x.t, 0, 1e8)) throw _bad(i, "each audio landmark must be { hash, t } within bounds");
-    if (x.t > tMax) tMax = x.t;
   }
-  // The middle window of the query: covers a full track and a clip alike.
-  const lo = Math.max(0, Math.floor(tMax / 2) - Math.floor(LOOKUP.AUDIO_WINDOW_FRAMES / 2));
-  const hi = lo + LOOKUP.AUDIO_WINDOW_FRAMES;
-  const landmarks = l.filter((x) => x.t >= lo && x.t < hi).map((x) => ({ hash: x.hash, t: x.t }));
+  // The densest window of the query (a two-pointer pass over the times):
+  // a whole track and a clip are both identified from it, and a silent
+  // stretch never becomes the only part that is checked.
+  const sorted = l.map((x) => ({ hash: x.hash, t: x.t })).sort((a, b) => a.t - b.t);
+  let bestLo = 0; let bestCount = 0;
+  for (let a = 0, b = 0; a < sorted.length; a++) {
+    while (b < sorted.length && sorted[b].t < sorted[a].t + LOOKUP.AUDIO_WINDOW_FRAMES) b++;
+    if (b - a > bestCount) { bestCount = b - a; bestLo = a; }
+  }
+  const landmarks = sorted.slice(bestLo, bestLo + bestCount);
   return { kind: "audio", profile: p.profile, landmarks };
 }
 
