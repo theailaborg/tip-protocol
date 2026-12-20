@@ -55,7 +55,10 @@ const SCENARIOS = [
 // certificates and serves its own originals to catch-up pulls, so two valid
 // certificates exist for one author and round (acks sign the batch, not the
 // parents). Run by the sweep to measure, see the PR's risk list.
-const EXTRA_SCENARIOS = ["byz_equivocate"];
+// "suppress": a network that holds every wave's leader certificate back
+// (three ticks on its certificates) for SUPPRESS_ROUNDS rounds, so no anchor
+// gathers V votes, then releases it. Measures how the rule recovers.
+const EXTRA_SCENARIOS = ["byz_equivocate", "suppress"];
 
 function rng(seed) {
   let a = seed >>> 0;
@@ -245,15 +248,24 @@ async function runScenario(name, o = {}) {
   // forgets it (main does the same; this is not the commit rule).
   const inFlightAtStop = new Map();   // tx id -> node
   const noteStop = (i, why = "restart") => {
+    // Records in a certificate some other node holds are safe; records only in
+    // the stopping node's own certificates (sealed, never delivered) or in no
+    // certificate at all are at the mercy of the restart.
     const inCerts = new Set();
-    for (const n of cluster.nodes) {
-      for (const c of n.dag.iterateCertsByRoundRange(1, Number.MAX_SAFE_INTEGER)) for (const tx of (c.batch && c.batch.txs) || []) inCerts.add(tx.tx_id);
+    const onlyHere = new Set();
+    for (let k = 0; k < cluster.nodes.length; k++) {
+      for (const c of cluster.nodes[k].dag.iterateCertsByRoundRange(1, Number.MAX_SAFE_INTEGER)) {
+        for (const tx of (c.batch && c.batch.txs) || []) {
+          if (k === i && !cluster.nodes.some((m, j) => j !== i && m.dag.getCertificate(c.hash))) onlyHere.add(tx.tx_id);
+          else inCerts.add(tx.tx_id);
+        }
+      }
     }
     const n = cluster.nodes[i];
     for (const s of submitted) {
       if (s.node !== i || n.dag.getTx(s.id) || inCerts.has(s.id)) continue;
-      if (typeof n.dag.getMempoolTx === "function" && n.dag.getMempoolTx(s.id)) continue;
-      inFlightAtStop.set(s.id, why);
+      if (!onlyHere.has(s.id) && typeof n.dag.getMempoolTx === "function" && n.dag.getMempoolTx(s.id)) continue;
+      inFlightAtStop.set(s.id, onlyHere.has(s.id) ? `${why}-sealed` : why);
     }
   };
   const fired = new Set();
@@ -336,6 +348,17 @@ async function runScenario(name, o = {}) {
         }
       }
 
+      if (name === "suppress") {
+        const on = cur >= R + 10 && cur < R + 10 + (o.suppressRounds || 70);
+        const ids = cluster.all.map((m) => m.nodeId);
+        const committeeNow = cluster.nodes[0].getCommittee(cur);
+        const w = Math.floor((cur - 1) / 2);
+        const leaders = new Set([committeeNow[w % committeeNow.length], committeeNow[(w + 1) % committeeNow.length]]);
+        for (let a = 0; a < N; a++) for (let b = 0; b < N; b++) {
+          if (a !== b) cluster.setTopicDelay(a, b, "certificates", on && leaders.has(ids[a]) ? (o.suppressTicks || 8) : 0);
+        }
+      }
+
       // Load: records enter at live honest nodes.
       const liveHonest = liveHonestIdx();
       for (let k = 0; k < perRound; k++) {
@@ -353,7 +376,8 @@ async function runScenario(name, o = {}) {
     for (let a = 0; a < N; a++) for (let b = 0; b < N; b++) if (a !== b) cluster.setDelay(a, b, 0);
     cluster.setJitter(null);
     if (name === "far" || name === "oneway") { /* healed above */ }
-    for (let t = 0; t < 30; t++) { await cluster.tickRound(); sample(); }
+    // Long enough for the sealed-record requeue (30 rounds) and its commit.
+    for (let t = 0; t < (o.settle || 80); t++) { await cluster.tickRound(); sample(); }
 
     const honest = [...Array(N).keys()].filter(i => !excluded.has(i));
     const H = honest.map(i => cluster.nodes[i]);
@@ -410,6 +434,9 @@ async function runScenario(name, o = {}) {
     info.groups = groups[0].length;
     const pre = groupNodes.map(i => cluster.nodes[i].committedGroups.filter(g => g.round < R).map(g => `${g.round}|${g.txIds.join(",")}`).join(";"));
     info.pre_activation_groups_equal = new Set(pre).size === 1;
+    // The old rule (main's) had already committed different groups on different nodes
+    // before the activation: whatever differs after it is inherited, not the new rule's.
+    if (!info.pre_activation_groups_equal) info.inherited = "the old rule committed different groups before the activation";
     if (snapshotted) {
       const sn = cluster.nodes[snapshotted.node];
       const ref = cluster.nodes[0].committedGroups.filter(g => g.round > snapshotted.boundary && g.round <= upto).map(g => `${g.round}|${g.txIds.join(",")}`);
@@ -443,7 +470,8 @@ async function runScenario(name, o = {}) {
     let unreferencedMissing = 0;
     for (let k = 0; k < H.length; k++) {
       const floor = snapshotted && honest[k] === snapshotted.node ? snapshotted.boundary - (CONSENSUS.GC_DEPTH || 500) : 0;
-      const missing = [...union.values()].filter(c => c.round > floor && !sets[k].has(c.hash));
+      // From the round before the activation on (the rule's scope; before it, main's rule).
+      const missing = [...union.values()].filter(c => c.round > floor && c.round >= R - 1 && !sets[k].has(c.hash));
       const bad = missing.filter(c => referenced.has(c.hash));
       unreferencedMissing += missing.length - bad.length;
       if (bad.length > 0) fail("certs", { node: honest[k], missing_referenced: bad.length, first: { round: bad[0].round, author: bad[0].author_node_id.slice(-4) } });
@@ -456,9 +484,12 @@ async function runScenario(name, o = {}) {
       if (excluded.has(s.node)) { exclusions.push({ id: s.id, why: "submitted to a crashed or Byzantine node" }); continue; }
       const landed = H.every(n => n.dag.getTx(s.id)) || cluster.commitHandlerRejections.has(s.id);
       if (!landed && inFlightAtStop.has(s.id) && !H.some(n => n.dag.getTx(s.id))) {
-        exclusions.push({ id: s.id, why: inFlightAtStop.get(s.id) === "install"
-          ? "in the node's own uncertified batch when the test replaced its process for the snapshot install (a real install keeps the running process and its batch)"
-          : "in the node's own uncertified batch when its process stopped (the mempool drops batched records; same on main)" });
+        const w = inFlightAtStop.get(s.id);
+        exclusions.push({ id: s.id, why: w.startsWith("install")
+          ? "in the node's own batch or undelivered certificate when the test replaced its process for the snapshot install (a real install keeps the running process)"
+          : w.endsWith("-sealed")
+            ? "only in a certificate the node sealed but no peer received before its process stopped (narwhal restart path, unchanged by this change)"
+            : "in the node's own uncertified batch when its process stopped (the mempool drops batched records; unchanged by this change)" });
         continue;
       }
       if (!landed) {

@@ -56,11 +56,12 @@ for (const [k, list] of [...groups].sort()) {
     txs_excluded: sum(list, r => r.info.txs_excluded),
     txs_lost: sum(list, r => r.info.txs_lost),
     certs_refused: sum(list, r => r.info.certs_refused),
-    failed_seeds: bad.map(r => `${r.seed}: ${r.failures.join(" ; ").slice(0, 200)}`),
+    inherited: bad.filter(r => r.info.inherited).length,
+    failed_seeds: bad.map(r => `${r.seed}${r.info.inherited ? " (inherited: " + r.info.inherited + ")" : ""}: ${r.failures.join(" ; ").slice(0, 200)}`),
   });
 }
 console.log(`runs ${runs.length}, passed ${runs.length - failed}, failed ${failed}`);
-const cols = ["scenario", "nodes", "runs", "passed", "seeds", "waves_past_activation_min", "anchors_compared", "linked", "max_stall_rounds", "txs_submitted", "txs_committed", "txs_refused", "txs_excluded", "txs_lost", "certs_refused"];
+const cols = ["scenario", "nodes", "runs", "passed", "inherited", "seeds", "waves_past_activation_min", "anchors_compared", "linked", "max_stall_rounds", "txs_submitted", "txs_committed", "txs_refused", "txs_excluded", "txs_lost", "certs_refused"];
 console.log(cols.join("\t"));
 for (const r of rows) console.log(cols.map(c => r[c]).join("\t"));
 for (const r of rows) for (const f of r.failed_seeds) console.log(`FAIL ${r.scenario} ${r.nodes} seed ${f}`);
