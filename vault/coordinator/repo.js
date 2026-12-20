@@ -165,6 +165,7 @@ export function openRepo(dir) {
     rSetScope: q("UPDATE resources SET scope = ? WHERE kind = ? AND id = ?"),
     rScopeItems: q("SELECT json, space_seq FROM resources WHERE scope = ? AND space_seq > ? ORDER BY space_seq LIMIT ?"),
     rScopeCount: q("SELECT COUNT(*) AS n FROM resources WHERE scope = ?"),
+    rOwnScopes: q("SELECT json FROM resources WHERE creator = ? AND kind = 'folder' AND scope = id LIMIT 1000"),
     smDel: q("DELETE FROM scope_members WHERE root = ?"),
     smAdd: q("INSERT INTO scope_members (tip, root, owner, status, role) VALUES (?, ?, ?, ?, ?)"),
     smGet: q("SELECT status, role, owner FROM scope_members WHERE tip = ? AND root = ?"),
@@ -234,12 +235,16 @@ export function openRepo(dir) {
       // The new state and its one event, together; space_seq is the person's next change number.
       // objects: stored files this change makes versions of; each belongs to one item only.
       // day: the person's change count and bytes for today, kept with the change.
+      // The `creator` column holds the person whose folders hold the item: its creator, or the
+      // shared folder's owner for an item an editor added (state.space, SPEC section 19), so a
+      // folder lists, numbers and moves what editors added with everything else in it.
       commit(state, event, { objects = [], day = null, dayTip = state.creator } = {}) {
+        const owner = state.space ?? state.creator;
         return tx(() => {
-          const cur = repo.docs.get("space", state.creator, { seq: 0, items: 0 }); const n = cur.seq + 1;
+          const cur = repo.docs.get("space", owner, { seq: 0, items: 0 }); const n = cur.seq + 1;
           for (const oid of objects) st.roAdd.run(oid, state.kind, state.id);
           const before = st.rGet.get(state.kind, state.id);
-          st.rPut.run(state.kind, state.id, state.creator, state.parent ?? null, n, JSON.stringify(state));
+          st.rPut.run(state.kind, state.id, owner, state.parent ?? null, n, JSON.stringify(state));
           st.rEvAdd.run(state.kind, state.id, state.seq, JSON.stringify(event));
           // The shared folder this item sits in: itself if it is shared, else its parent's. A
           // folder that changed places or was shared or unshared passes it to everything inside.
@@ -251,13 +256,13 @@ export function openRepo(dir) {
           let last = n;
           if (state.kind === "folder" && scope !== was) {
             const level = [state.id];
-            while (level.length) for (const k of st.rKids.all(state.creator, level.shift())) { st.rMoveIn.run(scope, ++last, k.kind, k.id); if (k.kind === "folder") level.push(k.id); }
+            while (level.length) for (const k of st.rKids.all(owner, level.shift())) { st.rMoveIn.run(scope, ++last, k.kind, k.id); if (k.kind === "folder") level.push(k.id); }
           }
           if (state.kind === "folder") {
             st.smDel.run(state.id);
-            for (const [tip, m] of Object.entries(state.scope?.members ?? {})) st.smAdd.run(tip, state.id, state.creator, m.status, m.role);
+            for (const [tip, m] of Object.entries(state.scope?.members ?? {})) st.smAdd.run(tip, state.id, owner, m.status, m.role);
           }
-          repo.docs.put("space", state.creator, { seq: last, items: (cur.items ?? 0) + (state.seq === 1 ? 1 : 0) });
+          repo.docs.put("space", owner, { seq: last, items: (cur.items ?? 0) + (state.seq === 1 ? 1 : 0) });
           // The daily count belongs to whoever made the change (a member accepting is not the creator).
           if (day) repo.docs.put("res-day", dayTip, day);
           return n;
@@ -271,6 +276,8 @@ export function openRepo(dir) {
       memberships(tip) { return st.smOf.all(tip).map((r) => ({ root: r.root, owner: r.owner, status: r.status, role: r.role })); },
       scopeItems(root, after = 0, limit = 500) { return st.rScopeItems.all(root, after, clamp(limit, 1000)).map((r) => ({ space_seq: r.space_seq, state: JSON.parse(r.json) })); },
       scopeCount(root) { return st.rScopeCount.get(root).n; },
+      // The folders a person shares (at most 1,000).
+      ownScopes(owner) { return st.rOwnScopes.all(owner).map((r) => JSON.parse(r.json)); },
       objectItem(oid) { const r = st.roGet.get(String(oid)); return r ? { kind: r.kind, id: r.id } : null; },
       // Folder ids directly inside a folder: the height of a subtree being moved.
       folderIds(creator, parent) { return st.rFolders.all(creator, parent).map((r) => r.id); },

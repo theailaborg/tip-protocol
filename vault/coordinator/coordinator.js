@@ -23,7 +23,7 @@ import { openRepo, noticeHash } from "./repo.js";
 import { LINK_ID_RE, LINK_MAX_MS, LINK_MAX_DOWNLOADS, LINKS_PER_FILE, LINKS_PER_PERSON, LINK_PASS_MS, LINK_SESSION_MS, MAX_BLOB } from "../lib/links.js";
 import { linkStatement as LINKST, linkPass as LINKPASS, dropRequest as DROPREQ, dropPass as DROPPASS } from "../lib/signed.js";
 import { DROP_ID_RE, DROP_MAX_MS, DROP_MAX_BUDGET, DROP_MAX_FILES, DROPS_PER_PERSON, DROP_PASS_MS, QUARANTINE_MS, DROP_TITLE_MAX, DROP_MAX_FILE } from "../lib/drops.js";
-import { initialResource, applyResource, resourceSummary, resChangeHash, ResourceError, RES_KINDS, RES_ID_RE, MAX_DEPTH, RES_ITEMS_MAX, RES_DAY_CHANGES, RES_DAY_BYTES, MEMBER_OPS, MAX_INVITES_RECEIVED } from "../lib/resources.js";
+import { initialResource, applyResource, resourceSummary, resChangeHash, ResourceError, RES_KINDS, RES_ID_RE, MAX_DEPTH, RES_ITEMS_MAX, RES_DAY_CHANGES, RES_DAY_BYTES, MEMBER_OPS, MAX_INVITES_RECEIVED, ownerOf } from "../lib/resources.js";
 import { resourceChange as RCHANGE, resourceSeq as RSEQ } from "../lib/signed.js";
 import { verifyDeviceCert } from "../lib/keys.js";
 import { comment as COMMENT } from "../lib/signed.js";
@@ -136,7 +136,8 @@ export async function createCoordinator(cfg) {
   // off; the entry point keeps both off unless VAULT_SHARING / VAULT_OWNERS say "on". Each person
   // also decides who may put files in their vault: nobody, or anyone but the TIP-IDs they blocked,
   // and a file they took out cannot be sent to them again. Kept on disk.
-  const allow = { share: cfg.allowShare ?? true, owners: cfg.allowOwners ?? true, links: cfg.allowLinks ?? true, comments: cfg.allowComments ?? false };
+  // editors: shared folder members with the editor role (SPEC section 19), off unless switched on.
+  const allow = { share: cfg.allowShare ?? true, owners: cfg.allowOwners ?? true, links: cfg.allowLinks ?? true, comments: cfg.allowComments ?? false, editors: cfg.allowEditors ?? false };
   const MAX_BLOCKED = 1000, MAX_LEFT = 5000;
   const prefOf = (tip) => repo.docs.get("prefs", tip, null);
   const prefsOf = (tip) => { const p = prefOf(tip); return { nobody: !!p?.nobody, blocked: [...(p?.blocked ?? [])] }; };
@@ -146,7 +147,10 @@ export async function createCoordinator(cfg) {
       if (op.op === "share" && !allow.share) throw HTTPError(403, "Sharing is switched off right now.");
       if (op.op === "add-owner" && !allow.owners) throw HTTPError(403, "Adding owners is switched off right now.");
       const p = prefOf(op.to); if (!p) continue;
-      if (p.nobody || [b.by, b.as].some((t) => t && p.blocked?.includes(t))) throw HTTPError(403, "This person does not take files from you.");
+      // A shared folder's owner takes the files its editors add to it, whatever their general
+      // choice (blocking the editor still counts) (SPEC section 19).
+      const ownFolder = viaFolder(o.object_id, op.to, b.as ?? b.by) && folderOwnerOf(o.object_id) === op.to;
+      if ((p.nobody && !ownFolder) || [b.by, b.as].some((t) => t && p.blocked?.includes(t))) throw HTTPError(403, "This person does not take files from you.");
       if (p.left?.includes(o.object_id)) throw HTTPError(403, "This person took this file out of their vault, so it cannot be sent to them again.");
     }
   }
@@ -1088,9 +1092,10 @@ export async function createCoordinator(cfg) {
       // A held account is read-only (SPEC section 16): no new shares, owners, team locks or CTID
       // links, by that account or on a file it is billed for. Removals and deletion still work.
       if (b.ops.some((x) => GROWING_OPS.includes(x?.op)) && [b.by, b.as, o.owner].some((t) => t && billing.isHeld(t))) throw HTTPError(403, "This vault is read-only while its storage bill is unpaid. You can still remove people, unshare and delete.");
-      // A share from a shared folder's creator to one of its people is part of that folder, so
-      // it is not counted against the daily share limits (SPEC section 19).
-      const targets = b.ops.filter((x) => ["share", "add-owner"].includes(x?.op) && typeof x.to === "string" && !(x.op === "share" && viaFolder(o.object_id, x.to, b.as ?? b.by))).map((x) => x.to);
+      // A share from a shared folder's owner or editor to one of its people, or an editor making
+      // the folder's owner an owner of what they added, is part of that folder, so it is not
+      // counted against the daily share limits (SPEC section 19).
+      const targets = b.ops.filter((x) => ["share", "add-owner"].includes(x?.op) && typeof x.to === "string" && !(viaFolder(o.object_id, x.to, b.as ?? b.by) && (x.op === "share" || folderOwnerOf(o.object_id) === x.to))).map((x) => x.to);
       if (targets.length) shareRoom(b.by, targets);
       let r; try { r = await applyChange(o.state, { change: ch, header }, o.header, { isEditor, erase: hasErase(cert), eraseFrom }); } catch (e) { if (e instanceof StateError) throw HTTPError(403, "Change refused: " + e.message + "."); throw e; }
       const entry = { change: ch, cert, seq: await sequence(ch, signer.sk, now()), ...(header ? { header } : {}) };
@@ -1143,37 +1148,67 @@ export async function createCoordinator(cfg) {
     for (const { c, m } of metas) for (const [tip, sl] of locks) if (!m.self_locks?.[tip]) await svc.call(places.get(c.place_id), "POST", `/v1/vault/objects/${id}/self-lock`, { lock: sl.lock, cert: sl.cert }).catch(() => {});
   }
 
-  // ---------- folders and logical files (SPEC section 18). Private to their creator in this
-  // phase: only the creator changes or reads them. Each change is signed by the creator's device,
-  // checked here against the folder graph and the stored files, put in order and kept.
+  // ---------- folders and logical files (SPEC section 18). Each item belongs to the folders of one
+  // person (its creator, or a shared folder's owner for what an editor added, SPEC section 19).
+  // Each change is signed by a device of the person who sends it, checked here against the folder
+  // graph, the shared folder's members and roles, and the stored files, put in order and kept.
   const invitesToday = (tip) => repo.docs.get("invites-received", tip, []).filter((t) => t > now() - 86400e3);
-  // Who may read a folder or file: its creator, and a person invited to or belonging to the
-  // shared folder it sits in. An invited person sees what the folder holds, to decide; no file
-  // opens for them before they accept (file shares wait for their OK, section 6).
+  // The shared folder an item sits in (itself, for a shared folder), or null.
+  const rootIdOf = (r) => (r.kind === "folder" && r.scope ? r.id : repo.resources.scopeOf(r.kind, r.id));
+  // An editor of a shared folder: an accepted member with the editor role, while editors are on.
+  function folderEditor(tip, root) {
+    if (!allow.editors || !tip || !root) return false;
+    const m = repo.resources.member(tip, root); return !!m && m.role === "editor" && m.status === "accepted";
+  }
+  // Who may read a folder or file: the owner of the folders it sits in (its creator, unless an
+  // editor added it), and a person invited to or belonging to the shared folder it sits in. An
+  // editor who added an item reads it only while they belong to that folder. An invited person
+  // sees what the folder holds, to decide; no file opens for them before they accept (file
+  // shares wait for their OK, section 6).
   function canRead(r, tip) {
-    if (r.creator === tip) return true;
+    if (ownerOf(r) === tip) return true;
     const root = repo.resources.scopeOf(r.kind, r.id);
     return !!root && !!repo.resources.member(tip, root);
   }
+  const NEW_SEALS = new Set(["create", "scope-wrap", "rename", "version-add"]);
   async function resourceChangeReq({ kind, id, change: ch, cert, devicePub, tipId }) {
     if (!RES_KINDS.has(kind) || !RES_ID_RE.test(id ?? "")) throw HTTPError(400, "Bad item.");
     const b = ch?.body;
     if (!b || b.by !== tipId || !RCHANGE.verify(ch, devicePub)) throw HTTPError(403, "A change must be signed by the person who sends it.");
     if (!Number.isSafeInteger(b.at) || Math.abs(now() - b.at) > MAX_SKEW_MS) throw HTTPError(400, "A change must be dated now.");
-    // One person's changes go one at a time: the folder graph checks below read other items, and
-    // two moves at once could otherwise each pass and together make a loop.
-    const releaseSpace = await lockFile(`space:${tipId}`);
-    const release = await lockFile(`res:${kind}:${id}`);
+    if (!Array.isArray(b.ops)) throw HTTPError(400, "Bad change.");
+    // Whose folders the change acts in: the item's owner, or for a new item the owner of the
+    // folder it goes into. That person's changes go one at a time (the folder graph checks below
+    // read other items, and two moves at once could otherwise each pass and together make a
+    // loop), and so do the signer's, for their daily count. Locks are taken in one order.
+    const pre = repo.resources.get(kind, id);
+    const createOp = b.ops.find((x) => x?.op === "create");
+    const parent0 = !pre && typeof createOp?.parent === "string" && RES_ID_RE.test(createOp.parent) ? repo.resources.get("folder", createOp.parent) : null;
+    const spaceOwner = pre ? ownerOf(pre) : parent0 ? ownerOf(parent0) : tipId;
+    const releases = [];
+    for (const t of [...new Set([tipId, spaceOwner])].sort()) releases.push(await lockFile(`space:${t}`));
+    releases.push(await lockFile(`res:${kind}:${id}`));
     try {
       let cur = repo.resources.get(kind, id);
+      const fresh = !cur;
       if (!cur) { if (b.seq !== 1) throw HTTPError(404, "Unknown item."); cur = await initialResource(kind, id, tipId); }
-      // A person invited to a shared folder may accept or leave it; nothing else of another's.
-      const asMember = cur.creator !== tipId && b.ops?.length === 1 && MEMBER_OPS.has(b.ops[0]?.op) && !!cur.scope?.members?.[tipId];
-      if (cur.creator !== tipId && !asMember) throw HTTPError(404, "Unknown item.");
+      else if (ownerOf(cur) !== spaceOwner) throw HTTPError(409, "This item changed meanwhile. Reload and try again.");
+      // The shared folder the item sits in now (for a new item, the one its folder sits in).
+      const root = fresh ? (parent0 ? rootIdOf(parent0) : null) : rootIdOf(cur);
+      const rootState = root ? (root === id && kind === "folder" ? cur : repo.resources.get("folder", root)) : null;
+      const owns = spaceOwner === tipId;
+      // An editor adds, renames, moves and adds versions inside the shared folder, never to the
+      // shared folder itself. A person invited to a shared folder may accept or leave it.
+      const editor = !owns && !!rootState?.scope && !(kind === "folder" && id === root) && folderEditor(tipId, root);
+      const asMember = !owns && !fresh && b.ops.length === 1 && MEMBER_OPS.has(b.ops[0]?.op) && !!cur.scope?.members?.[tipId];
+      if (!owns && !editor && !asMember) throw fresh && parent0 ? HTTPError(400, "That folder does not exist.") : HTTPError(404, "Unknown item.");
       if (b.seq !== cur.seq + 1 || b.prev !== cur.head) throw HTTPError(409, "This item changed meanwhile. Reload and try again.");
-      if (b.ops?.some((x) => ["create", "version-add"].includes(x?.op)) && billing.isHeld(tipId)) throw HTTPError(403, "This vault is read-only while its storage bill is unpaid. You can still open, move and restore.");
+      if (editor && fresh) {
+        if (b.ops.some((x) => x?.op !== "create" && x?.op !== "scope-wrap") || !b.ops.some((x) => x?.op === "scope-wrap")) throw HTTPError(400, "An item an editor adds carries its wrap under the folder's key.");
+      }
+      if (b.ops.some((x) => ["create", "version-add"].includes(x?.op)) && billing.isHeld(tipId)) throw HTTPError(403, "This vault is read-only while its storage bill is unpaid. You can still open, move and restore.");
       // Limits per person: how many folders and files, and how much change history a day.
-      if (b.seq === 1 && repo.resources.space(tipId).items >= RES_ITEMS_MAX) throw HTTPError(403, "This vault holds as many folders and files as it can. Contact The AI Lab.");
+      if (b.seq === 1 && repo.resources.space(spaceOwner).items >= RES_ITEMS_MAX) throw HTTPError(403, spaceOwner === tipId ? "This vault holds as many folders and files as it can. Contact The AI Lab." : "The folder's owner holds as many folders and files as a vault can.");
       const size = JSON.stringify(ch).length + JSON.stringify(cert ?? null).length;
       const today = Math.floor(now() / 86400e3);
       const d0 = repo.docs.get("res-day", tipId, null); const day = d0?.day === today ? { ...d0 } : { day: today, n: 0, bytes: 0 };
@@ -1181,18 +1216,23 @@ export async function createCoordinator(cfg) {
       day.n += 1; day.bytes += size;
       // The folder graph: a parent is a folder of the same person, and a folder never ends up
       // inside itself or deeper than MAX_DEPTH, counting the folders it already holds.
-      const heightOf = (fid) => { let h = 0, level = [fid], seen = 0; while (level.length) { h++; const next = []; for (const x of level) next.push(...repo.resources.folderIds(tipId, x)); seen += next.length; if (seen > RES_ITEMS_MAX) break; level = next; } return h; };
+      const heightOf = (fid) => { let h = 0, level = [fid], seen = 0; while (level.length) { h++; const next = []; for (const x of level) next.push(...repo.resources.folderIds(spaceOwner, x)); seen += next.length; if (seen > RES_ITEMS_MAX) break; level = next; } return h; };
       // Shared folders (SPEC section 19): one shared folder never sits inside another, so a
       // folder is shared only outside any shared folder and with none inside it, and a folder
       // holding a shared folder never moves into one.
-      const holdsShared = (fid) => { const level = [fid]; let n = 0; while (level.length) { const x = level.shift(); if (repo.resources.get("folder", x)?.scope) return true; for (const k of repo.resources.folderIds(tipId, x)) { if (++n > RES_ITEMS_MAX) return true; level.push(k); } } return false; };
-      for (const op of b.ops ?? []) {
+      const holdsShared = (fid) => { const level = [fid]; let n = 0; while (level.length) { const x = level.shift(); if (repo.resources.get("folder", x)?.scope) return true; for (const k of repo.resources.folderIds(spaceOwner, x)) { if (++n > RES_ITEMS_MAX) return true; level.push(k); } } return false; };
+      // The shared folder a folder id is (or sits in).
+      const rootOfFolder = (fid) => { const f = repo.resources.get("folder", fid); return f ? rootIdOf(f) : null; };
+      for (const op of b.ops) {
         if (op?.op === "share-open") {
           if (!allow.share) throw HTTPError(403, "Sharing is switched off right now.");
           if (cur.parent && repo.resources.scopeOf("folder", cur.parent)) throw HTTPError(400, "This folder is inside a shared folder. Share that folder instead.");
           if (holdsShared(id)) throw HTTPError(400, "A folder inside this one is shared already. Stop sharing it first.");
         }
         if (op?.op === "move" && op.parent != null && kind === "folder" && repo.resources.scopeOf("folder", op.parent) && holdsShared(id)) throw HTTPError(400, "A shared folder cannot go inside another shared folder.");
+        // An editor moves items only from one place in the shared folder to another.
+        if (op?.op === "move" && editor && (op.parent == null || !RES_ID_RE.test(op.parent) || rootOfFolder(op.parent) !== root)) throw HTTPError(403, "An editor moves items only inside the shared folder.");
+        if ((op?.op === "member-invite" || op?.op === "member-role") && op.role === "editor" && !allow.editors) throw HTTPError(403, "Editors are switched off right now. Invite as a viewer.");
         if (op?.op === "member-invite") {
           if (!allow.share) throw HTTPError(403, "Sharing is switched off right now.");
           try { await cfg.identity(op.to); } catch { throw HTTPError(400, "That TIP-ID was not found."); }
@@ -1201,35 +1241,97 @@ export async function createCoordinator(cfg) {
           if (invitesToday(op.to).length >= MAX_INVITES_RECEIVED) throw HTTPError(429, "This person has been invited to too many folders today. Try again tomorrow.");
         }
       }
-      for (const op of b.ops ?? []) {
+      // After someone left, nothing new is sealed for the folder until its owner's device has
+      // given it a new key (SPEC section 19). Enforced while editors are on; the same change may
+      // carry the new key.
+      if (allow.editors && !b.ops.some((x) => x?.op === "scope-rotate")) {
+        const pending = (r) => !!(r && repo.resources.get("folder", r)?.scope?.rotation_pending);
+        const sealsHere = b.ops.some((x) => NEW_SEALS.has(x?.op)) && pending(root);
+        const movesIn = b.ops.some((x) => x?.op === "move" && x.parent != null && RES_ID_RE.test(x.parent) && rootOfFolder(x.parent) !== root && pending(rootOfFolder(x.parent)));
+        if (sealsHere || movesIn) throw HTTPError(423, "This shared folder needs a new key after someone left. Its owner's device makes one when they next open the vault.");
+      }
+      for (const op of b.ops) {
         if (!["create", "move"].includes(op?.op) || op.parent == null) continue;
         const parent = repo.resources.get("folder", op.parent);
-        if (!parent || parent.creator !== tipId) throw HTTPError(400, "That folder does not exist.");
+        if (!parent || ownerOf(parent) !== spaceOwner) throw HTTPError(400, "That folder does not exist.");
         let at = parent, depth = 0;
         while (at) { if (kind === "folder" && at.id === id) throw HTTPError(400, "A folder cannot go inside itself."); if (++depth > MAX_DEPTH) break; at = at.parent ? repo.resources.get("folder", at.parent) : null; }
         const own = kind === "folder" ? (op.op === "move" ? heightOf(id) : 1) : 0;
         if (depth + own > MAX_DEPTH) throw HTTPError(400, "Folders go at most 64 deep.");
       }
-      // A version is one of this person's own stored files, not in Trash, not being deleted, and
-      // not already a version of another file.
+      // A new version is one of the signer's own stored files, not in Trash, not being deleted,
+      // and not already a version of another file. A version this file already has may be made
+      // current again whoever stored it (an editor's version, or the owner's), while it is kept.
       const objectOk = async (oid) => {
         const o = await load(oid);
-        if (!o || o.owner !== tipId || o.tombstoned || o.state?.trash || o.state?.deletion || o.state?.deleted) return false;
-        const used = repo.resources.objectItem(oid); return !used || (used.kind === kind && used.id === id);
+        if (!o || o.tombstoned || o.state?.trash || o.state?.deletion || o.state?.deleted) return false;
+        const used = repo.resources.objectItem(oid);
+        if (used) return used.kind === kind && used.id === id;
+        return o.owner === tipId;
       };
-      let next; try { next = await applyResource(cur, ch, { objectOk }); } catch (e) { if (e instanceof ResourceError) throw HTTPError(403, "Change refused: " + e.message + "."); throw e; }
-      const objects = (b.ops ?? []).filter((x) => x?.op === "create" || x?.op === "version-add").map((x) => x.object_id).filter((x) => x && !repo.resources.objectItem(x));
+      let next; try { next = await applyResource(cur, ch, { objectOk, rights: editor ? "editor" : null, space: fresh && spaceOwner !== tipId ? spaceOwner : null }); } catch (e) { if (e instanceof ResourceError) throw HTTPError(403, "Change refused: " + e.message + "."); throw e; }
+      // A key wrapped under the shared folder's key names the folder the item sits in after this
+      // change and its newest key: an item is never sealed for an older key once a newer one exists.
+      const skeys = b.ops.filter((x) => x?.op === "scope-wrap" || (x?.op === "rename" && x.skey !== undefined)).map((x) => x.skey);
+      if (skeys.length) {
+        const rootAfter = next.kind === "folder" && next.scope ? next.id : next.parent ? rootOfFolder(next.parent) : null;
+        const rs = rootAfter === next.id ? next : rootAfter ? repo.resources.get("folder", rootAfter) : null;
+        if (!rs?.scope) throw HTTPError(400, "This item is not in a shared folder.");
+        if (skeys.some((k) => k?.root !== rs.id || k?.epoch !== rs.scope.epoch)) throw HTTPError(409, "This shared folder has a newer key. Reload and try again.");
+      }
+      const objects = b.ops.filter((x) => x?.op === "create" || x?.op === "version-add").map((x) => x.object_id).filter((x) => x && !repo.resources.objectItem(x));
       const seq = RSEQ.sign({ t: "tip-vault-resource-seq", v: 1, kind, id, seq: b.seq, change_hash: await resChangeHash(ch), at: now() }, signer.sk);
       const space_seq = repo.resources.commit(next, { change: ch, cert, seq }, { objects, day, dayTip: tipId });
-      // Notices: an invitation reaches the person invited; a member who leaves is heard by the creator.
-      for (const op of b.ops ?? []) {
+      // Notices: an invitation reaches the person invited; a member who leaves is heard by the
+      // creator; a member whose role changes is told. A new key needs no notice.
+      for (const op of b.ops) {
         if (op?.op === "member-invite") repo.docs.put("invites-received", op.to, [...invitesToday(op.to), now()]);
-        if (op?.op === "member-invite") await addNotice(op.to, { id: `vault-folder:${id}:${tipId}`, kind: "folder_shared", folder_id: id, by: tipId, about: op.to, at: b.at });
-        if (op?.op === "member-leave") await addNotice(next.creator, { id: `vault-folder:${id}:${tipId}:left:${b.seq}`, kind: "folder_left", folder_id: id, by: tipId, about: tipId, at: b.at });
-        if (op?.op === "member-leave" || op?.op === "member-remove") await dropNotices(op.to ?? tipId, (n) => n.kind === "folder_shared" && n.folder_id === id);
+        if (op?.op === "member-invite") await addNotice(op.to, { id: `vault-folder:${id}:${tipId}`, kind: "folder_shared", folder_id: id, by: tipId, about: op.to, role: op.role, at: b.at });
+        if (op?.op === "member-role") await addNotice(op.to, { id: `vault-folder:${id}:${tipId}:role`, kind: "folder_role", folder_id: id, by: tipId, about: op.to, role: op.role, at: b.at });
+        if (op?.op === "member-leave") await addNotice(ownerOf(next), { id: `vault-folder:${id}:${tipId}:left:${b.seq}`, kind: "folder_left", folder_id: id, by: tipId, about: tipId, at: b.at });
+        if (op?.op === "member-leave" || op?.op === "member-remove") await dropNotices(op.to ?? tipId, (n) => (n.kind === "folder_shared" || n.kind === "folder_role") && n.folder_id === id);
       }
       return { ...resourceSummary(next, tipId), space_seq };
-    } finally { release(); releaseSpace(); }
+    } finally { for (const r of releases.reverse()) r(); }
+  }
+  // What this person's device owes a shared folder (SPEC section 19), one page of its items at a
+  // time: for every kept version of a file in it that this person is an owner of, the folder's
+  // people (and its owner) who cannot open it yet, and the people who left who still can. The
+  // device makes those file changes itself; only owners of a file can.
+  // With objectId, only that file (a version just added): the device settles it at once.
+  async function scopeOwed(root, tip, after, objectId = null) {
+    const r = repo.resources.get("folder", root);
+    if (!r?.scope) throw HTTPError(404, "Unknown folder.");
+    const owner = ownerOf(r), mine = tip === owner || repo.resources.member(tip, root)?.status === "accepted";
+    if (!mine) throw HTTPError(404, "Unknown folder.");
+    const want = [owner, ...Object.keys(r.scope.members)].filter((t) => t !== tip);
+    const gone = Object.keys(r.scope.gone ?? {}).filter((t) => t !== owner && !r.scope.members[t]);
+    const owedFor = async (it, oid) => {
+      const o = await load(oid);
+      if (!o || o.tombstoned || o.state?.deleted || !isOwner(o.state, tip)) return null;
+      const st = o.state;
+      const has = (t) => isOwner(st, t) || isReader(st, t) || Object.hasOwn(st.editors ?? {}, t);
+      // Someone who took this one file out of their vault themselves is not sent it again.
+      const selfLeft = (t) => { for (let i = o.log.length - 1; i >= 0; i--) { const cb = o.log[i].change?.body; if (cb?.ops?.some((x) => ["share", "unshare", "add-owner", "remove-owner"].includes(x?.op) && x.to === t)) return cb.by === t && cb.ops.some((x) => x.op === "unshare"); } return false; };
+      const takes = (t) => { const p = prefOf(t); if (!p) return true; if (p.blocked?.includes(tip) || p.left?.includes(o.object_id)) return false; return !p.nobody || t === owner; };
+      const grant = st.trash ? [] : want.filter((t) => !has(t) && !selfLeft(t) && takes(t)).map((t) => ({ to: t, as: t === owner && allow.owners ? "owner" : "reader" }));
+      const take = gone.filter((t) => isReader(st, t));
+      return grant.length || take.length ? { object_id: o.object_id, item_id: it.id, grant, take } : null;
+    };
+    if (objectId != null) {
+      const ref = typeof objectId === "string" ? repo.resources.objectItem(objectId) : null;
+      const it = ref ? repo.resources.get(ref.kind, ref.id) : null;
+      if (!it || repo.resources.scopeOf(it.kind, it.id) !== root) throw HTTPError(404, "That file is not in this shared folder.");
+      const x = await owedFor(it, objectId);
+      return { owed: x ? [x] : [], next: after, done: true };
+    }
+    const rows = repo.resources.scopeItems(root, after, 200);
+    const owed = [];
+    for (const { state: it } of rows) {
+      if (it.kind !== "file") continue;
+      for (const v of it.versions ?? []) { const x = await owedFor(it, v.object_id); if (x) owed.push(x); }
+    }
+    return { owed, next: rows.length ? rows[rows.length - 1].space_seq : after, done: rows.length < 200 };
   }
 
   // ---------- notices for the VP Inbox: owners hear when an owner is added or removed and when
@@ -1283,12 +1385,18 @@ export async function createCoordinator(cfg) {
     };
     send(0);
   }
-  // Whether a file sits in a shared folder that `tip` was invited to or belongs to, and (with
-  // actor) whether the one acting is that folder's creator.
+  // Whether a file sits in a shared folder that `tip` owns, was invited to or belongs to, and
+  // (with actor) whether the one acting is that folder's owner or one of its editors.
+  function folderOf(objectId) {
+    const it = repo.resources.objectItem(objectId); if (!it) return null;
+    const root = repo.resources.scopeOf(it.kind, it.id); if (!root) return null;
+    const r = repo.resources.get("folder", root); return r?.scope ? { root, owner: ownerOf(r) } : null;
+  }
+  const folderOwnerOf = (objectId) => folderOf(objectId)?.owner ?? null;
   function viaFolder(objectId, tip, actor = null) {
-    const it = repo.resources.objectItem(objectId); if (!it) return false;
-    const root = repo.resources.scopeOf(it.kind, it.id); if (!root) return false;
-    const m = repo.resources.member(tip, root); return !!m && (actor == null || actor === m.owner);
+    const f = folderOf(objectId); if (!f) return false;
+    if (tip !== f.owner && !repo.resources.member(tip, f.root)) return false;
+    return actor == null || actor === f.owner || folderEditor(actor, f.root);
   }
   async function dropNotices(tip, test) {
     const list = getNotices(tip); const kept = list.filter((x) => !test(x)); if (kept.length === list.length) return;
@@ -1305,7 +1413,8 @@ export async function createCoordinator(cfg) {
     const base = { object_id: o.object_id, by: actor, ...(b.as ? { via: b.by } : {}), at: b.at, seq: b.seq };
     for (const op of b.ops) {
       const kind = { "add-owner": "owner_added", "remove-owner": "owner_removed", "delete-request": after.deleted ? "deleted" : "delete_requested", "delete-approve": after.trash && !before.trash ? "trashed" : "deleted", "delete-cancel": "delete_cancelled", trash: "trashed", "restore-request": "restore_requested", restore: "restored", "restore-cancel": "restore_cancelled" }[op.op];
-      if (kind) for (const tip of owners) await addNotice(tip, { id: `vault:${o.object_id}:${b.seq}:${kind}`, kind, about: op.to ?? null, ...base, ...(kind === "trashed" ? { until: after.trash?.until ?? null } : {}) });
+      // The folder's owner made an owner of what an editor added is told by the folder, not file by file.
+      if (kind && !(kind === "owner_added" && viaFolder(o.object_id, op.to, actor))) for (const tip of owners) await addNotice(tip, { id: `vault:${o.object_id}:${b.seq}:${kind}`, kind, about: op.to ?? null, ...base, ...(kind === "trashed" ? { until: after.trash?.until ?? null } : {}) });
       // A file shared because it sits in a shared folder the person belongs to is told once,
       // by the folder's invitation, not file by file.
       if (op.op === "share" && !viaFolder(o.object_id, op.to, actor)) await addNotice(op.to, { id: `vault:${o.object_id}:shared:${actor}`, kind: "shared_with_you", about: op.to, ...base });
@@ -1363,7 +1472,7 @@ export async function createCoordinator(cfg) {
         if (req.method === "POST" && seg.length === 4 && seg[3] === "renew") return send(200, await linkRenewReq(seg[2], parseBody(await readBody(req))));
         throw HTTPError(404, "Not found.");
       }
-      if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, features: { consent: true, sharing: allow.share, owners: allow.owners, trash: await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "trash"), links: allow.links && allow.share && (await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "link-pass")), drops: allow.links && allow.share && (await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "drop-pass")), comments: allow.comments, upload_ticket: !!cfg.requireTicket, max_copies: maxWant }, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label, backup_ok: backupQualifies(p, now()).ok, standby: standby(p) })), copies: { target: maxWant, second_copy: ops.second_copy, second_copy_off_for: ops.second_copy_off_for }, audits: { cycle_days: cycleDays, sample_rate: sampleRate, concurrency, requests_per_place_per_day: requestsPerDay, last_pass: lastPass }, kem_pub: b64(cfg.kemPub), sig_pub: b64(signer.pub), sig_keys: ring.toJSON().keys, rotations: ring.rotations });
+      if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, features: { consent: true, sharing: allow.share, owners: allow.owners, trash: await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "trash"), links: allow.links && allow.share && (await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "link-pass")), drops: allow.links && allow.share && (await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "drop-pass")), comments: allow.comments, folder_editors: allow.editors, upload_ticket: !!cfg.requireTicket, max_copies: maxWant }, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label, backup_ok: backupQualifies(p, now()).ok, standby: standby(p) })), copies: { target: maxWant, second_copy: ops.second_copy, second_copy_off_for: ops.second_copy_off_for }, audits: { cycle_days: cycleDays, sample_rate: sampleRate, concurrency, requests_per_place_per_day: requestsPerDay, last_pass: lastPass }, kem_pub: b64(cfg.kemPub), sig_pub: b64(signer.pub), sig_keys: ring.toJSON().keys, rotations: ring.rotations });
       // The VP server reads a person's notices for their Inbox with its own token (hash
       // configured here, never the token), only after its own sign-in check for that person.
       if (req.method === "GET" && seg[2] === "notices" && seg[3] && req.headers["x-tip-vault-relay"] != null) {
@@ -1419,8 +1528,8 @@ export async function createCoordinator(cfg) {
           const r = RES_KINDS.has(seg[3]) && RES_ID_RE.test(seg[4]) ? repo.resources.get(seg[3], seg[4]) : null;
           if (!r || !canRead(r, v.tipId)) throw HTTPError(404, "Unknown item.");
           const after = Number(url.searchParams.get("after") ?? -1);
-          // Histories stay with the creator.
-          const hist = url.searchParams.has("history") && r.creator === v.tipId;
+          // Histories stay with the creator and the owner of the folders the item sits in.
+          const hist = url.searchParams.has("history") && (r.creator === v.tipId || ownerOf(r) === v.tipId);
           return send(200, { ...resourceSummary(r, v.tipId), ...(hist ? { history: repo.resources.events(seg[3], seg[4], Number.isSafeInteger(after) ? after : 0), versions_all: r.versions } : {}) });
         }
         if (req.method === "GET" && seg[2] === "children" && seg.length === 3) {
@@ -1430,15 +1539,23 @@ export async function createCoordinator(cfg) {
           if (after != null && !/^(file|folder):[A-Za-z0-9_-]{22}$/.test(after)) throw HTTPError(400, "Bad cursor.");
           // Another person's folder lists only for an accepted member of the shared folder it is in.
           let owner = v.tipId;
-          if (parent) { const pf = repo.resources.get("folder", parent); if (!pf || !canRead(pf, v.tipId)) throw HTTPError(404, "Unknown folder."); owner = pf.creator; }
+          if (parent) { const pf = repo.resources.get("folder", parent); if (!pf || !canRead(pf, v.tipId)) throw HTTPError(404, "Unknown folder."); owner = ownerOf(pf); }
           const items = repo.resources.children(owner, parent, { after, limit: Number(url.searchParams.get("limit") ?? 200) || 200 }).map((x) => resourceSummary(x, v.tipId));
           return send(200, { items, next: items.length ? `${items[items.length - 1].kind}:${items[items.length - 1].id}` : null });
         }
-        // Shared folders this person was invited to or belongs to.
+        // Shared folders this person was invited to or belongs to, with their role, the folder's
+        // key epoch and whether a new key is owed; `owned`: the folders this person shares.
         if (req.method === "GET" && seg[2] === "scopes" && seg.length === 3) {
           const out = [];
-          for (const m of repo.resources.memberships(v.tipId)) { const r = repo.resources.get("folder", m.root); if (r?.scope?.members?.[v.tipId]) out.push({ ...m, files: repo.resources.scopeFiles(m.root), item: resourceSummary(r, v.tipId) }); }
-          return send(200, { scopes: out });
+          for (const m of repo.resources.memberships(v.tipId)) { const r = repo.resources.get("folder", m.root); if (r?.scope?.members?.[v.tipId]) out.push({ ...m, epoch: r.scope.epoch, rotation_pending: !!r.scope.rotation_pending, files: repo.resources.scopeFiles(m.root), item: resourceSummary(r, v.tipId) }); }
+          const owned = repo.resources.ownScopes(v.tipId).map((r) => ({ root: r.id, owner: v.tipId, epoch: r.scope.epoch, rotation_pending: !!r.scope.rotation_pending, members: Object.keys(r.scope.members).length, files: repo.resources.scopeFiles(r.id), item: resourceSummary(r, v.tipId) }));
+          return send(200, { scopes: out, owned });
+        }
+        // What this device owes a shared folder: file shares to its people, shares to take back.
+        if (req.method === "GET" && seg[2] === "scopes" && seg[4] === "owed" && seg.length === 5) {
+          if (!RES_ID_RE.test(seg[3])) throw HTTPError(404, "Unknown folder.");
+          const after = Number(url.searchParams.get("after") ?? 0);
+          return send(200, await scopeOwed(seg[3], v.tipId, Number.isSafeInteger(after) && after >= 0 ? after : 0, url.searchParams.get("object")));
         }
         // Everything in a shared folder, in change order, for its creator and its people.
         if (req.method === "GET" && seg[2] === "scopes" && seg[4] === "items" && seg.length === 5) {
@@ -1565,7 +1682,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const c = await createCoordinator({ dataDir: env.VAULT_DATA_DIR ?? "./audit", places, sigSk: unb64(k.sig_sk), sigPub: unb64(k.sig_pub), nextSig: nk ? { sk: unb64(nk.sig_sk), pub: unb64(nk.sig_pub) } : undefined, keylogUrl: env.VAULT_KEYLOG_URL, kemSk: unb64(k.kem_sk), kemPub: unb64(k.kem_pub), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), relayTokenSha256: env.VAULT_RELAY_TOKEN_SHA256, identityUrl: env.VAULT_IDENTITY_URL, port: Number(env.VAULT_PORT ?? 7670), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN, auditEveryMs: Number(env.VAULT_AUDIT_EVERY_MS ?? 24 * 3600 * 1000), copies: env.VAULT_COPIES ? Number(env.VAULT_COPIES) : undefined, opsTokenSha256: env.VAULT_OPS_TOKEN_SHA256, ops: env.VAULT_SECOND_COPY === "off" ? { second_copy: false } : undefined, auditBlocks: Number(env.VAULT_AUDIT_BLOCKS ?? 32), auditCycleDays: env.VAULT_AUDIT_CYCLE_DAYS ? Number(env.VAULT_AUDIT_CYCLE_DAYS) : undefined, auditSampleRate: env.VAULT_AUDIT_SAMPLE_RATE ? Number(env.VAULT_AUDIT_SAMPLE_RATE) : undefined, auditConcurrency: env.VAULT_AUDIT_CONCURRENCY ? Number(env.VAULT_AUDIT_CONCURRENCY) : undefined, placeAuditRequestsPerDay: env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY ? Number(env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY) : undefined,
     billingPub: env.VAULT_BILLING_PUB ? keyBytes(env.VAULT_BILLING_PUB) : undefined, billingDeletions: { dryRun: env.VAULT_BILLING_DELETE_LIVE !== "1" },
     usage: env.VAULT_USAGE_URL ? { url: env.VAULT_USAGE_URL, token: env.VAULT_USAGE_TOKEN, source: env.VAULT_USAGE_SOURCE ?? "audit" } : undefined,
-    allowShare: env.VAULT_SHARING === "on", allowOwners: env.VAULT_OWNERS === "on", allowLinks: env.VAULT_LINKS === "on", allowComments: env.VAULT_COMMENTS === "on", notifyUrl: env.VAULT_NOTIFY_URL || null, notifyToken: env.VAULT_NOTIFY_TOKEN || null, trustCfIp: env.VAULT_TRUST_CF_IP === "on", requireTicket: env.VAULT_REQUIRE_TICKET === "1", ...(env.VAULT_ERASE_CHECK_FROM ? { eraseFrom: eraseFromEnv(env.VAULT_ERASE_CHECK_FROM) } : {}),
+    allowShare: env.VAULT_SHARING === "on", allowOwners: env.VAULT_OWNERS === "on", allowLinks: env.VAULT_LINKS === "on", allowComments: env.VAULT_COMMENTS === "on", allowEditors: env.VAULT_FOLDER_EDITORS === "on", notifyUrl: env.VAULT_NOTIFY_URL || null, notifyToken: env.VAULT_NOTIFY_TOKEN || null, trustCfIp: env.VAULT_TRUST_CF_IP === "on", requireTicket: env.VAULT_REQUIRE_TICKET === "1", ...(env.VAULT_ERASE_CHECK_FROM ? { eraseFrom: eraseFromEnv(env.VAULT_ERASE_CHECK_FROM) } : {}),
     closedTestBytes: env.VAULT_CLOSED_TEST_BYTES ? Number(env.VAULT_CLOSED_TEST_BYTES) : undefined, paidSafetyCapBytes: env.VAULT_PAID_SAFETY_CAP_BYTES ? Number(env.VAULT_PAID_SAFETY_CAP_BYTES) : undefined, log: (...a) => console.log("[vault audit]", ...a) });
   console.log(`[vault audit] listening on ${c.port}, ${places.length} places`);
 }
