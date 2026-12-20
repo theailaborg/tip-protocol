@@ -138,6 +138,10 @@ function loadConfig() {
     // POST /v1/content/lookup: checks per minute per IP (keyless), and its body cap.
     lookupRateLimitMax: parseInt(process.env.TIP_LOOKUP_RATE_LIMIT_MAX || "30", 10),
     lookupBodyMaxBytes: parseInt(process.env.TIP_LOOKUP_BODY_MAX_BYTES || `${2 * 1024 * 1024}`, 10),
+    // Callers (address or CIDR) that answer for many visitors, such as the
+    // Verification Portal on the private network: their own higher limit.
+    lookupTrustedCallers: require("./middleware/trusted-caller").parseTrustedCallers(process.env.TIP_LOOKUP_TRUSTED_CALLERS),
+    lookupTrustedRateMax: parseInt(process.env.TIP_LOOKUP_TRUSTED_RATE_MAX || "30000", 10),
     trustProxy: _trustProxy(process.env.TIP_TRUST_PROXY),
     // API keys for automated lookups (optional billing service, same channel
     // as mediaQuota); see services/api-key-client.js.

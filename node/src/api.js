@@ -15,6 +15,7 @@ const express = require("express");
 const cors = require("cors");
 const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
+const { isTrustedCaller } = require("./middleware/trusted-caller");
 const morgan = require("morgan");
 
 const { errorHandler } = require("./middleware/error-handler");
@@ -202,6 +203,8 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
     windowMs: config.rateLimitWindow,
     max: (req) => (req.tipApiKey ? (req.tipApiKey.limit || config.apiKeyRateLimitMax) : config.rateLimitMax),
     keyGenerator: (req) => (req.tipApiKey ? `key:${req.tipApiKey.id}` : req.ip),
+    // A trusted caller's content lookups are limited by the lookup limiter alone.
+    skip: (req) => req.path === "/content/lookup" && isTrustedCaller(config.lookupTrustedCallers, req),
     standardHeaders: true, legacyHeaders: false,
     handler: (req, res) => {
       res.status(429).json({

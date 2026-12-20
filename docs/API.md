@@ -251,7 +251,7 @@ Node 2.9.30. Is this file, text or page on the record? Public, read-only, never 
 
 **Response 200:** one entry per item, `{ index, exact: [card], exact_total, near: [card], truncated?, near_unavailable? }`. A card is `{ ctid, match, origin_code, origin_label, author_tip_id, author_name, title, status, registered_at, media, similarity }`, where `match` is `file` (a record carries this exact file), `content` (the whole record hash) or `near` (a perceptual near copy, `similarity.score` 0 to 1 with the per-modality figure). Retracted records and replies are left out.
 
-Limits: 30 a minute per IP, or the API key's own limit (`TIP_LOOKUP_RATE_LIMIT_MAX`); 503 `lookup_busy` past 8 lookups at once. Picture and video lookups read the `phash_key32` index (complete recall within 15 of 256 bits) once it is filled, the 16-bit index before then. Near copies are found among records registered through this node until fingerprints are shared between nodes; exact matches are the same on every node.
+Limits: 30 a minute per IP, or the API key's own limit (`TIP_LOOKUP_RATE_LIMIT_MAX`), or 30,000 for a caller listed in `TIP_LOOKUP_TRUSTED_CALLERS` (raw connection address, never through Cloudflare); 503 `lookup_busy` past 8 lookups at once. Picture and video lookups read the `phash_key32` index (complete recall within 15 of 256 bits) once it is filled, the 16-bit index before then. Near copies are found among records registered through this node until fingerprints are shared between nodes; exact matches are the same on every node.
 
 #### `GET /v1/content/:ctid`
 Resolve a content provenance record.

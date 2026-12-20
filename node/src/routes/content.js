@@ -2,6 +2,7 @@
 
 const express = require("express");
 const rateLimit = require("express-rate-limit");
+const { isTrustedCaller, socketAddress } = require("../middleware/trusted-caller");
 const { asyncHandler } = require("../middleware/error-handler");
 const { countLookup, contentOwner } = require("./_lookup-count");
 
@@ -33,8 +34,14 @@ function createRouter({ contentService, lookupMeter = null, config = {} }) {
   // such as the Verification Portal that answers for many visitors.
   const lookupLimiter = rateLimit({
     windowMs: 60 * 1000,
-    max: (req) => (req.tipApiKey ? (req.tipApiKey.limit || config.apiKeyRateLimitMax || 6000) : (config.lookupRateLimitMax || 30)),
-    keyGenerator: (req) => (req.tipApiKey ? `lookup-key:${req.tipApiKey.id}` : `lookup:${req.ip}`),
+    max: (req) => {
+      if (isTrustedCaller(config.lookupTrustedCallers, req)) return config.lookupTrustedRateMax || 30000;
+      return req.tipApiKey ? (req.tipApiKey.limit || config.apiKeyRateLimitMax || 6000) : (config.lookupRateLimitMax || 30);
+    },
+    keyGenerator: (req) => {
+      if (isTrustedCaller(config.lookupTrustedCallers, req)) return `lookup-trusted:${socketAddress(req)}`;
+      return req.tipApiKey ? `lookup-key:${req.tipApiKey.id}` : `lookup:${req.ip}`;
+    },
     standardHeaders: true, legacyHeaders: false,
     handler: (req, res) => {
       res.status(429).json({

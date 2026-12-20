@@ -89,3 +89,56 @@ test("a caller with an API key (such as the Verification Portal) uses the key's 
   for (let i = 0; i < 10; i++) expect((await post(app, { items: [{ exact: FILE }] }, KEY)).status).toBe(200);
   expect((await post(app, { items: [{ exact: FILE }] }, KEY)).status).toBe(429);
 });
+
+describe("trusted callers (the Verification Portal on the private network)", () => {
+  const { parseTrustedCallers, isTrustedCaller } = require(path.join(SRC, "middleware", "trusted-caller"));
+
+  test("parsing refuses junk and ranges that are too wide", () => {
+    expect(parseTrustedCallers("")).toBeNull();
+    expect(() => parseTrustedCallers("not-an-ip")).toThrow();
+    expect(() => parseTrustedCallers("0.0.0.0/0")).toThrow();
+    expect(() => parseTrustedCallers("10.0.0.0/4")).toThrow();
+    expect(() => parseTrustedCallers("::/0")).toThrow();
+    const l = parseTrustedCallers("172.31.5.9, 10.1.0.0/16");
+    const req = (a, headers = {}) => ({ socket: { remoteAddress: a }, headers });
+    expect(isTrustedCaller(l, req("172.31.5.9"))).toBe(true);
+    expect(isTrustedCaller(l, req("::ffff:10.1.2.3"))).toBe(true);
+    expect(isTrustedCaller(l, req("172.31.5.10"))).toBe(false);
+    expect(isTrustedCaller(l, req("172.31.5.9", { "cf-ray": "x" }))).toBe(false);
+    expect(isTrustedCaller(l, req("172.31.5.9", { "cf-connecting-ip": "1.2.3.4" }))).toBe(false);
+    // X-Forwarded-For never makes a caller trusted.
+    expect(isTrustedCaller(l, req("203.0.113.9", { "x-forwarded-for": "172.31.5.9" }))).toBe(false);
+  });
+
+  function trustedApp(raw) {
+    const nodeKp = generateMLDSAKeypair();
+    const config = {
+      nodeId: "test-node-lookup", nodeRegisteredId: "test-node-lookup", nodeVersion: "test", nodeType: "full",
+      region: "US", publicUrl: "http://localhost:4000", peers: [], chainId: "tip-testnet", corsOrigins: "*",
+      nodePrivateKey: nodeKp.privateKey, nodePublicKey: nodeKp.publicKey,
+      rateLimitWindow: 60 * 1000, rateLimitMax: 2, apiKeyRateLimitMax: 6000, lookupRateLimitMax: 1,
+      lookupTrustedCallers: parseTrustedCallers(raw), lookupTrustedRateMax: 50,
+      mediaLimits: require(path.join(SHARED, "constants")).MEDIA_LIMITS,
+    };
+    const dag = initDAG({ dbPath: ":memory:" });
+    return createApp({ dag, scoring: initScoring(dag, config), config });
+  }
+
+  test("a trusted address gets its own higher limit and skips the global per-IP one", async () => {
+    const app = trustedApp("127.0.0.1,::1");
+    for (let i = 0; i < 10; i++) expect((await post(app, { items: [{ exact: FILE }] })).status).toBe(200);
+  });
+
+  test("the same address through Cloudflare is an ordinary caller", async () => {
+    const app = trustedApp("127.0.0.1,::1");
+    const viaCf = () => request(app).post("/v1/content/lookup").set("cf-ray", "abc").send({ items: [{ exact: FILE }] });
+    expect((await viaCf()).status).toBe(200);
+    expect((await viaCf()).status).toBe(429);
+  });
+
+  test("without a trusted list nothing changes", async () => {
+    const app = trustedApp("");
+    expect((await post(app, { items: [{ exact: FILE }] })).status).toBe(200);
+    expect((await post(app, { items: [{ exact: FILE }] })).status).toBe(429);
+  });
+});
