@@ -40,10 +40,10 @@ beforeAll(async () => {
 
 const committee = () => nodes.map((n) => n.nodeId).sort();
 
-function makeCert(round, authorIdx, parents = []) {
+function makeCert(round, authorIdx, parents = [], ackers = [0, 1, 2, 3]) {
   const author = nodes[authorIdx];
   const batch = createBatch(round, author.nodeId, [], author.privateKey);
-  const acks = [0, 1, 2, 3].map((i, k) => createBatchAck(batch.hash, nodes[i].nodeId, T0 + round * 1000 + k, nodes[i].privateKey));
+  const acks = ackers.map((i, k) => createBatchAck(batch.hash, nodes[i].nodeId, T0 + round * 1000 + k, nodes[i].privateKey));
   return createCertificate(round, author.nodeId, batch, acks, parents.map((p) => p.hash), author.privateKey);
 }
 
@@ -61,6 +61,14 @@ describe("parentQuorumRefusal", () => {
     expect(parentQuorumRefusal(short, rule(dag, 0))).toMatch(/fewer/);
     expect(parentQuorumRefusal(full, rule(dag, 0))).toBeNull();
     expect(hasParentQuorum(2, r1.slice(0, 4), committee)).toBe(true);
+  });
+
+  test("four parent hashes from only three committee authors are refused once all are stored", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    const r1 = [0, 1, 2].map((i) => makeCert(1, i));
+    const twin = makeCert(1, 0, [], [0, 1, 2, 4]);   // a second round-1 cert by the same author
+    [...r1, twin].forEach((c) => dag.saveCertificate(c));
+    expect(parentQuorumRefusal(makeCert(2, 3, [...r1, twin]), rule(dag, 0))).toMatch(/fewer than a quorum/);
   });
 
   test("before the activation nothing is refused", () => {
@@ -91,7 +99,9 @@ describe("catch-up sync applies the parent-quorum rule", () => {
     const r1 = [0, 1, 2, 3, 4, 5].map((i) => makeCert(1, i));
     const good = makeCert(2, 1, r1.slice(0, 4));
     const short = makeCert(2, 0, [...r1.slice(0, 2), r1[2], r1[2]]); // 3 distinct parents
-    for (const c of [...r1, good, short]) serverDag.saveCertificate(c);
+    const twin = makeCert(1, 0, [], [0, 1, 2, 4]);          // a second round-1 cert by node 0
+    const twoByOne = makeCert(2, 2, [r1[0], twin, r1[1], r1[2]]);  // 4 parents, 3 authors
+    for (const c of [...r1, twin, good, short, twoByOne]) serverDag.saveCertificate(c);
 
     const serverSync = createSyncHandler({ dag: serverDag, network: { handle: () => { } } });
     const { client, server } = createStreamPair();
@@ -104,20 +114,21 @@ describe("catch-up sync applies the parent-quorum rule", () => {
     const serverPromise = serverSync.handleIncomingSync(server, "peer");
     const result = await clientSync.syncFromPeer("peer", { fromRound: 1 });
     await serverPromise;
-    return { result, clientDag, good, short, clientSync };
+    return { result, clientDag, good, short, twoByOne, clientSync };
   }
 
   test("from the activation the short cert is refused and the rest stored", async () => {
-    const { result, clientDag, good, short, clientSync } = await pull(0);
-    expect(result.imported).toBe(7);
+    const { result, clientDag, good, short, twoByOne, clientSync } = await pull(0);
+    expect(result.imported).toBe(8);
     expect(clientDag.getCertificate(good.hash)).toBeTruthy();
     expect(clientDag.getCertificate(short.hash)).toBeFalsy();
-    expect(clientSync.stats().certs_rejected).toBe(1);
+    expect(clientDag.getCertificate(twoByOne.hash)).toBeFalsy();
+    expect(clientSync.stats().certs_rejected).toBe(2);
   });
 
   test("before the activation the short cert is stored as today", async () => {
     const { result, clientDag, short } = await pull(Number.MAX_SAFE_INTEGER);
-    expect(result.imported).toBe(8);
+    expect(result.imported).toBe(10);
     expect(clientDag.getCertificate(short.hash)).toBeTruthy();
   });
 });

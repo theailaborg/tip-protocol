@@ -41,6 +41,26 @@ const { createBullshark } = require(path.join(SRC, "consensus", "bullshark"));
 const { createCommitHandler } = require(path.join(SRC, "consensus", "commit-handler"));
 const participants = require(path.join(SRC, "consensus", "participants"));
 
+// The modules one node runs. A mixed-version test passes another tree's set for some nodes.
+const THIS_TREE = { initDAG, initScoring, createMempool, createNarwhal, createBullshark, createCommitHandler, participants };
+
+/** The same module set loaded from another checkout (its node/src and shared). */
+function loadTree(repoRoot) {
+  const src = path.join(repoRoot, "node", "src");
+  // That tree's own protocol constants, initialised from its genesis as a node does at boot.
+  const PC = require(path.join(repoRoot, "shared", "protocol-constants"));
+  try { PC.init(require(path.join(src, "genesis")).getGenesisPayload().protocol_constants); } catch (_e) { /* already */ }
+  return {
+    initDAG: require(path.join(src, "dag")).initDAG,
+    initScoring: require(path.join(src, "scoring")).initScoring,
+    createMempool: require(path.join(src, "consensus", "mempool")).createMempool,
+    createNarwhal: require(path.join(src, "consensus", "narwhal")).createNarwhal,
+    createBullshark: require(path.join(src, "consensus", "bullshark")).createBullshark,
+    createCommitHandler: require(path.join(src, "consensus", "commit-handler")).createCommitHandler,
+    participants: require(path.join(src, "consensus", "participants")),
+  };
+}
+
 const T0 = require("../../../shared/protocol-constants").CONSENSUS.BFT_TIME_GENESIS_MS + 1000; // just past the genesis floor
 const getNodeKey = (dag, nodeId) => (dag.getNode(nodeId)?.public_key || null);
 
@@ -146,7 +166,8 @@ function createBus() {
 
 // ── node factory (real narwhal+bullshark+commit-handler) ──────────────────────
 
-function makeNode(nodeId, kp, registered, committeeIds, bus, rejections, activationMs) {
+function makeNode(nodeId, kp, registered, committeeIds, bus, rejections, activationMs, mods = THIS_TREE) {
+  const { initDAG, initScoring, createMempool, createNarwhal, createBullshark, createCommitHandler, participants } = mods;
   const dag = initDAG({ dbPath: ":memory:" });
   for (const m of registered) {
     dag.saveNode({ node_id: m.nodeId, name: m.nodeId, public_key: m.publicKey, status: "active", registered_at: T0 });
@@ -227,7 +248,8 @@ function makeNode(nodeId, kp, registered, committeeIds, bus, rejections, activat
 // ── the cluster ────────────────────────────────────────────────────────────────
 
 // activationMs: the deterministic-commit activation (undefined = the mainnet constant).
-function createInProcessCluster({ nodeCount = 3, committeeSize = nodeCount, activationMs } = {}) {
+// modsFor(i): the module set node i runs (default this tree; see loadTree).
+function createInProcessCluster({ nodeCount = 3, committeeSize = nodeCount, activationMs, modsFor = null } = {}) {
   // Virtual clock: tests enable jest fake timers; pin the system clock so the
   // BFT-time floor is satisfied and nowMs() advances deterministically.
   if (typeof jest !== "undefined" && jest.setSystemTime) jest.setSystemTime(T0);
@@ -239,7 +261,8 @@ function createInProcessCluster({ nodeCount = 3, committeeSize = nodeCount, acti
     return { nodeId: `tip://node/n${i}`, ...kp };
   });
   const committeeIds = all.slice(0, committeeSize).map((m) => m.nodeId);
-  const nodes = all.map((m) => makeNode(m.nodeId, m, all, committeeIds, bus, rejections, activationMs));
+  const nodes = all.map((m, i) => makeNode(m.nodeId, m, all, committeeIds, bus, rejections, activationMs,
+    (modsFor && modsFor(i)) || THIS_TREE));
   nodes.forEach((n) => n.narwhal.start());
 
   // Index helpers: setDelay accepts node indices or node-id strings.
@@ -285,4 +308,4 @@ function createInProcessCluster({ nodeCount = 3, committeeSize = nodeCount, acti
   };
 }
 
-module.exports = { createInProcessCluster };
+module.exports = { createInProcessCluster, loadTree };
