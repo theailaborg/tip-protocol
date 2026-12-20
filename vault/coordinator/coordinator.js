@@ -20,7 +20,7 @@ import { allowance as ALLOW, serviceDelete as SDEL, deletionReceipt as DRECEIPT,
 import { sha256hex, keyBytes } from "../lib/vpsig.js";
 import { canon } from "../lib/util.js";
 import { openRepo, noticeHash } from "./repo.js";
-import { LINK_ID_RE, LINK_MAX_MS, LINK_MAX_DOWNLOADS, LINKS_PER_FILE, LINKS_PER_PERSON, LINK_PASS_MS, MAX_BLOB } from "../lib/links.js";
+import { LINK_ID_RE, LINK_MAX_MS, LINK_MAX_DOWNLOADS, LINKS_PER_FILE, LINKS_PER_PERSON, LINK_PASS_MS, LINK_SESSION_MS, MAX_BLOB } from "../lib/links.js";
 import { linkStatement as LINKST, linkPass as LINKPASS } from "../lib/signed.js";
 import { initialResource, applyResource, resourceSummary, resChangeHash, ResourceError, RES_KINDS, RES_ID_RE, MAX_DEPTH, RES_ITEMS_MAX, RES_DAY_CHANGES, RES_DAY_BYTES, MEMBER_OPS, MAX_INVITES_RECEIVED } from "../lib/resources.js";
 import { resourceChange as RCHANGE, resourceSeq as RSEQ } from "../lib/signed.js";
@@ -300,8 +300,11 @@ export async function createCoordinator(cfg) {
   // keeps them, counts downloads, checks the password's check value and signs short passes.
   const linkLive = (o) => !!o && !o.tombstoned && !o.state?.trash && !o.state?.deletion && !o.state?.deleted;
   const linkView = (l) => ({ link_id: l.id, object_id: l.object_id, created_at: l.created_at, expires_at: l.expires_at, max_downloads: l.max_downloads, downloads: l.downloads, password: !!l.check, revoked_at: l.revoked_at ?? null, disabled_at: l.disabled_at ?? null, last_download_at: l.last_download_at ?? null });
+  const linksOn = () => allow.links && allow.share;
+  const OFF = "Share links are switched off right now.";
+  // People The AI Lab stopped from making or serving links (abuse), by the operations switch.
+  const linkBlocked = (tip) => (repo.kv.get("links-blocked", []) ?? []).includes(tip);
   async function linkStatementReq(tipId, devicePub, s) {
-    if (!allow.links || !allow.share) throw HTTPError(403, "Share links are switched off right now.");
     const b = s?.body;
     if (!b || b.t !== "tip-vault-link" || b.v !== 1 || b.by !== tipId || !LINKST.verify(s, devicePub)) throw HTTPError(403, "A link must be signed by the person who sends it.");
     if (!Number.isSafeInteger(b.at) || Math.abs(now() - b.at) > MAX_SKEW_MS) throw HTTPError(400, "A link must be dated now.");
@@ -314,12 +317,17 @@ export async function createCoordinator(cfg) {
         if (!cur.revoked_at) { cur.revoked_at = b.at; cur.revoke = s; repo.links.put(cur); }
         return linkView(cur);
       }
+      // A creator can always take a link back, even with links switched off.
       if (b.op !== "create") throw HTTPError(400, "Bad link.");
+      if (!linksOn()) throw HTTPError(403, OFF);
+      if (linkBlocked(tipId)) throw HTTPError(403, "Share links are not available for this vault. Write to tip@theailab.org.");
       if (cur) throw HTTPError(409, "That link id is taken.");
       const o = await load(b.object_id);
       // Only the person who stored the file makes links to it, while it is live.
       if (!o || o.owner !== tipId) throw HTTPError(404, "Unknown file.");
       if (!linkLive(o)) throw HTTPError(409, "This file is in Trash or being deleted.");
+      // Every place keeping the file must serve link holders (place 0.7.0, feature link-pass).
+      if (!(await placesAccept(o, "link-pass"))) throw HTTPError(409, "Share links are not ready yet where this file is kept. Try again later.");
       if (billing.isHeld(tipId)) throw HTTPError(403, "This vault is read-only while its storage bill is unpaid.");
       if (!Number.isSafeInteger(b.expires_at) || b.expires_at <= b.at || b.expires_at - b.at > LINK_MAX_MS) throw HTTPError(400, "A link lasts at most 30 days.");
       if (b.max_downloads != null && !(Number.isSafeInteger(b.max_downloads) && b.max_downloads >= 1 && b.max_downloads <= LINK_MAX_DOWNLOADS)) throw HTTPError(400, "A download limit is 1 to 1,000.");
@@ -327,21 +335,26 @@ export async function createCoordinator(cfg) {
       const p = b.package;
       if (!p || typeof p.iv !== "string" || typeof p.ct !== "string" || p.iv.length > 32 || p.ct.length > MAX_BLOB || Object.keys(p).some((k) => !["v", "iv", "ct"].includes(k))) throw HTTPError(400, "Bad link package.");
       const t = now();
+      const releaseObj = await lockFile("linkobj:" + b.object_id);
+      try {
       if (repo.links.liveForObject(b.object_id, t) >= LINKS_PER_FILE) throw HTTPError(429, "This file has as many open links as it can. Revoke one first.");
       if (repo.links.liveForOwner(tipId, t) >= LINKS_PER_PERSON) throw HTTPError(429, "You have as many open links as a vault can. Revoke some first.");
-      const l = { id: b.link_id, owner: tipId, object_id: b.object_id, created_at: b.at, expires_at: b.expires_at, max_downloads: b.max_downloads ?? null, downloads: 0, check: b.check ?? null, package: p, statement: s, fails: [], reports: 0 };
+      // Every link has a download limit: 1,000 when the creator sets none.
+      const l = { id: b.link_id, owner: tipId, object_id: b.object_id, created_at: b.at, expires_at: b.expires_at, max_downloads: b.max_downloads ?? LINK_MAX_DOWNLOADS, downloads: 0, check: b.check ?? null, package: p, statement: s, fails: [], reports: 0 };
       repo.links.put(l);
       return linkView(l);
+      } finally { releaseObj(); }
     } finally { release(); }
   }
   // Public: what a link page needs before anything is counted.
   async function linkInfoReq(id) {
+    if (!linksOn()) throw HTTPError(403, OFF);
     const l = LINK_ID_RE.test(id ?? "") ? repo.links.get(id) : null;
     if (!l) throw HTTPError(404, "This link does not exist.");
     return { link_id: l.id, state: await linkState(l), password: !!l.check, expires_at: l.expires_at, downloads_left: l.max_downloads == null ? null : Math.max(0, l.max_downloads - l.downloads) };
   }
   async function linkState(l) {
-    if (l.disabled_at) return "disabled"; if (l.revoked_at) return "revoked";
+    if (l.disabled_at || linkBlocked(l.owner)) return "disabled"; if (l.revoked_at) return "revoked";
     if (now() >= l.expires_at) return "expired";
     if (l.max_downloads != null && l.downloads >= l.max_downloads) return "used_up";
     return linkLive(await load(l.object_id)) ? "open" : "gone";
@@ -350,12 +363,21 @@ export async function createCoordinator(cfg) {
   // Public: open a link. A wrong password counts against the link (at most 10 an hour, and 100 in
   // all, after which it locks); a right one, or none needed, counts one download and returns
   // the sealed package and a short pass for each place keeping the file.
+  // Passes only for places that serve link holders (feature link-pass).
+  async function linkPasses(l, o, t) {
+    const out = [];
+    for (const c of o.copies.filter((x) => x.state !== "lost" && places.get(x.place_id))) if (await placesAccept({ copies: [c] }, "link-pass")) out.push(LINKPASS.sign({ t: "tip-vault-link-pass", v: 1, link_id: l.id, object_id: l.object_id, place_id: c.place_id, issued_at: t, expires_at: t + LINK_PASS_MS }, signer.sk));
+    if (!out.length) throw HTTPError(503, "No place can serve this file right now. Try again in a minute.");
+    return out;
+  }
   async function linkOpenReq(id, body) {
+    if (!linksOn()) throw HTTPError(403, OFF);
     const release = await lockFile("link:" + id);
     try {
       const l = LINK_ID_RE.test(id ?? "") ? repo.links.get(id) : null;
       if (!l) throw HTTPError(404, "This link does not exist.");
       const st = await linkState(l); if (st !== "open") throw HTTPError(410, LINK_STATE_TEXT[st]);
+      if (billing.isHeld(l.owner)) throw HTTPError(403, "This link is paused for now. Ask the person who sent it.");
       const t = now();
       if (l.check) {
         l.fails = (l.fails ?? []).filter((x) => x > t - 3600e3);
@@ -364,13 +386,26 @@ export async function createCoordinator(cfg) {
         const got = Buffer.from(String(body?.check ?? "")), want = Buffer.from(l.check);
         if (got.length !== want.length || !timingSafeEqual(got, want)) { l.fails.push(t); l.fails_total = (l.fails_total ?? 0) + 1; repo.links.put(l); throw HTTPError(403, "That password is not right."); }
       }
-      const o = await load(l.object_id);
-      const holders = o.copies.filter((c) => c.state !== "lost" && places.get(c.place_id));
-      if (!holders.length) throw HTTPError(503, "No place keeps this file right now. Try again in a minute.");
+      const passes = await linkPasses(l, await load(l.object_id), t);
+      // One opening: a download counted, and a session that renews passes for up to 6 hours.
+      const session = b64(randomBytes(18));
+      l.sessions = [...(l.sessions ?? []).filter((x) => x.until > t).slice(-49), { h: createHash("sha256").update(session).digest("base64url"), until: t + LINK_SESSION_MS }];
       l.downloads += 1; l.last_download_at = t; repo.links.put(l);
-      const passes = holders.map((c) => LINKPASS.sign({ t: "tip-vault-link-pass", v: 1, link_id: l.id, object_id: l.object_id, place_id: c.place_id, issued_at: t, expires_at: t + LINK_PASS_MS }, signer.sk));
-      return { object_id: l.object_id, package: l.package, passes, expires_at: l.expires_at, downloads_left: l.max_downloads == null ? null : l.max_downloads - l.downloads };
+      return { object_id: l.object_id, package: l.package, passes, session, expires_at: l.expires_at, downloads_left: l.max_downloads == null ? null : l.max_downloads - l.downloads };
     } finally { release(); }
+  }
+  // New passes for an opening in progress; nothing counted. Stops as soon as the link does.
+  async function linkRenewReq(id, body) {
+    if (!linksOn()) throw HTTPError(403, OFF);
+    const l = LINK_ID_RE.test(id ?? "") ? repo.links.get(id) : null;
+    if (!l) throw HTTPError(404, "This link does not exist.");
+    const st = await linkState(l);
+    // Used up means no new openings; an opening already counted may finish.
+    if (st !== "open" && st !== "used_up") throw HTTPError(410, LINK_STATE_TEXT[st]);
+    if (billing.isHeld(l.owner)) throw HTTPError(403, "This link is paused for now. Ask the person who sent it.");
+    const t = now(), h = createHash("sha256").update(String(body?.session ?? "")).digest("base64url");
+    if (!(l.sessions ?? []).some((x) => x.h === h && x.until > t)) throw HTTPError(403, "Open the link again.");
+    return { passes: await linkPasses(l, await load(l.object_id), t) };
   }
   async function issueTicket(owner, object_id, place_id) {
     if (typeof object_id !== "string" || !/^[A-Za-z0-9_-]{16,64}$/.test(object_id)) throw HTTPError(400, "Bad object id.");
@@ -1022,17 +1057,24 @@ export async function createCoordinator(cfg) {
     return v;
   }
   const nonces = new Map(); const startedAt = now();
+  // Behind the Cloudflare tunnel every request comes from the tunnel's address; with trustCfIp
+  // (ports on loopback only, so nothing else reaches them) the visitor's address from
+  // Cloudflare's header is used for limits instead.
+  const clientIp = (req) => { const h = cfg.trustCfIp ? String(req.headers["cf-connecting-ip"] ?? "") : ""; return /^[0-9a-fA-F:.]{3,45}$/.test(h) ? h : (req.socket.remoteAddress ?? ""); };
   const server = http.createServer(async (req, res) => {
     const send = (s, o) => { res.writeHead(s, { "content-type": "application/json", "access-control-allow-origin": cfg.corsOrigin ?? "*" }); res.end(JSON.stringify(o)); };
     if (req.method === "OPTIONS") { res.writeHead(204, { "access-control-allow-origin": cfg.corsOrigin ?? "*", "access-control-allow-headers": "content-type, x-tip-vault-cert, x-tip-vault-ts, x-tip-vault-nonce, x-tip-vault-sig, x-tip-vault-aud, x-tip-vault-body", "access-control-allow-methods": "GET, POST, OPTIONS" }); return res.end(); }
     try {
       const url = new URL(req.url, "http://x"); const seg = url.pathname.split("/").filter(Boolean);
-      rateLimit(req.socket.remoteAddress ?? "", cfg.ipPerMinute ?? 600);
+      rateLimit(clientIp(req), cfg.ipPerMinute ?? 600);
       // Share links, public (SPEC section 20): no TIP-ID, a tighter limit per address.
       if (seg[0] === "v1" && seg[1] === "link" && seg.length >= 3) {
-        rateLimit("link|" + (req.socket.remoteAddress ?? ""), cfg.linkPerMinute ?? 60);
+        rateLimit("link|" + clientIp(req), cfg.linkPerMinute ?? 60);
+        // And per link, whoever asks, so no one address range can hammer one link.
+        rateLimit("linkid|" + seg[2], cfg.linkIdPerMinute ?? 120);
         if (req.method === "GET" && seg.length === 3) return send(200, await linkInfoReq(seg[2]));
-        if (req.method === "POST" && seg.length === 4 && seg[3] === "open") return send(200, await linkOpenReq(seg[2], parseBody(await readBody(req, 4096))));
+        if (req.method === "POST" && seg.length === 4 && seg[3] === "open") return send(200, await linkOpenReq(seg[2], parseBody(await readBody(req))));
+        if (req.method === "POST" && seg.length === 4 && seg[3] === "renew") return send(200, await linkRenewReq(seg[2], parseBody(await readBody(req))));
         throw HTTPError(404, "Not found.");
       }
       if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, features: { consent: true, sharing: allow.share, owners: allow.owners, trash: await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "trash"), links: allow.links && allow.share && (await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "link-pass")), upload_ticket: !!cfg.requireTicket, max_copies: maxWant }, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label, backup_ok: backupQualifies(p, now()).ok, standby: standby(p) })), copies: { target: maxWant, second_copy: ops.second_copy, second_copy_off_for: ops.second_copy_off_for }, audits: { cycle_days: cycleDays, sample_rate: sampleRate, concurrency, requests_per_place_per_day: requestsPerDay, last_pass: lastPass }, kem_pub: b64(cfg.kemPub), sig_pub: b64(signer.pub), sig_keys: ring.toJSON().keys, rotations: ring.rotations });
@@ -1048,14 +1090,27 @@ export async function createCoordinator(cfg) {
       }
       // Operations switch, with its own token (hash configured here, never the token). The AI
       // Lab can also switch off one share link (abuse reports): POST /v1/coord/ops/links/{id}.
-      if (seg[1] === "coord" && seg[2] === "ops" && (seg.length === 3 || (seg.length === 5 && seg[3] === "links"))) {
+      if (seg[1] === "coord" && seg[2] === "ops" && (seg.length === 3 || (seg.length === 5 && (seg[3] === "links" || seg[3] === "links-owner")))) {
         const want = cfg.opsTokenSha256 ? Buffer.from(cfg.opsTokenSha256, "hex") : null;
         const got = createHash("sha256").update(String(req.headers["x-tip-vault-ops"] ?? "")).digest();
         if (!want || want.length !== got.length || !timingSafeEqual(want, got)) throw HTTPError(401, "Not authorized.");
-        if (seg.length === 5 && req.method === "POST") {
-          const l = LINK_ID_RE.test(seg[4]) ? repo.links.get(seg[4]) : null; if (!l) throw HTTPError(404, "Unknown link.");
-          if (!l.disabled_at) { l.disabled_at = now(); repo.links.put(l); await addNotice(l.owner, { id: `vault-link:${l.id}:disabled`, kind: "link_disabled", object_id: l.object_id, by: l.owner, about: null, at: l.disabled_at }); }
-          return send(200, linkView(l));
+        if (seg.length === 5 && seg[3] === "links" && req.method === "POST") {
+          const lid = LINK_ID_RE.test(seg[4]) ? seg[4] : null; if (!lid) throw HTTPError(404, "Unknown link.");
+          const release = await lockFile("link:" + lid);
+          try {
+            const l = repo.links.get(lid); if (!l) throw HTTPError(404, "Unknown link.");
+            if (!l.disabled_at) { l.disabled_at = now(); repo.links.put(l); await addNotice(l.owner, { id: `vault-link:${l.id}:disabled`, kind: "link_disabled", object_id: l.object_id, by: l.owner, about: null, at: l.disabled_at }); }
+            return send(200, linkView(l));
+          } finally { release(); }
+        }
+        // Stop one person's links, all of them and any new ones ({ "blocked": true|false }).
+        if (seg.length === 5 && seg[3] === "links-owner" && req.method === "POST") {
+          let tip; try { tip = decodeURIComponent(seg[4]); } catch { throw HTTPError(400, "Bad TIP-ID."); }
+          if (!TIP_ID_RE.test(tip)) throw HTTPError(400, "Bad TIP-ID.");
+          const on = parseBody(await readBody(req)).blocked !== false;
+          const list = (repo.kv.get("links-blocked", []) ?? []).filter((x) => x !== tip); if (on) list.push(tip);
+          repo.kv.put("links-blocked", list.slice(-10000));
+          return send(200, { tip_id: tip, blocked: on });
         }
         if (req.method === "GET") return send(200, { ...ops });
         if (req.method === "POST") return send(200, await setOps(parseBody(await readBody(req))));
@@ -1197,7 +1252,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const c = await createCoordinator({ dataDir: env.VAULT_DATA_DIR ?? "./audit", places, sigSk: unb64(k.sig_sk), sigPub: unb64(k.sig_pub), nextSig: nk ? { sk: unb64(nk.sig_sk), pub: unb64(nk.sig_pub) } : undefined, keylogUrl: env.VAULT_KEYLOG_URL, kemSk: unb64(k.kem_sk), kemPub: unb64(k.kem_pub), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), relayTokenSha256: env.VAULT_RELAY_TOKEN_SHA256, identityUrl: env.VAULT_IDENTITY_URL, port: Number(env.VAULT_PORT ?? 7670), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN, auditEveryMs: Number(env.VAULT_AUDIT_EVERY_MS ?? 24 * 3600 * 1000), copies: env.VAULT_COPIES ? Number(env.VAULT_COPIES) : undefined, opsTokenSha256: env.VAULT_OPS_TOKEN_SHA256, ops: env.VAULT_SECOND_COPY === "off" ? { second_copy: false } : undefined, auditBlocks: Number(env.VAULT_AUDIT_BLOCKS ?? 32), auditCycleDays: env.VAULT_AUDIT_CYCLE_DAYS ? Number(env.VAULT_AUDIT_CYCLE_DAYS) : undefined, auditSampleRate: env.VAULT_AUDIT_SAMPLE_RATE ? Number(env.VAULT_AUDIT_SAMPLE_RATE) : undefined, auditConcurrency: env.VAULT_AUDIT_CONCURRENCY ? Number(env.VAULT_AUDIT_CONCURRENCY) : undefined, placeAuditRequestsPerDay: env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY ? Number(env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY) : undefined,
     billingPub: env.VAULT_BILLING_PUB ? keyBytes(env.VAULT_BILLING_PUB) : undefined, billingDeletions: { dryRun: env.VAULT_BILLING_DELETE_LIVE !== "1" },
     usage: env.VAULT_USAGE_URL ? { url: env.VAULT_USAGE_URL, token: env.VAULT_USAGE_TOKEN, source: env.VAULT_USAGE_SOURCE ?? "audit" } : undefined,
-    allowShare: env.VAULT_SHARING === "on", allowOwners: env.VAULT_OWNERS === "on", requireTicket: env.VAULT_REQUIRE_TICKET === "1", ...(env.VAULT_ERASE_CHECK_FROM ? { eraseFrom: eraseFromEnv(env.VAULT_ERASE_CHECK_FROM) } : {}),
+    allowShare: env.VAULT_SHARING === "on", allowOwners: env.VAULT_OWNERS === "on", allowLinks: env.VAULT_LINKS === "on", trustCfIp: env.VAULT_TRUST_CF_IP === "on", requireTicket: env.VAULT_REQUIRE_TICKET === "1", ...(env.VAULT_ERASE_CHECK_FROM ? { eraseFrom: eraseFromEnv(env.VAULT_ERASE_CHECK_FROM) } : {}),
     closedTestBytes: env.VAULT_CLOSED_TEST_BYTES ? Number(env.VAULT_CLOSED_TEST_BYTES) : undefined, paidSafetyCapBytes: env.VAULT_PAID_SAFETY_CAP_BYTES ? Number(env.VAULT_PAID_SAFETY_CAP_BYTES) : undefined, log: (...a) => console.log("[vault audit]", ...a) });
   console.log(`[vault audit] listening on ${c.port}, ${places.length} places`);
 }

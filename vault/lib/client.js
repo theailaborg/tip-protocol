@@ -388,7 +388,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     try {
       return await withKey(places[0], id, identity, async (ctx, mt) => {
         const rec = await F.openRecord(ctx, mt.record);
-        const pkg = { v: 1, fk: b64(ctx.fk), name: String(rec.name ?? "file").slice(0, 300), mime: String(rec.mime ?? "application/octet-stream").slice(0, 200), size: Number(rec.size) || 0 };
+        const pkg = { v: 1, by: tipId, fk: b64(ctx.fk), name: String(rec.name ?? "file").slice(0, 300), mime: String(rec.mime ?? "application/octet-stream").slice(0, 200), size: Number(rec.size) || 0 };
         const at = Date.now();
         const statement = LINKST.sign({ t: "tip-vault-link", v: 1, op: "create", link_id: linkId, object_id: id, by: tipId, at, expires_at: at + Math.min(Math.max(1, days), 30) * 86400e3, max_downloads: maxDownloads, check, package: await sealLinkPackage(key, linkId, id, pkg) }, deviceSk);
         const r = await call(coord, "POST", "/v1/coord/links", { statement });

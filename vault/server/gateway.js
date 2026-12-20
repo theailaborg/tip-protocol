@@ -20,6 +20,7 @@ import { makeEntryVerifier } from "../lib/history.js";
 import { asRing } from "../lib/rotation.js";
 import { chargeOf } from "./store-fs.js";
 import { allowance as ALLOW, serviceDelete as SDEL, linkPass as LINKPASS } from "../lib/signed.js";
+import { headerCore } from "../lib/format.js";
 import { verifyStd, sha256hex, keyBytes } from "../lib/vpsig.js";
 import { CTX } from "../lib/pq.js";
 import { AUDIT_BLOCK, createLeafBuilder, levelsFromLeaves, rootOf, prove, segmentTableHash } from "../lib/merkle.js";
@@ -233,7 +234,7 @@ export async function createGateway(cfg) {
     const url = new URL(req.url, "http://x"); const path = url.pathname; const m = req.method;
     const seg = path.split("/").filter(Boolean);
     if (seg[0] !== "v1" || seg[1] !== "vault") throw HTTPError(404, "Not found.");
-    const ip = req.socket.remoteAddress ?? "";
+    const ip = clientIp(req);
     // Every request counts against its address before any lookup or signature check.
     rateLimit("ip|" + ip, cfg.ipPerMinute ?? 2400);
 
@@ -263,7 +264,7 @@ export async function createGateway(cfg) {
       const mt = await loadMeta(id);
       const fs = mt.file_state;
       if (mt.state !== "stored" || fs?.trash || fs?.deletion || fs?.deleted) throw HTTPError(410, "This file is no longer shared by this link.");
-      if (seg.length === 4) return json(res, 200, { object_id: id, owner: mt.owner, header: mt.header, receipt: mt.receipt, owner_cert: mt.owner_cert, record: mt.record, slot: mt.slot, n: mt.n, stored_len: mt.stored_len });
+      if (seg.length === 4) return json(res, 200, { object_id: id, owner: mt.owner, header: headerCore(mt.header), receipt: mt.receipt, owner_cert: mt.owner_cert, record: mt.record, slot: mt.slot, n: mt.n, stored_len: mt.stored_len });
       if (seg[4] === "table") { const tb = await store.getTable(id); if (!tb) throw HTTPError(404, "No segment table."); return bytes(res, tb); }
       const sg = await store.getSegment(id, Number(seg[5])); if (!sg) throw HTTPError(404, "No such segment."); return bytes(res, sg);
     }
@@ -687,12 +688,16 @@ export async function createGateway(cfg) {
     }
   }
 
+  // Behind the Cloudflare tunnel every request comes from the tunnel's address; with
+  // trustCfIp (ports on loopback only, so nothing else reaches them) the visitor's address from
+  // Cloudflare's header is used for limits instead.
+  const clientIp = (req) => { const h = cfg.trustCfIp ? String(req.headers["cf-connecting-ip"] ?? "") : ""; return /^[0-9a-fA-F:.]{3,45}$/.test(h) ? h : (req.socket.remoteAddress ?? ""); };
   const server = http.createServer(async (req, res) => {
     res.setHeader("access-control-allow-origin", cfg.corsOrigin ?? "*");
     res.setHeader("access-control-allow-headers", "content-type, x-tip-vault-cert, x-tip-vault-ts, x-tip-vault-nonce, x-tip-vault-sig, x-tip-vault-aud, x-tip-vault-body, x-tip-vault-link-pass");
     res.setHeader("access-control-allow-methods", "GET, PUT, POST, DELETE, OPTIONS");
     if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
-    const ip = req.socket.remoteAddress ?? "";
+    const ip = clientIp(req);
     const mine = (inflight.get(ip) ?? 0);
     if (mine >= maxInflightPerIp || inflightAll >= maxInflight) { res.writeHead(503, { "retry-after": "5", "content-type": "application/json" }); return res.end('{"error":"This place is busy. Try again shortly."}'); }
     inflight.set(ip, mine + 1); inflightAll++;
@@ -726,7 +731,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     allow: (env.VAULT_ALLOW ?? "").split(",").map((x) => x.trim()).filter(Boolean).map((x) => { const [tip_id, kind = "person"] = x.split("|"); return { tip_id, kind }; }),
     auditPub: env.VAULT_AUDIT_PUB ? unb64(env.VAULT_AUDIT_PUB) : null,
     adminTokenSha256: env.VAULT_ADMIN_TOKEN_SHA256, quotaBytes: env.VAULT_QUOTA_BYTES ? Number(env.VAULT_QUOTA_BYTES) : undefined,
-    defaultAllowanceBytes: env.VAULT_DEFAULT_ALLOWANCE_BYTES ? Number(env.VAULT_DEFAULT_ALLOWANCE_BYTES) : undefined, requireAllowance: env.VAULT_REQUIRE_ALLOWANCE === "1", requireTicket: env.VAULT_REQUIRE_TICKET === "1", ...(env.VAULT_ERASE_CHECK_FROM ? { eraseFrom: eraseFromEnv(env.VAULT_ERASE_CHECK_FROM) } : {}),
+    defaultAllowanceBytes: env.VAULT_DEFAULT_ALLOWANCE_BYTES ? Number(env.VAULT_DEFAULT_ALLOWANCE_BYTES) : undefined, requireAllowance: env.VAULT_REQUIRE_ALLOWANCE === "1", trustCfIp: env.VAULT_TRUST_CF_IP === "on", requireTicket: env.VAULT_REQUIRE_TICKET === "1", ...(env.VAULT_ERASE_CHECK_FROM ? { eraseFrom: eraseFromEnv(env.VAULT_ERASE_CHECK_FROM) } : {}),
     placeBudgetBytes: env.VAULT_PLACE_BUDGET_BYTES ? Number(env.VAULT_PLACE_BUDGET_BYTES) : undefined, billingPub: env.VAULT_BILLING_PUB ? keyBytes(env.VAULT_BILLING_PUB) : undefined,
     purgeDelayMs: env.VAULT_PURGE_DELAY_MS ? Number(env.VAULT_PURGE_DELAY_MS) : undefined, corsOrigin: env.VAULT_CORS_ORIGIN,
   });

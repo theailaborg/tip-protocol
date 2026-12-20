@@ -117,6 +117,8 @@ test("places serve only with a real, current pass for that file and that place",
   // The pass reads only what decrypting needs: no history, no owners list.
   const mt = await (await at(0, `/v1/vault/objects/${fileId}`, p0)).json();
   assert.equal(mt.log, undefined); assert.equal(mt.file, undefined); assert.equal(mt.self_locks, undefined);
+  // Only the header's core: no locks, so nobody learns who else the file is shared with.
+  assert.equal(mt.header.stanzas, undefined); assert.equal(mt.header.mac, undefined);
   // Without a pass the same read needs a TIP-ID.
   assert.equal((await fetch(net.places[0].url + `/v1/vault/objects/${fileId}`)).status, 401);
 });
@@ -131,4 +133,43 @@ test("The AI Lab can switch off one link; the creator hears; limits per file hol
   const f = await stored(ana, randomBytes(2000), "z.bin");
   for (let i = 0; i < 20; i++) await mk(ana, f);
   await refused(() => mk(ana, f), /as many open links/);
+});
+
+test("review fixes: renewal per opening stops with the link; a default cap; the check value needs the secret", async () => {
+  const l = await mk(ana, fileId);
+  assert.equal(l.max_downloads, 1000);
+  const o = await (await fetch(`${coordUrl}/v1/link/${l.link_id}/open`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).json();
+  assert.ok(o.session && o.passes.every((p) => p.body.expires_at - p.body.issued_at <= 2 * 60e3));
+  const renew = (session) => fetch(`${coordUrl}/v1/link/${l.link_id}/renew`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ session }) });
+  assert.equal((await renew(o.session)).status, 200);
+  assert.equal((await renew("made-up")).status, 403);
+  assert.equal(JSON.parse(coord.repo.db.prepare("SELECT json FROM links WHERE id = ?").get(l.link_id).json).downloads, 1, "renewal counts nothing");
+  await ana.client.revokeLink({ coord: C, linkId: l.link_id, objectId: fileId });
+  assert.equal((await renew(o.session)).status, 410);
+  const { linkKeys } = await import("../lib/links.js");
+  const a = await linkKeys(randomBytes(32), "x".repeat(22), "same password"), b = await linkKeys(randomBytes(32), "x".repeat(22), "same password");
+  assert.notEqual(a.check, b.check, "a password alone does not make the check value");
+});
+
+test("The AI Lab can stop one person's links; links switched off stop opening but can still be revoked", async () => {
+  const l = await mk(ana, fileId);
+  const ops = (path, body) => fetch(`${coordUrl}/v1/coord/ops/${path}`, { method: "POST", headers: { "x-tip-vault-ops": OPS, "content-type": "application/json" }, body: JSON.stringify(body) });
+  assert.equal((await ops(`links-owner/${encodeURIComponent(ana.tipId)}`, { blocked: true })).status, 200);
+  await refused(() => open(l), /switched off/);
+  await refused(() => mk(ana, fileId), /not available for this vault/);
+  assert.equal((await ops(`links-owner/${encodeURIComponent(ana.tipId)}`, { blocked: false })).status, 200);
+  assert.ok((await open(l)).data.length > 0);
+  // A separate audit service with links off, on the same places.
+  const dir2 = await mkdtemp(join(tmpdir(), "tip-vault-links-off-"));
+  const c2 = await createCoordinator({ dataDir: dir2, copies: 2, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, allowLinks: false, trustCfIp: true, linkPerMinute: 2 });
+  try {
+    const C2 = { url: `http://127.0.0.1:${c2.port}`, aud: "audit" };
+    const f2 = await (async () => { const d = randomBytes(3000); const up = await ana.client.upload({ place: net.places[0], slot: 0, length: d.length, readData: rd(d), recipients: [ana.session.owner], meta: { name: "q" } }); await ana.client.call(C2, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-0", slot: 0 }, want: 2, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey, up.object_id, ana.tipId) }); return up.object_id; })();
+    await refused(() => ana.client.createLink({ coord: C2, places: P(), id: f2, identity: [ana.session.owner, ana.session.shareIdentity] }), /switched off/);
+    assert.equal((await fetch(`${C2.url}/v1/link/${"a".repeat(22)}`, { headers: { "cf-connecting-ip": "203.0.113.1" } })).status, 403);
+    // Limits per visitor address from Cloudflare's header: two from one address, then a third address still gets in.
+    assert.equal((await fetch(`${C2.url}/v1/link/${"a".repeat(22)}`, { headers: { "cf-connecting-ip": "203.0.113.1" } })).status, 403);
+    assert.equal((await fetch(`${C2.url}/v1/link/${"a".repeat(22)}`, { headers: { "cf-connecting-ip": "203.0.113.1" } })).status, 429);
+    assert.equal((await fetch(`${C2.url}/v1/link/${"b".repeat(22)}`, { headers: { "cf-connecting-ip": "203.0.113.2" } })).status, 403);
+  } finally { await c2.close(); await rm(dir2, { recursive: true, force: true }); }
 });

@@ -4,7 +4,7 @@
 // which opens a small sealed package: the file's key and its name, type and size. The audit
 // service keeps the package, the limits and a check value for the password; it signs a short
 // download pass for each place, and places serve the file's encrypted bytes against that pass.
-import { b64, unb64, te, sha256, hkdf, gcmSeal, gcmOpen, randomBytes, wipe, concat, readU64be, equal } from "./util.js";
+import { b64, unb64, te, hkdf, hmac, gcmSeal, gcmOpen, randomBytes, wipe, concat, readU64be, equal } from "./util.js";
 import * as F from "./format.js";
 import { createLeafBuilder, levelsFromLeaves, rootOf, segmentHash, segmentTableHash } from "./merkle.js";
 
@@ -12,7 +12,8 @@ export const LINK_ID_RE = /^[A-Za-z0-9_-]{22}$/;
 export const LINK_MAX_MS = 30 * 86400e3;          // a link lasts at most 30 days, the default
 export const LINK_MAX_DOWNLOADS = 1000;
 export const LINKS_PER_FILE = 20, LINKS_PER_PERSON = 500;
-export const LINK_PASS_MS = 15 * 60e3;
+export const LINK_PASS_MS = 2 * 60e3;              // a pass lasts 2 minutes; an open download renews it
+export const LINK_SESSION_MS = 6 * 3600e3;        // how long one opening may renew its passes
 export const PW_ITERATIONS = 600000;              // PBKDF2-SHA-256 on the device
 export const MAX_BLOB = 4096;                     // the sealed package, base64url chars
 
@@ -23,13 +24,15 @@ async function passwordKey(password, linkId) {
   return new Uint8Array(await subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: te.encode("tip-vault link password v1|" + linkId), iterations: PW_ITERATIONS }, k, 256));
 }
 // The link key, and (with a password) the check value the audit service keeps to refuse wrong
-// guesses. The check value alone opens nothing: the secret after "#" is needed too.
+// guesses. The check value needs the secret after "#" as well as the password, so a copy of the
+// audit service's records alone cannot be used to test passwords.
 export async function linkKeys(secret, linkId, password = null) {
   if (!password) return { key: await hkdf(secret, new Uint8Array(32), "tip-vault link key v1|" + linkId), check: null };
   const pk = await passwordKey(password, linkId);
   try {
     const key = await hkdf(concat(secret, pk), new Uint8Array(32), "tip-vault link key v1|pw|" + linkId);
-    const check = b64(await sha256(concat(te.encode("tip-vault link check v1|" + linkId + "|"), pk)));
+    const ck = await hkdf(secret, new Uint8Array(32), "tip-vault link check key v1|" + linkId);
+    const check = b64(await hmac(ck, pk)); wipe(ck);
     return { key, check };
   } finally { wipe(pk); }
 }
@@ -84,18 +87,32 @@ export async function openLink({ coordUrl, id, secret, password = null, placeUrl
     const o = await j(await fetchImpl(`${coordUrl}/v1/link/${id}/open`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(check ? { check } : {}) }));
     const pkg = await openLinkPackage(key, id, o.object_id, o.package);
     const fk = unb64(pkg.fk);
-    let lastErr = null;
-    for (const p of o.passes) {
-      const base = placeUrls[p.body.place_id]; if (!base) continue;
-      const passHeader = b64(te.encode(JSON.stringify(p)));
-      const get = async (path, raw) => { const r = await fetchImpl(base + path, { headers: { "x-tip-vault-link-pass": passHeader } }); if (!r.ok) { let m = r.statusText; try { m = (await r.json()).error ?? m; } catch {} throw Object.assign(new Error(m), { status: r.status }); } return raw ? new Uint8Array(await r.arrayBuffer()) : r.json(); };
+    let passes = o.passes, lastErr = null;
+    // Passes last 2 minutes; a download that takes longer gets new ones for the same opening,
+    // which stop as soon as the link is taken back.
+    const renew = async () => { passes = (await j(await fetchImpl(`${coordUrl}/v1/link/${id}/renew`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ session: o.session }) }))).passes; };
+    for (const placeId of o.passes.map((p) => p.body.place_id)) {
+      const base = placeUrls[placeId]; if (!base) continue;
+      const passFor = () => b64(te.encode(JSON.stringify(passes.find((p) => p.body.place_id === placeId))));
+      const fetchOnce = (path) => fetchImpl(base + path, { headers: { "x-tip-vault-link-pass": passFor() } });
+      const get = async (path, raw) => {
+        let r = await fetchOnce(path);
+        if (r.status === 403 && o.session) { await renew(); r = await fetchOnce(path); }
+        if (!r.ok) { let m = r.statusText; try { m = (await r.json()).error ?? m; } catch {} throw Object.assign(new Error(m), { status: r.status, place: true }); }
+        return raw ? new Uint8Array(await r.arrayBuffer()) : r.json();
+      };
       try {
         const mt = await get(`/v1/vault/objects/${o.object_id}`, false);
+        // The header's core is bound to the file id; its owner is the person who stored it, and
+        // the receipt must be theirs for this very file.
         if ((await F.objectId(mt.header)) !== o.object_id) throw new Error("The file does not match its link.");
+        const owner = mt.header.owner;
+        const rc = mt.receipt?.body;
+        if (!owner || rc?.object_id !== o.object_id || rc?.owner !== owner || (pkg.by != null && pkg.by !== owner)) throw new Error("The file does not match its link.");
         const ctx = await F.contextFromKey(mt.header, fk.slice());
         try {
           const r = await readObject({ get, id: o.object_id, mt, ctx, onProgress, sink });
-          return { ...r, name: pkg.name, mime: pkg.mime, size: pkg.size, owner: mt.owner, receipt: mt.receipt, owner_cert: mt.owner_cert, expires_at: o.expires_at, downloads_left: o.downloads_left };
+          return { ...r, name: pkg.name, mime: pkg.mime, size: pkg.size, owner, receipt: mt.receipt, owner_cert: mt.owner_cert, expires_at: o.expires_at, downloads_left: o.downloads_left };
         } finally { F.wipeContext(ctx); }
       } catch (e) { lastErr = e; }
     }
