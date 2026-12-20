@@ -47,6 +47,15 @@ beforeAll(async () => {
 const SELF_ID = "tip://node/self";
 const PEER_ID = "tip://node/peer";
 
+function _seedRoundWithParents(dag, nodeId, round, parentAuthors) {
+  dag.saveCertificate({
+    hash: shake256(`seed-cert-${nodeId}-${round}`), round, author_node_id: nodeId,
+    signature: "00",
+    batch: { txs: [], hash: shake256(`seed-batch-${nodeId}-${round}`) },
+    parent_hashes: parentAuthors.map((a) => shake256(`seed-cert-${a}-${round - 1}`)), acknowledgments: [],
+  });
+}
+
 function _seedProvenCertHistory(dag, nodeId, fromRound, toRound) {
   // Seed certs for this nodeId across [fromRound, toRound] so the
   // proven-node filter (waveStartRound - earliest >= K) lets them
@@ -170,7 +179,8 @@ describe("narwhal — peer disconnect halts round advance (partition-safety prop
   test("peer returns: round advances once peer ack lands", async () => {
     const fx = buildNarwhal({ currentRound: 1000 });
     // Round 999's certs, as any node that reached round 1000 holds them (seal needs a parent quorum).
-    for (const id of [SELF_ID, PEER_ID]) _seedProvenCertHistory(fx.dag, id, 999, 999);
+    // Each names parents at 998, as real certificates do (998 itself not stored, as below a snapshot cut).
+    for (const id of [SELF_ID, PEER_ID]) _seedRoundWithParents(fx.dag, id, 999, [SELF_ID, PEER_ID]);
 
     fx.narwhal.start();
     fx.narwhal.exitSyncMode(999);
