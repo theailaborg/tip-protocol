@@ -40,6 +40,9 @@ export async function createCoordinator(cfg) {
   const dir = cfg.dataDir; await mkdir(dir, { recursive: true });
   // Indexed store (coordinator/repo.js): every request asks it an indexed question.
   const repo = cfg.repo ?? openRepo(dir);
+  // Comments of files deleted for good, or gone, while an earlier release ran (it did not know
+  // comments) go at every start (SPEC section 23).
+  { const n = repo.comments.sweepOrphans(); if (n && !cfg.quiet) console.log(`[vault audit] removed ${n} comments of deleted files`); }
   const places = new Map(cfg.places.map((p) => [p.id, p]));
   // Signing keys (lib/rotation.js, SPEC section 8a): the key ring is kept on disk; the key that
   // signs is the configured one until rotateKey() moves to a new one. During the overlap the old
@@ -438,17 +441,30 @@ export async function createCoordinator(cfg) {
     if (!b || b.t !== "tip-vault-comment" || b.v !== 1 || b.by !== tipId || !COMMENT.verify(s, devicePub)) throw HTTPError(403, "A comment must be signed by the person who sends it.");
     if (!Number.isSafeInteger(b.at) || Math.abs(now() - b.at) > MAX_SKEW_MS) throw HTTPError(400, "A comment must be dated now.");
     if (!COMMENT_ID_RE.test(b.comment_id ?? "") || typeof b.object_id !== "string" || b.object_id.length > 200) throw HTTPError(400, "Bad comment.");
+    // Roster checks (which may wait on the TIP read replica) come first, outside the file's lock;
+    // inside it only what can change cheaply is checked again.
+    let o = await load(b.object_id), c;
+    if (b.op === "remove") {
+      if (Object.keys(b).some((k) => !["t", "v", "op", "comment_id", "object_id", "by", "at"].includes(k))) throw HTTPError(400, "Bad comment.");
+      c = repo.comments.get(b.comment_id);
+      if (!o || !c || c.object_id !== b.object_id) throw HTTPError(404, "Unknown comment.");
+      // The author, or an owner of the file. Allowed with comments switched off.
+      if (c.by !== tipId && !(await canManage(o, tipId))) throw HTTPError(403, "Only the person who wrote a comment or an owner of the file can remove it.");
+    } else {
+      if (b.op !== "add") throw HTTPError(400, "Bad comment.");
+      if (Object.keys(b).some((k) => !["t", "v", "op", "comment_id", "object_id", "by", "at", "parent", "ct"].includes(k))) throw HTTPError(400, "Bad comment.");
+      if (!allow.comments) throw HTTPError(403, "Comments are switched off right now.");
+      if (!o?.state || !people(o.state).includes(tipId)) throw HTTPError(404, "Unknown file.");
+      if (!linkLive(o)) throw HTTPError(409, "This file is in Trash or being deleted.");
+      if (!(await inComments(o, tipId))) throw HTTPError(404, "Unknown file.");
+    }
     // The file's own lock, so a comment is never stored beside a change that deletes the file.
     const release = await lockFile(b.object_id);
-    let o, c;
     try {
       o = await load(b.object_id);
       if (b.op === "remove") {
-        if (Object.keys(b).some((k) => !["t", "v", "op", "comment_id", "object_id", "by", "at"].includes(k))) throw HTTPError(400, "Bad comment.");
         c = repo.comments.get(b.comment_id);
         if (!o || !c || c.object_id !== b.object_id) throw HTTPError(404, "Unknown comment.");
-        // The author, or an owner of the file. Allowed with comments switched off.
-        if (c.by !== tipId && !(await canManage(o, tipId))) throw HTTPError(403, "Only the person who wrote a comment or an owner of the file can remove it.");
         if (c.removed_at == null) {
           const gone = { removed_at: b.at, removed_by: tipId, statement: null, device_cert: null };
           repo.tx(() => {
@@ -461,12 +477,9 @@ export async function createCoordinator(cfg) {
         }
         return commentView(repo.comments.get(c.id) ?? { ...c, removed_at: b.at, removed_by: tipId });
       }
-      if (b.op !== "add") throw HTTPError(400, "Bad comment.");
-      if (Object.keys(b).some((k) => !["t", "v", "op", "comment_id", "object_id", "by", "at", "parent", "ct"].includes(k))) throw HTTPError(400, "Bad comment.");
-      if (!allow.comments) throw HTTPError(403, "Comments are switched off right now.");
-      if (!o?.state || !people(o.state).includes(tipId)) throw HTTPError(404, "Unknown file.");
+      // Still live, and the author is still on the file's history (the roster was checked above).
+      if (!o?.state || !people(o.state).includes(tipId) || !servesTo(o.state, tipId, now())) throw HTTPError(404, "Unknown file.");
       if (!linkLive(o)) throw HTTPError(409, "This file is in Trash or being deleted.");
-      if (!(await inComments(o, tipId))) throw HTTPError(404, "Unknown file.");
       const n = commentCtBytes(b.ct);
       if (n < 12 + 16 + 1) throw HTTPError(400, "Bad comment.");
       if (n > COMMENT_CT_MAX) throw HTTPError(413, "This comment is too long.");
@@ -493,13 +506,14 @@ export async function createCoordinator(cfg) {
   }
   // A page of a file's comments: the newest `limit` before the cursor ("<at>.<comment id>"),
   // returned oldest first, and whether earlier ones remain.
-  async function commentsReq(tipId, objectId, { limit = null, before = null } = {}) {
+  // Live comments only, unless `removed` asks for tombstones too.
+  async function commentsReq(tipId, objectId, { limit = null, before = null, removed = false } = {}) {
     const o = await load(objectId);
     if (!(await inComments(o, tipId))) throw HTTPError(404, "Unknown file.");
     const n = Math.min(Math.max(1, Number.isSafeInteger(limit) ? limit : COMMENTS_PAGE), COMMENTS_PAGE_MAX);
     let cur = null;
     if (before != null) { const m = /^(\d{1,16})\.([A-Za-z0-9_-]{22})$/.exec(before); if (!m) throw HTTPError(400, "Bad cursor."); cur = { at: Number(m[1]), id: m[2] }; }
-    const rows = repo.comments.page(objectId, n + 1, cur);
+    const rows = repo.comments.page(objectId, n + 1, cur, { removed });
     const more = rows.length > n, page = rows.slice(0, n).reverse();
     return { comments: page.map(commentView), more, before: more && page.length ? `${page[0].at}.${page[0].id}` : null, limits: commentLimits(objectId) };
   }
@@ -1229,12 +1243,20 @@ export async function createCoordinator(cfg) {
   async function addNotice(tip, n) {
     try { await cfg.identity(tip); } catch { return; }
     let list = getNotices(tip).filter((x) => x.id !== n.id);
+    // Comment notices go first in both trims, so they never push out a deletion or restore request.
     const fromSender = list.filter((x) => x.by === n.by);
-    if (fromSender.length >= 20) { const drop = new Set(fromSender.slice(19).map((x) => x.id)); list = list.filter((x) => !drop.has(x.id)); }
+    if (fromSender.length >= 20) {
+      const order = [...fromSender.filter((x) => x.kind === "comment").reverse(), ...fromSender.filter((x) => x.kind !== "comment").reverse()];
+      const drop = new Set(order.slice(0, fromSender.length - 19).map((x) => x.id)); list = list.filter((x) => !drop.has(x.id));
+    }
     list.unshift(n);
-    // A full list loses "shared with you" notices first, so a flood of shares never pushes out a
+    // A full list then loses "shared with you" notices, so a flood of shares never pushes out a
     // deletion request or an ownership change (review 2026-12-17, finding 2).
-    while (list.length > 200) { let i = list.findLastIndex((x) => x.kind === "shared_with_you" || x.kind === "folder_shared"); if (i < 1) i = list.length - 1; list.splice(i, 1); }
+    while (list.length > 200) {
+      let i = list.findLastIndex((x, k) => k > 0 && x.kind === "comment");
+      if (i < 1) i = list.findLastIndex((x) => x.kind === "shared_with_you" || x.kind === "folder_shared");
+      if (i < 1) i = list.length - 1; list.splice(i, 1);
+    }
     putNotices(tip, list);
     notifyVp(tip, n);
   }
@@ -1457,7 +1479,7 @@ export async function createCoordinator(cfg) {
         rateLimit("comments-read|" + v.tipId, cfg.commentReadPerMinute ?? 300);
         let oid; try { oid = decodeURIComponent(seg[3]); } catch { throw HTTPError(400, "Bad file id."); }
         const lim = url.searchParams.get("limit");
-        return send(200, await commentsReq(v.tipId, oid, { limit: lim == null ? null : Number(lim), before: url.searchParams.get("before") }));
+        return send(200, await commentsReq(v.tipId, oid, { limit: lim == null ? null : Number(lim), before: url.searchParams.get("before"), removed: url.searchParams.get("removed") === "1" }));
       }
       if (url.pathname === "/v1/coord/links") {
         rateLimit("links|" + v.tipId, cfg.linkMakePerMinute ?? 30);

@@ -429,8 +429,9 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   // array's `before` from the previous call). The array carries `more` (earlier comments remain)
   // and `before`. A comment whose signature, author or sealed text does not check out comes back
   // with text null and verified false; this never throws for one.
-  async function comments({ coord, places, id, identity, limit = 200, before = null }) {
-    const q = new URLSearchParams({ limit: String(limit) }); if (before) q.set("before", before);
+  // Removed comments (tombstones) only with includeRemoved.
+  async function comments({ coord, places, id, identity, limit = 200, before = null, includeRemoved = false }) {
+    const q = new URLSearchParams({ limit: String(limit) }); if (before) q.set("before", before); if (includeRemoved) q.set("removed", "1");
     const r = await call(coord, "GET", `/v1/coord/comments/${encodeURIComponent(id)}?${q}`);
     const list = r.comments ?? [];
     const out = Object.assign([], { more: !!r.more, before: r.before ?? null });
@@ -453,16 +454,18 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   }
   // Live comment counts for files this person takes part in: { [object id]: n }.
   const commentCounts = async ({ coord, ids }) => (await call(coord, "POST", "/v1/coord/comments/counts", { object_ids: ids })).counts;
-  // certs: device certificates already checked in this call, by hash, author and time window.
+  // certs: device certificates already checked in this call, keyed by the certificate's hash and
+  // the TIP-ID key valid at this comment's time, so a key change is checked as without the cache.
   async function checkComment(c, id, key, certs = new Map()) {
     const s = c.statement, b = s?.body;
     if (!b || b.t !== "tip-vault-comment" || b.v !== 1 || b.op !== "add" || b.object_id !== id || c.object_id !== id || b.comment_id !== c.comment_id || !COMMENT_ID_RE.test(b.comment_id) || b.by !== c.by || b.at !== c.at || (b.parent ?? null) !== (c.parent ?? null)) throw new Error("bad comment");
     if (typeof keyOf !== "function") throw new Error("no key lookup");
-    const h = b64(await sha256(canon(c.device_cert ?? null)));
+    const idKey = await keyOf(b.by, b.at);
+    const h = b64(await sha256(canon(c.device_cert ?? null))) + "|" + b64(await sha256(idKey));
     let v = certs.get(h);
-    // A certificate is checked once per call; each comment's time must still fall inside it.
+    // A certificate is checked once per key per call; each comment's time must still fall inside it.
     const nb = c.device_cert?.body?.not_before, na = c.device_cert?.body?.not_after;
-    if (!v || !(b.at >= nb - 60000 && b.at <= na)) { v = await verifyDeviceCert(c.device_cert, await keyOf(b.by, b.at), b.at); if (v.ok) certs.set(h, v); }
+    if (!v || !(b.at >= nb - 60000 && b.at <= na)) { v = await verifyDeviceCert(c.device_cert, idKey, b.at); if (v.ok) certs.set(h, v); }
     if (!v.ok || v.tipId !== b.by || !COMMENT.verify(s, v.devicePub)) throw new Error("bad signature");
     return openComment(key, { object_id: id, comment_id: b.comment_id, by: b.by, at: b.at, parent: b.parent ?? null }, b.ct);
   }

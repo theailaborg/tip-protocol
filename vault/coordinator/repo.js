@@ -183,8 +183,9 @@ export function openRepo(dir) {
     cGet: q("SELECT json FROM comments WHERE id = ?"),
     cPut: q("INSERT INTO comments (id, object_id, by_tip, at, parent, removed, json) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET removed = excluded.removed, json = excluded.json"),
     cByObject: q("SELECT json FROM comments WHERE object_id = ? ORDER BY at, id LIMIT ?"),
-    cPage: q("SELECT json FROM comments WHERE object_id = ? ORDER BY at DESC, id DESC LIMIT ?"),
-    cPageBefore: q("SELECT json FROM comments WHERE object_id = ? AND (at < ? OR (at = ? AND id < ?)) ORDER BY at DESC, id DESC LIMIT ?"),
+    cPage: q("SELECT json FROM comments WHERE object_id = ? AND removed <= ? ORDER BY at DESC, id DESC LIMIT ?"),
+    cPageBefore: q("SELECT json FROM comments WHERE object_id = ? AND removed <= ? AND (at < ? OR (at = ? AND id < ?)) ORDER BY at DESC, id DESC LIMIT ?"),
+    cOrphans: q("DELETE FROM comments WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.object_id = comments.object_id AND o.tombstoned = 0)"),
     cPrune: q("DELETE FROM comments WHERE id IN (SELECT id FROM comments WHERE object_id = ? AND removed = 1 ORDER BY at DESC, id DESC LIMIT -1 OFFSET ?)"),
     cLive: q("SELECT COUNT(*) AS n FROM comments WHERE object_id = ? AND removed = 0"),
     cAll: q("SELECT COUNT(*) AS n FROM comments WHERE object_id = ?"),
@@ -306,7 +307,10 @@ export function openRepo(dir) {
       put(c) { st.cPut.run(c.id, c.object_id, c.by, c.at, c.parent ?? null, c.removed_at != null ? 1 : 0, JSON.stringify(c)); },
       byObject(oid, limit = 5000) { return st.cByObject.all(String(oid), limit).map((r) => JSON.parse(r.json)); },
       // Newest first, before a cursor { at, id } if given.
-      page(oid, limit, before = null) { return (before ? st.cPageBefore.all(String(oid), before.at, before.at, before.id, limit) : st.cPage.all(String(oid), limit)).map((r) => JSON.parse(r.json)); },
+      // Live comments only, unless removed: true.
+      page(oid, limit, before = null, { removed = false } = {}) { const r = removed ? 1 : 0; return (before ? st.cPageBefore.all(String(oid), r, before.at, before.at, before.id, limit) : st.cPage.all(String(oid), r, limit)).map((x) => JSON.parse(x.json)); },
+      // Comments whose file is deleted for good or not kept here.
+      sweepOrphans() { return st.cOrphans.run().changes; },
       pruneRemoved(oid, keep) { return st.cPrune.run(String(oid), keep).changes; },
       liveForObject(oid) { return st.cLive.get(String(oid)).n; },
       allForObject(oid) { return st.cAll.get(String(oid)).n; },

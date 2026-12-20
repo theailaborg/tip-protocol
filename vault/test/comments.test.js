@@ -9,6 +9,7 @@ import { identityBook, startPlaces, person } from "./helpers.js";
 import { createCoordinator } from "../coordinator/coordinator.js";
 import { wrapSealKeysForAudit, createClient } from "../lib/client.js";
 import { createMembershipResolver } from "../server/membership.js";
+import { noticeHash } from "../coordinator/repo.js";
 import { kem, sig } from "../lib/pq.js";
 import { comment as COMMENT } from "../lib/signed.js";
 import { randomBytes, b64 } from "../lib/util.js";
@@ -20,12 +21,15 @@ const T0 = Date.now() - 3600e3;
 // An organization's roster, as the TIP read replica would serve it; tests change it in place.
 const roster = {};
 const membership = createMembershipResolver({ rows: roster });
+// The audit service's view of the roster, which a test can slow down.
+let slowRoster = 0;
+const coordMembership = { isEditor: async (...a) => { if (slowRoster) await new Promise((r) => setTimeout(r, slowRoster)); return membership.isEditor(...a); } };
 const net = await startPlaces(2, book, { cfg: () => ({ auditPub: auditSig.publicKey, membership }) });
 const placesCfg = net.places.map((p, i) => ({ id: p.id, url: p.url, region: ["us-e", "us-w"][i], domain: ["a", "b"][i], org: "lab", account: "acct-" + i }));
 const dirs = [];
 async function startCoord(extra = {}, dir = null) {
   const d = dir ?? await mkdtemp(join(tmpdir(), "tip-vault-comments-")); if (!dir) dirs.push(d);
-  const c = await createCoordinator({ dataDir: d, copies: 2, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, ipPerMinute: 100000, commentPerMinute: 100000, commentReadPerMinute: 100000, membership, allowComments: true, ...extra });
+  const c = await createCoordinator({ dataDir: d, copies: 2, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, ipPerMinute: 100000, commentPerMinute: 100000, commentReadPerMinute: 100000, membership: coordMembership, allowComments: true, ...extra });
   return { c, d, C: { url: `http://127.0.0.1:${c.port}`, aud: "audit" } };
 }
 const main = await startCoord();
@@ -49,7 +53,7 @@ async function stored(p, CC = C) {
 const shareTo = (by, id, who, CC = C) => by.client.share({ coord: CC, places: P(), id, identity: me(by), recipientTipId: who.tipId, recipientKemPub: who.session.shareIdentity.pub });
 const say = (p, id, text, parent = null, CC = C) => p.client.addComment({ coord: CC, places: P(), id, identity: me(p), text, parent });
 const list = (p, id, CC = C) => p.client.comments({ coord: CC, places: P(), id, identity: me(p) });
-const raw = (p, id, CC = C) => p.client.call(CC, "GET", `/v1/coord/comments/${id}`);
+const raw = (p, id, CC = C, q = "") => p.client.call(CC, "GET", `/v1/coord/comments/${id}${q}`);
 const refused = async (fn, re, status) => { await assert.rejects(fn, (e) => { if (re) assert.match(e.message, re); if (status) assert.equal(e.status, status); return true; }); };
 // A signed statement sent straight to the audit service, for what a page would never send.
 const post = (p, body, CC = C) => p.client.call(CC, "POST", "/v1/coord/comments", { statement: COMMENT.sign({ t: "tip-vault-comment", v: 1, by: p.tipId, at: Date.now(), ...body }, p.dev.secretKey) });
@@ -122,14 +126,16 @@ test("the author removes their own; an owner removes anyone's; a reader cannot r
   // Again changes nothing; the wrong file is unknown.
   assert.equal((await ana.client.removeComment({ coord: C, objectId: fileId, commentId: bens.comment_id })).removed_by, ana.tipId);
   await refused(() => ana.client.removeComment({ coord: C, objectId: "nope", commentId: bens.comment_id }), /Unknown comment/, 404);
-  const cs = await list(ana, fileId);
+  // Live comments only, unless tombstones are asked for.
+  assert.ok(!(await list(ana, fileId)).some((c) => c.comment_id === mine.comment_id));
+  const cs = await ana.client.comments({ coord: C, places: P(), id: fileId, identity: me(ana), includeRemoved: true });
   const gone = cs.find((c) => c.comment_id === mine.comment_id);
   assert.deepEqual([gone.removed, gone.text, gone.verified], [true, null, false]);
   // Removing a thread's first comment takes its replies with it.
   const top = await say(ana, fileId, "Thread to close");
   const rep = await say(ben, fileId, "Reply in it", top.comment_id);
   await ana.client.removeComment({ coord: C, objectId: fileId, commentId: top.comment_id });
-  const after = await raw(ben, fileId);
+  const after = await raw(ben, fileId, C, "?removed=1");
   const rr = after.comments.find((c) => c.comment_id === rep.comment_id);
   assert.equal(rr.removed_by, ana.tipId); assert.equal(rr.statement, undefined);
   await refused(() => say(ben, fileId, "Late reply", top.comment_id), /not there any more/, 404);
@@ -211,7 +217,8 @@ test("limits per file and per person a day; the switch stops adding but not remo
   await refused(() => post(ana, { op: "add", comment_id: newCommentId(), object_id: f2, parent: null, ct: b64(randomBytes(60)) }, off.C), /switched off/, 403);
   const r = await ana.client.removeComment({ coord: off.C, objectId: f1, commentId: made[1].comment_id });
   assert.equal(r.removed_by, ana.tipId);
-  assert.equal((await raw(ana, f1, off.C)).comments.length, 4);
+  assert.equal((await raw(ana, f1, off.C)).comments.length, 2);
+  assert.equal((await raw(ana, f1, off.C, "?removed=1")).comments.length, 4);
 });
 
 test("removed comments never block new ones; the oldest tombstones go past the cap", async () => {
@@ -225,7 +232,9 @@ test("removed comments never block new ones; the oldest tombstones go past the c
       assert.equal(s.c.repo.comments.liveForObject(f), 0);
       assert.equal(s.c.repo.comments.removedForObject(f), 2);
     }
-    const left = await raw(ana, f, s.C);
+    assert.equal((await raw(ana, f, s.C)).comments.length, 0);
+    const left = await raw(ana, f, s.C, "?removed=1");
+    assert.equal(left.comments.length, 2);
     assert.ok(left.comments.every((c) => c.removed_at && c.statement === undefined && c.device_cert === null));
   } finally { await s.c.close(); extra.splice(extra.indexOf(s.c), 1); }
 });
@@ -258,7 +267,7 @@ test("pages of comments, newest window first, oldest first within it, with a cur
   assert.deepEqual(await cat.client.commentCounts({ coord: C, ids: [id] }), {});
 });
 
-test("a place that fails is skipped for the next; one certificate is checked once per call", async () => {
+test("a place that fails is skipped for the next; the key valid at each comment's time is looked up", async () => {
   const id = await stored(ana);
   const dead = { id: "dead", url: "http://127.0.0.1:1" };
   await ana.client.addComment({ coord: C, places: [dead, ...P()], id, identity: me(ana), text: "via the second place" });
@@ -267,8 +276,8 @@ test("a place that fails is skipped for the next; one certificate is checked onc
   const counting = createClient({ tipId: ana.tipId, deviceSk: ana.dev.secretKey, cert: ana.cert, keyOf: (t, at) => { lookups++; return book.resolver.at(t, at); } });
   const cs = await counting.comments({ coord: C, places: [dead, ...P()], id, identity: me(ana) });
   assert.equal(cs.length, 30); assert.ok(cs.every((c) => c.verified)); assert.equal(cs[0].text, "via the second place");
-  // One lookup for the file's receipt, one for the comments' certificate.
-  assert.equal(lookups, 2);
+  // One lookup for the file's receipt, then one per comment, as without a cache.
+  assert.equal(lookups, 31);
 });
 
 test("editors take part only while on the team; an organization's TIP-ID and people who blocked the author get no notice", async () => {
@@ -295,8 +304,98 @@ test("editors take part only while on the team; an organization's TIP-ID and peo
   try {
     await refused(() => post(ed, { op: "add", comment_id: newCommentId(), object_id: id, parent: null, ct: b64(randomBytes(60)) }), /Unknown file/, 404);
     await refused(() => raw(ed, id), /Unknown file/, 404);
+    await refused(() => raw(ed, id, C, "?removed=1"), /Unknown file/, 404);
     const edBefore = (await ofFile(ed)).length;
     await say(ben, id, "Reader note");
     assert.equal((await ofFile(ed)).length, edBefore);
   } finally { roster[org.tipId][0].removed_at = null; }
+});
+
+test("a page holds live comments; removed ones newer than them never crowd it out", async () => {
+  const id = await stored(ana);
+  for (let i = 0; i < 3; i++) await say(ana, id, "live" + i);
+  const later = [];
+  for (let i = 0; i < 3; i++) later.push(await say(ana, id, "gone" + i));
+  for (const c of later) await ana.client.removeComment({ coord: C, objectId: id, commentId: c.comment_id });
+  const a = await ana.client.comments({ coord: C, places: P(), id, identity: me(ana), limit: 2 });
+  assert.deepEqual(a.map((c) => c.text), ["live1", "live2"]); assert.equal(a.more, true);
+  const b = await ana.client.comments({ coord: C, places: P(), id, identity: me(ana), limit: 2, before: a.before });
+  assert.deepEqual(b.map((c) => c.text), ["live0"]); assert.equal(b.more, false);
+  const t = await ana.client.comments({ coord: C, places: P(), id, identity: me(ana), limit: 2, includeRemoved: true });
+  assert.ok(t.every((c) => c.removed)); assert.equal(t.more, true);
+});
+
+test("comment notices are dropped before any other notice, from one sender and from a full list", async () => {
+  const rec = await person(book, "tip://id/US-5e00000000000010");
+  const id = await stored(rec);
+  await shareTo(rec, id, ben);
+  const put = (list) => coord.repo.docs.put("notices-h", noticeHash(rec.tipId), list);
+  const n = (i, kind, by, extra = {}) => ({ id: `t:${kind}:${by}:${i}`, kind, object_id: "f" + i, by, about: null, at: i, ...extra });
+  // Ben's 20 notices to rec: his deletion request is the oldest.
+  put([...Array.from({ length: 19 }, (_, i) => n(100 - i, "comment", ben.tipId)), n(1, "delete_requested", ben.tipId)]);
+  await say(ben, id, "Twentieth from Ben");
+  let list = await coord.notices(rec.tipId);
+  assert.ok(list.some((x) => x.kind === "delete_requested"));
+  assert.equal(list.filter((x) => x.by === ben.tipId).length, 20);
+  assert.equal(list[0].kind, "comment"); assert.equal(list[0].object_id, id);
+  // A full list of 200: the oldest is a restore request; comments from many people fill the rest.
+  put([...Array.from({ length: 199 }, (_, i) => n(1000 - i, "comment", `tip://id/US-${String(i % 15).padStart(2, "0")}00000000000099`)), n(2, "restore_requested", "tip://id/US-7700000000000077")]);
+  await say(ben, id, "One more");
+  list = await coord.notices(rec.tipId);
+  assert.equal(list.length, 200);
+  assert.ok(list.some((x) => x.kind === "restore_requested"));
+});
+
+test("a TIP-ID key change inside a certificate's window is checked as without the cache", async () => {
+  const rot = await person(book, "tip://id/US-7000000000000011");
+  const id = await stored(ana);
+  await shareTo(ana, id, rot);
+  const first = await say(rot, id, "Before the key change");
+  // Dated a minute ahead, so it falls after the key change below, inside the same device certificate.
+  const real = Date.now;
+  Date.now = () => real() + 60e3;
+  let second; try { second = await say(rot, id, "After the key change"); } finally { Date.now = real; }
+  book.rotate(rot.tipId);
+  const cs = await list(ana, id);
+  const v = Object.fromEntries(cs.map((c) => [c.comment_id, c]));
+  assert.equal(v[first.comment_id].verified, true); assert.equal(v[first.comment_id].text, "Before the key change");
+  // The device certificate was signed by the old key, which no longer holds at the second comment's time.
+  assert.equal(v[second.comment_id].verified, false); assert.equal(v[second.comment_id].text, null);
+});
+
+test("a slow roster check never holds the file's lock against an owner's change", async () => {
+  const org = await person(book, "tip://id/US-0e00000000000012");
+  const ed = await person(book, "tip://id/US-ed00000000000013");
+  roster[org.tipId] = [{ member_tip_id: ed.tipId, roles: ["editor"], accepted_at: T0, removed_at: null }];
+  const id = await stored(ana);
+  await ana.client.addOwner({ coord: C, places: P(), id, identity: me(ana), ownerTipId: org.tipId, kind: "org", ownerKemPub: org.session.shareIdentity.pub });
+  await org.client.teamLock({ coord: C, places: P(), id, identity: me(org), org: org.tipId, editorTipId: ed.tipId, editorKemPub: ed.session.shareIdentity.pub });
+  const ms = 1200;
+  slowRoster = ms;
+  try {
+    const pending = say(ed, id, "Slow roster");
+    await new Promise((r) => setTimeout(r, 150));
+    const t0 = Date.now();
+    await shareTo(ana, id, cat);
+    const took = Date.now() - t0;
+    await pending;
+    // The share waits for its own roster check (its notices), never also for the comment's.
+    assert.ok(took < 2 * ms - 200, `the share took ${took} ms`);
+  } finally { slowRoster = 0; }
+});
+
+test("comments of files deleted while an earlier release ran are swept at start", async () => {
+  const s = await startCoord(); extra.push(s.c);
+  const live = await stored(ana, s.C), dead = await stored(ana, s.C);
+  await say(ana, live, "stays", null, s.C);
+  await say(ana, dead, "goes", null, s.C);
+  // What an earlier release does: the file is deleted for good, its comments untouched.
+  const o = s.c.repo.objects.get(dead); o.tombstoned = true; s.c.repo.objects.put(o);
+  s.c.repo.comments.put({ id: newCommentId(), object_id: "no-such-file", by: ana.tipId, at: Date.now(), parent: null, statement: null, device_cert: null, removed_at: null, removed_by: null });
+  assert.equal(s.c.repo.comments.allForObject(dead), 1);
+  await s.c.close(); extra.splice(extra.indexOf(s.c), 1);
+  const again = await startCoord({}, s.d); extra.push(again.c);
+  assert.equal(again.c.repo.comments.allForObject(dead), 0);
+  assert.equal(again.c.repo.comments.allForObject("no-such-file"), 0);
+  assert.equal(again.c.repo.comments.allForObject(live), 1);
 });
