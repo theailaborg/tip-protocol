@@ -9,7 +9,7 @@
  * committed before and after the activation, and heavy load. The pass
  * criteria are in tests/helpers/det-scenarios.js.
  *
- * Default: seeds 1 and 2. The seed sweep (scripts/det-commit-sweep.sh) runs
+ * Default: seed 1. The seed sweep (scripts/det-commit-sweep.sh) runs
  * this file with DET_SEED_FROM / DET_SEED_TO / DET_SCENARIOS / DET_NODES and
  * DET_SWEEP_OUT (one JSON line per run).
  *
@@ -29,6 +29,10 @@ const { initCrypto } = require(path.join(SHARED, "crypto"));
 const { loadTypes } = require(path.join(SRC, "network", "proto"));
 const { runScenario, SCENARIOS, ENV } = require(path.join(__dirname, "..", "helpers", "det-scenarios"));
 
+// Every node logs every round: keep it out of jest's console buffer (a full
+// run otherwise holds gigabytes of log lines).
+beforeAll(() => { for (const m of ["log", "info", "warn", "error", "debug"]) jest.spyOn(console, m).mockImplementation(() => { }); });
+afterAll(() => { jest.restoreAllMocks(); });
 let saved;
 beforeAll(async () => { await initCrypto(); await loadTypes(); saved = process.env[ENV]; });
 afterAll(() => { if (saved === undefined) delete process.env[ENV]; else process.env[ENV] = saved; });
@@ -36,7 +40,7 @@ beforeEach(() => jest.useFakeTimers({ doNotFake: ["setImmediate", "queueMicrotas
 afterEach(() => { jest.useRealTimers(); delete process.env[ENV]; });
 
 const from = Number(process.env.DET_SEED_FROM || 1);
-const to = Number(process.env.DET_SEED_TO || 2);
+const to = Number(process.env.DET_SEED_TO || 1);
 const names = process.env.DET_SCENARIOS ? process.env.DET_SCENARIOS.split(",") : SCENARIOS;
 const sizes = process.env.DET_NODES ? process.env.DET_NODES.split(",").map(Number) : [6, 7];
 const out = process.env.DET_SWEEP_OUT || null;

@@ -24,6 +24,10 @@ const det = require(path.join(SRC, "consensus", "deterministic-commit"));
 const { thresholds } = require(path.join(SHARED, "quorum"));
 
 const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
+// Every node logs every round: keep it out of jest's console buffer (a full
+// run otherwise holds gigabytes of log lines).
+beforeAll(() => { for (const m of ["log", "info", "warn", "error", "debug"]) jest.spyOn(console, m).mockImplementation(() => { }); });
+afterAll(() => { jest.restoreAllMocks(); });
 let saved;
 beforeAll(async () => { await initCrypto(); await loadTypes(); saved = process.env[ENV]; });
 afterAll(() => { if (saved === undefined) delete process.env[ENV]; else process.env[ENV] = saved; });

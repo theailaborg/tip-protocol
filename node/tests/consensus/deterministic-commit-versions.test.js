@@ -55,6 +55,10 @@ async function loadFastTree(root) {
   return loadTree(root);
 }
 
+// Every node logs every round: keep it out of jest's console buffer (a full
+// run otherwise holds gigabytes of log lines).
+beforeAll(() => { for (const m of ["log", "info", "warn", "error", "debug"]) jest.spyOn(console, m).mockImplementation(() => { }); });
+afterAll(() => { jest.restoreAllMocks(); });
 let saved;
 const trees = {};
 beforeAll(async () => {

@@ -22,6 +22,10 @@ const { initCrypto } = require(path.join(SHARED, "crypto"));
 const { loadTypes } = require(path.join(SRC, "network", "proto"));
 const { createInProcessCluster } = require(path.join(__dirname, "..", "helpers", "cluster"));
 
+// Every node logs every round: keep it out of jest's console buffer (a full
+// run otherwise holds gigabytes of log lines).
+beforeAll(() => { for (const m of ["log", "info", "warn", "error", "debug"]) jest.spyOn(console, m).mockImplementation(() => { }); });
+afterAll(() => { jest.restoreAllMocks(); });
 const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
 beforeAll(async () => { await initCrypto(); await loadTypes(); });
 beforeEach(() => { jest.useFakeTimers({ doNotFake: ["setImmediate", "queueMicrotask", "nextTick"] }); process.env[ENV] = "1"; });
