@@ -122,6 +122,16 @@ flow in one run, signed with the approving VP's key:
    file and prints the words once instead; every registration, Lab-issued or not,
    takes the same handover step.
 
+An organization that also runs a node keeps its file until the node is
+registered, because the node registration is cosigned with the organization's
+key: run `register-org.js` with `--no-handover`, then `register-node.js` with
+`--operated-by`, `--operator-key-file` and `--operator-key-phrase`, then
+`scripts/org-key-handover.js --key-file <file> --phrase "<12 words>" --vp-url
+<VP> --vp-file <VP key> --node-url <node>`. That script hands the file and the
+words to the VP only after checking that the words open the file and that the
+chain shows the organization active with the same public key, prints the link
+for the approver and deletes the local copy.
+
 `scripts/lab-org-id.js` checks an ID (`--check`), re-sends a lost confirmation
 after checking the chain (`--confirm`, from the key file or from `--lab-id`,
 `--tip-id` and `--dedup-hash` once the file has been handed over), and voids a reservation whose

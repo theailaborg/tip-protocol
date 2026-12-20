@@ -41,7 +41,8 @@
  *                             --lab-issued, keeps the Lab ID (e.g. https://vp.theailab.org).
  *                             Required unless --no-handover
  *   --no-handover             Keep the key file here and print the 12 words once instead of
- *                             handing both to the VP (the older way, for local tests)
+ *                             handing both to the VP. Use it when the organization also runs
+ *                             a node: register-node.js needs both, then org-key-handover.js
  *   --incorporated YYYY-MM-DD Date of incorporation, or of founding for a --lab-issued org (required)
  *   --region GB               ISO-3166-1 alpha-2 country of incorporation (default GB)
  *   --node-url URL            API to register against (default http://localhost:4000)
@@ -68,9 +69,11 @@
  * print the words.
  *
  * If the handover fails, the file stays here and the words are printed once.
- * With --no-handover the same happens on purpose. In both cases deliver the file
- * over a secure channel, hand the words over separately, never in the same
- * message, bundle or folder, and have the organization store the file at mode 0600.
+ * With --no-handover the same happens on purpose: register the organization's
+ * node with the file and the words, then hand both to the VP with
+ * scripts/org-key-handover.js. Without a VP, deliver the file over a secure
+ * channel and the words separately, never in the same message, bundle or folder,
+ * and have the organization store the file at mode 0600.
  *
  * © 2026 The AI Lab Intelligence Unobscured, Inc.
  */
@@ -480,9 +483,15 @@ async function main() {
   phrase.split(" ").forEach((w, i) => console.log(`    ${String(i + 1).padStart(2)}. ${w}`));
   console.log("");
   warn("Write these 12 words down now. Without them the file can never be opened.");
-  warn("The AI Lab hands the words to the organization separately from the file.");
   warn("Never send them in the same message, bundle or folder, and never save them next to the file.");
   warn("Anyone holding the file and the words can sign as this organization.");
+  console.log("");
+  const keyRel = path.relative(process.cwd(), credPath);
+  info("If the organization runs a node, register it with these two flags:");
+  console.log(`    --operated-by "${finalTipId}" --operator-key-file ${keyRel} --operator-key-phrase "<the 12 words>"`);
+  info("Then hand the file and the words to the VP, which gives you the link for the approver:");
+  console.log(`    node scripts/org-key-handover.js --key-file ${keyRel} --phrase "<the 12 words>" \\`);
+  console.log(`      --vp-url ${vpUrl || "<VP_URL>"} --vp-file <VP_KEY_FILE> --node-url ${nodeUrl}`);
   console.log("");
 }
 
