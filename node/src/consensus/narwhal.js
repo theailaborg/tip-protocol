@@ -46,6 +46,7 @@ const { encode, decode, bytesToHex, hexToBytes } = require("../network/proto");
 const { createCertGate } = require("./cert-gate");
 const { activeAtRound } = require("./deterministic-commit");
 const { quorumSize } = require("../../../shared/quorum");
+const { parentQuorumRefusal, hasParentQuorum: _parentsHoldQuorum } = require("./parent-quorum");
 const { getLogger } = require("../logger");
 
 const log = getLogger("tip.narwhal");
@@ -197,6 +198,9 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // Seals held because fewer than a quorum of previous-round committee
     // parents were stored (from the deterministic-commit activation).
     seals_waiting_parents: 0,
+    // Peer certificates refused for fewer than a quorum of previous-round
+    // committee parents (from the deterministic-commit activation).
+    certs_rejected_parents: 0,
     // Own uncommitted certificates found again at start (restart recovery).
     sealed_rehydrated: 0,
 
@@ -264,6 +268,9 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // node would report "halted" for the first few seconds before any
     // round completes.
     _lastRoundAdvanceAt = nowMs();
+    // From the deterministic-commit activation a (re)started node joins no
+    // later than the round it can seal in (a whole-cluster restart).
+    _currentRound = _joinRound(_currentRound);
 
     log.notice(`Narwhal started at round ${_currentRound} (committee: ${_getCommittee().length}, registered: ${getNodeCount()}, quorum: ${_getQuorum()})`);
     _rehydrateSealedAwaiting();
@@ -395,7 +402,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
         _tryAdvanceRound();
 
         // If still stuck, enter the retry loop.
-        if (_running && _roundCertificates.size < _getQuorum()) {
+        if (_running && _roundQuorumCount() < _getQuorum()) {
           _retryCount++;
           _scheduleRetry();
         }
@@ -444,7 +451,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       _tryCreateCertificate();
       _tryAdvanceRound();
       // Keep retrying if still stuck
-      if (_running && _roundCertificates.size < _getQuorum()) {
+      if (_running && _roundQuorumCount() < _getQuorum()) {
         _scheduleRetry();
       }
     }, CONSENSUS.ROUND_TIMEOUT_MS);
@@ -592,6 +599,19 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     } catch (err) {
       log.warn(`Round ${_currentRound}: could not load this round's certificates: ${err.message}`);
     }
+  }
+
+  // Certificates that count toward this round's quorum. From the activation
+  // only this round's certificates from committee members count (#369, #378);
+  // before it every entry counts, as before.
+  function _roundQuorumCount() {
+    if (!activeAtRound(_currentRound)) return _roundCertificates.size;
+    const committee = new Set(_getCommittee(_currentRound));
+    let counted = 0;
+    for (const [author, c] of _roundCertificates) {
+      if (c && c.round === _currentRound && committee.has(author)) counted++;
+    }
+    return counted;
   }
 
   // ── Batch handling ──────────────────────────────────────────────────────
@@ -1028,13 +1048,19 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     }
 
     // Parent certificate hashes from previous round
-    const parentCerts = _currentRound > 1 ? dag.getCertificatesByRound(_currentRound - 1) : [];
+    let parentCerts = _currentRound > 1 ? dag.getCertificatesByRound(_currentRound - 1) : [];
     // From the deterministic-commit activation a certificate is sealed only on
     // a quorum of distinct committee parents from the previous round (#370):
     // the commit rule's safety rests on every honest certificate having them.
     // No timeout fallback: a certificate without them would be useless to the
     // rule. The seal is retried as acks and parent certificates arrive.
     if (_currentRound > 1 && activeAtRound(_currentRound)) {
+      // A certificate that fails the parent-quorum rule (stored through a
+      // pull before its parents were) is never referenced: peers refuse it,
+      // so a certificate naming it would never be stored by them.
+      parentCerts = parentCerts.filter(p => parentQuorumRefusal(p, {
+        getCertificate: (h) => dag.getCertificate(h), committeeAt: _getCommittee,
+      }) === null);
       const parentCommittee = new Set(_getCommittee(_currentRound - 1));
       const backers = new Set(parentCerts.filter(c => parentCommittee.has(c.author_node_id)).map(c => c.author_node_id));
       if (backers.size < quorumSize(parentCommittee.size)) {
@@ -1312,6 +1338,16 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
    * dag.getCertificate() guard in handleIncomingCertificate.
    */
   function _processVerifiedCertificate(cert) {
+    // From the deterministic-commit activation (judged on the certificate's
+    // round) a certificate must name a quorum of previous-round committee
+    // parents (#370). The waiter only gets here once every parent is stored,
+    // so the verdict is the same on every node. Before it, nothing changes.
+    if (cert.round > 1 && activeAtRound(cert.round)
+      && !_parentsHoldQuorum(cert.round, (cert.parent_hashes || []).map(h => dag.getCertificate(h)), _getCommittee)) {
+      _metrics.certs_rejected_parents++;
+      log.warn(`Rejected certificate from ${cert.author_node_id} round ${cert.round}: fewer than a quorum of round ${cert.round - 1} committee parents`);
+      return;
+    }
     _saveCertAndNotify(cert);
 
     // Track if current round — peer is in sync and actively participating.
@@ -1464,16 +1500,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     if (_byzantineForkHalt) return;
 
     const quorum = _getQuorum();
-    if (activeAtRound(_currentRound)) {
-      // From the activation only this round's certificates from committee
-      // members count (#369 leftovers of the previous round, #378 outsiders).
-      const committee = new Set(_getCommittee(_currentRound));
-      let counted = 0;
-      for (const [author, c] of _roundCertificates) {
-        if (c && c.round === _currentRound && committee.has(author)) counted++;
-      }
-      if (counted < quorum) return;
-    } else if (_roundCertificates.size < quorum) return;
+    if (_roundQuorumCount() < quorum) return;
 
     _metrics.rounds_advanced++;
     _lastRoundAdvanceAt = nowMs();
