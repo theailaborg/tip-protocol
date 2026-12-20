@@ -1,0 +1,225 @@
+/**
+ * @file tests/consensus/deterministic-commit-rules.test.js
+ * @description Single rules of the deterministic commit, each on a DAG built
+ * by hand (no network): which rule decides which wave at the activation, the
+ * anchor time lifted rather than skipped, never a commit over a missing
+ * certificate (also while an anchor of the old rule is parked), the old rule
+ * silent once the new one has applied an anchor, votes counted on the vote
+ * round's committee, the committee-change window, and the committee from the
+ * round before the activation.
+ *
+ * © 2026 The AI Lab Intelligence Unobscured, Inc.
+ * License: TIPCL-1.0
+ */
+
+"use strict";
+
+const path = require("path");
+const SHARED = path.resolve(__dirname, "../../../shared");
+const SRC = path.resolve(__dirname, "../../src");
+const { shake256 } = require(path.join(SHARED, "crypto"));
+const { CONSENSUS } = require(path.join(SHARED, "protocol-constants"));
+const { initDAG } = require(path.join(SRC, "dag"));
+const { createBullshark } = require(path.join(SRC, "consensus", "bullshark"));
+const { createShadowDecider } = require(path.join(SRC, "consensus", "shadow-decide"));
+const det = require(path.join(SRC, "consensus", "deterministic-commit"));
+const participants = require(path.join(SRC, "consensus", "participants"));
+
+const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
+afterEach(() => { delete process.env[ENV]; jest.useRealTimers(); });
+
+const NODES = ["tip://node/a", "tip://node/b", "tip://node/c", "tip://node/d"];
+const T = CONSENSUS.BFT_TIME_GENESIS_MS + 10_000_000;
+
+function cert(round, author, parents, ts = T + round * 1000, txs = []) {
+  const parentHashes = parents.map(p => p.hash);
+  return {
+    hash: shake256(`cert:${round}:${author}:${parentHashes.join(",")}:${ts}`),
+    round, author_node_id: author, parent_hashes: parentHashes, timestamp: ts,
+    batch: { hash: shake256(`batch:${round}:${author}`), txs }, acknowledgments: [], signature: "00",
+  };
+}
+
+/**
+ * A full DAG over `rounds` rounds: every certificate names every certificate
+ * of the round before. opts.ts(round, author) overrides a timestamp,
+ * opts.txs(round, author) gives records, opts.skip(round, author) leaves one out.
+ */
+function fullDag(rounds, opts = {}) {
+  const byRound = [[]];
+  for (let r = 1; r <= rounds; r++) {
+    const prev = byRound[r - 1];
+    byRound.push(NODES.filter(a => !(opts.skip && opts.skip(r, a))).map(a => cert(r, a, prev,
+      opts.ts ? opts.ts(r, a) : undefined, opts.txs ? opts.txs(r, a) : [])));
+  }
+  return byRound;
+}
+
+function makeBullshark(dag) {
+  const groups = [];
+  const b = createBullshark({
+    dag, getNodeIds: () => NODES,
+    onOrderedTxs: (txs, round, ts) => { groups.push({ round, ts, ids: txs.map(t => t.tx_id) }); return { committed: txs.length, dropped: 0 }; },
+  });
+  return { b, groups };
+}
+
+/** Store certificates round by round and let bullshark see each vote round. */
+function feed(dag, b, byRound, upto = byRound.length - 1, from = 1) {
+  for (let r = from; r <= upto; r++) {
+    for (const c of byRound[r]) dag.saveCertificate(c);
+    if (r % 2 === 0) b.onRoundComplete(byRound[r], r);
+  }
+}
+
+describe("which rule decides which wave", () => {
+  test("waves before W* go through the old rule, W* and later through the new one, numbered wave + 1", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "9";                          // R* = 9, W* = 4
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b } = makeBullshark(dag);
+    feed(dag, b, fullDag(30));
+    const s = b.stats();
+    expect(s.deterministic.activation_wave).toBe(4);
+    const applied = b.detAppliedAnchors();
+    expect(applied[0].wave).toBe(4);                 // W* itself is the rule's
+    expect(applied.map(a => a.index)).toEqual(applied.map(a => a.wave + 1));
+    // Every wave commits on a full DAG: waves 0 to 3 by the old rule, the rest by the new one.
+    expect(s.metrics.anchors_committed - s.metrics.det_anchors_applied).toBe(4);
+    expect(applied.map(a => a.wave)).toEqual(Array.from({ length: applied.length }, (_, i) => 4 + i));
+  });
+});
+
+describe("anchor time", () => {
+  test("an anchor whose time is not past the previous anchor's is lifted to just past it, never skipped", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "5";                          // W* = 2
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b } = makeBullshark(dag);
+    // Wave 4's anchor (round 9, leader NODES[0]) carries a time older than wave 3's anchor.
+    const byRound = fullDag(16, { ts: (r, a) => (r === 9 && a === NODES[0] ? T + 1 : T + r * 1000) });
+    feed(dag, b, byRound);
+    const applied = b.detAppliedAnchors();
+    const w3 = applied.find(a => a.wave === 3);
+    const w4 = applied.find(a => a.wave === 4);
+    expect(w3).toBeTruthy();
+    expect(w4).toBeTruthy();
+    expect(w4.time).toBe(w3.time + 1);
+    expect(b.stats().metrics.bft_time_violations).toBe(0);
+  });
+});
+
+describe("never a commit over a missing certificate", () => {
+  test("a decided anchor whose history misses a certificate waits, also while an old-rule anchor is parked", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "7";                          // W* = 3
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b } = makeBullshark(dag);
+    const tx = (r, a) => [{ tx_id: `t${r}${a.slice(-1)}` }];
+    const byRound = fullDag(20, { txs: tx });
+    // Round 4's certificate by d is not stored yet: wave 1 (old rule, vote round 4) and every
+    // later anchor reach it.
+    const late = byRound[4].find(c => c.author_node_id === NODES[3]);
+    for (let r = 1; r <= 20; r++) {
+      for (const c of byRound[r]) if (c !== late) dag.saveCertificate(c);
+      if (r % 2 === 0) b.onRoundComplete(byRound[r], r);
+    }
+    expect(b.stats().metrics.det_anchors_applied).toBe(0);
+    expect(b.stats().deterministic.queued).toBeGreaterThan(0);
+    // The certificate arrives: everything commits, nothing twice, the late record once.
+    dag.saveCertificate(late);
+    b.onCertSaved(late.hash);
+    b.onRoundComplete(byRound[20], 20);
+    const s = b.stats();
+    expect(s.metrics.det_anchors_applied).toBeGreaterThan(5);
+    expect(s.deterministic.queued).toBe(0);
+  });
+
+  test("once the rule has applied an anchor, the old rule never commits again (a parked old anchor stays silent)", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "7";                          // W* = 3
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b } = makeBullshark(dag);
+    const byRound = fullDag(20);
+    feed(dag, b, byRound);
+    const s1 = b.stats();
+    expect(s1.metrics.det_anchors_applied).toBeGreaterThan(3);
+    const before = s1.metrics.anchors_committed;
+    const lc = b.lastCommittedRound();
+    // A late re-check of an old vote round (the late-cert re-trigger) does nothing.
+    b.onRoundComplete(byRound[4], 4);
+    b.driveCommit(6);
+    expect(b.stats().metrics.anchors_committed).toBe(before);
+    expect(b.lastCommittedRound()).toBe(lc);
+  });
+});
+
+describe("votes on the vote round's committee", () => {
+  const C0 = ["tip://node/a", "tip://node/b", "tip://node/c", "tip://node/d", "tip://node/e", "tip://node/f"];
+  const C1 = ["tip://node/a", "tip://node/b", "tip://node/c", "tip://node/d", "tip://node/e", "tip://node/g"];
+
+  function decider(votesAtVoteRound) {
+    // Round 1 propose (wave 0), round 2 vote. The committee changes at round 2 (a vote round,
+    // as rotations take effect). Voters for the anchor: f (left), a and b.
+    const certs = new Map();
+    const put = (c) => { certs.set(c.hash, c); return c; };
+    const anchor = put(cert(1, "tip://node/a", []));
+    const others = ["b", "c", "d", "e", "f"].map(x => put(cert(1, `tip://node/${x}`, [])));
+    const r1 = [anchor, ...others];
+    const votes = [
+      put(cert(2, "tip://node/f", r1)),
+      put(cert(2, "tip://node/a", r1)),
+      put(cert(2, "tip://node/b", r1)),
+      put(cert(2, "tip://node/c", others)), put(cert(2, "tip://node/d", others)),
+      put(cert(2, "tip://node/e", others)), put(cert(2, "tip://node/g", others)),
+    ];
+    return createShadowDecider({
+      getCertificate: (h) => certs.get(h) || null,
+      getCertificateByAuthorRound: (a, r) => [...certs.values()].find(c => c.author_node_id === a && c.round === r) || null,
+      getCertificatesByRound: (r) => [...certs.values()].filter(c => c.round === r),
+      committeeAt: (r) => (r >= 2 ? C1 : C0),
+      floorWave: 0, lastCommittedWave: -1, votesAtVoteRound, maxWalkWaves: Infinity,
+    }).advance(2);
+  }
+
+  test("a vote from a member who left at the vote round does not count (2 of the new committee < V = 3)", () => {
+    expect(decider(true)).toEqual([]);
+  });
+
+  test("the read-only shadow (propose-round committee, as on mainnet) counts it", () => {
+    expect(decider(false).map(a => a.wave)).toEqual([0]);
+  });
+});
+
+describe("committee-change window", () => {
+  test("a wave is decidable only while its vote round is within LEAD rounds of the last applied anchor", () => {
+    process.env[ENV] = "21";
+    const LEAD = CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS;
+    // From the round before the activation while nothing is applied under the rule.
+    const top = (last) => { let w = 0; while (det.canDecideWave(w + 1, last)) w++; return w; };
+    expect(2 * top(0) + 2).toBe(20 + LEAD - ((20 + LEAD) % 2));
+    expect(det.canDecideWave((40 + LEAD - 2) / 2, 40)).toBe(true);
+    expect(det.canDecideWave((40 + LEAD) / 2, 40)).toBe(false);
+  });
+});
+
+describe("committee from the round before the activation", () => {
+  function fakeDag(statusOf) {
+    return {
+      getCommitteeAtRound: () => ({ committee: NODES.map(id => ({ node_id: id })) }),
+      getAllNodes: () => NODES.map(id => ({ node_id: id, status: statusOf(id) })),
+      isRevoked: () => false,
+    };
+  }
+
+  test("from R* - 1 the committee is exactly the committed rotation; before, today's registry filters it", () => {
+    process.env[ENV] = "21";
+    const dag = fakeDag((id) => (id === NODES[3] ? "suspended" : "active"));
+    const before = participants.getActiveCommittee(dag, 19);
+    const at = participants.getActiveCommittee(dag, 20);
+    const after = participants.getActiveCommittee(dag, 25);
+    expect(at).toEqual([...NODES].sort());
+    expect(after).toEqual([...NODES].sort());
+    expect(before).not.toContain(NODES[3]);
+  });
+});

@@ -57,6 +57,11 @@ function createShadowDecider({
   lastCommittedWave = -1,        // resume point (persisted cursor)
   canDecide = null,              // (wave) => false while the node cannot know wave's committee yet
   requireParentQuorum = false,   // an anchor needs >= Q committee parents from round r - 1
+  // Count votes and V on the vote round's committee (live use). A rotation
+  // takes effect on a vote round, so the propose round's committee can
+  // differ there; the safety argument (any V-set meets any Q-set of parents
+  // of a later certificate) needs both sets drawn from the same committee.
+  votesAtVoteRound = false,
   maxWalkWaves = null,           // null: the shadow's stall bound; live use passes Infinity
 }) {
   // wave -> { anchor: hash | null, leader, direct: boolean }
@@ -195,8 +200,9 @@ function createShadowDecider({
       for (let w = topWave; w >= startWave; w--) {
         const { leader, anchor, committee } = _anchorOf(w);
         if (!anchor) continue;
-        const { V } = thresholds(committee.length);
-        if (_votes(anchor, w, committee) < V) continue;
+        const voters = votesAtVoteRound ? (committeeAt(proposeRoundOf(w) + 1) || []) : committee;
+        const { V } = thresholds(voters.length);
+        if (V === 0 || _votes(anchor, w, voters) < V) continue;
         const st = _anchorStatus(anchor);
         if (st === "wait") { _metrics.shadow_undecided_waits++; return out; }
         if (st === "invalid") continue;

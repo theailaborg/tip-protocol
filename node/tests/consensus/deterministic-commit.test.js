@@ -12,6 +12,8 @@
 "use strict";
 
 const path = require("path");
+// Fast stand-in signatures (tests/helpers/fast-crypto.js): the consensus logic is what is under test.
+jest.mock("../../../shared/crypto", () => require("../helpers/fast-crypto")(jest.requireActual("../../../shared/crypto")));
 const SHARED = path.resolve(__dirname, "../../../shared");
 const SRC = path.resolve(__dirname, "../../src");
 const { initCrypto } = require(path.join(SHARED, "crypto"));
@@ -108,7 +110,7 @@ describe("deterministic commit across the activation", () => {
       for (const n of cluster.nodes.slice(1)) expect(applied(n)).toEqual(ref);
       for (const line of ref) {
         const [wave, , index] = line.split("|");
-        expect(Number(index)).toBe(Number(wave));           // anchors numbered by wave
+        expect(Number(index)).toBe(Number(wave) + 1);       // anchors numbered by wave (from 1)
       }
       // Commit rows (written when an anchor applies accepted records) agree too.
       const upto = 2 * lastWave + 2;
