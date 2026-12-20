@@ -29,7 +29,7 @@ consensus, schema or node change)
   before their activation date.
 - `scripts/org-key-handover.js` (new) puts an organization's credentials on one VP handover link once
   its node is registered: the key file kept with `register-org.js --no-handover` and its 12 words and,
-  with `--node-dir`, the node key, node.env and the partner README, never a genesis (VP 3.34.0 carries
+  with `--node-dir`, the node key, node.env and the partner README, never a genesis (VP 3.36.0 carries
   them). It tells mainnet from the test network by the chain's genesis hash, which sets the README's
   network line and keeps a test metrics token off mainnet. It checks the words, the organization and
   its node on chain and the node.env secrets first, then deletes the local key file; `register-org.js --no-handover` prints the next commands. The
