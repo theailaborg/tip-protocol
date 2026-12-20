@@ -43,6 +43,7 @@ const { historyDigest } = require(path.join(SRC, "consensus", "history-digest"))
 const { buildRotationTx } = require(path.join(SRC, "consensus", "rotation-coordinator"));
 const { parentQuorumRefusal } = require(path.join(SRC, "consensus", "parent-quorum"));
 const { createInProcessCluster } = require(path.join(__dirname, "cluster"));
+const { fastKeypair } = require(path.join(__dirname, "fast-crypto"));
 
 const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
 const START_MS = Date.UTC(2026, 11, 20, 12, 0, 0);
@@ -174,6 +175,7 @@ async function runScenario(name, o = {}) {
   const rand = rng(seed * 7919 + N * 104729 + SCENARIOS.indexOf(name) * 1299709);
   const failures = [];
   const info = {};
+  _endpointSeq = 0;   // the same records, run after run (fleets are compared record for record)
   const fail = (what, detail) => failures.push(detail === undefined ? what : `${what}: ${typeof detail === "string" ? detail : JSON.stringify(detail)}`);
 
   // envActivation: the activation the nodes of this tree see (default R;
@@ -195,6 +197,8 @@ async function runScenario(name, o = {}) {
     // from a peer through the same admit rule as catch-up sync.
     backfill: o.backfill !== false,
     hexIds: true,
+    // The same keys run after run (stand-in signatures), so fleets compare record for record.
+    keyFor: (i) => fastKeypair(`${name}|${seed}|${N}|${i}`),
     admitCert: o.admitCert === null ? null : (c, node) => parentQuorumRefusal(c, { getCertificate: (h) => node.dag.getCertificate(h), committeeAt: node.getCommittee }),
   });
 
@@ -222,7 +226,14 @@ async function runScenario(name, o = {}) {
     if (name !== "byz_equivocate") cluster.silenceSync(VICTIM);
   }
   // Message jitter: one in five messages a tick late, so arrival orders differ by node.
-  cluster.setJitter((a, b) => (a !== b && rand() < 0.2 ? 1 : 0));
+  // Drawn per message (edge, tick, n-th on the edge), not from the shared stream, so
+  // two fleets that send the same messages see the same delays.
+  const jitterSalt = `${seed}|${N}|${name}`;
+  cluster.setJitter((a, b, t, n) => {
+    if (a === b) return 0;
+    const x = parseInt(shake256(`${jitterSalt}|${a}|${b}|${t}|${n}`).slice(0, 8), 16) / 0x100000000;
+    return x < 0.2 ? 1 : 0;
+  });
 
   const cutFrom = R + 10, cutTo = R + 50;
   const perRound = name === "heavy" ? 25 : 2;

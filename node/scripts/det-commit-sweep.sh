@@ -26,8 +26,8 @@ for ((k = 0; k < SHARDS; k++)); do
   [ "$a" -gt "$TO" ] && break
   (
     cd "$HERE"
-    DET_SEED_FROM=$a DET_SEED_TO=$b DET_NODES="$NODES" ${SCEN:+DET_SCENARIOS="$SCEN"} \
-    DET_SWEEP_OUT="$OUT/runs-$k.jsonl" \
+    env DET_SEED_FROM="$a" DET_SEED_TO="$b" DET_NODES="$NODES" DET_SCENARIOS="$SCEN" \
+      DET_SWEEP_OUT="$OUT/runs-$k.jsonl" \
       node --experimental-vm-modules ../node_modules/.bin/jest --runInBand --forceExit --silent \
       tests/consensus/deterministic-commit-scenarios > "$OUT/shard-$k.log" 2>&1 || true
   ) &

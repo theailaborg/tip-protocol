@@ -94,9 +94,17 @@ function createBus() {
     close() { /* noop */ },
   });
   const delayFor = (from, to) => delays.get(`${from}->${to}`) || 0;
+  const edgeCount = new Map();     // "tick|from|to" -> messages so far (a message's identity for jitter)
   const enqueue = (from, to, run, extra = 0) => {
     if (partitioned.has(from) || partitioned.has(to)) return; // dropped: node is offline
-    const j = jitter ? jitter(from, to) : 0;
+    let j = 0;
+    if (jitter) {
+      const k = `${tick}|${from}|${to}`;
+      const n = edgeCount.get(k) || 0;
+      edgeCount.set(k, n + 1);
+      if (edgeCount.size > 50000) edgeCount.clear();
+      j = jitter(from, to, tick, n);
+    }
     queue.push({ to, dueTick: tick + delayFor(from, to) + extra + j, run });
   };
 
@@ -328,7 +336,8 @@ function makeNode(nodeId, kp, registered, committeeIds, bus, rejections, mods = 
 // catch-up pulls served by syncPull from a connected peer.
 // hexIds: node ids in the registry's tip://node/<16 hex> form (needed by
 // records that name a node, e.g. NODE_ENDPOINT_UPDATED), else tip://node/n<i>.
-function createInProcessCluster({ nodeCount = 3, committeeSize = nodeCount, activationMs, modsFor = null, committee = "static", dbDir = null, startMs = T0, backfill = false, admitCert = null, hexIds = false } = {}) {
+// keyFor(i): node i's key pair (default a fresh one).
+function createInProcessCluster({ nodeCount = 3, committeeSize = nodeCount, activationMs, modsFor = null, committee = "static", dbDir = null, startMs = T0, backfill = false, admitCert = null, hexIds = false, keyFor = null } = {}) {
   // Virtual clock: tests enable jest fake timers; pin the system clock so the
   // BFT-time floor is satisfied and nowMs() advances deterministically.
   if (typeof jest !== "undefined" && jest.setSystemTime) jest.setSystemTime(startMs);
@@ -336,7 +345,7 @@ function createInProcessCluster({ nodeCount = 3, committeeSize = nodeCount, acti
   const bus = createBus();
   const rejections = new Set();
   const all = Array.from({ length: nodeCount }, (_, i) => {
-    const kp = generateMLDSAKeypair();
+    const kp = keyFor ? keyFor(i) : generateMLDSAKeypair();
     return { nodeId: hexIds ? `tip://node/${(i + 1).toString(16).padStart(16, "a")}` : `tip://node/n${i}`, ...kp };
   });
   const committeeIds = all.slice(0, committeeSize).map((m) => m.nodeId);
@@ -508,7 +517,7 @@ function createInProcessCluster({ nodeCount = 3, committeeSize = nodeCount, acti
     // Delay one gossip topic ("mempool" batches, "certificates") on one edge,
     // e.g. a node whose certificates land after its peers already moved on.
     setTopicDelay: (from, to, topic, ticks) => bus.setTopicDelay(idOf(from), idOf(to), topic, ticks),
-    setJitter: (fn) => bus.setJitter(fn ? (a, b) => fn(idxOf(a), idxOf(b)) : null),
+    setJitter: (fn) => bus.setJitter(fn ? (a, b, t, n) => fn(idxOf(a), idxOf(b), t, n) : null),
     setTransform: (x, fn) => bus.setTransform(idOf(x), fn),
     partition: (x) => bus.partition(idOf(x)),
     heal: (x) => bus.heal(idOf(x)),

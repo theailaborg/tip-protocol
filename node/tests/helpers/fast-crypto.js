@@ -18,8 +18,16 @@
 
 const nodeCrypto = require("crypto");
 
+const _h = (s) => nodeCrypto.createHash("sha3-256").update(s).digest("hex");
+
+/** A stand-in key pair derived from a label: the same nodes, run after run. */
+function fastKeypair(label) {
+  const privateKey = _h(`key:${label}`);
+  return { algorithm: "ML-DSA-65", publicKey: _h(`pub:${privateKey}`), privateKey };
+}
+
 module.exports = function fastCrypto(actual) {
-  const h = (s) => nodeCrypto.createHash("sha3-256").update(s).digest("hex");
+  const h = _h;
   const pubOf = (priv) => h(`pub:${priv}`);
   const msgOf = (data) => (Buffer.isBuffer(data) || data instanceof Uint8Array ? Buffer.from(data).toString("hex") : String(data));
   const sign = (data, privateKeyHex) => h(`sig:${pubOf(privateKeyHex)}:${msgOf(data)}`);
@@ -54,3 +62,5 @@ module.exports = function fastCrypto(actual) {
     verifyCanonicalPayload: (payload, signature, publicKey) => verify(shake256(canonicalJson(payload)), signature, publicKey),
   };
 };
+
+module.exports.fastKeypair = fastKeypair;
