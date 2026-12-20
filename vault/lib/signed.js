@@ -27,6 +27,7 @@ export const linkStatement = make("tip-vault-link", CTX.linkStatement); // a cre
 export const linkPass = make("tip-vault-link-pass", CTX.linkPass);       // audit service: one place serves one file to a link holder, briefly
 export const dropRequest = make("tip-vault-drop-request", CTX.dropRequest); // a person: asks for files through a request link (SPEC section 22)
 export const dropPass = make("tip-vault-drop-pass", CTX.dropPass);       // audit service: one place takes one upload from a request link, briefly
+export const comment = make("tip-vault-comment", CTX.comment);            // a person who can open a file: adds or removes a comment on it (SPEC section 23)
 export const serviceDelete = make("tip-vault-service-delete", CTX.serviceDelete); // audit service: countersigns a billing deletion per file
 export const deletionReceipt = make("tip-vault-deletion-receipt", CTX.deletionReceipt); // audit service: tells an owner what was deleted
 

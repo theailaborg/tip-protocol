@@ -475,6 +475,22 @@ The audit service reserves each upload against the budget and the file count, an
 
 Limits: at most 50 open request links a person; 120 requests a minute from one visitor address and 240 for one link. Request links follow the share links switch (`VAULT_LINKS`) and sharing; The AI Lab's switch-off for one person's links covers them too. The person's bill pays for accepted files only; quarantined uploads count toward the link's budget. Each upload costs The AI Lab an audit request, a pass signature, a quarantine write at one place and, on Accept, the owner's own upload.
 
+## 23. Comments
+
+People who can open a file (its owners, the people it is shared with and editors holding a team lock) comment on it. A comment is text of 1 to 4,000 characters, trimmed, with control characters other than line breaks taken out. One level of replies: a reply answers a top-level comment on the same file, never another reply.
+
+Keys. The comment key is HKDF-SHA-256 with the file key as input, the file id (UTF-8) as salt and `tip-vault comments v1` as info, 32 bytes. The body is the JSON `{"text": ...}`, sealed with AES-256-GCM under a random 12-byte IV, with the additional data `tip-vault comment v1|<object id>|<comment id>|<by>|<at>|<parent or empty>`. `ct` is the base64url of IV and ciphertext, at most 24 KiB. Anyone holding the file key reads and writes comments; the audit service and places hold no key and cannot.
+
+Statements (lib/comments.js, signed by the author's device as `tip-vault-comment`, ML-DSA context `tip-vault-comment-v1`). Add is `{t, v: 1, op: "add", comment_id, object_id, by, at, parent, ct}`, with a comment id of 16 random bytes (22 base64url characters) and parent null or a comment id. Remove is `{t, v: 1, op: "remove", comment_id, object_id, by, at}`. Both are dated now and sent to the audit service under the device certificate that signed them.
+
+Audit service. `POST /v1/coord/comments {statement}` checks the signature against the request's device key, that `by` is the signed-in TIP-ID and the date. An add needs comments switched on, a file that is kept and not in Trash or being deleted, an author among the file's people, a live top-level parent on the same file if it is a reply and an unused comment id. It keeps the statement and the device certificate, so readers can check who wrote it. A remove is the author's or an owner's (or an editor of an owning organization), and works with comments switched off; removing a top-level comment removes its replies too, and the removal statement is kept. The answer is the comment's view. `GET /v1/coord/comments/{object id}` answers the file's people only (anyone else gets 404) with `{comments, limits}`, oldest first; a removed comment comes back without its statement or certificate, as a tombstone with `removed_at` and `removed_by`.
+
+Reading. The client checks each comment's device certificate against the author's TIP-ID key at the comment's `at`, the signature, that the statement's fields match the row, and decrypts it with the comment key. A comment that fails any check is shown as not verified, without text.
+
+Limits: 500 live comments a file, 200 comments a person in one UTC day (removed ones count), 2,000 comments kept a file in all, 60 comment changes and 300 reads a minute for one person. Notices: each new comment tells the file's other people with an Inbox notice (`kind: "comment"`, id `vault-comment:<object id>:<by>`), one per file and commenter, replaced by the newest. Comments send no email. When a file is deleted for good (by its owners, by its creator's tombstone, after Trash or by a billing order) its comments are deleted.
+
+Switch: `VAULT_COMMENTS=on` at the audit service; off by default; health lists `comments`. What servers see: who commented on which file, when, whether it is a reply, and how long the sealed text is. Never the text. Each comment costs The AI Lab an audit service request, a signature check, a stored row and a notice for each of the file's people; each reading costs a request and, on the reader's device, one TIP-ID key lookup per author.
+
 ## 15. Known limits (alpha)
 
 - The browser vault page receives the TIP-ID identity secret key from the existing key helper to sign the device certificate, as a hex string that cannot be wiped. The spec's target is that the identity side (plugin or app) signs the certificate from the fixed template and the vault page never sees the identity key.
