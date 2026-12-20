@@ -200,12 +200,15 @@ test("removing a member gives the folder a new key: they open nothing added afte
   assert.equal(newItem.skey.epoch, 2);
   await assert.rejects(gcmOpen(oldRingKey, unb64(newItem.skey.iv), unb64(newItem.skey.ct), te.encode(`tip-vault scope item key v1|${team.id}|2|file|${after.id}`)));
   await assert.rejects(gcmOpen(oldRingKey, unb64(newItem.skey.iv), unb64(newItem.skey.ct), te.encode(`tip-vault scope item key v1|${team.id}|1|file|${after.id}`)));
-  // A rename after the removal is sealed under a new item key Vic never had.
+  // A rename after the removal is sealed under a new item key Vic never had. Only the creator
+  // or the owner gives one; an editor renaming the owner's item is refused, here and at the service.
   const planNow = await get(ed, "file", plan.id); assert.equal(planNow.skey.epoch, 1);
-  await ed.client.renameItem({ coord: C, item: planNow, name: "plan v3.xlsx", ring: er });
-  const renamed = await get(ana, "file", plan.id);
-  assert.equal(renamed.skey.epoch, 2); assert.equal(renamed.key, null);
+  await refused(() => ed.client.renameItem({ coord: C, item: planNow, name: "plan v3.xlsx", ring: er }), /needs a new key first/);
+  await refused(() => forge(ed, "file", plan.id, [{ op: "rename", name: { iv: "a".repeat(16), ct: "b".repeat(40) } }]), /needs a new key first/);
   const ar = await ringOf(ana, team.id);
+  await ana.client.renameItem({ coord: C, ownerKey: owner(ana), item: await get(ana, "file", plan.id), name: "plan v3.xlsx", ring: ar });
+  const renamed = await get(ana, "file", plan.id);
+  assert.equal(renamed.skey.epoch, 2); assert.ok(renamed.key);
   assert.equal(await ana.client.itemName({ ownerKey: owner(ana), ring: ar, item: renamed }), "plan v3.xlsx");
   // File shares: each owner's device takes Vic off the files it owns.
   const sa = await settle(ana, team.id), se = await settle(ed, team.id);
@@ -251,7 +254,7 @@ test("a member who joins later opens what an editor added once a device settles"
   dr.wipe();
   // Nothing more is owed.
   const again = await settle(ed, team.id);
-  assert.deepEqual([again.granted.length, again.taken.length, again.failed.length], [0, 0, 0]);
+  assert.deepEqual([again.granted.length, again.taken.length, again.failed.length], [0, 0, 0], JSON.stringify(again));
 });
 
 test("stopping and sharing again carries the key chain on: what was there still opens", async () => {
@@ -311,7 +314,7 @@ test("rules held in the pure history: roles, every remaining member in a new key
   // A new key must reach every remaining member, no more and no fewer.
   const rot = (wraps) => ({ op: "scope-rotate", owner_wrap: sealed, chain: { iv: "a".repeat(16), ct: "c".repeat(64) }, wraps });
   await assert.rejects(applyResource(s, ch([{ op: "member-remove", to: vic.tipId }, rot({ [ed.tipId]: env, [vic.tipId]: env })])), /every remaining member/);
-  await assert.rejects(applyResource(s, ch([rot({ [ed.tipId]: env })])), /every remaining member/);
+  await assert.rejects(applyResource(s, ch([rot({ [ed.tipId]: env })])), /not waiting for a new key/);
   const t = await applyResource(s, ch([{ op: "member-remove", to: vic.tipId }, rot({ [ed.tipId]: env })]));
   assert.equal(t.scope.epoch, 2); assert.equal(t.scope.rotation_pending, undefined); assert.ok(t.scope.gone[vic.tipId]);
   const u = await applyResource(s, ch([{ op: "member-remove", to: vic.tipId }]));

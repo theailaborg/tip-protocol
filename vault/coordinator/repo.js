@@ -165,11 +165,11 @@ export function openRepo(dir) {
     rSetScope: q("UPDATE resources SET scope = ? WHERE kind = ? AND id = ?"),
     rScopeItems: q("SELECT json, space_seq FROM resources WHERE scope = ? AND space_seq > ? ORDER BY space_seq LIMIT ?"),
     rScopeCount: q("SELECT COUNT(*) AS n FROM resources WHERE scope = ?"),
-    rOwnScopes: q("SELECT json FROM resources WHERE creator = ? AND kind = 'folder' AND scope = id LIMIT 1000"),
+    rOwnScopes: q("SELECT json FROM resources WHERE creator = ? AND kind = 'folder' AND scope = id AND id > ? ORDER BY id LIMIT ?"),
     smDel: q("DELETE FROM scope_members WHERE root = ?"),
     smAdd: q("INSERT INTO scope_members (tip, root, owner, status, role) VALUES (?, ?, ?, ?, ?)"),
     smGet: q("SELECT status, role, owner FROM scope_members WHERE tip = ? AND root = ?"),
-    smOf: q("SELECT root, owner, status, role FROM scope_members WHERE tip = ? ORDER BY (status = 'accepted') DESC, root LIMIT 1000"),
+    smOf: q("SELECT root, owner, status, role FROM scope_members WHERE tip = ? AND root > ? ORDER BY root LIMIT ?"),
     roGet: q("SELECT kind, id FROM resource_objects WHERE object_id = ?"),
     roAdd: q("INSERT INTO resource_objects (object_id, kind, id) VALUES (?, ?, ?)"),
     lGet: q("SELECT json FROM links WHERE id = ?"),
@@ -273,11 +273,12 @@ export function openRepo(dir) {
       scopeOf(kind, id) { return st.rScopeGet.get(kind, String(id))?.scope ?? null; },
       scopeFiles(root) { return st.rScopeFiles.get(root).n; },
       member(tip, root) { const r = st.smGet.get(tip, root); return r ? { status: r.status, role: r.role, owner: r.owner } : null; },
-      memberships(tip) { return st.smOf.all(tip).map((r) => ({ root: r.root, owner: r.owner, status: r.status, role: r.role })); },
+      // One page of the shared folders a person was invited to or belongs to, in folder id order.
+      memberships(tip, after = "", limit = 500) { return st.smOf.all(tip, after ?? "", clamp(limit, 1000)).map((r) => ({ root: r.root, owner: r.owner, status: r.status, role: r.role })); },
       scopeItems(root, after = 0, limit = 500) { return st.rScopeItems.all(root, after, clamp(limit, 1000)).map((r) => ({ space_seq: r.space_seq, state: JSON.parse(r.json) })); },
       scopeCount(root) { return st.rScopeCount.get(root).n; },
-      // The folders a person shares (at most 1,000).
-      ownScopes(owner) { return st.rOwnScopes.all(owner).map((r) => JSON.parse(r.json)); },
+      // One page of the folders a person shares, in folder id order.
+      ownScopes(owner, after = "", limit = 500) { return st.rOwnScopes.all(owner, after ?? "", clamp(limit, 1000)).map((r) => JSON.parse(r.json)); },
       objectItem(oid) { const r = st.roGet.get(String(oid)); return r ? { kind: r.kind, id: r.id } : null; },
       // Folder ids directly inside a folder: the height of a subtree being moved.
       folderIds(creator, parent) { return st.rFolders.all(creator, parent).map((r) => r.id); },

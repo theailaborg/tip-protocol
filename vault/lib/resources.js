@@ -30,6 +30,10 @@ export const MEMBER_OPS = new Set(["member-accept", "member-leave"]);
 // (SPEC section 19). Trash and restore only on an item they added themselves.
 export const EDITOR_OPS = new Set(["rename", "move", "version-add", "version-select", "scope-wrap", "trash", "restore"]);
 export const MAX_GONE = 1024;                             // people who left a shared folder, kept so their file shares are taken back
+// Changes that only take people out of a shared folder or give it a new key. They never count
+// toward MAX_RES_LOG, so its owner can always remove someone; they are bounded by invitations,
+// which do count, and by the daily change limits.
+export const UNCAPPED_OPS = new Set(["member-remove", "member-leave", "scope-rotate", "owner-wrap", "share-close"]);
 export const RES_TRASH_MS = 30 * 86400e3;                 // as files (SPEC section 13a)
 
 export class ResourceError extends Error { constructor(msg) { super(msg); this.status = 400; } }
@@ -55,11 +59,14 @@ export const ownerOf = (st) => st.space ?? st.creator;
 // stored file (it exists, the signer stored it, it is not deleted); the caller supplies it.
 // rights: what the caller found the signer may do. Left out, the signer is the item's owner
 // (ownerOf), or a member signing their own accept or leave. "editor": an editor of the shared
-// folder the item sits in, at this moment (checked by the audit service). "replay": a history the
-// audit service already put in order, replayed on a device (resourceAt); who may sign what was
-// enforced when it was taken. space: for a new item, the owner of the folders it goes into, when
-// that is not its creator (an editor adding to a shared folder).
-export async function applyResource(st, change, { objectOk = null, rights = null, space = null } = {}) {
+// folder the item sits in, at this moment (checked by the audit service). "rotator": an editor
+// making the new key a shared folder is waiting for. "replay": a history the audit service
+// already put in order, replayed on a device (resourceAt); the signer must still be the item's
+// creator, its owner, a member listed in the replayed history at that point, or someone
+// signerOk(tip, at) accepts (an editor of the shared folder at that time). space: for a new
+// item, the owner of the folders it goes into, when that is not its creator (an editor adding
+// to a shared folder).
+export async function applyResource(st, change, { objectOk = null, rights = null, space = null, signerOk = null } = {}) {
   const b = change?.body;
   if (!b || b.t !== "tip-vault-resource-change" || b.v !== 1) bad("not a resource change");
   if (b.kind !== st.kind || b.id !== st.id) bad("change is for another item");
@@ -70,17 +77,27 @@ export async function applyResource(st, change, { objectOk = null, rights = null
   // moves and adds versions; trash and restore are for the person who added it. A person invited
   // to a shared folder signs one change at a time about themselves: accepting or leaving.
   const owner = ownerOf(st);
-  if (rights === "replay") { /* checked when it was taken */ }
-  else if (b.by !== owner) {
+  if (rights === "replay") {
+    // What else was checked when it was taken (roles) stays with the audit service.
+    if (b.by !== st.creator && b.by !== owner && !st.scope?.members?.[b.by] && !(signerOk && (await signerOk(b.by, b.at)))) bad("a change in this history was signed by someone who could not make it");
+  } else if (b.by !== owner && rights === "rotator") {
+    if (b.ops.length !== 1 || b.ops[0]?.op !== "scope-rotate" || b.ops[0].owner_wrap !== undefined || !st.scope?.rotation_pending) bad("an editor only makes a new key the folder is waiting for");
+  } else if (b.by !== owner) {
     if (rights === "editor") {
       if (b.ops.some((x) => !EDITOR_OPS.has(x?.op))) bad("an editor cannot do that");
-      if (b.ops.some((x) => x?.op === "trash" || x?.op === "restore") && b.by !== st.creator) bad("only the person who added it or the folder's owner can move it to Trash");
+      if (b.ops.some((x) => x?.op === "trash") && b.by !== st.creator) bad("only the person who added it or the folder's owner can move it to Trash");
+      // Restoring: whoever moved it to Trash, or the owner.
+      if (b.ops.some((x) => x?.op === "restore") && (b.by !== st.creator || st.trash?.by !== b.by)) bad("only the person who moved it to Trash or the folder's owner can restore it");
+      // An editor wraps only an item they added, or one with no folder wrap yet, and changes the
+      // key of none but their own: a bad wrap from them could make someone else's item unreadable.
+      if (b.ops.some((x) => x?.op === "scope-wrap") && b.by !== st.creator && st.skey) bad("an editor wraps only what they added");
+      if (b.ops.some((x) => x?.op === "rename" && (x.key !== undefined || x.skey !== undefined)) && b.by !== st.creator) bad("only its creator or the folder's owner gives an item a new key");
     } else {
       if (b.ops.length !== 1 || !MEMBER_OPS.has(b.ops[0]?.op)) bad("only the creator can change this");
       if (!st.scope?.members?.[b.by]) bad("you are not invited to this folder");
     }
   } else if (b.ops.some((x) => MEMBER_OPS.has(x?.op))) bad("the creator does not accept their own folder");
-  if (st.seq + 1 > MAX_RES_LOG) bad("this item has too many changes");
+  if (st.seq + 1 > MAX_RES_LOG && !b.ops.every((x) => UNCAPPED_OPS.has(x?.op))) bad("this item has too many changes");
   // One sealed name per change at most, so a change stays small.
   if (b.ops.filter((x) => x?.op === "create" || x?.op === "rename").length > 1) bad("one name per change");
   const s = structuredClone(st);
@@ -142,7 +159,7 @@ export async function applyResource(st, change, { objectOk = null, rights = null
         if (objectOk && !(await objectOk(op.object_id))) bad("that version is in Trash or deleted");
         s.current = op.object_id; break;
       }
-      case "trash": { if (s.trash) bad("already in Trash"); s.trash = { at: b.at, seq: b.seq, until: b.at + RES_TRASH_MS }; break; }
+      case "trash": { if (s.trash) bad("already in Trash"); s.trash = { at: b.at, seq: b.seq, until: b.at + RES_TRASH_MS, by: b.by }; break; }
       case "restore": { if (!s.trash) bad("not in Trash"); if (b.at >= s.trash.until) bad("this item left the Trash"); s.trash = null; break; }
       // ---- shared folders (SPEC section 19). The folder's scope key is wrapped to its creator
       // (owner_wrap, under their owner key) and to each member (an X-Wing envelope to their
@@ -156,9 +173,10 @@ export async function applyResource(st, change, { objectOk = null, rights = null
         s.scope = { epoch: (s.last_epoch ?? 0) + 1, owner_wrap: op.owner_wrap, opened_at: b.at, members: {} };
         // prev: the last key it had while shared, sealed under the new one, so the key chain
         // carries on and items wrapped before still open.
+        // A folder stopped by an earlier release has no past: prev then seals its last key alone.
         if (op.prev !== undefined) {
-          if (!s.past || !chainOk(op.prev)) bad("bad key chain");
-          s.scope.chain = { ...(s.past.chain ?? {}), [s.past.epoch]: op.prev }; s.past = null;
+          if ((!s.past && !s.last_epoch) || !chainOk(op.prev)) bad("bad key chain");
+          s.scope.chain = { ...(s.past?.chain ?? {}), [s.past?.epoch ?? s.last_epoch]: op.prev }; s.past = null;
         }
         break;
       }
@@ -166,7 +184,7 @@ export async function applyResource(st, change, { objectOk = null, rights = null
         if (!s.scope) bad("not shared");
         // The owner keeps the last key (under their owner key) and its chain, so what members
         // added stays readable to them and a later sharing can carry the chain on.
-        s.last_epoch = s.scope.epoch; s.past = { epoch: s.scope.epoch, owner_wrap: s.scope.owner_wrap, chain: s.scope.chain ?? {} }; s.scope = null; break;
+        s.last_epoch = s.scope.epoch; s.past = { epoch: s.scope.epoch, owner_wrap: s.scope.owner_wrap, ...(s.scope.owner_env ? { owner_env: s.scope.owner_env } : {}), chain: s.scope.chain ?? {} }; s.scope = null; break;
       }
       case "member-invite": {
         if (!s.scope) bad("share the folder first");
@@ -196,7 +214,19 @@ export async function applyResource(st, change, { objectOk = null, rights = null
       // members still open what was wrapped before and the person who left opens nothing new.
       case "scope-rotate": {
         if (!s.scope) bad("not shared");
-        if (!sealedOk(op.owner_wrap) || !chainOk(op.chain)) bad("bad key wrap");
+        // Only when one is owed (someone left), so two devices never rotate twice for one leave.
+        // A folder shared again under an earlier release (an unbound owner wrap above epoch 1) may
+        // be given a bound key once, by its owner.
+        if (!s.scope.rotation_pending && !(b.by === ownerOf(st) && s.scope.epoch > 1 && s.scope.owner_wrap?.v !== 2)) bad("this folder is not waiting for a new key");
+        // The owner's copy: under their owner key (owner_wrap, from the owner), or in an X-Wing
+        // envelope to their sharing key (owner_env, from an editor making a key that was owed).
+        if (!chainOk(op.chain) || (op.owner_wrap !== undefined) === (op.owner_env !== undefined)) bad("bad key wrap");
+        if (op.owner_wrap !== undefined ? !sealedOk(op.owner_wrap) : !envelopeOk(op.owner_env)) bad("bad key wrap");
+        // drop: members whose sharing key could not be found; they leave the folder now rather
+        // than keep everyone waiting.
+        const drop = op.drop ?? [];
+        if (!Array.isArray(drop) || drop.length > MAX_MEMBERS || drop.some((t) => !s.scope.members[t])) bad("bad list of people to drop");
+        for (const t of drop) { delete s.scope.members[t]; departed(s.scope, t, b.at); }
         const wraps = op.wraps;
         if (wraps == null || typeof wraps !== "object" || Array.isArray(wraps)) bad("bad key envelopes");
         const want = Object.keys(s.scope.members).sort(), got = Object.keys(wraps).sort();
@@ -204,9 +234,17 @@ export async function applyResource(st, change, { objectOk = null, rights = null
         if (got.some((t) => !envelopeOk(wraps[t]))) bad("bad key envelope");
         const e = s.scope.epoch;
         s.scope.chain = { ...(s.scope.chain ?? {}), [e]: op.chain };
-        s.scope.epoch = e + 1; s.scope.owner_wrap = op.owner_wrap; s.scope.rotated_at = b.at;
+        s.scope.epoch = e + 1; s.scope.rotated_at = b.at;
+        if (op.owner_wrap !== undefined) { s.scope.owner_wrap = op.owner_wrap; delete s.scope.owner_env; }
+        else { s.scope.owner_wrap = null; s.scope.owner_env = op.owner_env; s.scope.rotated_by = b.by; }
         for (const t of got) { s.scope.members[t].wrap = wraps[t]; s.scope.members[t].epoch = e + 1; }
         delete s.scope.rotation_pending; break;
+      }
+      // The owner turns a key an editor made for them (owner_env) into their own wrap.
+      case "owner-wrap": {
+        if (!s.scope?.owner_env) bad("nothing to rewrap");
+        if (!sealedOk(op.owner_wrap) || op.owner_wrap.v !== 2) bad("bad key wrap");
+        s.scope.owner_wrap = op.owner_wrap; delete s.scope.owner_env; break;
       }
       case "member-accept": {
         const m = s.scope.members[b.by];
@@ -238,9 +276,11 @@ function departed(scope, tip, at) {
 
 // The state of an item at a moment, from its ordered history: used for point-in-time restore.
 // The history holds the item's own changes; versions at that moment are those added by then.
-export async function resourceAt(kind, id, creator, log, at) {
+// signerOk(tip, at): whether someone other than the creator, the owner and the folder's members
+// could sign a change then (an editor of the shared folder it sat in).
+export async function resourceAt(kind, id, creator, log, at, { signerOk = null, space = null } = {}) {
   let s = await initialResource(kind, id, creator);
-  for (const e of log) { if (e.change.body.at > at) break; s = await applyResource(s, e.change, { rights: "replay" }); }
+  for (const e of log) { if (e.change.body.at > at) break; s = await applyResource(s, e.change, { rights: "replay", signerOk, space: e.change.body.seq === 1 ? space : null }); }
   return s;
 }
 
