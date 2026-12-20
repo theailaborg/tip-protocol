@@ -15,6 +15,7 @@
 
 const { CONSENSUS } = require("../../../shared/protocol-constants");
 const { getLogger } = require("../logger");
+const { activeAtRound } = require("./deterministic-commit");
 
 const log = getLogger("tip.consensus");
 
@@ -317,6 +318,11 @@ async function onPeerAuthorized(peerId, tipNodeId, deps) {
       // itself; its resume commits these rounds in order.
       if (typeof bullshark.orderingPaused === "function" && bullshark.orderingPaused()) {
         log.info(`Sync: snapshot install in flight, rounds ${result.fromRound}-${result.toRound} are left to its resume`);
+      } else if (activeAtRound(result.toRound) && typeof bullshark.driveCommit === "function") {
+        // Under the deterministic commit rule synced certificates commit only
+        // through the rule, anchor by anchor, as on every other node. A
+        // round-by-round replay would apply them outside the committed order.
+        bullshark.driveCommit(result.toRound);
       } else {
         const committed = replaySyncedTxs(dag, commitHandler, result.fromRound, result.toRound);
         if (committed > 0) log.info(`Replayed ${committed} transactions from synced certificates`);

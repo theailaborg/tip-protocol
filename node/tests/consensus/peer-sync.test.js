@@ -266,6 +266,42 @@ describe("§14 Part 3 — onPeerAuthorized join-flow orchestration", () => {
     expect(normal.marked).toEqual([645]);
   });
 
+  test("under the deterministic commit rule synced certificates commit through the rule, never by round replay", async () => {
+    const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
+    const run = async (activation) => {
+      if (activation == null) delete process.env[ENV]; else process.env[ENV] = String(activation);
+      try {
+        const narwhal = stubNarwhal();
+        narwhal.markSnapshotInstalled(100, 150);
+        const syncHandler = { calls: [], syncFromPeer: async () => ({ imported: 5, fromRound: 641, toRound: 645, peerLatestRound: 645 }) };
+        const marked = [], replayed = [], driven = [];
+        const bullshark = { markOrderedUpTo: (r) => marked.push(r), lastCommittedRound: () => 640, orderingPaused: () => false, driveCommit: (r) => driven.push(r) };
+        const dag = {
+          getLatestRound: () => 640,
+          getCommitsFromRound: (r) => [{ round: r, anchor_cert_hash: `a${r}` }],
+          getCertificate: () => ({ timestamp: 1767225600000 }),
+          getCertificatesByRound: (r) => [{ batch: { txs: [{ tx_id: `t${r}` }] } }],
+        };
+        await onPeerAuthorized("peer-d", "TIP_NODE_A", {
+          queryPeerStatus: async () => ({ committed_round: 999999 }),
+          syncHandler, snapshotHandler: { requestSnapshotFromPeer: async () => null },
+          commitHandler: { commitOrderedTxs: (txs, r) => { replayed.push(r); return { committed: txs.length, dropped: 0 }; } },
+          dag, narwhal, bullshark, nodeId: "OUR_NODE",
+        });
+        return { marked, replayed, driven };
+      } finally {
+        delete process.env[ENV];
+      }
+    };
+    const under = await run(601);
+    expect(under).toEqual({ marked: [], replayed: [], driven: [645] });
+    const before = await run(10001);
+    expect(before.replayed).toEqual([641, 642, 643, 644, 645]);
+    expect(before.marked).toEqual([645]);
+    expect(before.driven).toEqual([]);
+    expect((await run(null)).replayed).toHaveLength(5);
+  });
+
   test("phase-2 watermark is the installed cert tail, not the snapshot's commit round", async () => {
     const narwhal = stubNarwhal();
     const syncHandler = stubSyncHandler();
