@@ -147,6 +147,10 @@ async function main() {
   // 5. P2P network + Narwhal/Bullshark consensus (returns nulls on failure)
   const { network, consensus } = await initNetworkAndConsensus({ dag, scoring, config });
   networkUp();
+  // 32-bit picture keys for public content lookups: fill keys for older rows in
+  // the background. Lookups use the 16-bit index until this finishes.
+  Promise.resolve(dag.backfillPhashKey32 ? dag.backfillPhashKey32() : null)
+    .catch((err) => log.warn(`phash_key32 backfill stopped: ${err.message || err}; lookups keep the 16-bit index`));
   networkRef.current = network;
   consensusRef.current = consensus;
   if (consensus && consensus.cryptoPool && app.locals.mediaService) {

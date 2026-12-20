@@ -10,6 +10,7 @@ const { VERIFY_CAPS, SCORE_EVENTS, PRESCAN_WORKER } = require("../../../shared/p
 const { regCreditSums, regCreditRemaining } = require("../reg-credit");
 const contentRegisterSchema = require("../schemas/content-register");
 const contentListSchema = require("../schemas/content-list");
+const { parseLookupRequest, LOOKUP } = require("../schemas/content-lookup");
 const roster = require("../schemas/_org-members");
 const { ingestFingerprint } = require("../perceptual/ingest");
 const { maxDocumentPages } = require("../perceptual/document-pages");
@@ -1362,13 +1363,110 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     return { ctid, count: similar.length, similar };
   }
 
+  // ── Public "is this content on the record?" lookup ──────────────────────
+  // Read-only: nothing is written, indexed or logged. Exact answers come from
+  // consensus state (the same on every node); near answers come from this
+  // node's perceptual index, read through capped candidate queries.
+  let _lookupsInFlight = 0;
+  const LOOKUP_MAX_IN_FLIGHT = Math.max(1, Number(process.env.TIP_LOOKUP_MAX_IN_FLIGHT) || 8);
+
+  function _lookupCard(rec, match, similarity) {
+    const author = dag.getIdentity(rec.author_tip_id);
+    return {
+      ctid: rec.ctid,
+      match,
+      origin_code: rec.origin_code,
+      origin_label: ORIGIN_LABELS[rec.origin_code] || rec.origin_code,
+      author_tip_id: rec.author_tip_id,
+      author_name: (author && author.creator_name) || null,
+      title: (rec.extras && typeof rec.extras === "object" && typeof rec.extras.title === "string") ? rec.extras.title.slice(0, 300) : null,
+      status: rec.status,
+      registered_at: rec.registered_at,
+      media: Array.isArray(rec.media) ? rec.media.slice(0, 1).map((m) => ({ media_id: m.media_id, mime: m.mime })) : [],
+      similarity,
+    };
+  }
+
+  const _live = (rec) => rec && rec.status !== CONTENT_STATUS.RETRACTED;
+  const _oldestFirst = (a, b) => (a.registered_at - b.registered_at) || String(a.ctid).localeCompare(String(b.ctid));
+
+  function _exactFor(hash) {
+    const out = new Map();
+    for (const rec of dag.getContentByMediaId(hash) || []) {
+      if (_live(rec)) out.set(rec.ctid, { rec, match: "file" });
+    }
+    // The whole record's hash: text alone, or every file plus the caption.
+    // Identical short replies under one post are ordinary, so replies are left out.
+    if (!isNeverACopy(hash)) {
+      for (const rec of dag.getContentByHash(hash) || []) {
+        if (_live(rec) && !rec.parent_url && !out.has(rec.ctid)) out.set(rec.ctid, { rec, match: "content" });
+      }
+    }
+    return [...out.values()].sort((a, b) => _oldestFirst(a.rec, b.rec));
+  }
+
+  async function lookup(body) {
+    const { items, limit } = parseLookupRequest(body);
+    if (_lookupsInFlight >= LOOKUP_MAX_IN_FLIGHT) {
+      throw schemaError(503, "Too many lookups at once. Try again in a moment.", "lookup_busy");
+    }
+    _lookupsInFlight++;
+    try {
+      const out = [];
+      for (let i = 0; i < items.length; i++) {
+        const { exact, perceptual } = items[i];
+        const exactHits = exact ? _exactFor(exact) : [];
+        const seen = new Set(exactHits.map((h) => h.rec.ctid));
+        const stats = { truncated: false };
+        let near = [];
+        if (perceptual) {
+          try {
+            // Ask for a few extra so retracted or uncommitted rows dropped below
+            // still leave a full list.
+            const hits = await matchFingerprintItems(dag, [{ perceptual }], {
+              limit: limit + 5, bounds: { maxRows: LOOKUP.MAX_ROWS, stats, key32: true },
+            });
+            for (const hit of hits) {
+              if (seen.has(hit.ctid)) continue;
+              const rec = dag.getContent(hit.ctid);
+              if (!_live(rec)) continue;
+              seen.add(hit.ctid);
+              near.push(_lookupCard(rec, "near", {
+                ...hit.metric,
+                score: Math.round(hit.score * 1000) / 1000,
+                modality: hit.modality,
+              }));
+              if (near.length >= limit) break;
+            }
+          } catch (err) {
+            log.warn(`content lookup: near match failed: ${err.message || err}`);
+            near = [];
+            stats.unavailable = true;
+          }
+        }
+        const entry = {
+          index: i,
+          exact: exactHits.slice(0, limit).map((h) => _lookupCard(h.rec, h.match, { score: 1 })),
+          exact_total: exactHits.length,
+          near,
+        };
+        if (stats.truncated) entry.truncated = true;
+        if (stats.unavailable) entry.near_unavailable = true;
+        out.push(entry);
+      }
+      return { items: out };
+    } finally {
+      _lookupsInFlight--;
+    }
+  }
+
   // The record's publisher (signer, else author), for the lookup meter. One read.
   function ownerOf(ctid) {
     const rec = typeof ctid === "string" ? dag.getContent(ctid) : null;
     return rec ? (rec.signer_tip_id || rec.author_tip_id || null) : null;
   }
 
-  return { register, resolve, resolveForOg, list, verify, updateOrigin, updateRegisteredUrls, retract, getPrescanStatus, findSimilar, matchesByHash, ownerOf };
+  return { register, resolve, resolveForOg, list, verify, updateOrigin, updateRegisteredUrls, retract, getPrescanStatus, findSimilar, matchesByHash, lookup, ownerOf };
 }
 
 module.exports = { createContentService };

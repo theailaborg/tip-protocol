@@ -31,7 +31,7 @@ afterEach(() => { fs.rmSync(tmp, { recursive: true, force: true }); });
 describe("counting", () => {
   test("by type, owner and key; unknown types and malformed owners or keys only count the total", () => {
     const m = createLookupMeter({ now: () => NOV_30 });
-    expect(LOOKUP_TYPES).toEqual(["tipid", "ctid", "similar", "history"]);
+    expect(LOOKUP_TYPES).toEqual(["tipid", "ctid", "similar", "history", "content_lookup"]);
     m.record("tipid", { issuer: A, keyId: "key_1" });
     m.record("tipid", { issuer: A });
     m.record("ctid", { issuer: B, keyId: "key_1" });
@@ -40,12 +40,12 @@ describe("counting", () => {
     m.record("nonsense", { issuer: A });
     const s = m.snapshot().current;
     expect(s.day).toBe("2026-11-30");
-    expect(s.totals).toEqual({ tipid: 2, ctid: 3, similar: 0, history: 0 });
+    expect(s.totals).toEqual({ tipid: 2, ctid: 3, similar: 0, history: 0, content_lookup: 0 });
     expect(s.by_issuer.tipid).toEqual({ [A]: 2 });
     expect(s.by_issuer.ctid).toEqual({ [B]: 1 });
     expect(s.by_key.tipid).toEqual({ key_1: 1 });
     expect(s.by_key.ctid).toEqual({ key_1: 1 });
-    expect(m.totalsSinceStart()).toEqual({ tipid: 2, ctid: 3, similar: 0, history: 0 });
+    expect(m.totalsSinceStart()).toEqual({ tipid: 2, ctid: 3, similar: 0, history: 0, content_lookup: 0 });
   });
 
   test("a new UTC day starts fresh and keeps yesterday", () => {
@@ -129,7 +129,7 @@ describe("saving and restoring", () => {
         by_issuer: { tipid: { [A]: -1, [B]: 2, ["x".repeat(200)]: 9 } }, by_key: {} },
     }));
     const s = createLookupMeter({ dataDir: tmp, now: () => NOV_30 }).snapshot().current;
-    expect(s.totals).toEqual({ tipid: 0, ctid: 0, similar: 0, history: 3 });
+    expect(s.totals).toEqual({ tipid: 0, ctid: 0, similar: 0, history: 3, content_lookup: 0 });
     expect(s.by_issuer.tipid).toEqual({ [B]: 2 });
   });
 });

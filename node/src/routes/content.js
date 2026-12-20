@@ -1,6 +1,7 @@
 "use strict";
 
 const express = require("express");
+const rateLimit = require("express-rate-limit");
 const { asyncHandler } = require("../middleware/error-handler");
 const { countLookup, contentOwner } = require("./_lookup-count");
 
@@ -24,8 +25,24 @@ function _resolveOpts(q) {
   return { ...opts, includeFingerprints: true, modalities, videoEvery: Math.max(1, Number(q.video_every) || 1) };
 }
 
-function createRouter({ contentService, lookupMeter = null }) {
+function createRouter({ contentService, lookupMeter = null, config = {} }) {
   const router = express.Router();
+
+  // "Is this content on the record?" costs more than a CTID read, so it has its
+  // own limit on top of the global one: per IP, or per API key for a caller
+  // such as the Verification Portal that answers for many visitors.
+  const lookupLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: (req) => (req.tipApiKey ? (req.tipApiKey.limit || config.apiKeyRateLimitMax || 6000) : (config.lookupRateLimitMax || 30)),
+    keyGenerator: (req) => (req.tipApiKey ? `lookup-key:${req.tipApiKey.id}` : `lookup:${req.ip}`),
+    standardHeaders: true, legacyHeaders: false,
+    handler: (req, res) => {
+      res.status(429).json({
+        ok: false, status: 429,
+        error: { message: "Too many content checks. Try again in a minute.", code: "RATE_LIMITED", request_id: req.id || null },
+      });
+    },
+  });
   const ownerOf = (ctid) => (typeof contentService.ownerOf === "function" ? contentService.ownerOf(ctid) : null);
 
   router.post("/content/register", asyncHandler(async (req, res) => {
@@ -43,6 +60,16 @@ function createRouter({ contentService, lookupMeter = null }) {
   // "already registered" check. Separate path so /content/:ctid is untouched.
   router.get("/content-matches", asyncHandler((req, res) => {
     res.json(contentService.matchesByHash(String(req.query.hash || "")));
+  }));
+
+  // POST so the hashes and fingerprints stay out of URLs and access logs. The
+  // body is parsed by the 2 MB lookup parser mounted ahead of the global one.
+  // Read-only: nothing is stored. Never cached (answers change as records land).
+  router.post("/content/lookup", lookupLimiter, asyncHandler(async (req, res) => {
+    const result = await contentService.lookup(req.body);
+    countLookup(lookupMeter, "content_lookup", req, null);
+    res.set("Cache-Control", "no-store");
+    res.json(result);
   }));
 
   router.get("/content/:ctid", asyncHandler(async (req, res) => {

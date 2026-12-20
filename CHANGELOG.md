@@ -9,6 +9,17 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+**Node 2.9.30: public content lookup, "is this file, text or page on the record?"** (read path and a node-local index, no consensus change, no activation date)
+
+- `POST /v1/content/lookup` takes, per item, a file's exact SHAKE-256 (`exact`) and/or its tip-content-fingerprint output (`perceptual`) and returns exact matches (`match: "file"` by `media[].media_id`, `"content"` by the whole-record `content_hash`) and near copies (`"near"`, with the per-modality score). Up to 8 items and 10 cards each, retracted records and replies left out. Read-only, no-store, POST so hashes stay out of URLs and logs. Schema in `node/src/schemas/content-lookup.js`.
+- Exact file matches come from a new in-memory `media_id` index on the content map, built from consensus state, so every node gives the same answer.
+- New node-local index `phash_key32` (migration 030): each PDQ is cut into 8 chunks of 32 bits; a query probes each chunk and its one-bit neighbours (264 keys). Complete recall within Hamming 15, and tens of rows read per picture at a billion pictures. Keys are written with every picture row; rows from before the migration are filled in the background on boot from a saved cursor (`phash_key32_state`), and lookups use the 16-bit index until then. `node/src/perceptual/key32.js`.
+- Bounded cost: candidate rows capped per modality (a full query is reported as `truncated`), audio matched on a 90-second middle window, at most 8 lookups at once (`TIP_LOOKUP_MAX_IN_FLIGHT`, then 503 `lookup_busy`), a 2 MB body cap (`TIP_LOOKUP_BODY_MAX_BYTES`) and its own limit of 30 a minute per IP or the API key's limit (`TIP_LOOKUP_RATE_LIMIT_MAX`).
+- Counted by the lookup meter as `content_lookup`.
+- Simulation on Postgres with 1,000,000 pictures: about 4,100 rows and 50 ms per lookup with the 16-bit index (54,000 rows and up to 14 s for blank-like pictures) against 1 to 23 rows and 3 to 20 ms with `phash_key32`, every copy within 15 bits found. `node/tests/sim/content-lookup-scale-sim.js`.
+
 ### Changed
 
 **Indian organizations register with their PAN; a company's identity stays its CIN** (scripts only; no

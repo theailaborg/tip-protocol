@@ -181,6 +181,10 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
   // carry a gzipped perceptual `fingerprints` envelope (a long song's landmark
   // set is ~1-2 MB gzipped; long video pushes higher). See genesis
   // content_limits.request_body_max_bytes.
+  // A content lookup carries fingerprints only (the file stays on the caller's
+  // device), so it gets a far smaller cap than a registration. Mounted first:
+  // the global parser below skips a body already parsed.
+  app.use("/v1/content/lookup", express.json({ limit: config.lookupBodyMaxBytes || 2 * 1024 * 1024 }));
   app.use(express.json({ limit: config.requestBodyMaxBytes || 25 * 1024 * 1024 }));
   // Timestamp normalisation: internal code uses integer ms (see
   // shared/time.js); external clients consume ISO 8601. Single
@@ -257,7 +261,7 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
 
   // All API routes under /v1
   app.use(API_VERSION, identityRoutes.createRouter({ identityService, profileService, keyService, orgMemberService, lookupMeter }));
-  app.use(API_VERSION, contentRoutes.createRouter({ contentService, lookupMeter }));
+  app.use(API_VERSION, contentRoutes.createRouter({ contentService, lookupMeter, config }));
   app.use(API_VERSION, disputeRoutes.createRouter({ disputeService }));
   app.use(API_VERSION, disputeDetailsRoutes.createRouter({ disputeDetailsService }));
   app.use(API_VERSION, revocationRoutes.createRouter({ revocationService }));
