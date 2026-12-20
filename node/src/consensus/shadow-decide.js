@@ -63,6 +63,10 @@ function createShadowDecider({
   // of a later certificate) needs both sets drawn from the same committee.
   votesAtVoteRound = false,
   maxWalkWaves = null,           // null: the shadow's stall bound; live use passes Infinity
+  // (anchorHash) => true when committing this anchor's chain commits no
+  // committee change (live use): lets the rule decide past canDecide's window
+  // when nothing inside the window can commit, instead of waiting forever.
+  extendWindow = null,
 }) {
   // wave -> { anchor: hash | null, leader, direct: boolean }
   const _decisions = new Map();
@@ -77,6 +81,7 @@ function createShadowDecider({
     shadow_errors: 0,
     shadow_floor_resets: 0,
     shadow_committee_waits: 0,
+    shadow_window_extensions: 0,
   };
 
   function _leaderOf(w) {
@@ -196,48 +201,61 @@ function createShadowDecider({
         while (topWave >= startWave && !canDecide(topWave)) topWave--;
         if (topWave < lastWave) _metrics.shadow_committee_waits++;
       }
-      // Newest directly committable anchor at or below topWave.
-      for (let w = topWave; w >= startWave; w--) {
-        const { leader, anchor, committee } = _anchorOf(w);
-        if (!anchor) continue;
-        const voters = votesAtVoteRound ? (committeeAt(proposeRoundOf(w) + 1) || []) : committee;
-        const { V } = thresholds(voters.length);
-        if (V === 0 || _votes(anchor, w, voters) < V) continue;
-        const st = _anchorStatus(anchor);
-        if (st === "wait") { _metrics.shadow_undecided_waits++; return out; }
-        if (st === "invalid") continue;
-        // Walk back from w to startWave.
-        const chain = [{ w, leader, anchor, direct: true }];
-        let head = anchor;
-        const skipped = [];
-        let undecided = false;
-        for (let k = w - 1; k >= startWave; k--) {
-          const prev = _anchorOf(k);
-          if (!prev.anchor && prev.leader) {
-            const found = _findInHistory(head, prev.leader, proposeRoundOf(k));
-            if (found === null) { undecided = true; break; }
-            if (found) prev.anchor = found;
+      // Newest directly committable anchor at or below topWave. Returns
+      // "commit", "wait" or "none".
+      const scan = (from, gate) => {
+        for (let w = from; w >= startWave; w--) {
+          if (gate && w <= topWave) return "none";
+          const { leader, anchor, committee } = _anchorOf(w);
+          if (!anchor) continue;
+          const voters = votesAtVoteRound ? (committeeAt(proposeRoundOf(w) + 1) || []) : committee;
+          const { V } = thresholds(voters.length);
+          if (V === 0 || _votes(anchor, w, voters) < V) continue;
+          const st = _anchorStatus(anchor);
+          if (st === "wait") { _metrics.shadow_undecided_waits++; return "wait"; }
+          if (st === "invalid") continue;
+          // Walk back from w to startWave.
+          const chain = [{ w, leader, anchor, direct: true }];
+          let head = anchor;
+          const skipped = [];
+          let undecided = false;
+          for (let k = w - 1; k >= startWave; k--) {
+            const prev = _anchorOf(k);
+            if (!prev.anchor && prev.leader) {
+              const found = _findInHistory(head, prev.leader, proposeRoundOf(k));
+              if (found === null) { undecided = true; break; }
+              if (found) prev.anchor = found;
+            }
+            if (!prev.anchor) { skipped.push({ w: k, leader: prev.leader }); continue; }
+            const pst = _anchorStatus(prev.anchor);
+            if (pst === "wait") { undecided = true; break; }
+            if (pst === "invalid") { skipped.push({ w: k, leader: prev.leader }); continue; }
+            const p = _hasPath(head, prev.anchor);
+            if (p === null) { undecided = true; break; }
+            if (p) { chain.push({ w: k, leader: prev.leader, anchor: prev.anchor, direct: false }); head = prev.anchor; }
+            else skipped.push({ w: k, leader: prev.leader });
           }
-          if (!prev.anchor) { skipped.push({ w: k, leader: prev.leader }); continue; }
-          const pst = _anchorStatus(prev.anchor);
-          if (pst === "wait") { undecided = true; break; }
-          if (pst === "invalid") { skipped.push({ w: k, leader: prev.leader }); continue; }
-          const p = _hasPath(head, prev.anchor);
-          if (p === null) { undecided = true; break; }
-          if (p) { chain.push({ w: k, leader: prev.leader, anchor: prev.anchor, direct: false }); head = prev.anchor; }
-          else skipped.push({ w: k, leader: prev.leader });
+          if (undecided) { _metrics.shadow_undecided_waits++; return "wait"; }
+          // Past the window only when the chain commits no committee change.
+          if (gate) {
+            if (!gate(anchor.hash)) { _metrics.shadow_undecided_waits++; return "wait"; }
+            _metrics.shadow_window_extensions++;
+          }
+          for (const sk of skipped) _record(sk.w, { anchor: null, leader: sk.leader, direct: false });
+          for (const c of chain.reverse()) {
+            _record(c.w, { anchor: c.anchor.hash, leader: c.leader, direct: c.direct });
+            if (c.direct) _metrics.shadow_direct_commits++; else _metrics.shadow_linked_commits++;
+            out.push({ wave: c.w, round: proposeRoundOf(c.w), anchor: c.anchor.hash, leader: c.leader, direct: c.direct });
+          }
+          _metrics.shadow_skipped_waves += skipped.length;
+          _lastCommittedWave = w;
+          return "commit";
         }
-        if (undecided) { _metrics.shadow_undecided_waits++; return out; }
-        for (const s of skipped) _record(s.w, { anchor: null, leader: s.leader, direct: false });
-        for (const c of chain.reverse()) {
-          _record(c.w, { anchor: c.anchor.hash, leader: c.leader, direct: c.direct });
-          if (c.direct) _metrics.shadow_direct_commits++; else _metrics.shadow_linked_commits++;
-          out.push({ wave: c.w, round: proposeRoundOf(c.w), anchor: c.anchor.hash, leader: c.leader, direct: c.direct });
-        }
-        _metrics.shadow_skipped_waves += skipped.length;
-        _lastCommittedWave = w;
-        break;
-      }
+        return "none";
+      };
+      const r = scan(topWave, null);
+      // Nothing inside the window can commit: try past it, rotation-free only.
+      if (r === "none" && topWave < lastWave && typeof extendWindow === "function") scan(lastWave, extendWindow);
     } catch (err) {
       _metrics.shadow_errors++;
     }

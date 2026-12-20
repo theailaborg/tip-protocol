@@ -203,6 +203,91 @@ describe("committee-change window", () => {
   });
 });
 
+describe("past the committee-change window", () => {
+  // Waves 0 to 5: the vote-round certificates of waves 0 to 3 leave the anchor out (no votes);
+  // waves 4 and 5 vote normally. The window allows deciding waves 0 to 2 only.
+  function build(rotationAt = null) {
+    const certs = new Map();
+    const byRound = [[]];
+    for (let r = 1; r <= 12; r++) {
+      const w = Math.floor((r - 1) / 2);
+      const suppressed = r % 2 === 0 && w <= 3;
+      const leaderPrev = NODES[Math.floor((r - 2) / 2) % 4];
+      const prev = byRound[r - 1];
+      const row = NODES.map(a => {
+        const parents = suppressed && a !== leaderPrev ? prev.filter(c => c.author_node_id !== leaderPrev) : prev;
+        const txs = rotationAt === r && a === NODES[1] ? [{ tx_id: "rot", tx_type: "COMMITTEE_ROTATION" }] : [];
+        const c = cert(r, a, parents, undefined, txs);
+        certs.set(c.hash, c);
+        return c;
+      });
+      byRound.push(row);
+    }
+    return certs;
+  }
+  function decide(certs, extendWindow) {
+    return createShadowDecider({
+      getCertificate: (h) => certs.get(h) || null,
+      getCertificateByAuthorRound: (a, r) => [...certs.values()].find(c => c.author_node_id === a && c.round === r) || null,
+      getCertificatesByRound: (r) => [...certs.values()].filter(c => c.round === r),
+      committeeAt: () => NODES, floorWave: 0, lastCommittedWave: -1, requireParentQuorum: true,
+      votesAtVoteRound: true, maxWalkWaves: Infinity, canDecide: (w) => w <= 2, extendWindow,
+    });
+  }
+
+  test("nothing decidable inside the window: without the extension the rule waits for ever", () => {
+    const d = decide(build(), null);
+    expect(d.advance(12)).toEqual([]);
+    expect(d.advance(12)).toEqual([]);
+  });
+
+  test("with a rotation-free chain it decides past the window", () => {
+    const d = decide(build(), () => true);
+    const out = d.advance(12);
+    expect(out.length).toBeGreaterThan(0);
+    expect(out[out.length - 1].wave).toBe(5);
+    expect(d.stats().shadow_window_extensions).toBe(1);
+  });
+
+  test("bullshark: no vote for longer than the window, then votes again: the rule resumes", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "5";                          // W* = 2
+    const LEAD = CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS;
+    const lastSuppressed = 2 + LEAD / 2 + 3;         // past the window
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b } = makeBullshark(dag);
+    const byRound = [[]];
+    const rounds = 2 * lastSuppressed + 12;
+    for (let r = 1; r <= rounds; r++) {
+      const w = Math.floor((r - 1) / 2);
+      const leaderPrev = NODES[Math.floor((r - 2) / 2) % 4];
+      const suppressed = r % 2 === 0 && w >= 2 && w <= lastSuppressed;
+      const prev = byRound[r - 1];
+      byRound.push(NODES.map(a => cert(r, a, suppressed && a !== leaderPrev ? prev.filter(c => c.author_node_id !== leaderPrev) : prev)));
+    }
+    feed(dag, b, byRound);
+    const s1 = b.stats();
+    expect(s1.deterministic.decider.shadow_window_extensions).toBeGreaterThan(0);
+    expect(s1.deterministic.last_applied_wave).toBeGreaterThan(lastSuppressed);
+  });
+
+  test("bullshark's gate: a COMMITTEE_ROTATION record in the chain keeps it waiting", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "1";
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b } = makeBullshark(dag);                // before the certificates: none of them ordered
+    const certs = build(7);
+    for (const c of certs.values()) dag.saveCertificate(c);
+    const withRotation = b._chainIsRotationFree([...certs.values()].find(c => c.round === 11 && c.author_node_id === NODES[1]).hash);
+    expect(withRotation).toBe(false);
+    const dag2 = initDAG({ dbPath: ":memory:" });
+    const b2 = makeBullshark(dag2).b;
+    const certs2 = build(null);
+    for (const c of certs2.values()) dag2.saveCertificate(c);
+    expect(b2._chainIsRotationFree([...certs2.values()].find(c => c.round === 11 && c.author_node_id === NODES[1]).hash)).toBe(true);
+  });
+});
+
 describe("committee from the round before the activation", () => {
   function fakeDag(statusOf) {
     return {

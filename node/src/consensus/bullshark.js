@@ -33,7 +33,7 @@ const { shake256, canonicalJson, mldsaSign } = require("../../../shared/crypto")
 const { nowMs } = require("../../../shared/time");
 const { computeNextRotationCommittee, epochIndexOfTime } = require("./participants");
 const { getLogger } = require("../logger");
-const { TX_REJECTION_REASON } = require("../../../shared/constants");
+const { TX_REJECTION_REASON, TX_TYPES } = require("../../../shared/constants");
 const { createRejectionSink } = require("./tx-rejection-sink");
 const { createShadowDecider, waveOfRound } = require("./shadow-decide");
 const { activeAtRound, activationWave, canDecideWave } = require("./deterministic-commit");
@@ -175,9 +175,41 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       requireParentQuorum: true,
       votesAtVoteRound: true,
       maxWalkWaves: Infinity,
-      // Never past a wave whose committee could still change (deterministic-commit.js).
+      // Never past a wave whose committee could still change (deterministic-commit.js),
+      // unless nothing inside that window can commit and the chain past it
+      // commits no committee change (else the rule would wait forever).
       canDecide: (w) => canDecideWave(w, _lastCommittedRound),
+      extendWindow: (anchorHash) => _chainIsRotationFree(anchorHash),
     });
+  }
+
+  /**
+   * True when every certificate this anchor would order (its stored history
+   * not yet ordered) is present and carries no COMMITTEE_ROTATION record:
+   * committing the chain then changes no committee, so the committees the
+   * decider read past its window are the ones in force. Any missing
+   * certificate or any rotation record: false (wait).
+   */
+  function _chainIsRotationFree(anchorHash) {
+    const start = dag.getCertificate(anchorHash);
+    if (!start) return false;
+    const seen = new Set();
+    const stack = [start];
+    while (stack.length > 0) {
+      const c = stack.pop();
+      if (seen.has(c.hash) || _orderedCertHashes.has(c.hash)) continue;
+      seen.add(c.hash);
+      for (const tx of (c.batch && c.batch.txs) || []) {
+        if (tx && tx.tx_type === TX_TYPES.COMMITTEE_ROTATION) return false;
+      }
+      for (const h of c.parent_hashes || []) {
+        if (seen.has(h) || _orderedCertHashes.has(h)) continue;
+        const p = dag.getCertificate(h);
+        if (!p) return false;
+        stack.push(p);
+      }
+    }
+    return true;
   }
 
   function _detStep(voteRound) {
@@ -320,9 +352,10 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
    * never would. The ordered set is rebuilt from the last applied anchor:
    *   - under the deterministic rule, exactly its history (every earlier
    *     applied anchor lies in it), and the committed round is its vote round;
-   *   - before the rule applied an anchor, its history plus every stored
-   *     certificate at or below its round (what a restart marked before, minus
-   *     the certificates above the anchor that the next anchors commit).
+   *   - before the rule applied an anchor, the history of the last anchor
+   *     the old rule applied, and the committed round its vote round (also
+   *     marking every stored certificate at or below it, as a restart did
+   *     before, left those certificates' records unapplied on that node).
    * With no activation set (the release default) this does nothing.
    */
   function _initDeterministicCursor() {
@@ -344,7 +377,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     } catch { return; }
     const anchor = dag.getCertificate(anchorHash);
     if (!anchor) { log.warn(`Deterministic commit: last applied anchor ${String(anchorHash).slice(0, 12)} not stored; keeping the full ordered set`); return; }
-    _rebuildOrdered(anchor, { withBelow: !underRule });
+    _rebuildOrdered(anchor);
     _lastCommittedRound = resumeRound;
     if (underRule) {
       const ts = Number(meta("det_last_anchor_ts"));
@@ -354,11 +387,10 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
   }
 
   /**
-   * The ordered set becomes `anchor`'s stored history (with withBelow, plus
-   * every stored certificate at or below its round), inserted oldest first as
-   * commits insert them, so the ordered-set cap drops the oldest entries.
+   * The ordered set becomes `anchor`'s stored history, inserted oldest first
+   * as commits insert them, so the ordered-set cap drops the oldest entries.
    */
-  function _rebuildOrdered(anchor, { withBelow = false } = {}) {
+  function _rebuildOrdered(anchor) {
     const marked = new Map();
     const stack = [anchor];
     while (stack.length > 0) {
@@ -369,12 +401,6 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
         if (marked.has(h)) continue;
         const p = dag.getCertificate(h);
         if (p) stack.push(p);
-      }
-    }
-    if (withBelow) {
-      const from = dag.getEarliestCertRound ? Math.max(1, dag.getEarliestCertRound()) : 1;
-      for (let r = from; r <= anchor.round; r++) {
-        for (const c of dag.getCertificatesByRound(r)) if (!marked.has(c.hash)) marked.set(c.hash, c);
       }
     }
     _orderedCertHashes.clear();
@@ -617,7 +643,10 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
           }
         }
       }, DEFER_MS);
-      _pendingAnchorCommit = { voteRound, anchorCert: leaderCert, missingHashes, timer, det: true };
+      // missingMinRound and parkedAt let the restart back-fill find the gap
+      // (parkedAnchorGap); without them a decided anchor waited for the
+      // timer's snapshot resync instead of a pull from a peer.
+      _pendingAnchorCommit = { voteRound, anchorCert: leaderCert, missingHashes, timer, missingMinRound, parkedAt: nowMs(), det: true };
       return "parked";
     }
     if (missingHashes.size > 0 && !_pendingAnchorCommit && !force) {
@@ -1656,6 +1685,9 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
         decider: _detDecider ? _detDecider.stats() : null,
       } : null,
     }),
+
+    /** Test hook: the rotation-free check that lets the rule decide past its window. */
+    _chainIsRotationFree,
 
     /** Recent anchors applied under the deterministic rule (oldest first). */
     detAppliedAnchors: () => _detApplied.map(a => ({ ...a })),
