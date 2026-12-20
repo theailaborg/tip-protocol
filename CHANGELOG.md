@@ -26,11 +26,12 @@ consensus, schema or node change)
   for a test bundle), says the classifier key is the partner's own while the metrics token
   is shared, and adds running the node key on one machine only and installing releases
   before their activation date.
-- `scripts/org-key-handover.js` (new) hands an organization key file kept with `register-org.js
-  --no-handover` to the VP once the organization's node is registered (that registration is
-  cosigned with the file and its 12 words). It checks the words open the file and the chain
-  holds the organization active with the same key, prints the approver's link and deletes the
-  local copy; `register-org.js --no-handover` now prints both next commands.
+- `scripts/org-key-handover.js` (new) puts an organization's credentials on one VP handover link once
+  its node is registered: the key file kept with `register-org.js --no-handover` and its 12 words and,
+  with `--node-dir`, the node key, node.env, the partner README and a test genesis (VP 3.34.0 carries
+  them). It checks the words, the organization and its node on chain and the node.env secrets first,
+  then deletes the local key file; `register-org.js --no-handover` prints the next commands. The
+  partner README says everything arrives on that link and nothing is to be shared with anyone.
 
 **Node 2.9.29: a held media allowance is given back when an upload ends without a record** (upload path only, no consensus change, no activation date)
 

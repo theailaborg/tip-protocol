@@ -316,6 +316,8 @@ describe("resolveOrgId , India follows the PAN", () => {
     expect(resolveOrgId("IN", { pan: "abcfd 1234 e", partnershipFirm: true }).normalized).toBe(FIRM_PAN);
     expect(() => resolveOrgId("IN", { pan: "ABCPD1234E" })).toThrow(/a person, not an organization/);
     expect(() => resolveOrgId("IN", { pan: "ABCHD1234E" })).toThrow(/Hindu undivided family/);
+    expect(() => resolveOrgId("IN", { pan: "ABCXD1234E" })).toThrow(/holder type X/);
+    expect(() => resolveOrgId("IN", { pan: "ABCXD1234E" })).not.toThrow(/Hindu undivided family/);
     expect(() => resolveOrgId("IN", { pan: "ABCF1234E" })).toThrow(/is not a PAN/);
   });
 

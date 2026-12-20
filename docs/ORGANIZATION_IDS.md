@@ -125,12 +125,18 @@ flow in one run, signed with the approving VP's key:
 An organization that also runs a node keeps its file until the node is
 registered, because the node registration is cosigned with the organization's
 key: run `register-org.js` with `--no-handover`, then `register-node.js` with
-`--operated-by`, `--operator-key-file` and `--operator-key-phrase`, then
-`scripts/org-key-handover.js --key-file <file> --phrase "<12 words>" --vp-url
-<VP> --vp-file <VP key> --node-url <node>`. That script hands the file and the
-words to the VP only after checking that the words open the file and that the
-chain shows the organization active with the same public key, prints the link
-for the approver and deletes the local copy.
+`--operated-by`, `--operator-key-file` and `--operator-key-phrase`, fill the
+node's `node.env`, then `scripts/org-key-handover.js --key-file <file> --phrase
+"<12 words>" --node-dir generated/<partner>/node --vp-url <VP> --vp-file <VP key>
+--node-url <node>`. That script puts everything on one handover link: the
+organization key file and its words, and the node key, `node.env`, the partner
+README and, on the test network, `genesis.json`. It sends only after checking
+that the words open the file, that the chain shows the organization active with
+the same public key, that the node is registered and operated by that
+organization, and that `node.env` carries its classifier key and metrics token.
+It prints the link for the key holder and deletes the local organization key
+file. An organization that runs no node passes `--org-only` (or simply registers
+without `--no-handover`).
 
 `scripts/lab-org-id.js` checks an ID (`--check`), re-sends a lost confirmation
 after checking the chain (`--confirm`, from the key file or from `--lab-id`,

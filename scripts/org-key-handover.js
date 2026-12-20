@@ -1,24 +1,29 @@
 #!/usr/bin/env node
 /**
  * @file scripts/org-key-handover.js
- * @description Hands an organization key file kept by `register-org.js
- * --no-handover`, with its 12 recovery words, to the VP: prints the handover
- * link for the organization's registered approver and deletes the local copy.
+ * @description Hands an organization's credentials to the VP on one link: the
+ * organization key file kept by `register-org.js --no-handover`, its 12
+ * recovery words and, for an organization that runs a node, the node key,
+ * node.env and the partner README. Prints the link for the organization's
+ * registered key holder and deletes the local organization key file.
  *
- * An organization that also runs a node keeps its file until the node is
- * registered, because register-node.js cosigns as operator with the file and
- * the words. This script is the step after that.
+ * The organization keeps its key file until its node is registered, because
+ * register-node.js cosigns as operator with the file and the words. This
+ * script is the step after that.
  *
  *   node scripts/org-key-handover.js \
  *     --key-file generated/<partner>/org/id-<CC>-<id>.tip.json \
  *     --phrase "w1 ... w12" \
+ *     --node-dir generated/<partner>/node \
  *     --vp-url https://vp.theailab.org \
  *     --vp-file <VP_KEY_FILE> \
  *     --node-url https://node.theailab.org
  *
- * Nothing is sent, and the file stays, unless the words open it, it is an
- * organization key registered through this VP, and the node shows that
- * organization active with the same public key.
+ * An organization with no node passes --org-only instead of --node-dir.
+ * Nothing is sent, and every file stays, unless the words open the key file,
+ * it is an organization key registered through this VP, the chain shows the
+ * organization active with the same public key and, with --node-dir, the node
+ * registered and operated by that organization with its node.env filled in.
  *
  * © 2026 The AI Lab Intelligence Unobscured, Inc.
  * License: TIPCL-1.0
@@ -35,21 +40,73 @@ const { toIso } = require("../shared/time");
 const recoveryHandover = require("./vp-recovery-handover");
 const { getJson } = require("./vp-lab-ledger");
 
+const NODE_KEY_RE = /^tip-node-[0-9a-f]{16}\.tip\.json$/;
+
 async function fetchIdentity(nodeUrl, tipId) {
   const r = await getJson(`${String(nodeUrl).replace(/\/+$/, "")}/v1/identity/${encodeURIComponent(tipId)}`);
   return r.status === 200 && r.body && r.body.tip_id === tipId ? r.body : null;
 }
 
+async function fetchNode(nodeUrl, nodeId) {
+  const r = await getJson(`${String(nodeUrl).replace(/\/+$/, "")}/v1/nodes`);
+  if (r.status !== 200 || !r.body) throw new Error(`could not read the node list at ${nodeUrl} (HTTP ${r.status})`);
+  const list = Array.isArray(r.body) ? r.body : (r.body.nodes || []);
+  return (Array.isArray(list) ? list : Object.values(list)).find((n) => n && n.node_id === nodeId) || null;
+}
+
+function envValue(envText, key) {
+  const m = new RegExp(`^${key}=(.*)$`, "m").exec(envText);
+  return m ? m[1].trim().replace(/^["']|["']$/g, "") : "";
+}
+
+// The node's files under the names the partner sees: the README and the test
+// genesis sit in the partner folder above node/, as make-secure-bundle.sh reads them.
+function collectNodeFiles(nodeDir) {
+  const names = fs.readdirSync(nodeDir);
+  const keys = names.filter((n) => NODE_KEY_RE.test(n));
+  const envs = names.filter((n) => n.endsWith(".env"));
+  if (keys.length !== 1) throw new Error(`${nodeDir} must hold exactly one tip-node-<id>.tip.json, found ${keys.length}`);
+  if (envs.length !== 1) throw new Error(`${nodeDir} must hold exactly one .env file, found ${envs.length}`);
+  const keyText = fs.readFileSync(path.join(nodeDir, keys[0]), "utf8");
+  let nodeId;
+  try { nodeId = JSON.parse(keyText).node_id; } catch { nodeId = null; }
+  if (!nodeId) throw new Error(`${keys[0]} is not a node key file`);
+  const envText = fs.readFileSync(path.join(nodeDir, envs[0]), "utf8");
+  const files = [
+    { name: `NODE-KEY__${keys[0]}`, content: keyText },
+    { name: "node.env", content: envText },
+  ];
+  const root = path.dirname(path.resolve(nodeDir));
+  for (const name of ["README.md", "genesis.json"]) {
+    const p = path.join(root, name);
+    if (fs.existsSync(p)) files.push({ name, content: fs.readFileSync(p, "utf8") });
+  }
+  return { files, nodeId, envText, test: files.some((f) => f.name === "genesis.json") };
+}
+
+function checkNodeEnv(envText, test) {
+  for (const key of ["TIP_CLASSIFIER_KEY", "TIP_METRICS_TOKEN"]) {
+    if (!envValue(envText, key)) throw new Error(`node.env has no ${key}; fill it before handing over`);
+  }
+  if (!test && envValue(envText, "TIP_METRICS_TOKEN").startsWith("certtest")) {
+    throw new Error("node.env carries a test-network metrics token, and this is not a test bundle (no genesis.json)");
+  }
+}
+
 /**
- * Checks, hands over, then deletes the file. Throws with the file untouched
- * when a check fails or the VP refuses. Resolves to
- * { tipId, orgName, url, expires_at, deleted }.
+ * Checks, hands over, then deletes the organization key file. Throws with every
+ * file untouched when a check fails or the VP refuses. Resolves to
+ * { tipId, orgName, url, expires_at, deleted, nodeId, nodeFiles }.
  */
-async function handOverKeyFile({ keyFile, phrase, vpUrl, vp, nodeUrl },
-  { send = recoveryHandover.send, lookup = fetchIdentity, unlink = fs.unlinkSync } = {}) {
+async function handOverKeyFile({ keyFile, phrase, vpUrl, vp, nodeUrl, nodeDir = null, orgOnly = false }, {
+  send = recoveryHandover.send, lookup = fetchIdentity, lookupNode = fetchNode, unlink = fs.unlinkSync,
+} = {}) {
   recoveryHandover.assertSafeTransport(vpUrl);
   if (!vp || !vp.vp_id || !vp.private_key) throw new Error("the VP key file has no vp_id or private_key");
   if (!nodeUrl) throw new Error("a node URL is required to check the organization on chain");
+  if (!nodeDir === !orgOnly) {
+    throw new Error("pass --node-dir with the registered node's folder, or --org-only for an organization that runs no node");
+  }
 
   const keys = readKeyFile(keyFile, phrase);
   if (!isPhraseKeyFile(keys.doc)) {
@@ -67,6 +124,17 @@ async function handOverKeyFile({ keyFile, phrase, vpUrl, vp, nodeUrl },
     throw new Error(`${keyFile} does not hold the key ${keys.tip_id} has on chain`);
   }
 
+  let node = null;
+  if (nodeDir) {
+    node = collectNodeFiles(nodeDir);
+    const onChain = await lookupNode(nodeUrl, node.nodeId);
+    if (!onChain) throw new Error(`${node.nodeId} is not registered at ${nodeUrl}; register the node first, it needs this key file`);
+    if (onChain.operated_by !== keys.tip_id) {
+      throw new Error(`${node.nodeId} is operated by ${onChain.operated_by || "nobody"}, not ${keys.tip_id}`);
+    }
+    checkNodeEnv(node.envText, node.test);
+  }
+
   const orgName = keys.doc.display_name || identity.creator_name;
   const body = recoveryHandover.buildHandover({
     vpId: vp.vp_id,
@@ -74,12 +142,16 @@ async function handOverKeyFile({ keyFile, phrase, vpUrl, vp, nodeUrl },
     orgName,
     keyFileText: fs.readFileSync(keyFile, "utf8"),
     words: phrase,
+    nodeFiles: node ? node.files : null,
   }, vp.private_key);
   const link = await send(vpUrl, body);
 
   let deleted = true;
   try { unlink(keyFile); } catch { deleted = false; }
-  return { tipId: keys.tip_id, orgName, url: link.url, expires_at: link.expires_at, deleted };
+  return {
+    tipId: keys.tip_id, orgName, url: link.url, expires_at: link.expires_at, deleted,
+    nodeId: node ? node.nodeId : null, nodeFiles: node ? node.files.map((f) => f.name).sort() : [],
+  };
 }
 
 const T = {
@@ -100,42 +172,48 @@ async function main() {
   };
   const opts = {
     keyFile: getArg("--key-file"), phrase: getArg("--phrase"), vpUrl: getArg("--vp-url"),
-    vpFile: getArg("--vp-file"), nodeUrl: getArg("--node-url"),
+    vpFile: getArg("--vp-file"), nodeUrl: getArg("--node-url"), nodeDir: getArg("--node-dir"),
+    orgOnly: args.includes("--org-only"),
   };
   const missing = [["--key-file", opts.keyFile], ["--phrase", opts.phrase], ["--vp-url", opts.vpUrl],
     ["--vp-file", opts.vpFile], ["--node-url", opts.nodeUrl]].filter(([, v]) => !v).map(([k]) => k);
   if (missing.length) {
     fail(`missing ${missing.join(", ")}`);
     console.log("  usage: node scripts/org-key-handover.js --key-file <org .tip.json> --phrase \"w1 ... w12\" " +
-      "--vp-url <VP URL> --vp-file <VP key file> --node-url <node URL>");
+      "(--node-dir <partner>/node | --org-only) --vp-url <VP URL> --vp-file <VP key file> --node-url <node URL>");
     process.exit(1);
   }
 
   await initCrypto();
   const vp = JSON.parse(fs.readFileSync(path.resolve(opts.vpFile), "utf8"));
   const keyFile = path.resolve(opts.keyFile);
-  const r = await handOverKeyFile({ keyFile, phrase: opts.phrase, vpUrl: opts.vpUrl, vp, nodeUrl: opts.nodeUrl });
+  const r = await handOverKeyFile({
+    keyFile, phrase: opts.phrase, vpUrl: opts.vpUrl, vp, nodeUrl: opts.nodeUrl,
+    nodeDir: opts.nodeDir ? path.resolve(opts.nodeDir) : null, orgOnly: opts.orgOnly,
+  });
 
   ok(`Handed over to the VP: ${r.orgName} (${r.tipId})`);
+  if (r.nodeId) label("Node files", `${r.nodeFiles.join(", ")} (${r.nodeId})`);
   label("Handover link", r.url);
   label("Link expires", `${toIso(r.expires_at * 1000)} (UTC)`);
-  warn("Send this link only to the organization's registered approver, and to no one else.");
-  warn("The link opens the key file and the 12 words. Anyone with both can sign as this organization.");
+  warn("Send this link only to the organization's registered key holder, and to no one else.");
+  warn("It opens everything: the organization key, its 12 words and the node's files.");
   if (r.deleted) {
-    ok(`Local key file deleted: ${keyFile}`);
+    ok(`Local organization key file deleted: ${keyFile}`);
   } else {
     fail(`Could not delete ${keyFile}`);
     warn("Delete it by hand now. The VP holds the only copy the organization needs.");
   }
+  if (r.nodeId) warn(`The node's files stay in ${opts.nodeDir} for the deployment; delete that folder once the node runs.`);
   warn("Forget the 12 words: clear them from your shell history.");
 }
 
 if (require.main === module) {
   main().then(() => process.exit(0)).catch((err) => {
     fail(err.message);
-    warn("Nothing was handed over; the key file is unchanged.");
+    warn("Nothing was handed over; every file is unchanged.");
     process.exit(1);
   });
 }
 
-module.exports = { handOverKeyFile, fetchIdentity };
+module.exports = { handOverKeyFile, fetchIdentity, fetchNode, collectNodeFiles };

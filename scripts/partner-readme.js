@@ -22,7 +22,7 @@ const PARTNER_README = `# Your TIP credentials, and how to handle them
 
 ${NETWORK_LINE_MAINNET}
 
-Everything in this bundle proves your organization and your node on that
+Everything here proves your organization and your node on that
 network. Treat each file the way you treat a signing
 certificate or an HSM-backed key: these are not credentials we can
 reissue on request. Take an offline backup of both key files before you
@@ -30,26 +30,26 @@ deploy, store the backups with your company signing material, and tell
 us immediately if any file here is ever lost or exposed, so we can act
 on it with you.
 
-In the zip the files sit side by side: NODE-KEY__...tip.json and
-node.env are the node/ files below. A test bundle also holds
-genesis.json, the test network's genesis. The setup commands come from
-us in a separate message.
+Everything reaches the key holder you named through one private link
+from the TIP VP, which expires after 72 hours: the organization key
+file and its 12 recovery words and, if you run a node, the node key
+(NODE-KEY__...tip.json), node.env, this README and, on the test
+network, genesis.json. The setup commands come from us in a separate
+message.
 
 ## Do not share anything
 
-Do not share any file here, the zip password, the handover link or the
-12 recovery words with anyone, inside or outside your organization.
+Do not share the link, any file from it or the 12 recovery words with
+anyone, inside or outside your organization.
 Nobody from The AI Lab will ever ask you for them. If anyone does, do
 not answer, and tell us at tip@theailab.org.
 
 ## org/ : your organization identity
 
 Your organization key is a \`.tip.json\` file that signs content as
-you. It is normally not in this bundle: we hand it, with its 12-word
-recovery phrase, to the key holder you named, through a private link
-from the TIP VP that expires after 72 hours. If this bundle does hold
-an ORG-IDENTITY__...tip.json file, the 12 words reach your key holder
-separately.
+you, locked with its 12-word recovery phrase. If we ever send it as an
+ORG-IDENTITY__...tip.json file instead of on the link, the 12 words
+reach your key holder separately.
 
 It is not needed to run your node. Keep it off the node host entirely,
 stored wherever you keep company signing material. File mode 0600,
@@ -63,7 +63,7 @@ hold a Lab-issued ID, MM/DD/YYYY) instead.
 
 ## node/ : your node identity and configuration
 
-The \`.tip.json\` file in this folder runs your node. It lives on the
+The node key (NODE-KEY__...tip.json) runs your node. It lives on the
 node host and is read by the node process at boot. File mode 0600,
 owned by the container user (uid 1001).
 

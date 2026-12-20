@@ -119,7 +119,10 @@ function _resolveIndia(regNumber, pan, partnershipFirm) {
   const holder = m[1];
   const kind = IN_PAN_ORG_HOLDERS[holder];
   if (!kind) {
-    throw new Error(`PAN ${panNorm} belongs to ${holder === "P" ? "a person" : "a Hindu undivided family"}, not an organization.`);
+    const who = { P: "belongs to a person", H: "belongs to a Hindu undivided family" }[holder];
+    throw new Error(who
+      ? `PAN ${panNorm} ${who}, not an organization.`
+      : `PAN ${panNorm} has holder type ${holder}, which is not an organization type we accept (4th letter C, F, A, B, G, J, L or T). Check the PAN.`);
   }
   if (partnershipFirm && holder !== "F") {
     throw new Error(`--partnership-firm fits a firm's PAN (4th letter F); ${panNorm} is a ${kind}'s.`);

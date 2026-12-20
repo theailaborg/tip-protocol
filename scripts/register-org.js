@@ -197,8 +197,8 @@ async function main() {
     console.log("\n  see the header of this file for usage\n");
     process.exit(1);
   }
-  if ((regNumber || pan) && labIssuedFlag) {
-    fail("pass --reg-number / --pan or --lab-issued, not both: an organization has one identifier at registration");
+  if ((regNumber || pan || partnershipFirm) && labIssuedFlag) {
+    fail("pass --reg-number / --pan / --partnership-firm or --lab-issued, not both: an organization has one identifier at registration");
     process.exit(1);
   }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(incorporated)) {
@@ -476,7 +476,7 @@ async function main() {
 
   if (handover) {
     warn("The handover did not happen, so the key file stays here and the words are shown below once.");
-    warn("Deliver the file and the words yourself, over two separate secure channels.");
+    warn("Retry with org-key-handover.js (below) once the VP answers.");
   }
   console.log("");
   console.log(`${T.bold}  Recovery phrase. Shown once, saved nowhere.${T.reset}`);
@@ -487,11 +487,13 @@ async function main() {
   warn("Anyone holding the file and the words can sign as this organization.");
   console.log("");
   const keyRel = path.relative(process.cwd(), credPath);
-  info("If the organization runs a node, register it with these two flags:");
+  const nodeRel = path.join(path.dirname(path.dirname(keyRel)), "node");
+  info("If the organization runs a node, register it with these flags:");
   console.log(`    --operated-by "${finalTipId}" --operator-key-file ${keyRel} --operator-key-phrase "<the 12 words>"`);
-  info("Then hand the file and the words to the VP, which gives you the link for the approver:");
+  info("Then fill node.env and hand everything to the VP on one link for the key holder:");
   console.log(`    node scripts/org-key-handover.js --key-file ${keyRel} --phrase "<the 12 words>" \\`);
-  console.log(`      --vp-url ${vpUrl || "<VP_URL>"} --vp-file <VP_KEY_FILE> --node-url ${nodeUrl}`);
+  console.log(`      --node-dir ${nodeRel} --vp-url ${vpUrl || "<VP_URL>"} --vp-file <VP_KEY_FILE> --node-url ${nodeUrl}`);
+  info("An organization that runs no node uses --org-only instead of --node-dir.");
   console.log("");
 }
 
