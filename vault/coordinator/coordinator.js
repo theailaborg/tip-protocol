@@ -22,7 +22,7 @@ import { canon } from "../lib/util.js";
 import { openRepo, noticeHash } from "./repo.js";
 import { LINK_ID_RE, LINK_MAX_MS, LINK_MAX_DOWNLOADS, LINKS_PER_FILE, LINKS_PER_PERSON, LINK_PASS_MS, LINK_SESSION_MS, MAX_BLOB } from "../lib/links.js";
 import { linkStatement as LINKST, linkPass as LINKPASS, dropRequest as DROPREQ, dropPass as DROPPASS } from "../lib/signed.js";
-import { DROP_ID_RE, DROP_MAX_MS, DROP_MAX_BUDGET, DROP_MAX_FILES, DROPS_PER_PERSON, DROP_PASS_MS, QUARANTINE_MS, DROP_TITLE_MAX } from "../lib/drops.js";
+import { DROP_ID_RE, DROP_MAX_MS, DROP_MAX_BUDGET, DROP_MAX_FILES, DROPS_PER_PERSON, DROP_PASS_MS, QUARANTINE_MS, DROP_TITLE_MAX, DROP_MAX_FILE } from "../lib/drops.js";
 import { initialResource, applyResource, resourceSummary, resChangeHash, ResourceError, RES_KINDS, RES_ID_RE, MAX_DEPTH, RES_ITEMS_MAX, RES_DAY_CHANGES, RES_DAY_BYTES, MEMBER_OPS, MAX_INVITES_RECEIVED } from "../lib/resources.js";
 import { resourceChange as RCHANGE, resourceSeq as RSEQ } from "../lib/signed.js";
 import { verifyDeviceCert } from "../lib/keys.js";
@@ -413,8 +413,10 @@ export async function createCoordinator(cfg) {
   // this service keeps them, reserves each upload against the budget, signs a short upload pass
   // for one place and keeps the list of uploads waiting for the person's OK.
   const dropsOn = () => allow.links && allow.share;
-  const dropView = (d, t = now()) => {
-    const used = repo.drops.countingFor(d.id).filter((u) => u.state !== "reserved" || u.reserved_until > t);
+  // What counts toward a link's budget and file count: every reservation until this service has
+  // checked with its place (reconcileDrops), every upload waiting for the OK, every accepted one.
+  const dropView = (d) => {
+    const used = repo.drops.countingFor(d.id);
     return { request_id: d.id, title: d.title, created_at: d.created_at, expires_at: d.expires_at, budget_bytes: d.budget_bytes, max_file_bytes: d.max_file_bytes, max_files: d.max_files, folder_id: d.folder_id ?? null,
       used_bytes: used.reduce((a, u) => a + u.stored_len, 0), files: used.length, revoked_at: d.revoked_at ?? null, disabled_at: d.disabled_at ?? null };
   };
@@ -439,7 +441,7 @@ export async function createCoordinator(cfg) {
       if (cur) throw HTTPError(409, "That request id is taken.");
       if (!Number.isSafeInteger(b.expires_at) || b.expires_at <= b.at || b.expires_at - b.at > DROP_MAX_MS) throw HTTPError(400, "A request link lasts at most 30 days.");
       if (!Number.isSafeInteger(b.budget_bytes) || b.budget_bytes < 2 ** 20 || b.budget_bytes > DROP_MAX_BUDGET) throw HTTPError(400, "A budget is 1 MB to 10 GB.");
-      if (!Number.isSafeInteger(b.max_file_bytes) || b.max_file_bytes < 1 || b.max_file_bytes > b.budget_bytes) throw HTTPError(400, "The largest file is at most the budget.");
+      if (!Number.isSafeInteger(b.max_file_bytes) || b.max_file_bytes < 1 || b.max_file_bytes > b.budget_bytes || b.max_file_bytes > DROP_MAX_FILE) throw HTTPError(400, "The largest file is at most the budget and at most 2 GB.");
       if (!Number.isSafeInteger(b.max_files) || b.max_files < 1 || b.max_files > DROP_MAX_FILES) throw HTTPError(400, "A request takes 1 to 500 files.");
       if (typeof b.title !== "string" || b.title.length > DROP_TITLE_MAX || /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(b.title)) throw HTTPError(400, "Bad title.");
       if (b.folder_id != null && !RES_ID_RE.test(b.folder_id)) throw HTTPError(400, "Bad folder.");
@@ -459,6 +461,25 @@ export async function createCoordinator(cfg) {
     const v = dropView(d);
     return { request_id: d.id, state: dropState(d), owner: d.owner, title: d.title, expires_at: d.expires_at, max_file_bytes: d.max_file_bytes, left_bytes: Math.max(0, d.budget_bytes - v.used_bytes), left_files: Math.max(0, d.max_files - v.files), owner_kem: d.owner_kem, statement: d.statement, cert: d.cert };
   }
+  // Reservations whose 3 hours passed: finished at the place (then they wait for the owner, as if
+  // the sender had said so) or not (then the place deletes what it has and they stop counting).
+  async function reconcileDrops(d) {
+    const t = now();
+    for (const u of repo.drops.countingFor(d.id)) {
+      if (u.state !== "reserved" || u.reserved_until > t) continue;
+      let mt = null, reached = false;
+      try { mt = await svc.call(places.get(u.place_id), "GET", `/v1/vault/drops/${u.object_id}`); reached = true; } catch (e) { reached = e?.status === 404; }
+      if (mt?.state === "quarantined" && mt.stored_len === u.stored_len && mt.owner === u.owner) { await markWaiting(u, mt); continue; }
+      if (!reached) continue;
+      try { await svc.call(places.get(u.place_id), "DELETE", `/v1/vault/drops/${u.object_id}`); } catch {}
+      u.state = "lapsed"; u.at = t; repo.drops.putUpload(u);
+    }
+  }
+  async function markWaiting(u, mt) {
+    Object.assign(u, { state: "waiting", at: now(), waiting_at: now(), expires_at: mt.expires_at });
+    repo.drops.putUpload(u);
+    await addNotice(u.owner, { id: `vault-drop:${u.object_id}`, kind: "upload_waiting", object_id: u.object_id, by: u.owner, about: null, at: u.at });
+  }
   const DROP_STATE_TEXT = { revoked: "The person who asked for files took this link back.", ended: "This request link has ended.", disabled: "This request link was switched off by The AI Lab." };
   async function dropStartReq(id, body) {
     if (!dropsOn()) throw HTTPError(403, "Request links are switched off right now.");
@@ -472,11 +493,14 @@ export async function createCoordinator(cfg) {
       if (typeof oid !== "string" || !/^[A-Za-z0-9_-]{16,64}$/.test(oid) || !Number.isSafeInteger(stored_len) || stored_len < 1) throw HTTPError(400, "Bad upload.");
       if (stored_len > d.max_file_bytes) throw HTTPError(413, "This file is larger than the request allows.");
       if (repo.drops.getUpload(oid) || (await load(oid))) throw HTTPError(409, "This upload was already made.");
-      const t = now(), v = dropView(d, t);
+      await reconcileDrops(d);
+      const t = now(), v = dropView(d);
       if (v.files + 1 > d.max_files) throw HTTPError(429, "This request link has taken as many files as it allows.");
       if (v.used_bytes + stored_len > d.budget_bytes) throw HTTPError(413, "This file does not fit in what the request link has left.");
-      let place = null;
-      for (const p of places.values()) if (await placesAccept({ copies: [{ place_id: p.id, state: "healthy" }] }, "drop-pass")) { place = p; break; }
+      // A place that takes uploads, chosen at random so no one place holds every quarantine.
+      const ready = [];
+      for (const p of places.values()) if (await placesAccept({ copies: [{ place_id: p.id, state: "healthy" }] }, "drop-pass")) ready.push(p);
+      const place = ready.length ? ready[Math.floor(Math.random() * ready.length)] : null;
       if (!place) throw HTTPError(503, "No place can take uploads right now. Try again in a minute.");
       repo.drops.putUpload({ object_id: oid, request_id: d.id, owner: d.owner, state: "reserved", at: t, stored_len, place_id: place.id, reserved_until: t + DROP_PASS_MS });
       const pass = DROPPASS.sign({ t: "tip-vault-drop-pass", v: 1, request_id: d.id, object_id: oid, owner: d.owner, place_id: place.id, max_len: stored_len, issued_at: t, expires_at: t + DROP_PASS_MS }, signer.sk);
@@ -487,23 +511,26 @@ export async function createCoordinator(cfg) {
   // with the reserved size, and the owner hears about it.
   async function dropDoneReq(id, body) {
     const oid = body?.object_id;
-    const u = typeof oid === "string" ? repo.drops.getUpload(oid) : null;
-    if (!u || u.request_id !== id) throw HTTPError(404, "No such upload.");
-    if (u.state !== "reserved") return { state: u.state };
-    let mt = null; try { mt = await svc.call(places.get(u.place_id), "GET", `/v1/vault/drops/${oid}`); } catch {}
-    if (!mt || mt.state !== "quarantined" || mt.stored_len !== u.stored_len || mt.owner !== u.owner || mt.request_id !== u.request_id) throw HTTPError(409, "The upload is not finished at its place yet.");
-    Object.assign(u, { state: "waiting", at: now(), waiting_at: now(), expires_at: mt.expires_at });
-    repo.drops.putUpload(u);
-    await addNotice(u.owner, { id: `vault-drop:${oid}`, kind: "upload_waiting", object_id: oid, by: u.owner, about: null, at: u.at });
-    return { state: "waiting" };
+    const release = await lockFile("drop:" + id);
+    try {
+      const u = typeof oid === "string" ? repo.drops.getUpload(oid) : null;
+      if (!u || u.request_id !== id) throw HTTPError(404, "No such upload.");
+      if (u.state !== "reserved") return { state: u.state };
+      let mt = null; try { mt = await svc.call(places.get(u.place_id), "GET", `/v1/vault/drops/${oid}`); } catch {}
+      if (!mt || mt.state !== "quarantined" || mt.stored_len !== u.stored_len || mt.owner !== u.owner || mt.request_id !== u.request_id) throw HTTPError(409, "The upload is not finished at its place yet.");
+      await markWaiting(u, mt);
+      return { state: "waiting" };
+    } finally { release(); }
   }
   // The owner's answer: accepted (the file is now stored anew as their own) or declined. Either
   // way the quarantined copy is deleted at its place.
   async function dropSettleReq(tipId, oid, op) {
-    const u = repo.drops.getUpload(oid);
-    if (!u || u.owner !== tipId) throw HTTPError(404, "No such upload.");
+    const u0 = repo.drops.getUpload(oid);
+    if (!u0 || u0.owner !== tipId) throw HTTPError(404, "No such upload.");
     if (!["accepted", "declined"].includes(op)) throw HTTPError(400, "Bad answer.");
-    if (u.state === "waiting" || u.state === "reserved") { u.state = op; u.at = now(); repo.drops.putUpload(u); }
+    const release = await lockFile("drop:" + u0.request_id);
+    let u;
+    try { u = repo.drops.getUpload(oid); if (u.state === "waiting" || u.state === "reserved") { u.state = op; u.at = now(); repo.drops.putUpload(u); } } finally { release(); }
     try { await svc.call(places.get(u.place_id), "DELETE", `/v1/vault/drops/${oid}`); } catch {}
     await dropNotices(tipId, (n) => n.kind === "upload_waiting" && n.object_id === oid);
     return { state: u.state };

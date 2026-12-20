@@ -405,7 +405,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   // that key against this TIP-ID before it encrypts anything.
   async function createDropRequest({ coord, sharePub, days = 7, budgetBytes = 2 ** 30, maxFileBytes = null, maxFiles = 50, title = "", folderId = null }) {
     const request_id = b64(F.randomId16()), at = Date.now();
-    const statement = DROPREQ.sign({ t: "tip-vault-drop-request", v: 1, op: "create", request_id, by: tipId, at, expires_at: at + Math.min(Math.max(1, days), 30) * 86400e3, budget_bytes: budgetBytes, max_file_bytes: maxFileBytes ?? budgetBytes, max_files: maxFiles, title: String(title).slice(0, 120), folder_id: folderId, owner_kem: b64(sharePub) }, deviceSk);
+    const statement = DROPREQ.sign({ t: "tip-vault-drop-request", v: 1, op: "create", request_id, by: tipId, at, expires_at: at + Math.min(Math.max(1, days), 30) * 86400e3, budget_bytes: budgetBytes, max_file_bytes: maxFileBytes ?? Math.min(budgetBytes, 2 * 2 ** 30), max_files: maxFiles, title: String(title).slice(0, 120), folder_id: folderId, owner_kem: b64(sharePub) }, deviceSk);
     return call(coord, "POST", "/v1/coord/drop-requests", { statement });
   }
   async function revokeDropRequest({ coord, requestId }) {
@@ -423,7 +423,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     const ctx = await F.openHeader(mt.header, shareIdentity);
     try {
       const record = await F.openRecord(ctx, mt.record);
-      const r = await readObject({ get: (path, raw) => call(place, "GET", path, null, { raw }), id, mt, ctx, onProgress, sink, base: "/v1/vault/drops" });
+      const r = await readObject({ get: (path, raw) => call(place, "GET", path, null, { raw }), id, mt, ctx, onProgress, sink, base: "/v1/vault/drops", noReceipt: true });
       return { data: r.data, length: r.length, record, request_id: mt.request_id };
     } finally { F.wipeContext(ctx); }
   }

@@ -51,10 +51,12 @@ export async function openLinkPackage(key, linkId, objectId, blob) {
 // get(path, raw) fetches from the place. Shared by the vault client and the link page.
 // base: where the place serves it. A file from a request link has no signed receipt yet: its
 // segments are checked against the table that came with it, and the sizes against its record.
-export async function readObject({ get, id, mt, ctx, onProgress = null, sink = null, base = "/v1/vault/objects" }) {
-  const rc = mt.receipt?.body ?? { n: mt.n, stored_len: mt.stored_len, seg_table: null, unsealed_root: null };
+export async function readObject({ get, id, mt, ctx, onProgress = null, sink = null, base = "/v1/vault/objects", noReceipt = false }) {
+  // Only an upload waiting in quarantine (openDrop) is read without a signed receipt.
+  const rc = noReceipt ? { n: mt.n, stored_len: mt.stored_len, seg_table: null, unsealed_root: null } : mt.receipt?.body;
+  if (!noReceipt && (!rc || typeof rc.seg_table !== "string" || typeof rc.unsealed_root !== "string")) throw new Error("The file has no creator's receipt.");
   const table = await get(`${base}/${id}/table`, true);
-  if (table.length !== 32 * rc.n || (rc.seg_table && (await segmentTableHash(rc.n, table)) !== rc.seg_table)) throw new Error("The segment table does not match its creator's receipt.");
+  if (table.length !== 32 * rc.n || (!noReceipt && (await segmentTableHash(rc.n, table)) !== rc.seg_table)) throw new Error("The segment table does not match its creator's receipt.");
   const unseal = await F.placeSealer(await F.placeKeyRaw(ctx, mt.slot));
   const unsealedLeaves = createLeafBuilder();
   let L = -1, out = null, written = 0, first = null, last = null, total = 0;
@@ -73,7 +75,7 @@ export async function readObject({ get, id, mt, ctx, onProgress = null, sink = n
   }
   if (F.finish(first, last, mt.n, ctx.seg) !== L || written !== L) throw new Error("length mismatch");
   const uroot = b64(await rootOf(await levelsFromLeaves(await unsealedLeaves.finish())));
-  if (total !== rc.stored_len || (rc.unsealed_root && uroot !== rc.unsealed_root)) throw new Error("The file does not match its creator's receipt.");
+  if (total !== rc.stored_len || (!noReceipt && uroot !== rc.unsealed_root)) throw new Error("The file does not match its creator's receipt.");
   return { data: out, length: L };
 }
 

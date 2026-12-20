@@ -290,6 +290,8 @@ export async function createGateway(cfg) {
         if (stored_len > pb.max_len) throw HTTPError(413, "This file is larger than the request allows.");
         if (!record || !isStr(record.iv, 64) || !isStr(record.ct, 65536)) throw HTTPError(400, "Bad file record.");
         if (await store.getMeta(id) || await store.getTombstone(id)) throw HTTPError(409, "This object id is taken.");
+        await mustBeApproved(pb.owner);
+        if (placeBudget != null && placeUsed + stored_len > placeBudget) throw HTTPError(507, "This place is full. Try again later.");
         await store.putMeta(id, { object_id: id, owner: pb.owner, header, record, slot: 0, n, stored_len, state: "uploading", drop: { request_id: pb.request_id }, created_at: t, expires_at: t + 3 * 3600e3 });
         return json(res, 200, { ok: true });
       }
@@ -358,7 +360,8 @@ export async function createGateway(cfg) {
       const id = seg[3]; const mt = await store.getMeta(id);
       if (!mt || !mt.drop || !(a.service || mt.owner === a.tipId)) throw HTTPError(404, "No such upload.");
       if (m === "GET" && seg.length === 4) return json(res, 200, { object_id: id, owner: mt.owner, header: mt.header, record: mt.record, slot: mt.slot, n: mt.n, stored_len: mt.stored_len, state: mt.state, request_id: mt.drop.request_id, quarantined_at: mt.quarantined_at ?? null, expires_at: mt.expires_at });
-      if (m === "DELETE" && seg.length === 4) { await store.deleteObjectData(id); return json(res, 200, { ok: true }); }
+      // A tombstone stays, so the same upload pass cannot send this file again (review: a used pass).
+      if (m === "DELETE" && seg.length === 4) { await store.deleteObjectData(id); await store.putTombstone(id, { drop: true, at: now() }); return json(res, 200, { ok: true }); }
       if (mt.state !== "quarantined") throw HTTPError(409, "This upload is not finished.");
       if (m === "GET" && seg.length === 5 && seg[4] === "table") { const tb = await store.getTable(id); if (!tb) throw HTTPError(404, "No segment table."); return bytes(res, tb); }
       if (m === "GET" && seg.length === 6 && seg[4] === "segments") { const sg = await store.getSegment(id, Number(seg[5])); if (!sg) throw HTTPError(404, "No such segment."); return bytes(res, sg); }

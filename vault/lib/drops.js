@@ -15,6 +15,7 @@ export const DROPS_PER_PERSON = 50;                  // open request links one p
 export const DROP_PASS_MS = 3 * 3600e3;              // time to finish one upload
 export const QUARANTINE_MS = 14 * 86400e3;           // an upload waits this long for the OK
 export const DROP_TITLE_MAX = 120;
+export const DROP_MAX_FILE = 2 * 2 ** 30;            // one file: what a browser can open and store again
 
 async function j(r) { let o = null; try { o = await r.json(); } catch {} if (!r.ok) throw Object.assign(new Error(o?.error ?? r.statusText), { status: r.status }); return o; }
 export async function dropInfo({ coordUrl, id, fetchImpl = fetch }) { return j(await fetchImpl(`${coordUrl}/v1/drop/${id}`)); }

@@ -95,3 +95,44 @@ test("declining deletes the waiting upload at its place", async () => {
   await refused(() => ana.client.call(placeOf(w.place_id), "GET", `/v1/vault/drops/${object_id}`), /No such upload/);
   await refused(() => ben.client.settleDrop({ coord: C, objectId: object_id, op: "accepted" }), /No such upload/);
 });
+
+test("review fixes: a used pass sends nothing again; strangers never block the owner's own uploads; one file is at most 2 GB", async () => {
+  await refused(() => mkReq({ budgetBytes: 5 * 2 ** 30, maxFileBytes: 3 * 2 ** 30 }), /at most 2 GB/);
+  const r = await mkReq({ maxFiles: 10 });
+  // Three uploads started and left open: the owner can still upload her own files.
+  for (let i = 0; i < 3; i++) {
+    const st = await (await fetch(`${coordUrl}/v1/drop/${r.request_id}/start`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ object_id: "Q" + String(i).repeat(23), stored_len: 5000, n: 1 }) })).json();
+    assert.ok(st.pass);
+  }
+  const data = randomBytes(20_000);
+  await ana.client.upload({ place: net.places[0], slot: 0, length: data.length, readData: (a, z) => data.subarray(a, z), recipients: [ana.session.owner] });
+  // Declined, then the same pass tries again: refused.
+  const info = await dropInfo({ coordUrl, id: r.request_id });
+  const d2 = randomBytes(30_000);
+  const F = await import("../lib/format.js");
+  const { header, ctx, plan } = await F.createFile(d2.length, [await F.kemRecipient((await import("../lib/util.js")).unb64(info.owner_kem))], { owner: info.owner });
+  const oid = await F.objectId(header); const record = await F.sealRecord(ctx, { name: "x" }); F.wipeContext(ctx);
+  const st = await (await fetch(`${coordUrl}/v1/drop/${r.request_id}/start`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ object_id: oid, stored_len: plan.storedLen, n: plan.n }) })).json();
+  const url = placeOf(st.place_id).url, h = { "content-type": "application/json", "x-tip-vault-drop-pass": b64(te.encode(JSON.stringify(st.pass))) };
+  const body = JSON.stringify({ object_id: oid, header, record, n: plan.n, stored_len: plan.storedLen });
+  assert.equal((await fetch(`${url}/v1/vault/drops`, { method: "POST", headers: h, body })).status, 200);
+  await ana.client.settleDrop({ coord: C, objectId: oid, op: "declined" });
+  assert.equal((await fetch(`${url}/v1/vault/drops`, { method: "POST", headers: h, body })).status, 409);
+});
+
+test("review fixes: a lapsed reservation counts until its place says; finished ones wait for the owner, unfinished ones are freed", async () => {
+  const r = await mkReq({ budgetBytes: 2 ** 20, maxFiles: 2 });
+  const done = await send(r, randomBytes(400_000));
+  // Pretend the sender never said they finished: the row is back to reserved and its 3 hours passed.
+  const row = JSON.parse(coord.repo.db.prepare("SELECT json FROM drop_uploads WHERE object_id = ?").get(done.object_id).json);
+  coord.repo.drops.putUpload({ ...row, state: "reserved", reserved_until: Date.now() - 1 });
+  // A reservation with nothing at its place, also lapsed.
+  await (await fetch(`${coordUrl}/v1/drop/${r.request_id}/start`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ object_id: "Z".repeat(24), stored_len: 500_000, n: 1 }) })).json();
+  const z = JSON.parse(coord.repo.db.prepare("SELECT json FROM drop_uploads WHERE object_id = ?").get("Z".repeat(24)).json);
+  coord.repo.drops.putUpload({ ...z, reserved_until: Date.now() - 1 });
+  // The next start reconciles: the finished one waits (and still counts), the other is freed.
+  await send(r, randomBytes(100_000));
+  const states = Object.fromEntries(coord.repo.db.prepare("SELECT object_id, state FROM drop_uploads WHERE request_id = ?").all(r.request_id).map((x) => [x.object_id, x.state]));
+  assert.equal(states[done.object_id], "waiting"); assert.equal(states["Z".repeat(24)], "lapsed");
+  await refused(() => send(r, randomBytes(1000)), /as many files/);
+});
