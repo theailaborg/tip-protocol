@@ -1012,11 +1012,15 @@ export async function createCoordinator(cfg) {
   // have), and emails the person if they have an address on their TIP-ID and have not turned
   // these emails off. Best effort, a few tries; the Inbox notice is the record.
   const NOTIFY_KINDS = new Set(["shared_with_you", "folder_shared", "owner_added"]);
+  // The token travels only over https, or to this machine.
+  const notifyOk = !!cfg.notifyUrl && /^(https:\/\/|http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/)/.test(cfg.notifyUrl);
+  if (cfg.notifyUrl && !notifyOk && !cfg.quiet) console.error("share emails off: VAULT_NOTIFY_URL must be https");
   function notifyVp(tip, n) {
-    if (!cfg.notifyUrl || !cfg.notifyToken || !NOTIFY_KINDS.has(n.kind)) return;
+    if (!notifyOk || !cfg.notifyToken || !NOTIFY_KINDS.has(n.kind)) return;
     if (n.kind === "owner_added" && n.about !== tip) return;
     if (!n.by || n.by === tip) return;
-    const body = JSON.stringify({ tip_id: tip, kind: n.kind, by: n.by, at: n.at ?? now(), id: String(n.id ?? "").slice(0, 200) });
+    // Only what VP needs to write the email: who, what kind, by whom.
+    const body = JSON.stringify({ tip_id: tip, kind: n.kind, by: n.by });
     const send = async (tries) => {
       try {
         const r = await fetch(cfg.notifyUrl, { method: "POST", headers: { "content-type": "application/json", "x-tip-vault-notify": cfg.notifyToken }, body, signal: AbortSignal.timeout(5000) });

@@ -191,5 +191,6 @@ test("share emails: VP is told who shared with whom, never a name; nothing for o
     assert.equal(got[0].token, "tok-123");
     assert.deepEqual({ tip_id: got[0].body.tip_id, kind: got[0].body.kind, by: got[0].body.by }, { tip_id: ben.tipId, kind: "shared_with_you", by: ana.tipId });
     assert.ok(!JSON.stringify(got).includes("secret-name"));
+    assert.deepEqual(Object.keys(got[0].body).sort(), ["by", "kind", "tip_id"], "nothing about the file");
   } finally { await c3.close(); await rm(dir3, { recursive: true, force: true }); srv.close(); }
 });
