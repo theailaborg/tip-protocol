@@ -463,6 +463,10 @@ Opening (`GET /v1/link/{id}`, `POST /v1/link/{id}/open`, no TIP-ID; 60 a minute 
 
 Switches: links need `VAULT_LINKS=on` and `VAULT_SHARING=on` at the audit service; switching either off stops every link at once. Behind the Cloudflare tunnel `VAULT_TRUST_CF_IP=on` makes limits use the visitor's address. Limits: a person who downloaded a file keeps it, and the file key it came with opens only that version. Downloads are counted per opening, before the bytes arrive. The browser holds the whole file in memory before saving it. Each opening costs The AI Lab an audit service request, a pass signature per place, one TIP-ID key lookup and the file's bytes leaving a place.
 
+## 21. Share emails
+
+When a file or folder is shared with someone, or someone is made an owner of a file, the audit service tells VP (`VAULT_NOTIFY_URL`, with a token VP keeps only the SHA-256 of): the person, the kind of notice, who did it and when. Never a file or folder name, which this service does not have. VP emails the person if their TIP-ID has a confirmed email address and they have not turned these emails off. VP sends at most one email for each sender every 6 hours and 10 a day to one person, and every email has a one-click unsubscribe. The audit service tries three times to reach VP, only over https (or on the same machine); VP sends each email once and does not retry a failed one, which then does not count toward the limits. The Inbox notice is the record. VP sends to the address on the TIP-ID without checking on the node whether the TIP-ID was since revoked. Each email costs The AI Lab one VP request, one name lookup on the node and one sent email.
+
 ## 15. Known limits (alpha)
 
 - The browser vault page receives the TIP-ID identity secret key from the existing key helper to sign the device certificate, as a hex string that cannot be wiped. The spec's target is that the identity side (plugin or app) signs the certificate from the fixed template and the vault page never sees the identity key.
