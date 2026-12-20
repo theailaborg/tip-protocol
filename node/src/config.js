@@ -135,6 +135,14 @@ function loadConfig() {
     // A request with a valid API key gets its own bucket at this limit per
     // window, or the per-key limit the billing service returns.
     apiKeyRateLimitMax: parseInt(process.env.TIP_API_KEY_RATE_LIMIT_MAX || "6000", 10),
+    // POST /v1/content/lookup: checks per minute per IP (keyless), and its body cap.
+    lookupRateLimitMax: parseInt(process.env.TIP_LOOKUP_RATE_LIMIT_MAX || "30", 10),
+    lookupBodyMaxBytes: parseInt(process.env.TIP_LOOKUP_BODY_MAX_BYTES || `${2 * 1024 * 1024}`, 10),
+    // Callers (address or CIDR) that answer for many visitors, such as the
+    // Verification Portal on the private network: their own higher limit.
+    lookupTrustedCallers: require("./middleware/trusted-caller").parseTrustedCallers(process.env.TIP_LOOKUP_TRUSTED_CALLERS),
+    lookupTrustedSecret: require("./middleware/trusted-caller").parseTrustedSecret(process.env.TIP_LOOKUP_TRUSTED_SECRET),
+    lookupTrustedRateMax: parseInt(process.env.TIP_LOOKUP_TRUSTED_RATE_MAX || "30000", 10),
     trustProxy: _trustProxy(process.env.TIP_TRUST_PROXY),
     // API keys for automated lookups (optional billing service, same channel
     // as mediaQuota); see services/api-key-client.js.

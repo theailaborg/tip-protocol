@@ -6,7 +6,7 @@
  *
  * Types: "tipid" (TIP-ID resolution), "ctid" (content record resolution),
  * "similar" (near-similar content search), "history" (identity history and
- * activity). Nothing about the person checking is kept, only the owner of
+ * activity), "content_lookup" (is this file, text or page on the record). Nothing about the person checking is kept, only the owner of
  * the record and, when one was sent, the API key id.
  *
  * Totals since start feed /metrics. Today's and yesterday's counts by owner
@@ -24,7 +24,7 @@ const fs = require("fs");
 const path = require("path");
 const { nowMs, toIso } = require("../../../shared/time");
 
-const TYPES = Object.freeze(["tipid", "ctid", "similar", "history"]);
+const TYPES = Object.freeze(["tipid", "ctid", "similar", "history", "content_lookup"]);
 const OTHER = "other";
 const TIP_ID_RE = /^tip:\/\/id\/[A-Za-z0-9-]{1,64}$/;
 const KEY_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;

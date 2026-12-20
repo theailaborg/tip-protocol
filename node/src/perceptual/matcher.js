@@ -18,6 +18,11 @@ const { queryKeys } = require("tip-content-fingerprint/src/image/mih");
 const { hammingHex } = require("tip-content-fingerprint/src/image/hamming");
 const { performance } = require("perf_hooks");
 const textIndex = require("./text-index");
+const { queryKeys32, mergedQueryKeys32 } = require("./key32");
+
+// Public lookups (opts.key32): each candidate query is cancelled after this
+// long, so one slow query can never hold a database connection.
+const LOOKUP_QUERY_TIMEOUT_MS = Math.max(100, Number(process.env.TIP_LOOKUP_QUERY_TIMEOUT_MS) || 1500);
 const { log } = require("../logger");
 const { VIDEO_MATCH_PROBE_FRAMES, VIDEO_MATCH_MAX_CANDIDATES, VIDEO_MATCH_SCORE_FRAMES, VIDEO_MATCH_YIELD_ROWS, TEXT_LSH } = require("../../../shared/constants");
 
@@ -32,6 +37,21 @@ const AUDIO_MIN_SCORE = 10;       // min time-consistent landmarks at the best o
 const AUDIO_MIN_RATIO = 0.06;     // min fraction of the smaller fingerprint
 
 let _shadowInFlight = 0;
+
+// opts.maxRows bounds a candidate query (public lookups pass it so one request
+// costs the same at any index size). A query that comes back full is reported
+// through opts.stats.truncated: the closest matches may lie past the cap.
+// Public lookups (opts.key32) read the 32-bit key index once it is filled:
+// bounded rows at any index size, complete recall up to Hamming 15.
+function _useKey32(dag, opts) {
+  return !!(opts && opts.key32 && typeof dag.findPhashKey32Candidates === "function"
+    && typeof dag.phashKey32Ready === "function" && dag.phashKey32Ready());
+}
+
+function _capped(rows, opts) {
+  if (opts && opts.maxRows && rows.length >= opts.maxRows && opts.stats) opts.stats.truncated = true;
+  return rows;
+}
 
 // Find indexed texts that are near-duplicates of queryFp (char-tier MinHash only;
 // micro-tier is exact-match, handled elsewhere). Returns [{ ctid, similarity }]
@@ -50,10 +70,10 @@ async function matchText(dag, queryFp, opts) {
     return [];
   }
   const withDocuments = opts.documents !== false;
-  const answer = await _matchTextIn(dag, queryFp, scheme, threshold, opts.excludeCtid, withDocuments);
+  const answer = await _matchTextIn(dag, queryFp, scheme, threshold, opts.excludeCtid, withDocuments, opts);
   textIndex.recordLookup(scheme, "answer", answer);
   const shadow = textIndex.shadowScheme();
-  if (shadow && textIndex.isReady(dag, shadow) && _shadowInFlight < TEXT_LSH.SHADOW_MAX_IN_FLIGHT) {
+  if (!opts.maxRows && shadow && textIndex.isReady(dag, shadow) && _shadowInFlight < TEXT_LSH.SHADOW_MAX_IN_FLIGHT) {
     // Off the request path: the shadow scheme is timed and logged, never answered.
     // Under load only a sample is measured, so shadow work never queues up.
     _shadowInFlight++;
@@ -72,10 +92,13 @@ async function matchText(dag, queryFp, opts) {
 
 // Every text component of a candidate is verified (a caption can follow an image),
 // and a document's own text unless withDocuments is false; the best one counts.
-async function _matchTextIn(dag, queryFp, scheme, threshold, excludeCtid, withDocuments) {
+async function _matchTextIn(dag, queryFp, scheme, threshold, excludeCtid, withDocuments, opts) {
   const t0 = performance.now();
   const bandHashes = lshBands(queryFp.minhash, { scheme });
-  const found = await dag.findMinhashCandidates(textIndex.bandProfile(queryFp.profile, scheme), bandHashes);
+  const maxRows = opts && opts.maxRows ? opts.maxRows.text : undefined;
+  const found = _capped(await dag.findMinhashCandidates(textIndex.bandProfile(queryFp.profile, scheme), bandHashes, maxRows,
+    maxRows ? { timeoutMs: LOOKUP_QUERY_TIMEOUT_MS } : undefined),
+    { maxRows, stats: opts && opts.stats });
   const ctids = excludeCtid ? found.filter((c) => c !== excludeCtid) : found;
   const texts = ctids.length ? await dag.getTextFingerprintsByCtids(ctids) : [];
   const docs = withDocuments && ctids.length ? await dag.getDocumentTextsByCtids(ctids) : [];
@@ -101,12 +124,21 @@ async function _matchTextIn(dag, queryFp, scheme, threshold, excludeCtid, withDo
 // Returns [{ ctid, distance }] sorted closest-first.
 async function matchImage(dag, queryFp, opts) {
   opts = opts || {};
+  // The same match threshold on every path. Through phash_key32 every copy
+  // within KEY32_RECALL_DISTANCE is a candidate for certain and copies further
+  // out usually are (19 of 20 at 20 bits on a million pictures); a node still
+  // filling phash_key32 reads the 16-bit index, which finds all within 31.
   const maxDistance = opts.distanceThreshold != null ? opts.distanceThreshold : IMAGE_DISTANCE;
   const minQuality = opts.minQuality != null ? opts.minQuality : IMAGE_MIN_QUALITY;
   if (!queryFp || queryFp.kind !== "image" || typeof queryFp.pdq !== "string") return [];
   if (queryFp.quality != null && queryFp.quality < minQuality) return []; // unreliable query
 
-  const candidates = await dag.findPhashCandidates(queryFp.profile, "image", queryKeys(queryFp.pdq));
+  const maxRows = opts.maxRows ? opts.maxRows.image : undefined;
+  const bounded = opts.key32 ? { minQuality, timeoutMs: LOOKUP_QUERY_TIMEOUT_MS } : undefined;
+  const candidates = _capped(_useKey32(dag, opts)
+    ? await dag.findPhashKey32Candidates(queryFp.profile, "image", queryKeys32(queryFp.pdq), maxRows, bounded)
+    : await dag.findPhashCandidates(queryFp.profile, "image", queryKeys(queryFp.pdq), maxRows, bounded),
+  { maxRows, stats: opts.stats });
 
   const best = new Map(); // ctid -> smallest distance seen
   for (const c of candidates) {
@@ -185,6 +217,8 @@ function mergedProbeKeys(pdqs) {
 // [{ ctid, queryMatchPct, targetMatchPct }] for matches (target coverage >= Pc).
 async function matchVideo(dag, queryFp, opts) {
   opts = opts || {};
+  // Per-frame "<" tolerance, the same on every path: a heavy re-encode decoded
+  // in a browser sits 10 to 24 bits from the original's frames.
   const D = opts.distanceTolerance != null ? opts.distanceTolerance : VIDEO_DISTANCE;
   const F = opts.qualityTolerance != null ? opts.qualityTolerance : VIDEO_QUALITY;
   const Pc = opts.pc != null ? opts.pc : VIDEO_PC;
@@ -196,9 +230,18 @@ async function matchVideo(dag, queryFp, opts) {
 
   // Candidate-gen probes a bounded, evenly spaced frame subset in ONE store
   // call (per-chunk key union across probes).
-  const probeFrames = opts.probeFrames != null ? opts.probeFrames : VIDEO_MATCH_PROBE_FRAMES;
+  const key32 = _useKey32(dag, opts);
+  // A public lookup probes 32 frames (264 keys each): one probe within 15 bits
+  // makes the video a candidate, and the coverage score below still compares
+  // every frame of each candidate at the full tolerance.
+  const probeFrames = opts.probeFrames != null ? opts.probeFrames : (key32 ? 32 : VIDEO_MATCH_PROBE_FRAMES);
   const probes = evenSample(q, probeFrames);
-  const candidates = await dag.findPhashCandidates(queryFp.profile, "video", mergedProbeKeys(probes.map((f) => f.pdq)));
+  const maxRows = opts.maxRows ? opts.maxRows.video : undefined;
+  const bounded = opts.key32 ? { minQuality: F, timeoutMs: LOOKUP_QUERY_TIMEOUT_MS } : undefined;
+  const candidates = _capped(key32
+    ? await dag.findPhashKey32Candidates(queryFp.profile, "video", mergedQueryKeys32(probes.map((f) => f.pdq)), maxRows, bounded)
+    : await dag.findPhashCandidates(queryFp.profile, "video", mergedProbeKeys(probes.map((f) => f.pdq)), maxRows, bounded),
+  { maxRows, stats: opts.stats });
 
   // A chunk hit is only a candidate (a random frame collides with a probe's
   // 16x17 keys ~0.4% of the time), so raw hit counts grow with video length.
@@ -274,7 +317,10 @@ async function matchAudio(dag, queryFp, opts) {
   const qCount = queryFp.landmarks.length;
   if (!qCount) return [];
 
-  const candidates = await dag.findAudioCandidates(queryFp.profile, [...queryByHash.keys()]);
+  const maxRows = opts.maxRows ? opts.maxRows.audio : undefined;
+  const candidates = _capped(await dag.findAudioCandidates(queryFp.profile, [...queryByHash.keys()], maxRows,
+    maxRows ? { timeoutMs: LOOKUP_QUERY_TIMEOUT_MS } : undefined),
+    { maxRows, stats: opts.stats });
 
   // Per clip: offset histogram + running best bin (offset = target_t - query_t).
   const perClip = new Map(); // clip_id -> { hist: Map, bestOff, bestCount }

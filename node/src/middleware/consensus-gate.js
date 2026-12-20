@@ -41,6 +41,9 @@ function createConsensusGate({ consensusRef }) {
     const method = req.method;
     if (method === "GET" || method === "HEAD" || method === "OPTIONS") return next();
     if (req.headers["x-bootstrap-force"] === "1" && req.path === "/node/register") return next();
+    // A content lookup is a POST only to keep hashes out of URLs; it reads and
+    // writes nothing, so it stays open during a halt like any other read.
+    if (method === "POST" && req.path === "/content/lookup") return next();
 
     const consensus = consensusRef?.current;
     if (!consensus || typeof consensus.isConsensusHalted !== "function") return next();

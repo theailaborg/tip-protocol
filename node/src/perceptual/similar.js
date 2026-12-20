@@ -53,14 +53,15 @@ function _rawMetric(modality, hit) {
 
 // A hit carries its own `modality` when it differs from the query's: a document
 // also finds posts by its text and images posted alone by its pictures.
-async function _matchFor(dag, modality, fp, ctid, owner) {
-  const opts = { excludeCtid: ctid };
+async function _matchFor(dag, modality, fp, ctid, owner, bounds) {
+  // bounds: { maxRows, stats } from a public lookup; absent on register and similar.
+  const opts = { excludeCtid: ctid, ...(bounds || {}) };
   if (modality === "text") return matchText(dag, fp, opts);
   if (modality === "image") return matchImage(dag, fp, opts);
   if (modality === "video") return matchVideo(dag, fp, opts);
   if (modality === "audio") return matchAudio(dag, fp, opts);
   if (modality === "document") {
-    const docs = await matchDocument(dag, fp, { excludeCtid: ctid, owner });
+    const docs = await matchDocument(dag, fp, { excludeCtid: ctid, owner, ...(bounds || {}) });
     const texts = fp.text ? await matchText(dag, fp.text, { ...opts, documents: false }) : [];
     return [...docs, ...texts.map((h) => ({ ...h, modality: "text" }))];
   }
@@ -119,7 +120,7 @@ async function matchFingerprintItems(dag, items, opts = {}) {
   for (let i = 0; i < items.length; i++) {
     const fp = items[i] && items[i].perceptual;
     if (!fp || typeof fp.kind !== "string") continue;
-    const hits = await _matchFor(dag, fp.kind, fp, opts.excludeCtid || null, opts.owner || null);
+    const hits = await _matchFor(dag, fp.kind, fp, opts.excludeCtid || null, opts.owner || null, opts.bounds);
     for (const hit of hits) {
       const modality = hit.modality || fp.kind;
       const score = _normScore(modality, hit);

@@ -762,7 +762,7 @@ function lookupSection(meter) {
   if (!meter || typeof meter.totalsSinceStart !== "function") return null;
   const name = "tip_lookups_total";
   const out = [
-    `# HELP ${name} Public lookups served since start, by type (tipid, ctid, similar, history)`,
+    `# HELP ${name} Public lookups served since start, by type (tipid, ctid, similar, history, content_lookup)`,
     `# TYPE ${name} counter`,
   ];
   const totals = meter.totalsSinceStart();
