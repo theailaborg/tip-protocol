@@ -37,6 +37,7 @@ const path = require("path");
 const { initCrypto } = require("../shared/crypto");
 const { readKeyFile, isPhraseKeyFile } = require("../shared/key-file");
 const { toIso } = require("../shared/time");
+const { MAINNET_GENESIS_HASH } = require("../shared/constants");
 const recoveryHandover = require("./vp-recovery-handover");
 const { getJson } = require("./vp-lab-ledger");
 const { NETWORK_LINE_MAINNET, NETWORK_LINE_TEST } = require("./partner-readme");
@@ -52,7 +53,8 @@ async function fetchNode(nodeUrl, nodeId) {
   const r = await getJson(`${String(nodeUrl).replace(/\/+$/, "")}/v1/nodes`);
   if (r.status !== 200 || !r.body) throw new Error(`could not read the node list at ${nodeUrl} (HTTP ${r.status})`);
   const list = Array.isArray(r.body) ? r.body : (r.body.nodes || []);
-  return (Array.isArray(list) ? list : Object.values(list)).find((n) => n && n.node_id === nodeId) || null;
+  const node = (Array.isArray(list) ? list : Object.values(list)).find((n) => n && n.node_id === nodeId) || null;
+  return { node, genesisHash: r.body.genesis_hash || null };
 }
 
 function envValue(envText, key) {
@@ -60,8 +62,8 @@ function envValue(envText, key) {
   return m ? m[1].trim().replace(/^["']|["']$/g, "") : "";
 }
 
-// The node's files under the names the partner sees: the README and the test
-// genesis sit in the partner folder above node/, as make-secure-bundle.sh reads them.
+// The node's files under the names the partner sees; the README sits in the
+// partner folder above node/. Never a genesis: the partner's clone carries mainnet's.
 function collectNodeFiles(nodeDir) {
   const names = fs.readdirSync(nodeDir);
   const keys = names.filter((n) => NODE_KEY_RE.test(n));
@@ -77,33 +79,32 @@ function collectNodeFiles(nodeDir) {
     { name: `NODE-KEY__${keys[0]}`, content: keyText },
     { name: "node.env", content: envText },
   ];
-  const root = path.dirname(path.resolve(nodeDir));
-  for (const name of ["README.md", "genesis.json"]) {
-    const p = path.join(root, name);
-    if (fs.existsSync(p)) files.push({ name, content: fs.readFileSync(p, "utf8") });
-  }
-  const test = files.some((f) => f.name === "genesis.json");
-  // The README is written naming mainnet; a test handover carries the test genesis.
-  const readme = files.find((f) => f.name === "README.md");
-  if (test && readme) {
-    readme.content = readme.content.split("\n").map((l) => (l === NETWORK_LINE_MAINNET ? NETWORK_LINE_TEST : l)).join("\n");
-  }
-  return { files, nodeId, envText, test };
+  const readme = path.join(path.dirname(path.resolve(nodeDir)), "README.md");
+  if (fs.existsSync(readme)) files.push({ name: "README.md", content: fs.readFileSync(readme, "utf8") });
+  return { files, nodeId, envText };
 }
 
-function checkNodeEnv(envText, test) {
+function checkNodeEnv(envText, testNetwork) {
   for (const key of ["TIP_CLASSIFIER_KEY", "TIP_METRICS_TOKEN"]) {
     if (!envValue(envText, key)) throw new Error(`node.env has no ${key}; fill it before handing over`);
   }
-  if (!test && envValue(envText, "TIP_METRICS_TOKEN").startsWith("certtest")) {
-    throw new Error("node.env carries a test-network metrics token, and this is not a test bundle (no genesis.json)");
+  if (!testNetwork && envValue(envText, "TIP_METRICS_TOKEN").startsWith("certtest")) {
+    throw new Error("node.env carries a test-network metrics token, and the node is on mainnet");
+  }
+}
+
+// The README is written naming mainnet.
+function nameTestNetwork(files) {
+  const readme = files.find((f) => f.name === "README.md");
+  if (readme) {
+    readme.content = readme.content.split("\n").map((l) => (l === NETWORK_LINE_MAINNET ? NETWORK_LINE_TEST : l)).join("\n");
   }
 }
 
 /**
  * Checks, hands over, then deletes the organization key file. Throws with every
  * file untouched when a check fails or the VP refuses. Resolves to
- * { tipId, orgName, url, expires_at, deleted, nodeId, nodeFiles }.
+ * { tipId, orgName, url, expires_at, deleted, nodeId, nodeFiles, testNetwork }.
  */
 async function handOverKeyFile({ keyFile, phrase, vpUrl, vp, nodeUrl, nodeDir = null, orgOnly = false }, {
   send = recoveryHandover.send, lookup = fetchIdentity, lookupNode = fetchNode, unlink = fs.unlinkSync,
@@ -132,14 +133,18 @@ async function handOverKeyFile({ keyFile, phrase, vpUrl, vp, nodeUrl, nodeDir = 
   }
 
   let node = null;
+  let testNetwork = false;
   if (nodeDir) {
     node = collectNodeFiles(nodeDir);
-    const onChain = await lookupNode(nodeUrl, node.nodeId);
+    const { node: onChain, genesisHash } = await lookupNode(nodeUrl, node.nodeId);
     if (!onChain) throw new Error(`${node.nodeId} is not registered at ${nodeUrl}; register the node first, it needs this key file`);
     if (onChain.operated_by !== keys.tip_id) {
       throw new Error(`${node.nodeId} is operated by ${onChain.operated_by || "nobody"}, not ${keys.tip_id}`);
     }
-    checkNodeEnv(node.envText, node.test);
+    if (!genesisHash) throw new Error(`${nodeUrl} does not report its genesis_hash, so its network is unknown`);
+    testNetwork = genesisHash !== MAINNET_GENESIS_HASH;
+    checkNodeEnv(node.envText, testNetwork);
+    if (testNetwork) nameTestNetwork(node.files);
   }
 
   const orgName = keys.doc.display_name || identity.creator_name;
@@ -157,7 +162,7 @@ async function handOverKeyFile({ keyFile, phrase, vpUrl, vp, nodeUrl, nodeDir = 
   try { unlink(keyFile); } catch { deleted = false; }
   return {
     tipId: keys.tip_id, orgName, url: link.url, expires_at: link.expires_at, deleted,
-    nodeId: node ? node.nodeId : null, nodeFiles: node ? node.files.map((f) => f.name).sort() : [],
+    nodeId: node ? node.nodeId : null, nodeFiles: node ? node.files.map((f) => f.name).sort() : [], testNetwork,
   };
 }
 
@@ -200,7 +205,10 @@ async function main() {
   });
 
   ok(`Handed over to the VP: ${r.orgName} (${r.tipId})`);
-  if (r.nodeId) label("Node files", `${r.nodeFiles.join(", ")} (${r.nodeId})`);
+  if (r.nodeId) {
+    label("Node files", `${r.nodeFiles.join(", ")} (${r.nodeId})`);
+    label("Network", r.testNetwork ? "test network" : "mainnet");
+  }
   label("Handover link", r.url);
   label("Link expires", `${toIso(r.expires_at * 1000)} (UTC)`);
   warn("Send this link only to the organization's registered key holder, and to no one else.");

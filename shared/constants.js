@@ -1441,6 +1441,10 @@ const TEXT_LSH = Object.freeze({
   SHADOW_MAX_IN_FLIGHT: 1,
 });
 
+// A test registration swaps genesis-data/genesis.json, so scripts tell mainnet from
+// the test network by the chain's genesis_hash, never by the checkout's file.
+const MAINNET_GENESIS_HASH = "d4666ce12479a5bc3ce074f8cb71f18a81d0d8011bb0552fe55513a9aa9ad52c";
+
 module.exports = {
   LOCALLY_VERIFIED_TX_CACHE_CAP,
   CLASSIFIER_BREAK_AFTER,
@@ -1481,6 +1485,7 @@ module.exports = {
   VIDEO_MATCH_SCORE_FRAMES,
   VIDEO_MATCH_YIELD_ROWS,
   TEXT_LSH,
+  MAINNET_GENESIS_HASH,
   NATIVE_MLDSA_KEY_CACHE_CAP,
   MLDSA65_PUBKEY_BYTES,
   MLDSA65_PRIVKEY_BYTES,

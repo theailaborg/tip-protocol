@@ -1,10 +1,10 @@
 /**
  * @file tests/scripts/org-key-handover.test.js
  * @description org-key-handover.js hands a kept organization key file (and,
- * for an organization that runs a node, the node's files) to the VP only after
- * the words open the key file, the chain shows the organization active with
- * the same key and its node registered under it, and deletes the key file
- * only once the VP has taken it.
+ * for an organization that runs a node, the node's files, never a genesis) to
+ * the VP only after the words open the key file, the chain shows the
+ * organization active with the same key and its node registered under it, and
+ * deletes the key file only once the VP has taken it.
  *
  * © 2026 The AI Lab Intelligence Unobscured, Inc.
  * License: TIPCL-1.0
@@ -23,7 +23,7 @@ const { buildOrgKeyFile } = require(path.join(SCRIPTS, "org-key-file"));
 const { generatePhrase, encryptPrivateKey, datePassword } = require(path.join(SHARED, "key-file"));
 const { initCrypto, generateMLDSAKeypair } = require(path.join(SHARED, "crypto"));
 const { verifyPayload } = require(path.resolve(__dirname, "../../src/schemas/_common"));
-const { KEY_FILE_EXPORT } = require(path.join(SHARED, "constants"));
+const { KEY_FILE_EXPORT, MAINNET_GENESIS_HASH } = require(path.join(SHARED, "constants"));
 const { writePartnerReadme, NETWORK_LINE_MAINNET, NETWORK_LINE_TEST } = require(path.join(SCRIPTS, "partner-readme"));
 
 const TIP_ID = "tip://id/IN-0123456789abcdef";
@@ -33,6 +33,7 @@ const NODE_KEY_NAME = "tip-node-0123456789abcdef.tip.json";
 const KEYPAIR = { publicKey: "cd".repeat(1952), privateKey: "ab".repeat(4032) };
 const NODE_URL = "https://node.example";
 const VP_URL = "https://vp.example";
+const TEST_GENESIS_HASH = "1b8e44f3436d6fbc0433785de8c18444b196cd300547d6e97b31dbbd7efa47b1";
 
 let vp;
 let dir;
@@ -75,7 +76,9 @@ afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 const onChain = (overrides = {}) => async () => ({
   tip_id: TIP_ID, status: "active", public_key: KEYPAIR.publicKey, tip_id_type: "organization", ...overrides,
 });
-const nodeOnChain = (overrides = {}) => async () => ({ node_id: NODE_ID, operated_by: TIP_ID, status: "active", ...overrides });
+const nodeOnChain = (overrides = {}, genesisHash = MAINNET_GENESIS_HASH) => async () => ({
+  node: { node_id: NODE_ID, operated_by: TIP_ID, status: "active", ...overrides }, genesisHash,
+});
 const vpReply = { url: "https://vp.example/handover#t=abc", expires_at: 1767000000 };
 const base = (over = {}) => ({ keyFile, phrase, vpUrl: VP_URL, vp, nodeUrl: NODE_URL, orgOnly: true, ...over });
 const withNode = (over = {}) => base({ orgOnly: false, nodeDir, ...over });
@@ -164,13 +167,14 @@ describe("org-key-handover, with the node's files on the same link", () => {
     expect(body.node_files.find((f) => f.name === "node.env").content).toContain("TIP_CLASSIFIER_KEY=ck_1234abcd.secret");
     expect(JSON.parse(body.node_files[0].content).node_id).toBe(NODE_ID);
     expect(verifyPayload(body, signature, vp.public_key)).toBe(true);
-    expect(r).toMatchObject({ nodeId: NODE_ID, nodeFiles: [`NODE-KEY__${NODE_KEY_NAME}`, "README.md", "node.env"] });
+    expect(r).toMatchObject({ nodeId: NODE_ID, nodeFiles: [`NODE-KEY__${NODE_KEY_NAME}`, "README.md", "node.env"], testNetwork: false });
     expect(fs.existsSync(keyFile)).toBe(false);
     expect(fs.existsSync(path.join(nodeDir, NODE_KEY_NAME))).toBe(true);
   });
 
   test.each([
-    ["is not registered yet", async () => null, /not registered/],
+    ["is not registered yet", async () => ({ node: null, genesisHash: MAINNET_GENESIS_HASH }), /not registered/],
+    ["is on a chain that does not report its genesis", nodeOnChain({}, null), /network is unknown/],
     ["is operated by another organization", nodeOnChain({ operated_by: "tip://id/US-ffffffffffffffff" }), /operated by/],
   ])("keeps everything when the node %s", async (_, lookupNode, err) => {
     const send = jest.fn();
@@ -190,17 +194,29 @@ describe("org-key-handover, with the node's files on the same link", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  test("allows a test metrics token only in a test bundle, which also carries the genesis", async () => {
+  test("tells the test network by the chain's genesis: its token is allowed and its README says so", async () => {
     const send = jest.fn(async () => vpReply);
     writeEnv("TIP_CLASSIFIER_KEY=ck_1234abcd.secret\nTIP_METRICS_TOKEN=certtest-abc\n");
-    await expect(handOverKeyFile(withNode(), { lookup: onChain(), lookupNode: nodeOnChain(), send }))
-      .rejects.toThrow(/test-network metrics token/);
-    fs.writeFileSync(path.join(dir, "genesis.json"), "{\"genesis_hash\":\"1b8e44f3\"}");
     writePartnerReadme(dir);
-    const r = await handOverKeyFile(withNode(), { lookup: onChain(), lookupNode: nodeOnChain(), send });
-    expect(r.nodeFiles).toContain("genesis.json");
+    await expect(handOverKeyFile(withNode(), { lookup: onChain(), lookupNode: nodeOnChain(), send }))
+      .rejects.toThrow(/test-network metrics token, and the node is on mainnet/);
+    const r = await handOverKeyFile(withNode(), { lookup: onChain(), lookupNode: nodeOnChain({}, TEST_GENESIS_HASH), send });
+    expect(r.testNetwork).toBe(true);
     const readme = send.mock.calls[0][1].node_files.find((f) => f.name === "README.md").content;
     expect(readme.split("\n")).toContain(NETWORK_LINE_TEST);
     expect(readme.split("\n")).not.toContain(NETWORK_LINE_MAINNET);
+  });
+
+  test("never sends a genesis, even one left in the partner folder", async () => {
+    const send = jest.fn(async () => vpReply);
+    fs.writeFileSync(path.join(dir, "genesis.json"), "{\"genesis_hash\":\"1b8e44f3\"}");
+    const r = await handOverKeyFile(withNode(), { lookup: onChain(), lookupNode: nodeOnChain({}, TEST_GENESIS_HASH), send });
+    expect(r.nodeFiles).not.toContain("genesis.json");
+    expect(send.mock.calls[0][1].node_files.map((f) => f.name)).not.toContain("genesis.json");
+  });
+
+  test("knows mainnet by the genesis this repository ships", () => {
+    const genesis = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../../../genesis-data/genesis.json"), "utf8"));
+    expect(genesis.genesis_hash).toBe(MAINNET_GENESIS_HASH);
   });
 });

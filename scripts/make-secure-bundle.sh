@@ -81,7 +81,7 @@ fi
 
 # The README is written naming mainnet; same strings as scripts/partner-readme.js.
 if [ -f "$STAGE/$ORG/genesis.json" ] && [ -f "$STAGE/$ORG/README.md" ]; then
-  sed 's/^Network: TIP production (mainnet)$/Network: TIP test network (the genesis.json in this bundle)/' \
+  sed 's/^Network: TIP production (mainnet)$/Network: TIP test network/' \
     "$STAGE/$ORG/README.md" > "$STAGE/README.tmp" && mv "$STAGE/README.tmp" "$STAGE/$ORG/README.md"
 fi
 

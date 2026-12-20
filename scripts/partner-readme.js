@@ -13,10 +13,10 @@
 const fs = require("fs");
 const path = require("path");
 
-// make-secure-bundle.sh swaps the first line for the second when it packs a
-// test bundle (one carrying genesis.json); keep both in step with the script.
+// org-key-handover.js and make-secure-bundle.sh swap the first line for the
+// second for the test network; keep both in step with the bundle script.
 const NETWORK_LINE_MAINNET = "Network: TIP production (mainnet)";
-const NETWORK_LINE_TEST = "Network: TIP test network (the genesis.json in this bundle)";
+const NETWORK_LINE_TEST = "Network: TIP test network";
 
 const PARTNER_README = `# Your TIP credentials, and how to handle them
 
@@ -33,8 +33,8 @@ on it with you.
 Everything reaches the key holder you named through one private link
 from the TIP VP, which expires after 72 hours: the organization key
 file and its 12 recovery words and, if you run a node, the node key
-(NODE-KEY__...tip.json), node.env, this README and, on the test
-network, genesis.json. The setup commands come from us in a separate
+(NODE-KEY__...tip.json), node.env and this README. The setup commands,
+and on the test network its genesis.json, come from us in a separate
 message.
 
 ## Do not share anything
