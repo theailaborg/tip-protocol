@@ -29,8 +29,9 @@
  *   --reg-number 16846775     Company registration number (required unless --lab-issued, or a
  *                             PAN-only Indian organization)
  *   --pan ABCFD1234E          India only, required there: the organization's PAN. A company
- *                             (4th letter C) also passes its CIN and an LLP its LLPIN, which
- *                             become its identity; any other organization's identity is the PAN.
+ *                             (4th letter C) also passes its CIN, which becomes its identity; an
+ *                             LLP passes its LLPIN, which is checked; any other organization's
+ *                             identity is the PAN.
  *                             Every number given is checked against the node first
  *   --partnership-firm        India only: a PAN with 4th letter F is a partnership firm, not an
  *                             LLP (check "Partnership" on the GST portal). Never a GSTIN

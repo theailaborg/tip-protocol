@@ -23,7 +23,7 @@
  *   --tip-id           The lab_issued organization (required)
  *   --reg-number       The registry number it now has (required, except a PAN-only Indian organization)
  *   --pan              India only, required there: the organization's PAN; a company (4th letter C)
- *                      also passes its CIN and an LLP its LLPIN (see register-org.js)
+ *                      also passes its CIN (its identity) and an LLP its LLPIN (checked; see register-org.js)
  *   --partnership-firm India only: the PAN (4th letter F) is a partnership firm's, not an LLP's
  *   --incorporated     Its incorporation date on that registry, YYYY-MM-DD (required)
  *   --region           ISO-3166-1 alpha-2 country of that registry (required)

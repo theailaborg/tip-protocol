@@ -287,10 +287,19 @@ describe("resolveOrgId , India follows the PAN", () => {
     expect(() => resolveOrgId("IN", { pan: COMPANY_PAN, regNumber: "AAB-1234" })).toThrow(/pass its CIN/);
   });
 
-  test("an LLP's identity is its LLPIN, and its PAN is checked too", () => {
+  test("an LLP's identity is its PAN, like a firm's, and its LLPIN is checked too", () => {
     const r = resolveOrgId("IN", { pan: FIRM_PAN, regNumber: "AAB-1234" });
-    expect(r.name).toBe("LLPIN");
-    expect(r.checkIds).toEqual([FIRM_PAN]);
+    expect(r.key).toBe("pan");
+    expect(r.name).toBe("PAN (LLP)");
+    expect(r.normalized).toBe(FIRM_PAN);
+    expect(r.checkIds).toEqual(["AAB1234"]);
+  });
+
+  // An LLP registered first must stop the same PAN coming back as a partnership firm.
+  test("an LLP and a partnership firm with the same PAN resolve to the same identity number", () => {
+    const llp = resolveOrgId("IN", { pan: FIRM_PAN, regNumber: "AAB-1234" });
+    const firm = resolveOrgId("IN", { pan: FIRM_PAN, partnershipFirm: true });
+    expect(llp.normalized).toBe(firm.normalized);
   });
 
   test("a firm's PAN alone needs --partnership-firm, since an LLP's PAN looks the same", () => {

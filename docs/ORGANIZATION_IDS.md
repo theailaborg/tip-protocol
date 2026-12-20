@@ -28,23 +28,25 @@ names the holder type, so the PAN decides which number is the identity:
 | PAN 4th letter | Organization | Identity | Also checked |
 |---|---|---|---|
 | C | company | CIN (required) | PAN |
-| F | LLP | LLPIN | PAN |
+| F | LLP | PAN | LLPIN (required) |
 | F | partnership firm | PAN (`--partnership-firm`) | |
 | A, B, G, J, L, T | association, body of individuals, government body, juridical person, local authority, trust | PAN | |
 
 - The PAN is required for every Indian organization (`register-org.js --pan`).
   A person's PAN (P) and a Hindu undivided family's (H) are refused.
-- A firm and an LLP both carry F. An LLP passes its LLPIN; a partnership firm
-  passes `--partnership-firm`, after the GST portal shows its constitution as
-  "Partnership".
+- A firm and an LLP both carry F, and both are kept under the PAN, so one can
+  never be registered again as the other. An LLP also passes its LLPIN, which is
+  checked too; a partnership firm passes `--partnership-firm`, after the GST
+  portal shows its constitution as "Partnership".
 - A GSTIN is refused: a business holds one per state, and a GSTIN can be
   re-issued. It carries the PAN (characters 3 to 12), which is used instead.
 - Before registering, the script asks the node (`GET
   /v1/identity/by-dedup-hash/:hash`) whether the hash of **every** number given
   already backs an identity, and stops if one does. The node itself refuses only
   a repeat of the hash it is sent, and cannot link a company's PAN to its CIN.
-- Organizations registered before these rules used their CIN or LLPIN, which is
-  still what the table gives them.
+- Organizations registered before these rules used their CIN or LLPIN. A
+  company's CIN is still its identity; an LLP's LLPIN is now checked beside its
+  PAN, so an LLP registered before cannot come back under its PAN.
 
 ## Organizations without a registry number
 

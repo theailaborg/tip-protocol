@@ -15,8 +15,9 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 consensus, schema or node change)
 - `register-org.js` and `attach-org-registry.js` take `--pan`, required for India. Its 4th
   letter decides the identity: a company (C) also passes its CIN, which stays its identity;
-  an LLP passes its LLPIN; a partnership firm passes `--partnership-firm` and is identified
-  by its PAN, as is a trust or any other organization type. A person's or a Hindu
+  a firm and an LLP (both F) are identified by the PAN, so one can never return as the
+  other: an LLP also passes its LLPIN, which is checked too, and a partnership firm passes
+  `--partnership-firm`; a trust or any other organization type is identified by its PAN. A person's or a Hindu
   undivided family's PAN is refused, and so is a GSTIN, naming the PAN inside it.
 - Before registering, the scripts check every number the organization holds (a company's
   CIN and PAN, for example) against `GET /v1/identity/by-dedup-hash/:hash` and stop if one

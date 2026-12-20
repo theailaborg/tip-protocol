@@ -100,9 +100,10 @@ function _refuseGstin(value) {
   }
 }
 
-// India's identity number follows from the PAN: a company's is its CIN, an LLP's
-// its LLPIN, every other organization's the PAN. checkIds are the organization's
-// other numbers, whose hashes must not already be registered either.
+// India's identity number follows from the PAN: a company's is its CIN, every
+// other organization's the PAN. A firm and an LLP share the 4th letter F, so both
+// are kept under the PAN: one of them can never come back as the other. checkIds
+// are the organization's other numbers, whose hashes must not already be registered either.
 function _resolveIndia(regNumber, pan, partnershipFirm) {
   const panNorm = pan ? canonicalizeGovId(pan) : "";
   _refuseGstin(panNorm);
@@ -137,7 +138,7 @@ function _resolveIndia(regNumber, pan, partnershipFirm) {
   if (holder === "F") {
     if (reg && reg.key === "llp") {
       if (partnershipFirm) throw new Error("an LLPIN means an LLP: drop --partnership-firm.");
-      return { ...reg, checkIds: [panNorm] };
+      return { key: "pan", name: "PAN (LLP)", normalized: panNorm, checkIds: [reg.normalized] };
     }
     if (reg) throw new Error(`PAN ${panNorm} is a firm's or an LLP's, which has no CIN.`);
     if (!partnershipFirm) {
