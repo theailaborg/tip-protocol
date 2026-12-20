@@ -234,8 +234,8 @@ test("operator switches: sharing and owners off at the audit service refuse them
     const places = reg.copies.map((c) => net.places.find((p) => p.id === c.place_id));
     await assert.rejects(ana.client.share({ coord: C2, places, id: up.object_id, identity: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub }), /Sharing is switched off/);
     // Health says which switches are on, so a deploy can be checked from outside.
-    assert.deepEqual((await (await fetch(C2.url + "/v1/coord/health")).json()).features, { consent: true, sharing: false, owners: false, trash: true, links: false, drops: false, upload_ticket: false, max_copies: 2 });
-    assert.deepEqual((await (await fetch(C.url + "/v1/coord/health")).json()).features, { consent: true, sharing: true, owners: true, trash: true, links: true, drops: true, upload_ticket: false, max_copies: 3 });
+    assert.deepEqual((await (await fetch(C2.url + "/v1/coord/health")).json()).features, { consent: true, sharing: false, owners: false, trash: true, links: false, drops: false, comments: false, upload_ticket: false, max_copies: 2 });
+    assert.deepEqual((await (await fetch(C.url + "/v1/coord/health")).json()).features, { consent: true, sharing: true, owners: true, trash: true, links: true, drops: true, comments: false, upload_ticket: false, max_copies: 3 });
     await assert.rejects(ana.client.addOwner({ coord: C2, places, id: up.object_id, identity: ana.session.owner, ownerTipId: ben.tipId, ownerKemPub: ben.session.shareIdentity.pub }), /Adding owners is switched off/);
   } finally { await c2.close(); await rm(dir2, { recursive: true, force: true }); }
 });

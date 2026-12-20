@@ -102,6 +102,18 @@ CREATE TABLE IF NOT EXISTS drop_uploads (
 );
 CREATE INDEX IF NOT EXISTS drop_uploads_request ON drop_uploads (request_id, state);
 CREATE INDEX IF NOT EXISTS drop_uploads_owner ON drop_uploads (owner, state, at);
+CREATE TABLE IF NOT EXISTS comments (
+  id         TEXT PRIMARY KEY,
+  object_id  TEXT NOT NULL,
+  by_tip     TEXT NOT NULL,
+  at         INTEGER NOT NULL,
+  parent     TEXT,
+  removed    INTEGER NOT NULL DEFAULT 0,
+  json       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS comments_object ON comments (object_id, at, id);
+CREATE INDEX IF NOT EXISTS comments_by ON comments (by_tip, at);
+CREATE INDEX IF NOT EXISTS comments_parent ON comments (parent) WHERE parent IS NOT NULL;
 CREATE TABLE IF NOT EXISTS kv (
   k    TEXT PRIMARY KEY,
   json TEXT NOT NULL
@@ -168,6 +180,18 @@ export function openRepo(dir) {
     drPut: q("INSERT INTO drop_requests (id, owner, expires_at, live, json) VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET live = excluded.live, json = excluded.json"),
     drOf: q("SELECT json FROM drop_requests WHERE owner = ? ORDER BY expires_at DESC LIMIT 200"),
     drLive: q("SELECT COUNT(*) AS n FROM drop_requests WHERE owner = ? AND live = 1 AND expires_at > ?"),
+    cGet: q("SELECT json FROM comments WHERE id = ?"),
+    cPut: q("INSERT INTO comments (id, object_id, by_tip, at, parent, removed, json) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET removed = excluded.removed, json = excluded.json"),
+    cByObject: q("SELECT json FROM comments WHERE object_id = ? ORDER BY at, id LIMIT ?"),
+    cPage: q("SELECT json FROM comments WHERE object_id = ? AND removed <= ? ORDER BY at DESC, id DESC LIMIT ?"),
+    cPageBefore: q("SELECT json FROM comments WHERE object_id = ? AND removed <= ? AND (at < ? OR (at = ? AND id < ?)) ORDER BY at DESC, id DESC LIMIT ?"),
+    cOrphans: q("DELETE FROM comments WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.object_id = comments.object_id AND o.tombstoned = 0)"),
+    cPrune: q("DELETE FROM comments WHERE id IN (SELECT id FROM comments WHERE object_id = ? AND removed = 1 ORDER BY at DESC, id DESC LIMIT -1 OFFSET ?)"),
+    cLive: q("SELECT COUNT(*) AS n FROM comments WHERE object_id = ? AND removed = 0"),
+    cAll: q("SELECT COUNT(*) AS n FROM comments WHERE object_id = ?"),
+    cRemoved: q("SELECT COUNT(*) AS n FROM comments WHERE object_id = ? AND removed = 1"),
+    cReplies: q("SELECT json FROM comments WHERE parent = ?"),
+    cDropObject: q("DELETE FROM comments WHERE object_id = ?"),
     duGet: q("SELECT json FROM drop_uploads WHERE object_id = ?"),
     duPut: q("INSERT INTO drop_uploads (object_id, request_id, owner, state, at, json) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (object_id) DO UPDATE SET state = excluded.state, at = excluded.at, json = excluded.json"),
     duOfReq: q("SELECT json FROM drop_uploads WHERE request_id = ? AND state IN ('reserved', 'waiting', 'accepted')"),
@@ -276,6 +300,23 @@ export function openRepo(dir) {
       putUpload(u) { st.duPut.run(u.object_id, u.request_id, u.owner, u.state, u.at, JSON.stringify(u)); },
       countingFor(reqId) { return st.duOfReq.all(String(reqId)).map((r) => JSON.parse(r.json)); },
       waitingFor(owner, since) { return st.duWaiting.all(owner, since).map((r) => JSON.parse(r.json)); },
+    },
+    // Comments on files (SPEC section 23): sealed text, who and when.
+    comments: {
+      get(id) { const r = st.cGet.get(String(id)); return r ? JSON.parse(r.json) : null; },
+      put(c) { st.cPut.run(c.id, c.object_id, c.by, c.at, c.parent ?? null, c.removed_at != null ? 1 : 0, JSON.stringify(c)); },
+      byObject(oid, limit = 5000) { return st.cByObject.all(String(oid), limit).map((r) => JSON.parse(r.json)); },
+      // Newest first, before a cursor { at, id } if given.
+      // Live comments only, unless removed: true.
+      page(oid, limit, before = null, { removed = false } = {}) { const r = removed ? 1 : 0; return (before ? st.cPageBefore.all(String(oid), r, before.at, before.at, before.id, limit) : st.cPage.all(String(oid), r, limit)).map((x) => JSON.parse(x.json)); },
+      // Comments whose file is deleted for good or not kept here.
+      sweepOrphans() { return st.cOrphans.run().changes; },
+      pruneRemoved(oid, keep) { return st.cPrune.run(String(oid), keep).changes; },
+      liveForObject(oid) { return st.cLive.get(String(oid)).n; },
+      allForObject(oid) { return st.cAll.get(String(oid)).n; },
+      removedForObject(oid) { return st.cRemoved.get(String(oid)).n; },
+      replies(id) { return st.cReplies.all(String(id)).map((r) => JSON.parse(r.json)); },
+      dropObject(oid) { return st.cDropObject.run(String(oid)).changes; },
     },
     kv: {
       get(k, dflt) { const r = st.kvGet.get(k); return r ? JSON.parse(r.json) : dflt; },

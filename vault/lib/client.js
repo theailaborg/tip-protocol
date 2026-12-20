@@ -13,7 +13,8 @@ import { resourceChange as RCHANGE, resourceSeq as RSEQ } from "./signed.js";
 import { resStartHash, resourceAt, resChangeHash } from "./resources.js";
 import { newItemKey, sealName, openName, wrapItemKey, unwrapItemKey } from "./resource-crypto.js";
 import { readObject, linkKeys, newLinkId, newLinkSecret, sealLinkPackage, LINK_MAX_MS } from "./links.js";
-import { linkStatement as LINKST, dropRequest as DROPREQ } from "./signed.js";
+import { linkStatement as LINKST, dropRequest as DROPREQ, comment as COMMENT } from "./signed.js";
+import { commentKey, sealComment, openComment, newCommentId, COMMENT_ID_RE } from "./comments.js";
 
 // keyOf(tipId, at) returns the TIP-ID's identity public key that was valid at time `at` (from a
 // TIP read replica). Every file a client opens is checked against its creator's signed receipt
@@ -400,6 +401,74 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     const statement = LINKST.sign({ t: "tip-vault-link", v: 1, op: "revoke", link_id: linkId, object_id: objectId, by: tipId, at: Date.now() }, deviceSk);
     return call(coord, "POST", "/v1/coord/links", { statement });
   }
+  // ---------- comments (SPEC section 23). The comment key comes from the file key, so only people
+  // who can open the file read or write comments; each comment is signed by its author's device.
+  // The file key from the first place that serves the file, then the next if one fails.
+  async function withKeyAny(places, id, identity, fn) {
+    let mt = null, ctx = null, last = null;
+    for (const pl of places ?? []) { try { mt = await meta(pl, id); ctx = await openMeta(mt, identity, id); break; } catch (e) { last = e; } }
+    if (!ctx) throw last ?? new Error("No place was given for this file.");
+    try { return await fn(ctx, mt); } finally { F.wipeContext(ctx); }
+  }
+  async function addComment({ coord, places, id, identity, text, parent = null }) {
+    return withKeyAny(places, id, identity, async (ctx) => {
+      const key = await commentKey(ctx.fk, id);
+      try {
+        const fields = { object_id: id, comment_id: newCommentId(), by: tipId, at: Date.now(), parent: parent ?? null };
+        const ct = await sealComment(key, fields, text);
+        const statement = COMMENT.sign({ t: "tip-vault-comment", v: 1, op: "add", ...fields, ct }, deviceSk);
+        return await call(coord, "POST", "/v1/coord/comments", { statement });
+      } finally { key.fill(0); }
+    });
+  }
+  async function removeComment({ coord, objectId, commentId }) {
+    const statement = COMMENT.sign({ t: "tip-vault-comment", v: 1, op: "remove", comment_id: commentId, object_id: objectId, by: tipId, at: Date.now() }, deviceSk);
+    return call(coord, "POST", "/v1/coord/comments", { statement });
+  }
+  // A file's comments, oldest first: the newest `limit` (before the cursor `before`, which is the
+  // array's `before` from the previous call). The array carries `more` (earlier comments remain)
+  // and `before`. A comment whose signature, author or sealed text does not check out comes back
+  // with text null and verified false; this never throws for one.
+  // Removed comments (tombstones) only with includeRemoved.
+  async function comments({ coord, places, id, identity, limit = 200, before = null, includeRemoved = false }) {
+    const q = new URLSearchParams({ limit: String(limit) }); if (before) q.set("before", before); if (includeRemoved) q.set("removed", "1");
+    const r = await call(coord, "GET", `/v1/coord/comments/${encodeURIComponent(id)}?${q}`);
+    const list = r.comments ?? [];
+    const out = Object.assign([], { more: !!r.more, before: r.before ?? null });
+    if (!list.length) return out;
+    return withKeyAny(places, id, identity, async (ctx) => {
+      const key = await commentKey(ctx.fk, id);
+      const certs = new Map();
+      try {
+        for (const [i, c] of list.entries()) {
+          // A long thread never holds the page for long.
+          if (i && i % 25 === 0) await new Promise((res) => setTimeout(res, 0));
+          const row = { comment_id: c.comment_id, by: c.by, at: c.at, parent: c.parent ?? null, text: null, removed: c.removed_at != null, verified: false };
+          if (!row.removed) row.text = await checkComment(c, id, key, certs).catch(() => null);
+          row.verified = row.text != null;
+          out.push(row);
+        }
+        return out;
+      } finally { key.fill(0); }
+    });
+  }
+  // Live comment counts for files this person takes part in: { [object id]: n }.
+  const commentCounts = async ({ coord, ids }) => (await call(coord, "POST", "/v1/coord/comments/counts", { object_ids: ids })).counts;
+  // certs: device certificates already checked in this call, keyed by the certificate's hash and
+  // the TIP-ID key valid at this comment's time, so a key change is checked as without the cache.
+  async function checkComment(c, id, key, certs = new Map()) {
+    const s = c.statement, b = s?.body;
+    if (!b || b.t !== "tip-vault-comment" || b.v !== 1 || b.op !== "add" || b.object_id !== id || c.object_id !== id || b.comment_id !== c.comment_id || !COMMENT_ID_RE.test(b.comment_id) || b.by !== c.by || b.at !== c.at || (b.parent ?? null) !== (c.parent ?? null)) throw new Error("bad comment");
+    if (typeof keyOf !== "function") throw new Error("no key lookup");
+    const idKey = await keyOf(b.by, b.at);
+    const h = b64(await sha256(canon(c.device_cert ?? null))) + "|" + b64(await sha256(idKey));
+    let v = certs.get(h);
+    // A certificate is checked once per key per call; each comment's time must still fall inside it.
+    const nb = c.device_cert?.body?.not_before, na = c.device_cert?.body?.not_after;
+    if (!v || !(b.at >= nb - 60000 && b.at <= na)) { v = await verifyDeviceCert(c.device_cert, idKey, b.at); if (v.ok) certs.set(h, v); }
+    if (!v.ok || v.tipId !== b.by || !COMMENT.verify(s, v.devicePub)) throw new Error("bad signature");
+    return openComment(key, { object_id: id, comment_id: b.comment_id, by: b.by, at: b.at, parent: b.parent ?? null }, b.ct);
+  }
   // ---------- request links (SPEC section 22). sharePub: this person's sharing key (X-Wing),
   // which senders encrypt to; the request's terms are signed here so a sender's page can check
   // that key against this TIP-ID before it encrypts anything.
@@ -494,7 +563,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   const sharing = (coord) => call(coord, "GET", "/v1/coord/sharing");
   const setSharing = (coord, change) => call(coord, "POST", "/v1/coord/sharing", change);
 
-  return { call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, trash, askTrash, restore, askRestore, cancelRestore, ticket, createFolder, createFileEntry, itemName, renameItem, moveItem, addVersion, selectVersion, trashItem, restoreItem, children, spaceChanges, itemHistory, restorePlan, applyRestorePlan, shareFolder, inviteMember, removeMember, stopSharing, acceptFolder, leaveFolder, scopeWrap, scopes, scopeItems, scopeKeyOf, memberScopeKey, scopedName, createLink, revokeLink, links, createDropRequest, revokeDropRequest, dropRequests, waitingDrops, settleDrop, openDrop, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
+  return { call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, trash, askTrash, restore, askRestore, cancelRestore, ticket, createFolder, createFileEntry, itemName, renameItem, moveItem, addVersion, selectVersion, trashItem, restoreItem, children, spaceChanges, itemHistory, restorePlan, applyRestorePlan, shareFolder, inviteMember, removeMember, stopSharing, acceptFolder, leaveFolder, scopeWrap, scopes, scopeItems, scopeKeyOf, memberScopeKey, scopedName, createLink, revokeLink, links, addComment, removeComment, comments, commentCounts, createDropRequest, revokeDropRequest, dropRequests, waitingDrops, settleDrop, openDrop, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
 }
 
 // The encrypted account record is readable without sign-in (recovery with the code alone).

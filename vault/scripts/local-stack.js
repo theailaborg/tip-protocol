@@ -26,7 +26,7 @@ export const LAYOUT = [
 // { allow: [{ tip_id, kind }] } makes that place keep files only for approved TIP-IDs.
 // strict: places and the audit service enforce the fresh check to delete for good and upload
 // tickets from the start (SPEC sections 13a and 16a), as production will once both are on.
-export async function startStack({ identity, basePort = 0, host = "127.0.0.1", quiet = true, auditEveryMs = 0, relayToken = null, features = { sharing: true, owners: true, ctid: true }, membership = null, access = {}, strict = false } = {}) {
+export async function startStack({ identity, basePort = 0, host = "127.0.0.1", quiet = true, auditEveryMs = 0, relayToken = null, features = { sharing: true, owners: true, ctid: true, comments: true }, membership = null, access = {}, strict = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), "tip-vault-stack-"));
   const auditSig = sig.keygen(), auditKem = kem.keygen(), logKey = sig.keygen(), witKey = sig.keygen();
   const port = (i) => (basePort ? basePort + i : 0);
@@ -34,7 +34,7 @@ export async function startStack({ identity, basePort = 0, host = "127.0.0.1", q
   for (let i = 0; i < LAYOUT.length; i++) gws.push(await createGateway({ ...(strict ? { eraseFrom: 0, requireTicket: true } : {}), dataDir: join(root, LAYOUT[i].id), placeId: LAYOUT[i].id, region: LAYOUT[i].region, domain: LAYOUT[i].domain, identity, membership, auditPub: auditSig.publicKey, port: port(i), host, quiet, sweepMs: 3600e3, ...(access[LAYOUT[i].id] ? { accessMode: "approved", allow: access[LAYOUT[i].id].allow } : {}) }));
   const tested = new Date().toISOString();
   const places = LAYOUT.map((p, i) => ({ ...p, ...(p.backup ? { backup: { ...p.backup, restore_tested: tested } } : {}), ...(access[p.id] ? { restricted: true } : {}), url: `http://${host}:${gws[i].port}` }));
-  const coord = await createCoordinator({ ...(strict ? { eraseFrom: 0, requireTicket: true } : {}), dataDir: join(root, "audit"), places, membership, relayTokenSha256: relayToken ? createHash("sha256").update(relayToken).digest("hex") : undefined, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity, port: port(10), host, quiet, auditEveryMs });
+  const coord = await createCoordinator({ ...(strict ? { eraseFrom: 0, requireTicket: true } : {}), dataDir: join(root, "audit"), places, membership, relayTokenSha256: relayToken ? createHash("sha256").update(relayToken).digest("hex") : undefined, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity, port: port(10), host, quiet, auditEveryMs, allowComments: true });
   const witness = createWitness({ sk: witKey.secretKey, logPub: logKey.publicKey });
   const dir = await createDirectory({ dataDir: join(root, "keylog"), logSk: logKey.secretKey, identity, witnesses: [witness], port: port(11), host, quiet });
   const config = {
@@ -45,7 +45,7 @@ export async function startStack({ identity, basePort = 0, host = "127.0.0.1", q
     directory: { url: `http://${host}:${dir.port}`, log_pub: b64(logKey.publicKey), witness_pubs: [b64(witKey.publicKey)] },
     alpha: true,
     // A strict stack wants Trash and upload tickets from the vault page too.
-    features: strict ? { ...features, trash: true, tickets: true, folders: true, shared_folders: true, links: true, uploads: true } : features,
+    features: strict ? { ...features, trash: true, tickets: true, folders: true, shared_folders: true, links: true, uploads: true, comments: true } : features,
   };
   return { config, gws, coord, dir, root, async stop() { await coord.close(); await dir.close(); for (const g of gws) await g.close(); await rm(root, { recursive: true, force: true }); } };
 }
