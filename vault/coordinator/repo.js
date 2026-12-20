@@ -84,6 +84,24 @@ CREATE TABLE IF NOT EXISTS links (
 );
 CREATE INDEX IF NOT EXISTS links_object ON links (object_id, live);
 CREATE INDEX IF NOT EXISTS links_owner ON links (owner, live, expires_at);
+CREATE TABLE IF NOT EXISTS drop_requests (
+  id         TEXT PRIMARY KEY,
+  owner      TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  live       INTEGER NOT NULL DEFAULT 1,
+  json       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS drop_requests_owner ON drop_requests (owner, live, expires_at);
+CREATE TABLE IF NOT EXISTS drop_uploads (
+  object_id  TEXT PRIMARY KEY,
+  request_id TEXT NOT NULL,
+  owner      TEXT NOT NULL,
+  state      TEXT NOT NULL,
+  at         INTEGER NOT NULL,
+  json       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS drop_uploads_request ON drop_uploads (request_id, state);
+CREATE INDEX IF NOT EXISTS drop_uploads_owner ON drop_uploads (owner, state, at);
 CREATE TABLE IF NOT EXISTS kv (
   k    TEXT PRIMARY KEY,
   json TEXT NOT NULL
@@ -146,6 +164,14 @@ export function openRepo(dir) {
     lByObject: q("SELECT json FROM links WHERE object_id = ? ORDER BY expires_at DESC LIMIT 100"),
     lLiveObject: q("SELECT COUNT(*) AS n FROM links WHERE object_id = ? AND live = 1 AND expires_at > ?"),
     lLiveOwner: q("SELECT COUNT(*) AS n FROM links WHERE owner = ? AND live = 1 AND expires_at > ?"),
+    drGet: q("SELECT json FROM drop_requests WHERE id = ?"),
+    drPut: q("INSERT INTO drop_requests (id, owner, expires_at, live, json) VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET live = excluded.live, json = excluded.json"),
+    drOf: q("SELECT json FROM drop_requests WHERE owner = ? ORDER BY expires_at DESC LIMIT 200"),
+    drLive: q("SELECT COUNT(*) AS n FROM drop_requests WHERE owner = ? AND live = 1 AND expires_at > ?"),
+    duGet: q("SELECT json FROM drop_uploads WHERE object_id = ?"),
+    duPut: q("INSERT INTO drop_uploads (object_id, request_id, owner, state, at, json) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (object_id) DO UPDATE SET state = excluded.state, at = excluded.at, json = excluded.json"),
+    duOfReq: q("SELECT json FROM drop_uploads WHERE request_id = ? AND state IN ('reserved', 'waiting', 'accepted')"),
+    duWaiting: q("SELECT json FROM drop_uploads WHERE owner = ? AND state = 'waiting' AND at > ? ORDER BY at DESC LIMIT 500"),
     kvGet: q("SELECT json FROM kv WHERE k = ?"),
     kvPut: q("INSERT INTO kv (k, json) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET json = excluded.json"),
   };
@@ -239,6 +265,17 @@ export function openRepo(dir) {
       byObject(oid) { return st.lByObject.all(String(oid)).map((r) => JSON.parse(r.json)); },
       liveForObject(oid, t) { return st.lLiveObject.get(String(oid), t).n; },
       liveForOwner(owner, t) { return st.lLiveOwner.get(owner, t).n; },
+    },
+    // Request links (SPEC section 22) and the uploads made through them.
+    drops: {
+      getRequest(id) { const r = st.drGet.get(String(id)); return r ? JSON.parse(r.json) : null; },
+      putRequest(d) { st.drPut.run(d.id, d.owner, d.expires_at, d.revoked_at || d.disabled_at ? 0 : 1, JSON.stringify(d)); },
+      requestsOf(owner) { return st.drOf.all(owner).map((r) => JSON.parse(r.json)); },
+      liveRequests(owner, t) { return st.drLive.get(owner, t).n; },
+      getUpload(oid) { const r = st.duGet.get(String(oid)); return r ? JSON.parse(r.json) : null; },
+      putUpload(u) { st.duPut.run(u.object_id, u.request_id, u.owner, u.state, u.at, JSON.stringify(u)); },
+      countingFor(reqId) { return st.duOfReq.all(String(reqId)).map((r) => JSON.parse(r.json)); },
+      waitingFor(owner, since) { return st.duWaiting.all(owner, since).map((r) => JSON.parse(r.json)); },
     },
     kv: {
       get(k, dflt) { const r = st.kvGet.get(k); return r ? JSON.parse(r.json) : dflt; },

@@ -19,7 +19,7 @@ import { join as joinPath } from "node:path";
 import { makeEntryVerifier } from "../lib/history.js";
 import { asRing } from "../lib/rotation.js";
 import { chargeOf } from "./store-fs.js";
-import { allowance as ALLOW, serviceDelete as SDEL, linkPass as LINKPASS } from "../lib/signed.js";
+import { allowance as ALLOW, serviceDelete as SDEL, linkPass as LINKPASS, dropPass as DROPPASS } from "../lib/signed.js";
 import { headerCore } from "../lib/format.js";
 import { verifyStd, sha256hex, keyBytes } from "../lib/vpsig.js";
 import { CTX } from "../lib/pq.js";
@@ -27,9 +27,9 @@ import { AUDIT_BLOCK, createLeafBuilder, levelsFromLeaves, rootOf, prove, segmen
 
 // What this place's history rules accept, so the audit service never sends a change an older
 // place would refuse and stall on (review 2026-12-17, finding 4).
-export const PLACE_FEATURES = ["self-leave", "trash", "upload-ticket", "link-pass"];
+export const PLACE_FEATURES = ["self-leave", "trash", "upload-ticket", "link-pass", "drop-pass"];
 
-export const VERSION = "0.7.0";
+export const VERSION = "0.8.0";
 const HTTPError = (status, message) => Object.assign(new Error(message), { status });
 const isStr = (x, max = 4096) => typeof x === "string" && x.length <= max;
 export const TIP_ID_RE = /^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/;
@@ -268,6 +268,62 @@ export async function createGateway(cfg) {
       if (seg[4] === "table") { const tb = await store.getTable(id); if (!tb) throw HTTPError(404, "No segment table."); return bytes(res, tb); }
       const sg = await store.getSegment(id, Number(seg[5])); if (!sg) throw HTTPError(404, "No such segment."); return bytes(res, sg);
     }
+    // An upload through a request link (SPEC section 22): someone without a TIP-ID sends one file,
+    // encrypted on their device to the owner's sharing key, with the audit service's short pass
+    // for that file at this place. It waits in quarantine, readable by its owner only, until the
+    // owner accepts or declines it, or 14 days pass.
+    if (req.headers["x-tip-vault-drop-pass"] != null && seg[2] === "drops") {
+      rateLimit("dp|" + ip, cfg.dropWritesPerMinute ?? 3000);
+      let pass; try { pass = JSON.parse(new TextDecoder().decode(unb64(String(req.headers["x-tip-vault-drop-pass"])))); } catch { throw HTTPError(401, "Bad upload pass."); }
+      const pb = pass?.body, t = now();
+      if (!pb || pb.t !== "tip-vault-drop-pass" || pb.v !== 1 || pb.place_id !== placeId || !TIP_ID_RE.test(pb.owner ?? "") || !Number.isSafeInteger(pb.max_len) || !Number.isSafeInteger(pb.issued_at) || !Number.isSafeInteger(pb.expires_at) || pb.expires_at <= t || pb.issued_at > t + MAX_SKEW_MS || pb.expires_at - pb.issued_at > 3 * 3600e3 + MAX_SKEW_MS || !auditPub || !auditPub.verifyAt([pb.issued_at], (pub) => DROPPASS.verify(pass, pub))) throw HTTPError(403, "This upload pass is not valid. Start the upload again.");
+      if (brake.engaged) { res.setHeader("retry-after", "60"); throw HTTPError(503, "This place is busy. Try again in a minute."); }
+      if (m === "POST" && seg.length === 3) {
+        const b = parseJson(await readBody(req, 2 * 2 ** 20));
+        const { object_id: id, header, record, n, stored_len } = b;
+        if (id !== pb.object_id) throw HTTPError(403, "This pass is for another file.");
+        if (!header || await objectId(header) !== id) throw HTTPError(400, "The object id does not match the header.");
+        checkStanzaShape(header);
+        if (header.owner !== pb.owner || header.stanzas.length !== 1) throw HTTPError(400, "An upload for this request is locked to its owner only.");
+        const stride = header.seg + TAG;
+        if (![SEG_SMALL, SEG_LARGE].includes(header.seg) || !Number.isSafeInteger(n) || n < 1 || !Number.isSafeInteger(stored_len) || stored_len - stride * (n - 1) < TAG + 1 || stored_len > stride * n) throw HTTPError(400, "Bad sizes.");
+        if (stored_len > pb.max_len) throw HTTPError(413, "This file is larger than the request allows.");
+        if (!record || !isStr(record.iv, 64) || !isStr(record.ct, 65536)) throw HTTPError(400, "Bad file record.");
+        if (await store.getMeta(id) || await store.getTombstone(id)) throw HTTPError(409, "This object id is taken.");
+        await mustBeApproved(pb.owner);
+        if (placeBudget != null && placeUsed + stored_len > placeBudget) throw HTTPError(507, "This place is full. Try again later.");
+        await store.putMeta(id, { object_id: id, owner: pb.owner, header, record, slot: 0, n, stored_len, state: "uploading", drop: { request_id: pb.request_id }, created_at: t, expires_at: t + 3 * 3600e3 });
+        return json(res, 200, { ok: true });
+      }
+      const id = seg[3]; const mt = id ? await store.getMeta(id) : null;
+      if (!mt || !mt.drop || id !== pb.object_id || mt.owner !== pb.owner) throw HTTPError(404, "No such upload.");
+      if (mt.state !== "uploading") throw HTTPError(409, "This upload is finished.");
+      if (m === "PUT" && seg.length === 6 && seg[4] === "segments") {
+        const i = Number(seg[5]); const body = await readBody(req, SEG_LARGE + TAG);
+        if (!Number.isSafeInteger(i) || i < 0 || i >= mt.n) throw HTTPError(400, "Bad segment number.");
+        if (body.length !== expectedLen(mt, i)) throw HTTPError(400, "Segment has the wrong length.");
+        await store.putSegment(id, i, body); return json(res, 200, { ok: true });
+      }
+      if (m === "PUT" && seg.length === 5 && seg[4] === "table") {
+        const body = await readBody(req, 32 * mt.n + 1);
+        if (body.length !== 32 * mt.n) throw HTTPError(400, "The segment table has the wrong length.");
+        await store.putTable(id, body); return json(res, 200, { ok: true });
+      }
+      if (m === "POST" && seg.length === 5 && seg[4] === "complete") {
+        const b = parseJson(await readBody(req, 4096));
+        if (!isStr(b.place_root, 64) || unb64(b.place_root).length !== 32) throw HTTPError(400, "Bad root.");
+        const table = await store.getTable(id); if (!table || table.length !== 32 * mt.n) throw HTTPError(409, "The segment table is missing.");
+        const lb = createLeafBuilder();
+        for (let i = 0; i < mt.n; i++) { const s = await store.getSegment(id, i); if (!s) throw HTTPError(409, `Segment ${i} is missing.`); await lb.push(s); }
+        const leaves = await lb.finish();
+        if (b64(await rootOf(await levelsFromLeaves(leaves))) !== b.place_root) throw HTTPError(422, "The stored bytes do not match the expected root.");
+        await store.putLeaves(id, concat(...leaves));
+        Object.assign(mt, { state: "quarantined", place_root: b.place_root, quarantined_at: now(), expires_at: now() + (cfg.quarantineMs ?? 14 * 86400e3) });
+        await store.putMeta(id, mt);
+        return json(res, 200, { ok: true, state: "quarantined" });
+      }
+      throw HTTPError(404, "Not found.");
+    }
     // Cheap checks before reading any body (security review M12).
     if (m !== "GET") { const why = precheck(req.headers, now()); if (why) throw HTTPError(401, "Request refused: " + why + "."); }
     const isSegPut = m === "PUT" && seg[2] === "objects" && seg[4] === "segments";
@@ -298,6 +354,19 @@ export async function createGateway(cfg) {
       return json(res, 200, { ok: true });
     }
 
+    // Uploads waiting in quarantine (SPEC section 22): their owner and the audit service read
+    // them; the owner accepts by storing the file anew, then it is deleted, or declines.
+    if (seg[2] === "drops" && seg.length >= 4) {
+      const id = seg[3]; const mt = await store.getMeta(id);
+      if (!mt || !mt.drop || !(a.service || mt.owner === a.tipId)) throw HTTPError(404, "No such upload.");
+      if (m === "GET" && seg.length === 4) return json(res, 200, { object_id: id, owner: mt.owner, header: mt.header, record: mt.record, slot: mt.slot, n: mt.n, stored_len: mt.stored_len, state: mt.state, request_id: mt.drop.request_id, quarantined_at: mt.quarantined_at ?? null, expires_at: mt.expires_at });
+      // A tombstone stays, so the same upload pass cannot send this file again (review: a used pass).
+      if (m === "DELETE" && seg.length === 4) { await store.deleteObjectData(id); await store.putTombstone(id, { drop: true, at: now() }); return json(res, 200, { ok: true }); }
+      if (mt.state !== "quarantined") throw HTTPError(409, "This upload is not finished.");
+      if (m === "GET" && seg.length === 5 && seg[4] === "table") { const tb = await store.getTable(id); if (!tb) throw HTTPError(404, "No segment table."); return bytes(res, tb); }
+      if (m === "GET" && seg.length === 6 && seg[4] === "segments") { const sg = await store.getSegment(id, Number(seg[5])); if (!sg) throw HTTPError(404, "No such segment."); return bytes(res, sg); }
+      throw HTTPError(404, "Not found.");
+    }
     if (m === "POST" && seg[2] === "objects" && seg.length === 3) {
       const b = parseJson(body);
       const { object_id: id, header, record, slot, n, stored_len, places } = b;
@@ -348,7 +417,7 @@ export async function createGateway(cfg) {
         if (!tb || tb.t !== "tip-vault-upload-ticket" || tb.v !== 1 || tb.object_id !== id || tb.place_id !== placeId || tb.owner !== owner || !Number.isSafeInteger(tb.expires_at) || tb.expires_at < now() || !Number.isSafeInteger(tb.issued_at) || tb.issued_at > now() + MAX_SKEW_MS || !auditPub || !auditPub.verifyAt([tb.issued_at], (pub) => TICKET.verify(tk, pub))) throw HTTPError(403, "Ask your vault for an upload ticket for this file, then upload again.");
       }
       const existing = await store.getMeta(id);
-      if (existing && existing.owner !== owner) throw HTTPError(409, "This object id is taken.");
+      if (existing && (existing.owner !== owner || existing.drop)) throw HTTPError(409, "This object id is taken.");
       if (existing && existing.state === "stored") return json(res, 200, { ok: true, state: "stored" });
       // Copies the audit service makes count toward the owner's allowance too (review M13).
       // One upload start at a time per owner, so the checks below cannot be raced.
@@ -671,6 +740,7 @@ export async function createGateway(cfg) {
     for (const id of store.sweepCandidates ? store.sweepCandidates(t) : await store.listObjects()) {
       const mt = await store.getMeta(id); if (!mt) continue;
       if (mt.state === "uploading" && mt.expires_at < t) { await store.deleteObjectData(id); continue; }
+      if (mt.state === "quarantined" && mt.expires_at < t) { await store.deleteObjectData(id); continue; }
       if (mt.state === "deleted" && mt.purge_after <= t && !mt.legal_hold) { await store.deleteObjectData(id); levelCache.delete(id); continue; }
       // Past its Trash date: deleted on the date the owner's own signed change carries. No other
       // signature is needed, and a later signed restore would already have cleared it.
@@ -694,7 +764,7 @@ export async function createGateway(cfg) {
   const clientIp = (req) => { const h = cfg.trustCfIp ? String(req.headers["cf-connecting-ip"] ?? "") : ""; return /^[0-9a-fA-F:.]{3,45}$/.test(h) ? h : (req.socket.remoteAddress ?? ""); };
   const server = http.createServer(async (req, res) => {
     res.setHeader("access-control-allow-origin", cfg.corsOrigin ?? "*");
-    res.setHeader("access-control-allow-headers", "content-type, x-tip-vault-cert, x-tip-vault-ts, x-tip-vault-nonce, x-tip-vault-sig, x-tip-vault-aud, x-tip-vault-body, x-tip-vault-link-pass");
+    res.setHeader("access-control-allow-headers", "content-type, x-tip-vault-cert, x-tip-vault-ts, x-tip-vault-nonce, x-tip-vault-sig, x-tip-vault-aud, x-tip-vault-body, x-tip-vault-link-pass, x-tip-vault-drop-pass");
     res.setHeader("access-control-allow-methods", "GET, PUT, POST, DELETE, OPTIONS");
     if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
     const ip = clientIp(req);

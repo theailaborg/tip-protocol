@@ -21,7 +21,8 @@ import { sha256hex, keyBytes } from "../lib/vpsig.js";
 import { canon } from "../lib/util.js";
 import { openRepo, noticeHash } from "./repo.js";
 import { LINK_ID_RE, LINK_MAX_MS, LINK_MAX_DOWNLOADS, LINKS_PER_FILE, LINKS_PER_PERSON, LINK_PASS_MS, LINK_SESSION_MS, MAX_BLOB } from "../lib/links.js";
-import { linkStatement as LINKST, linkPass as LINKPASS } from "../lib/signed.js";
+import { linkStatement as LINKST, linkPass as LINKPASS, dropRequest as DROPREQ, dropPass as DROPPASS } from "../lib/signed.js";
+import { DROP_ID_RE, DROP_MAX_MS, DROP_MAX_BUDGET, DROP_MAX_FILES, DROPS_PER_PERSON, DROP_PASS_MS, QUARANTINE_MS, DROP_TITLE_MAX, DROP_MAX_FILE } from "../lib/drops.js";
 import { initialResource, applyResource, resourceSummary, resChangeHash, ResourceError, RES_KINDS, RES_ID_RE, MAX_DEPTH, RES_ITEMS_MAX, RES_DAY_CHANGES, RES_DAY_BYTES, MEMBER_OPS, MAX_INVITES_RECEIVED } from "../lib/resources.js";
 import { resourceChange as RCHANGE, resourceSeq as RSEQ } from "../lib/signed.js";
 import { verifyDeviceCert } from "../lib/keys.js";
@@ -406,6 +407,133 @@ export async function createCoordinator(cfg) {
     const t = now(), h = createHash("sha256").update(String(body?.session ?? "")).digest("base64url");
     if (!(l.sessions ?? []).some((x) => x.h === h && x.until > t)) throw HTTPError(403, "Open the link again.");
     return { passes: await linkPasses(l, await load(l.object_id), t) };
+  }
+  // ---------- request links (SPEC section 22): people without a TIP-ID upload files to a person,
+  // encrypted on their device to that person's sharing key. The person signs the request's terms;
+  // this service keeps them, reserves each upload against the budget, signs a short upload pass
+  // for one place and keeps the list of uploads waiting for the person's OK.
+  const dropsOn = () => allow.links && allow.share;
+  // What counts toward a link's budget and file count: every reservation until this service has
+  // checked with its place (reconcileDrops), every upload waiting for the OK, every accepted one.
+  const dropView = (d) => {
+    const used = repo.drops.countingFor(d.id);
+    return { request_id: d.id, title: d.title, created_at: d.created_at, expires_at: d.expires_at, budget_bytes: d.budget_bytes, max_file_bytes: d.max_file_bytes, max_files: d.max_files, folder_id: d.folder_id ?? null,
+      used_bytes: used.reduce((a, u) => a + u.stored_len, 0), files: used.length, revoked_at: d.revoked_at ?? null, disabled_at: d.disabled_at ?? null };
+  };
+  const dropState = (d, t = now()) => d.disabled_at || linkBlocked(d.owner) ? "disabled" : d.revoked_at ? "revoked" : t >= d.expires_at ? "ended" : "open";
+  async function dropRequestReq(tipId, devicePub, cert, s) {
+    const b = s?.body;
+    if (!b || b.t !== "tip-vault-drop-request" || b.v !== 1 || b.by !== tipId || !DROPREQ.verify(s, devicePub)) throw HTTPError(403, "A request must be signed by the person who sends it.");
+    if (!Number.isSafeInteger(b.at) || Math.abs(now() - b.at) > MAX_SKEW_MS) throw HTTPError(400, "A request must be dated now.");
+    if (!DROP_ID_RE.test(b.request_id ?? "")) throw HTTPError(400, "Bad request link.");
+    const release = await lockFile("drop:" + b.request_id);
+    try {
+      const cur = repo.drops.getRequest(b.request_id);
+      if (b.op === "revoke") {
+        if (!cur || cur.owner !== tipId) throw HTTPError(404, "Unknown request link.");
+        if (!cur.revoked_at) { cur.revoked_at = b.at; repo.drops.putRequest(cur); }
+        return dropView(cur);
+      }
+      if (b.op !== "create") throw HTTPError(400, "Bad request link.");
+      if (!dropsOn()) throw HTTPError(403, "Request links are switched off right now.");
+      if (linkBlocked(tipId)) throw HTTPError(403, "Request links are not available for this vault. Write to tip@theailab.org.");
+      if (billing.isHeld(tipId)) throw HTTPError(403, "This vault is read-only while its storage bill is unpaid.");
+      if (cur) throw HTTPError(409, "That request id is taken.");
+      if (!Number.isSafeInteger(b.expires_at) || b.expires_at <= b.at || b.expires_at - b.at > DROP_MAX_MS) throw HTTPError(400, "A request link lasts at most 30 days.");
+      if (!Number.isSafeInteger(b.budget_bytes) || b.budget_bytes < 2 ** 20 || b.budget_bytes > DROP_MAX_BUDGET) throw HTTPError(400, "A budget is 1 MB to 10 GB.");
+      if (!Number.isSafeInteger(b.max_file_bytes) || b.max_file_bytes < 1 || b.max_file_bytes > b.budget_bytes || b.max_file_bytes > DROP_MAX_FILE) throw HTTPError(400, "The largest file is at most the budget and at most 2 GB.");
+      if (!Number.isSafeInteger(b.max_files) || b.max_files < 1 || b.max_files > DROP_MAX_FILES) throw HTTPError(400, "A request takes 1 to 500 files.");
+      if (typeof b.title !== "string" || b.title.length > DROP_TITLE_MAX || /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(b.title)) throw HTTPError(400, "Bad title.");
+      if (b.folder_id != null && !RES_ID_RE.test(b.folder_id)) throw HTTPError(400, "Bad folder.");
+      if (typeof b.owner_kem !== "string" || !/^[A-Za-z0-9_-]{1000,2200}$/.test(b.owner_kem)) throw HTTPError(400, "Bad sharing key.");
+      if (repo.drops.liveRequests(tipId, now()) >= DROPS_PER_PERSON) throw HTTPError(429, "You have as many open request links as a vault can. Take some back first.");
+      const d = { id: b.request_id, owner: tipId, created_at: b.at, expires_at: b.expires_at, budget_bytes: b.budget_bytes, max_file_bytes: b.max_file_bytes, max_files: b.max_files, title: b.title, folder_id: b.folder_id ?? null, owner_kem: b.owner_kem, statement: s, cert };
+      repo.drops.putRequest(d);
+      return dropView(d);
+    } finally { release(); }
+  }
+  // Public: what the upload page shows, with the person's signed terms and device certificate so
+  // the page can check them against the person's TIP-ID key before it encrypts anything.
+  async function dropInfoReq(id) {
+    if (!dropsOn()) throw HTTPError(403, "Request links are switched off right now.");
+    const d = DROP_ID_RE.test(id ?? "") ? repo.drops.getRequest(id) : null;
+    if (!d) throw HTTPError(404, "This request link does not exist.");
+    const v = dropView(d);
+    return { request_id: d.id, state: dropState(d), owner: d.owner, title: d.title, expires_at: d.expires_at, max_file_bytes: d.max_file_bytes, left_bytes: Math.max(0, d.budget_bytes - v.used_bytes), left_files: Math.max(0, d.max_files - v.files), owner_kem: d.owner_kem, statement: d.statement, cert: d.cert };
+  }
+  // Reservations whose 3 hours passed: finished at the place (then they wait for the owner, as if
+  // the sender had said so) or not (then the place deletes what it has and they stop counting).
+  async function reconcileDrops(d) {
+    const t = now();
+    for (const u of repo.drops.countingFor(d.id)) {
+      if (u.state !== "reserved" || u.reserved_until > t) continue;
+      let mt = null, reached = false;
+      try { mt = await svc.call(places.get(u.place_id), "GET", `/v1/vault/drops/${u.object_id}`); reached = true; } catch (e) { reached = e?.status === 404; }
+      if (mt?.state === "quarantined" && mt.stored_len === u.stored_len && mt.owner === u.owner) { await markWaiting(u, mt); continue; }
+      if (!reached) continue;
+      try { await svc.call(places.get(u.place_id), "DELETE", `/v1/vault/drops/${u.object_id}`); } catch {}
+      u.state = "lapsed"; u.at = t; repo.drops.putUpload(u);
+    }
+  }
+  async function markWaiting(u, mt) {
+    Object.assign(u, { state: "waiting", at: now(), waiting_at: now(), expires_at: mt.expires_at });
+    repo.drops.putUpload(u);
+    await addNotice(u.owner, { id: `vault-drop:${u.object_id}`, kind: "upload_waiting", object_id: u.object_id, by: u.owner, about: null, at: u.at });
+  }
+  const DROP_STATE_TEXT = { revoked: "The person who asked for files took this link back.", ended: "This request link has ended.", disabled: "This request link was switched off by The AI Lab." };
+  async function dropStartReq(id, body) {
+    if (!dropsOn()) throw HTTPError(403, "Request links are switched off right now.");
+    const release = await lockFile("drop:" + id);
+    try {
+      const d = DROP_ID_RE.test(id ?? "") ? repo.drops.getRequest(id) : null;
+      if (!d) throw HTTPError(404, "This request link does not exist.");
+      const st = dropState(d); if (st !== "open") throw HTTPError(410, DROP_STATE_TEXT[st]);
+      if (billing.isHeld(d.owner)) throw HTTPError(403, "This request link is paused for now.");
+      const { object_id: oid, stored_len } = body ?? {};
+      if (typeof oid !== "string" || !/^[A-Za-z0-9_-]{16,64}$/.test(oid) || !Number.isSafeInteger(stored_len) || stored_len < 1) throw HTTPError(400, "Bad upload.");
+      if (stored_len > d.max_file_bytes) throw HTTPError(413, "This file is larger than the request allows.");
+      if (repo.drops.getUpload(oid) || (await load(oid))) throw HTTPError(409, "This upload was already made.");
+      await reconcileDrops(d);
+      const t = now(), v = dropView(d);
+      if (v.files + 1 > d.max_files) throw HTTPError(429, "This request link has taken as many files as it allows.");
+      if (v.used_bytes + stored_len > d.budget_bytes) throw HTTPError(413, "This file does not fit in what the request link has left.");
+      // A place that takes uploads, chosen at random so no one place holds every quarantine.
+      const ready = [];
+      for (const p of places.values()) if (await placesAccept({ copies: [{ place_id: p.id, state: "healthy" }] }, "drop-pass")) ready.push(p);
+      const place = ready.length ? ready[Math.floor(Math.random() * ready.length)] : null;
+      if (!place) throw HTTPError(503, "No place can take uploads right now. Try again in a minute.");
+      repo.drops.putUpload({ object_id: oid, request_id: d.id, owner: d.owner, state: "reserved", at: t, stored_len, place_id: place.id, reserved_until: t + DROP_PASS_MS });
+      const pass = DROPPASS.sign({ t: "tip-vault-drop-pass", v: 1, request_id: d.id, object_id: oid, owner: d.owner, place_id: place.id, max_len: stored_len, issued_at: t, expires_at: t + DROP_PASS_MS }, signer.sk);
+      return { place_id: place.id, pass };
+    } finally { release(); }
+  }
+  // The upload is finished at its place: this service checks the place holds it in quarantine
+  // with the reserved size, and the owner hears about it.
+  async function dropDoneReq(id, body) {
+    const oid = body?.object_id;
+    const release = await lockFile("drop:" + id);
+    try {
+      const u = typeof oid === "string" ? repo.drops.getUpload(oid) : null;
+      if (!u || u.request_id !== id) throw HTTPError(404, "No such upload.");
+      if (u.state !== "reserved") return { state: u.state };
+      let mt = null; try { mt = await svc.call(places.get(u.place_id), "GET", `/v1/vault/drops/${oid}`); } catch {}
+      if (!mt || mt.state !== "quarantined" || mt.stored_len !== u.stored_len || mt.owner !== u.owner || mt.request_id !== u.request_id) throw HTTPError(409, "The upload is not finished at its place yet.");
+      await markWaiting(u, mt);
+      return { state: "waiting" };
+    } finally { release(); }
+  }
+  // The owner's answer: accepted (the file is now stored anew as their own) or declined. Either
+  // way the quarantined copy is deleted at its place.
+  async function dropSettleReq(tipId, oid, op) {
+    const u0 = repo.drops.getUpload(oid);
+    if (!u0 || u0.owner !== tipId) throw HTTPError(404, "No such upload.");
+    if (!["accepted", "declined"].includes(op)) throw HTTPError(400, "Bad answer.");
+    const release = await lockFile("drop:" + u0.request_id);
+    let u;
+    try { u = repo.drops.getUpload(oid); if (u.state === "waiting" || u.state === "reserved") { u.state = op; u.at = now(); repo.drops.putUpload(u); } } finally { release(); }
+    try { await svc.call(places.get(u.place_id), "DELETE", `/v1/vault/drops/${oid}`); } catch {}
+    await dropNotices(tipId, (n) => n.kind === "upload_waiting" && n.object_id === oid);
+    return { state: u.state };
   }
   async function issueTicket(owner, object_id, place_id) {
     if (typeof object_id !== "string" || !/^[A-Za-z0-9_-]{16,64}$/.test(object_id)) throw HTTPError(400, "Bad object id.");
@@ -1091,6 +1219,15 @@ export async function createCoordinator(cfg) {
     try {
       const url = new URL(req.url, "http://x"); const seg = url.pathname.split("/").filter(Boolean);
       rateLimit(clientIp(req), cfg.ipPerMinute ?? 600);
+      // Request links, public (SPEC section 22): no TIP-ID, limits per address and per link.
+      if (seg[0] === "v1" && seg[1] === "drop" && seg.length >= 3) {
+        rateLimit("drop|" + clientIp(req), cfg.dropPerMinute ?? 120);
+        rateLimit("dropid|" + seg[2], cfg.dropIdPerMinute ?? 240);
+        if (req.method === "GET" && seg.length === 3) return send(200, await dropInfoReq(seg[2]));
+        if (req.method === "POST" && seg.length === 4 && seg[3] === "start") return send(200, await dropStartReq(seg[2], parseBody(await readBody(req))));
+        if (req.method === "POST" && seg.length === 4 && seg[3] === "done") return send(200, await dropDoneReq(seg[2], parseBody(await readBody(req))));
+        throw HTTPError(404, "Not found.");
+      }
       // Share links, public (SPEC section 20): no TIP-ID, a tighter limit per address.
       if (seg[0] === "v1" && seg[1] === "link" && seg.length >= 3) {
         rateLimit("link|" + clientIp(req), cfg.linkPerMinute ?? 60);
@@ -1101,7 +1238,7 @@ export async function createCoordinator(cfg) {
         if (req.method === "POST" && seg.length === 4 && seg[3] === "renew") return send(200, await linkRenewReq(seg[2], parseBody(await readBody(req))));
         throw HTTPError(404, "Not found.");
       }
-      if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, features: { consent: true, sharing: allow.share, owners: allow.owners, trash: await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "trash"), links: allow.links && allow.share && (await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "link-pass")), upload_ticket: !!cfg.requireTicket, max_copies: maxWant }, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label, backup_ok: backupQualifies(p, now()).ok, standby: standby(p) })), copies: { target: maxWant, second_copy: ops.second_copy, second_copy_off_for: ops.second_copy_off_for }, audits: { cycle_days: cycleDays, sample_rate: sampleRate, concurrency, requests_per_place_per_day: requestsPerDay, last_pass: lastPass }, kem_pub: b64(cfg.kemPub), sig_pub: b64(signer.pub), sig_keys: ring.toJSON().keys, rotations: ring.rotations });
+      if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, features: { consent: true, sharing: allow.share, owners: allow.owners, trash: await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "trash"), links: allow.links && allow.share && (await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "link-pass")), drops: allow.links && allow.share && (await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "drop-pass")), upload_ticket: !!cfg.requireTicket, max_copies: maxWant }, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label, backup_ok: backupQualifies(p, now()).ok, standby: standby(p) })), copies: { target: maxWant, second_copy: ops.second_copy, second_copy_off_for: ops.second_copy_off_for }, audits: { cycle_days: cycleDays, sample_rate: sampleRate, concurrency, requests_per_place_per_day: requestsPerDay, last_pass: lastPass }, kem_pub: b64(cfg.kemPub), sig_pub: b64(signer.pub), sig_keys: ring.toJSON().keys, rotations: ring.rotations });
       // The VP server reads a person's notices for their Inbox with its own token (hash
       // configured here, never the token), only after its own sign-in check for that person.
       if (req.method === "GET" && seg[2] === "notices" && seg[3] && req.headers["x-tip-vault-relay"] != null) {
@@ -1193,6 +1330,17 @@ export async function createCoordinator(cfg) {
         }
         throw HTTPError(404, "Not found.");
       }
+      // Request links (SPEC section 22), for their owner.
+      if (url.pathname === "/v1/coord/drop-requests") {
+        rateLimit("drops|" + v.tipId, cfg.linkMakePerMinute ?? 30);
+        if (req.method === "POST") return send(200, await dropRequestReq(v.tipId, v.devicePub, parseCertHeader(req.headers["x-tip-vault-cert"]), parseBody(body).statement));
+        if (req.method === "GET") return send(200, { requests: repo.drops.requestsOf(v.tipId).map((d) => ({ ...dropView(d), state: dropState(d) })) });
+      }
+      if (url.pathname === "/v1/coord/drops" && req.method === "GET") {
+        const t = now();
+        return send(200, { uploads: repo.drops.waitingFor(v.tipId, t - QUARANTINE_MS).map((u) => ({ object_id: u.object_id, request_id: u.request_id, place_id: u.place_id, stored_len: u.stored_len, waiting_at: u.waiting_at, expires_at: u.expires_at, title: repo.drops.getRequest(u.request_id)?.title ?? "", folder_id: repo.drops.getRequest(u.request_id)?.folder_id ?? null })) });
+      }
+      if (seg[2] === "drops" && seg.length === 4 && req.method === "POST") return send(200, await dropSettleReq(v.tipId, seg[3], parseBody(body).op));
       if (url.pathname === "/v1/coord/links") {
         rateLimit("links|" + v.tipId, cfg.linkMakePerMinute ?? 30);
         if (req.method === "POST") return send(200, await linkStatementReq(v.tipId, v.devicePub, parseBody(body).statement));
