@@ -235,7 +235,7 @@ export function createObjectStore(backend, { stagingDir, hotBelowBytes = 128 * 1
     async getTombstone(id) { return getJson(K.tomb(safeId(id))); },
     async putTombstone(id, t) { await putJson(K.tomb(safeId(id)), t); },
     async deleteTombstone(id) { await backend.del(K.tomb(safeId(id))); },
-    async usedBytes(tipId) { return ix.ownerObjects(tipId).reduce((a, e) => a + e.bytes, 0); },
+    async usedBytes(tipId) { return ix.chargedBytes(tipId); },
     async exists(id) { return !!(await this.getMeta(id)); },
   };
 }

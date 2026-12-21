@@ -67,6 +67,8 @@ services:
       VAULT_LINKS: "${VAULT_LINKS:-off}"
       # Comments on files (SPEC section 23): off unless "on".
       VAULT_COMMENTS: "${VAULT_COMMENTS:-off}"
+      # Shared folder editors (SPEC section 19): off unless "on".
+      VAULT_FOLDER_EDITORS: "${VAULT_FOLDER_EDITORS:-off}"
       VAULT_NOTIFY_URL: "${VAULT_NOTIFY_URL:-}"
       VAULT_NOTIFY_TOKEN: "${VAULT_NOTIFY_TOKEN:-}"
       VAULT_TRUST_CF_IP: "${VAULT_TRUST_CF_IP:-off}"
