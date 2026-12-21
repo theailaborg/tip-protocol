@@ -1379,6 +1379,10 @@ const BACKFILL_INTERVAL_MS = 5000;
 // carried in certificates, so every node crosses it at the same point. Set at
 // release to a round reached after every node runs the release; never means off.
 const DETERMINISTIC_COMMIT_ACTIVATION_ROUND = Number.MAX_SAFE_INTEGER;
+// From the same round an acker signs a batch only if the batch's time is at most this far
+// ahead of its own clock. No lower bound: a resent or late batch keeps its time, and anchor
+// time never moves back.
+const BATCH_TIME_MAX_AHEAD_MS = 5000;
 // A node with TIP_API_ENDPOINT announces it on chain once it is ready, retrying
 // until the chain shows it: first after a minute, doubling up to every 10 minutes.
 const ENDPOINT_ANNOUNCE_RETRY_FIRST_MS = 60 * 1000;
@@ -1475,6 +1479,7 @@ module.exports = {
   BACKFILL_AFTER_MS,
   BACKFILL_INTERVAL_MS,
   DETERMINISTIC_COMMIT_ACTIVATION_ROUND,
+  BATCH_TIME_MAX_AHEAD_MS,
   ENDPOINT_ANNOUNCE_RETRY_FIRST_MS,
   ENDPOINT_ANNOUNCE_RETRY_MAX_MS,
   KEY_ROTATION_MAX_LEAD_MS,

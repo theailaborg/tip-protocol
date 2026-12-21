@@ -30,7 +30,7 @@ const { nowMs } = require("../../../shared/time");
 const { safeSetInterval } = require("../safe-timer");
 
 const { CONSENSUS } = require("../../../shared/protocol-constants");
-const { SNAPSHOT_INSTALL_MARKER_KEY, BATCH_TX_SOFT_CAP } = require("../../../shared/constants");
+const { SNAPSHOT_INSTALL_MARKER_KEY, BATCH_TX_SOFT_CAP, BATCH_TIME_MAX_AHEAD_MS } = require("../../../shared/constants");
 const { requeueActive } = require("./sealed-requeue-gate");
 const {
   createBatch, verifyBatch,
@@ -248,6 +248,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // activation): a parent of the wrong round, twice, two of one author,
     // short of a quorum, or more parents than nodes.
     batches_rejected_parents: 0,
+    // Peer batches not signed because their time is missing or too far ahead of this node's clock.
+    batches_rejected_time: 0,
     // Peer batches held until every parent they name is stored, released,
     // and dropped (too far ahead, or the bounded hold is full).
     batches_parked_parents: 0,
@@ -1013,6 +1015,12 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // by gossip, the back-fill or catch-up sync); this node never fetches on a
     // batch's word. Nothing is recorded in votes_seen until the batch passes.
     if (parentsBoundAt(batch.round)) {
+      const t = batch.created_at;
+      if (!Number.isSafeInteger(t) || t <= 0 || t > nowMs() + BATCH_TIME_MAX_AHEAD_MS) {
+        _metrics.batches_rejected_time++;
+        log.warn(`Round ${_currentRound}: rejected batch from ${batch.author_node_id} round ${batch.round}: time ${t} is missing or more than ${BATCH_TIME_MAX_AHEAD_MS} ms ahead`);
+        return;
+      }
       const pc = _batchParentsCheck(batch);
       if (pc.error) {
         _metrics.batches_rejected_parents++;

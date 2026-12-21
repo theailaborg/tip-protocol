@@ -412,6 +412,7 @@ function narwhalSection(s) {
     counter("tip_narwhal_certs_rejected_parents_total", "Peer certs refused for referencing fewer than a quorum of the previous round's committee (deterministic commit rule)", nm.certs_rejected_parents),
     counter("tip_narwhal_seals_waiting_parents_total", "Own batches held because fewer than a quorum of previous-round committee parents were stored", nm.seals_waiting_parents),
     counter("tip_narwhal_batches_rejected_parents_total", "Peer batches not signed: their parent set would not form a valid certificate (deterministic commit rule)", nm.batches_rejected_parents),
+    counter("tip_narwhal_batches_rejected_time_total", "Peer batches not signed: time missing or too far ahead of this node's clock (deterministic commit rule)", nm.batches_rejected_time),
     counter("tip_narwhal_batches_parked_parents_total", "Peer batches held until every parent they name is stored (deterministic commit rule)", nm.batches_parked_parents),
     counter("tip_narwhal_pending_certs_pruned_total", "Stale parked certs dropped by §2 GC on round advance", nm.pending_certs_pruned),
     counter("tip_narwhal_equivocation_refused_total", "§1 equivocation attempts refused (vote-digest mismatch)", nm.equivocation_refused),

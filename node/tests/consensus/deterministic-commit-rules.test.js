@@ -474,3 +474,27 @@ describe("committee from the round before the activation", () => {
     expect(before).not.toContain(NODES[3]);
   });
 });
+
+describe("presence from the binding round", () => {
+  const X = "tip://node/x";   // acks, never authors
+
+  function credited(activation) {
+    if (activation == null) delete process.env[ENV]; else process.env[ENV] = String(activation);
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b } = makeBullshark(dag);
+    const byRound = fullDag(12);
+    for (const certs of byRound) for (const c of certs) c.acknowledgments = [{ acker_node_id: NODES[1] }, { acker_node_id: X }];
+    feed(dag, b, byRound);
+    return new Set(dag.getRotationParticipation(0).map((p) => p.node_id));
+  }
+
+  test("a node that only acked earns no presence (which acks a certificate carries is its author's choice)", () => {
+    const got = credited(1);
+    expect(got.has(X)).toBe(false);
+    for (const n of NODES) expect(got.has(n)).toBe(true);
+  });
+
+  test("before the activation an acker still earns presence (old rule unchanged)", () => {
+    expect(credited(null).has(X)).toBe(true);
+  });
+});

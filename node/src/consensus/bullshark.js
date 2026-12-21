@@ -25,7 +25,7 @@
 
 "use strict";
 
-const { computeQuorum } = require("./certificate");
+const { computeQuorum, parentsBoundAt } = require("./certificate");
 const { buildRotationTx } = require("./rotation-coordinator");
 const { computeStateMerkleRoot, computeTxsMerkleRoot } = require("./state-root");
 const { CONSENSUS } = require("../../../shared/protocol-constants");
@@ -739,6 +739,9 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
           let seen = seenByRotation.get(certRotation);
           if (!seen) { seen = new Set(); seenByRotation.set(certRotation, seen); }
           if (cert.author_node_id) seen.add(cert.author_node_id);
+          // From the binding round acks are proof only: which quorum a certificate carries is
+          // its author's choice, so presence counts authors (every node's tally stays the same).
+          if (parentsBoundAt(cert.round)) continue;
           for (const ack of (cert.acknowledgments || [])) {
             if (ack && ack.acker_node_id) seen.add(ack.acker_node_id);
           }
