@@ -1469,7 +1469,12 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     const from = Math.max(1, _currentRound - _rehydrateWindowRounds());
     let found = 0;
     try {
-      for (let r = from; r < _currentRound; r++) {
+      // Up to and including the current round: from the deterministic-commit
+      // activation the join cap can start a node on the round of its own last
+      // certificate (sealed, but that round never reached a quorum here). If
+      // no later certificate names it, the requeue is the only way its txs
+      // commit.
+      for (let r = from; r <= _currentRound; r++) {
         const cert = dag.getCertificateByAuthorRound(nodeId, r);
         if (!cert || _sealedAwaiting.has(cert.hash)) continue;
         const txs = (cert.batch && cert.batch.txs) || [];
@@ -1483,7 +1488,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       return;
     }
     _metrics.sealed_rehydrated += found;
-    if (found > 0) log.info(`Sealed recovery: tracking ${found} own certificate(s) from rounds ${from}..${_currentRound - 1} with uncommitted txs`);
+    if (found > 0) log.info(`Sealed recovery: tracking ${found} own certificate(s) from rounds ${from}..${_currentRound} with uncommitted txs`);
   }
 
   /** A tx is settled once it is committed or explicitly rejected. */
