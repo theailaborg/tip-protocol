@@ -39,7 +39,8 @@ const { nowMs } = require(path.join(SHARED, "time"));
 const { CONSENSUS } = require(path.join(SHARED, "protocol-constants"));
 const { thresholds } = require(path.join(SHARED, "quorum"));
 const { encode, decode } = require(path.join(SRC, "network", "proto"));
-const { serializeCertificate, deserializeCertificate } = require(path.join(SRC, "consensus", "certificate-codec"));
+const { serializeCertificate, deserializeCertificate, serializeBatch, deserializeBatch, serializeBatchAck, deserializeBatchAck } = require(path.join(SRC, "consensus", "certificate-codec"));
+const certificateMod = require(path.join(SRC, "consensus", "certificate"));
 const { historyDigest } = require(path.join(SRC, "consensus", "history-digest"));
 const { buildRotationTx } = require(path.join(SRC, "consensus", "rotation-coordinator"));
 const { parentQuorumRefusal } = require(path.join(SRC, "consensus", "parent-quorum"));
@@ -51,16 +52,22 @@ const START_MS = Date.UTC(2026, 11, 20, 12, 0, 0);
 const SCENARIOS = [
   "normal", "far", "oneway", "cutoff_replay", "cutoff_sync", "cutoff_snapshot",
   "restart_one", "restart_all", "crash", "byz_withhold", "byz_short", "rotation", "heavy", "suppress",
+  "byz_equivocate",
 ];
-// Not part of the pass set: a Byzantine node that gossips rewritten
-// certificates and serves its own originals to catch-up pulls, so two valid
-// certificates exist for one author and round (acks sign the batch, not the
-// parents). Run by the sweep to measure, see the PR's risk list.
-// "suppress" (in the pass set): a network that holds every wave's leader
-// certificate back (8 ticks) for 70 rounds, so hardly an anchor gathers V
-// votes, then releases it: the rule must resume (no anchor is possible while
-// it lasts, so the stall limit there is the suppression plus 20 rounds).
-const EXTRA_SCENARIOS = ["byz_equivocate"];
+// byz_equivocate (in the pass set): a Byzantine committee member that, from
+// the round before the activation, sends two different batches for one round
+// (another parent set, or other records) to two halves of the honest nodes,
+// and sometimes both to one node; from the activation it also sends the half
+// that got the other batch its certificate rewritten onto the other parent
+// set with the same acks (the hole acks over the bare batch left open); it
+// seals the other batch too if its half alone acks it to a quorum, withholds
+// its certificate from some nodes, and answers catch-up pulls with what it
+// holds. byz_collude (seven nodes, f = 2): the same, plus a second Byzantine
+// member that acks both batches of every round.
+// Measured, not in the pass set: byz_equivocate_early runs the rewritten
+// certificates from two rounds before the activation, where main's rule
+// still applies and acks still do not cover the parents.
+const EXTRA_SCENARIOS = ["byz_collude", "byz_equivocate_early"];
 
 function rng(seed) {
   let a = seed >>> 0;
@@ -118,6 +125,195 @@ function byzantineTransform(cluster, byzIdx, mode, activation) {
     return out;
   };
 }
+
+/**
+ * The equivocating member (see byz_equivocate above). Every honest node that
+ * acks two different batches of the adversary for one round is reported
+ * (an honest acker must never do it).
+ */
+function equivocator(cluster, byzIdx, { colluderIdx = null, rand, fromRound, forgeFrom }) {
+  const all = cluster.all;
+  const kp = all[byzIdx];
+  const node = () => cluster.nodes[byzIdx];
+  const honest = all.map((m, i) => i).filter(i => i !== byzIdx && i !== colluderIdx);
+  const st = {
+    rounds: 0, conflicting_batches: 0, both_to_one: 0, forged_certs: 0, other_certs_sealed: 0,
+    withheld: 0, acks_seen: 0, honest_double_acks: [],
+  };
+  const split = new Map();          // round -> Set of honest indices in the second half
+  const variants = new Map();       // round -> { orig, alt, origHash, altHash, altParents }
+  const acksFor = new Map();        // batch hash -> Map(acker -> ack)
+  const ackedBy = new Map();        // `${round}|${acker}` -> batch hash
+  const renamed = new Map();        // own original cert hash -> rewritten (forged chain)
+  const out = new Map();            // `${origBuf id}|${to}` -> buf
+  const roundOfHash = new Map();
+  const sealedAlt = new Set();
+  let bufSeq = 0;
+  const bufId = new WeakMap();
+  const idOf = (b) => { if (!bufId.has(b)) bufId.set(b, ++bufSeq); return bufId.get(b); };
+  const indexOfId = (id) => all.findIndex(m => m.nodeId === id);
+
+  function halves(round) {
+    if (!split.has(round)) {
+      const second = new Set();
+      for (const i of honest) if (rand() < 0.5) second.add(i);
+      if (second.size === 0) second.add(honest[Math.floor(rand() * honest.length)]);
+      if (second.size === honest.length) second.delete(honest[0]);
+      split.set(round, second);
+      st.rounds++;
+    }
+    return split.get(round);
+  }
+
+  function leaderAt(n, round) {
+    const committee = n.getCommittee(round);
+    return committee[Math.floor((round - 1) / 2) % committee.length];
+  }
+
+  /** The other batch for this round: another parent set where it can, else other records. */
+  function otherBatch(batch) {
+    const n = node();
+    const bound = certificateMod.parentsBoundAt(batch.round);
+    let parents = bound ? [...(batch.parent_hashes || [])] : null;
+    let txs = batch.txs || [];
+    let changed = false;
+    if (bound && parents.length > 0) {
+      const q = thresholds(n.getCommittee(batch.round - 1).length).Q;
+      if (parents.length - 1 >= q) {
+        // At a vote round drop the anchor (a vote that counts on one half only).
+        let drop = null;
+        if (batch.round % 2 === 0) {
+          const anchor = n.dag.getCertificateByAuthorRound(leaderAt(n, batch.round - 1), batch.round - 1);
+          if (anchor && parents.includes(anchor.hash)) drop = anchor.hash;
+        }
+        if (!drop) {
+          const others = parents.filter(h => { const c = n.dag.getCertificate(h); return !c || c.author_node_id !== kp.nodeId; });
+          if (others.length) drop = others[Math.floor(rand() * others.length)];
+        }
+        if (drop) { parents = parents.filter(h => h !== drop); changed = true; }
+      }
+    }
+    if (!changed) {
+      if (txs.length > 0) txs = txs.slice(0, txs.length - 1);
+      else txs = [endpointTxFor(cluster, byzIdx)];
+    }
+    const alt = { round: batch.round, author_node_id: kp.nodeId, txs, hash: null, signature: null };
+    if (bound) alt.parent_hashes = [...parents].sort();
+    alt.hash = certificateMod.batchHashOf(alt.round, alt.author_node_id, alt.txs, alt.parent_hashes, bound);
+    alt.signature = mldsaSign(alt.hash, kp.privateKey);
+    return alt;
+  }
+
+  function ackBuf(ack) { return encode("BatchAck", serializeBatchAck(ack)); }
+
+  function noteAck(ack) {
+    const r = roundOfHash.get(ack.batch_hash);
+    if (r === undefined) return;
+    st.acks_seen++;
+    if (!acksFor.has(ack.batch_hash)) acksFor.set(ack.batch_hash, new Map());
+    acksFor.get(ack.batch_hash).set(ack.acker_node_id, ack);
+    const ai = indexOfId(ack.acker_node_id);
+    if (ai >= 0 && ai !== byzIdx && ai !== colluderIdx) {
+      const k = `${r}|${ack.acker_node_id}`;
+      const prev = ackedBy.get(k);
+      if (prev && prev !== ack.batch_hash) st.honest_double_acks.push({ round: r, acker: ai });
+      ackedBy.set(k, ack.batch_hash);
+    }
+    trySealOther(r);
+  }
+
+  // The other batch acked to a quorum by its half (and the colluder): seal it
+  // and send it to that half.
+  function trySealOther(r) {
+    const v = variants.get(r);
+    if (!v || sealedAlt.has(r)) return;
+    const n = node();
+    const committee = new Set(n.getCommittee(r));
+    const acks = [...(acksFor.get(v.altHash) || new Map()).values()].filter(a => committee.has(a.acker_node_id));
+    if (acks.length < thresholds(committee.size).Q) return;
+    sealedAlt.add(r);
+    const parents = v.alt.parent_hashes || n.dag.getCertificatesByRound(r - 1).map(c => c.hash);
+    let cert;
+    try { cert = certificateMod.createCertificate(r, kp.nodeId, v.alt, acks, parents, kp.privateKey); } catch { return; }
+    st.other_certs_sealed++;
+    const buf = encode("Certificate", serializeCertificate(cert));
+    for (const i of halves(r)) cluster.inject(byzIdx, i, "certificates", buf);
+  }
+
+  // Every ack the Byzantine node receives (direct stream or gossip).
+  cluster.setTap(byzIdx, (channel, buf) => {
+    if (channel !== "consensus" && !String(channel).includes("consensus-ack/")) return;
+    try { noteAck(deserializeBatchAck(decode("BatchAck", buf))); } catch { /* not an ack */ }
+  });
+
+  // The colluder acks every batch of the Byzantine author it hears of.
+  function colludeAck(batch) {
+    if (colluderIdx == null) return;
+    const c = all[colluderIdx];
+    const ack = certificateMod.createBatchAck(batch.hash, c.nodeId, nowMs(), c.privateKey);
+    noteAck(ack);
+    if (batch.hash === variants.get(batch.round)?.origHash) cluster.inject(colluderIdx, byzIdx, "consensus", ackBuf(ack));
+  }
+
+  const transform = (topic, buf, toId) => {
+    const to = indexOfId(toId);
+    const key = `${idOf(buf)}|${to}`;
+    if (out.has(key)) return out.get(key);
+    let res = buf;
+    if (topic === "mempool") {
+      let batch = null;
+      try { batch = deserializeBatch(decode("Batch", buf)); } catch { batch = null; }
+      if (batch && batch.author_node_id === kp.nodeId && batch.round >= fromRound && to !== colluderIdx) {
+        let v = variants.get(batch.round);
+        if (!v || v.origHash !== batch.hash) {
+          const alt = otherBatch(batch);
+          v = { orig: batch, alt, origHash: batch.hash, altHash: alt.hash, altBuf: encode("Batch", serializeBatch(alt)) };
+          variants.set(batch.round, v);
+          roundOfHash.set(batch.hash, batch.round);
+          roundOfHash.set(alt.hash, batch.round);
+          st.conflicting_batches++;
+          colludeAck(batch);
+          colludeAck(alt);
+          // Both batches to one node of the first half, a moment later.
+          const first = honest.filter(i => !halves(batch.round).has(i));
+          if (first.length && rand() < 0.5) {
+            const i = first[Math.floor(rand() * first.length)];
+            cluster.inject(byzIdx, i, "mempool", v.altBuf);
+            st.both_to_one++;
+          }
+        }
+        if (halves(batch.round).has(to)) res = v.altBuf;
+      }
+    } else if (topic === "certificates") {
+      let cert = null;
+      try { cert = deserializeCertificate(decode("Certificate", buf)); } catch { cert = null; }
+      if (cert && cert.author_node_id === kp.nodeId && cert.round >= fromRound && to !== colluderIdx) {
+        if (rand() < 0.2) { st.withheld++; res = null; }
+        else if (halves(cert.round).has(to)) {
+          const v = variants.get(cert.round);
+          if (sealedAlt.has(cert.round)) {
+            res = null;   // that half has the other batch's certificate
+          } else if (cert.round >= forgeFrom) {
+            // The old hole: the same acks under the other parent set.
+            const parents = (v && v.alt.parent_hashes) ? v.alt.parent_hashes
+              : (cert.parent_hashes || []).map(h => renamed.get(h) || h).slice(0, Math.max(1, (cert.parent_hashes || []).length - 1));
+            const forged = reforge(cert, parents.map(h => renamed.get(h) || h), kp.privateKey);
+            renamed.set(cert.hash, forged.hash);
+            st.forged_certs++;
+            res = encode("Certificate", serializeCertificate(forged));
+          }
+        }
+      }
+    }
+    out.set(key, res);
+    if (out.size > 200000) out.clear();
+    return res;
+  };
+  cluster.setTransform(byzIdx, transform);
+  return st;
+}
+
+function endpointTxFor(cluster, i) { return endpointTx(cluster, i); }
 
 // ── committee rotation through a real COMMITTEE_ROTATION record ────────────────
 
@@ -223,12 +419,20 @@ async function runScenario(name, o = {}) {
   if (name === "far") for (let i = 0; i < N; i++) if (i !== VICTIM) { cluster.setDelay(VICTIM, i, 1); cluster.setDelay(i, VICTIM, 1); }
   if (name === "oneway") cluster.setDelay(1, 0, 3);
   if (name === "crash") { /* from round R - 6, see below */ }
-  if (name === "byz_withhold" || name === "byz_short" || name === "byz_equivocate") {
+  if (name === "byz_withhold" || name === "byz_short") {
     excluded.add(VICTIM);
     cluster.setTransform(VICTIM, byzantineTransform(cluster, VICTIM, name === "byz_short" ? "short" : "withhold", R));
-    // It answers no catch-up pull (it would hand out its own originals, a
-    // second certificate for the same round), except when equivocating.
-    if (name !== "byz_equivocate") cluster.silenceSync(VICTIM);
+    // It answers no catch-up pull (it would hand out its own originals).
+    cluster.silenceSync(VICTIM);
+  }
+  let byz = null;
+  if (name === "byz_equivocate" || name === "byz_collude" || name === "byz_equivocate_early") {
+    excluded.add(VICTIM);
+    const colluderIdx = name === "byz_collude" ? N - 2 : null;
+    if (colluderIdx != null) excluded.add(colluderIdx);
+    byz = equivocator(cluster, VICTIM, {
+      colluderIdx, rand, fromRound: R - 2, forgeFrom: name === "byz_equivocate_early" ? R - 2 : R,
+    });
   }
   // Message jitter: one in five messages a tick late, so arrival orders differ by node.
   // Drawn per message (edge, tick, n-th on the edge), not from the shared stream, so
@@ -479,6 +683,20 @@ async function runScenario(name, o = {}) {
       if (bad.length > 0) fail("certs", { node: honest[k], missing_referenced: bad.length, first: { round: bad[0].round, author: bad[0].author_node_id.slice(-4) } });
     }
     info.honest_certs_unreferenced_missing = unreferencedMissing;
+    // Honest certificates no stored certificate names (left out of every
+    // later parent set; their records commit only through the sealed requeue).
+    {
+      const refAll = new Set();
+      for (const c of sets[0].values()) for (const h of c.parent_hashes || []) refAll.add(h);
+      let orphaned = 0, total = 0;
+      for (const c of sets[0].values()) {
+        if (c.round < R || !honestIds.has(c.author_node_id)) continue;
+        total++;
+        if (!refAll.has(c.hash)) orphaned++;
+      }
+      info.honest_certs = total;
+      info.honest_certs_orphaned = orphaned;
+    }
 
     // ── txs ──
     let lost = 0;
@@ -541,8 +759,15 @@ async function runScenario(name, o = {}) {
       if (new Set(comm).size !== 1) fail("rotation", comm);
     }
 
+    // ── equivocation ──
+    if (byz) {
+      info.byz = { ...byz, honest_double_acks: byz.honest_double_acks.length };
+      if (byz.honest_double_acks.length > 0) fail("equivocation", { honest_double_acks: byz.honest_double_acks.slice(0, 3) });
+      if (byz.conflicting_batches === 0) fail("equivocation", "the adversary never sent conflicting batches");
+    }
+
     info.exclusions = [...new Set(exclusions.map(e => e.why))];
-    return { name, seed, nodeCount: N, ok: failures.length === 0, failures, info };
+    return { name, seed, nodeCount: N, ok: failures.length === 0, failures, info, cluster: o.keep ? cluster : undefined };
   } finally {
     if (!o.keep) cluster.stop();
     if (dbDir && !o.keep) { try { fs.rmSync(dbDir, { recursive: true, force: true }); } catch { /* best effort */ } }

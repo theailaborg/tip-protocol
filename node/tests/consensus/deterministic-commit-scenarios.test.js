@@ -5,9 +5,11 @@
  * waves: normal, a far node, a one-way link, a node cut off and back by
  * certificate replay, by catch-up pull and by snapshot install, a restart
  * mid-wave, a whole-cluster restart, a crashed node, a node that withholds
- * votes, a node that sends certificates short of parents, committee rotations
- * committed before and after the activation, and heavy load. The pass
- * criteria are in tests/helpers/det-scenarios.js.
+ * votes, a node that sends certificates short of parents, a node that
+ * equivocates (two batches per round, certificates rewritten onto other
+ * parents, withheld certificates), committee rotations committed before and
+ * after the activation, and heavy load. The pass criteria are in
+ * tests/helpers/det-scenarios.js.
  *
  * Default: seed 1. The seed sweep (scripts/det-commit-sweep.sh) runs
  * this file with DET_SEED_FROM / DET_SEED_TO / DET_SCENARIOS / DET_NODES and

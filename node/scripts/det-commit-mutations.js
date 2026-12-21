@@ -36,6 +36,8 @@ const UNIT = [
   "tests/consensus/rotation-lead-after-activation",
   "tests/consensus/peer-sync",
   "tests/consensus/shadow-decide",
+  "tests/consensus/certificate-parents-bound",
+  "tests/consensus/cert-gate",
 ];
 const SCEN = "tests/consensus/deterministic-commit-scenarios";
 const MIXED = "tests/consensus/deterministic-commit-versions";
@@ -43,6 +45,7 @@ const MIXED = "tests/consensus/deterministic-commit-versions";
 const B = "node/src/consensus/bullshark.js";
 const N = "node/src/consensus/narwhal.js";
 const D = "node/src/consensus/deterministic-commit.js";
+const CE = "node/src/consensus/certificate.js";
 
 // [id, description, file, find, replace, extra suites]
 const MUTATIONS = [
@@ -78,7 +81,7 @@ const MUTATIONS = [
     "    if (!det && _lastCommittedRound >= 2 * activationWave() + 2) return;\n", "\n"],
   ["round-rules-at-rstar", "round rules start at R*, not R* - 1", N, "const _roundRulesAt = (r) => activeAtRound(r + 1);", "const _roundRulesAt = (r) => activeAtRound(r);"],
   ["round-rules-early", "round rules on before the activation (sensitivity)", N, "const _roundRulesAt = (r) => activeAtRound(r + 1);", "const _roundRulesAt = (r) => true;", ["mixed"]],
-  ["seal-no-parents", "own certificate sealed without a parent quorum", N, "      if (backers.size < quorumSize(parentCommittee.size)) {", "      if (false) {"],
+  ["seal-no-parents", "own batch made (and sealed) without a parent quorum", N, "    if (backers < quorumSize(parentCommittee.size)) return null;", "    if (false) return null;"],
   ["count-outsiders", "round quorum counts outsiders and leftovers", N,
     "    if (!_roundRulesAt(_currentRound)) return _roundCertificates.size;", "    return _roundCertificates.size;"],
   ["no-reload", "round set not reloaded on advance (#369)", N, "    if (!_roundRulesAt(_currentRound)) return;\n    for (const [author, c] of _roundCertificates) {", "    return;\n    for (const [author, c] of _roundCertificates) {"],
@@ -88,12 +91,25 @@ const MUTATIONS = [
   ["bootstrap-replay", "bootstrap sync replays by round under the rule", "node/src/consensus/peer-sync.js",
     "} else if (activeAtRound(result.toRound) && typeof bullshark.driveCommit === \"function\") {", "} else if (false) {"],
   ["seal-filter-off", "proposer references certificates that fail the parent rule", N,
-    "      parentCerts = parentCerts.filter(p => parentQuorumRefusal(p, {", "      parentCerts = parentCerts.filter(p => true || parentQuorumRefusal(p, {"],
+    "      if (parentQuorumRefusal(p, { getCertificate: (h) => dag.getCertificate(h), committeeAt: _getCommittee }) !== null) continue;", "      if (false) continue;"],
   ["anchor-parents-off", "decider accepts an anchor short of a parent quorum", B, "      requireParentQuorum: true,\n", "      requireParentQuorum: false,\n"],
   ["window-extension-off", "no decision past the window when nothing inside it commits", B, "      extendWindow: (anchorHash, w) => _chainIsRotationFree(anchorHash, w),\n", "\n"],
   ["window-extension-ungated", "past the window even when the chain commits a rotation", B, "        if (eff < earliestCommit + CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS) continue;\n        return false;", "        continue;"],
   ["park-no-gap", "a parked decided anchor hides its gap from the back-fill", B, "      _pendingAnchorCommit = { voteRound, anchorCert: leaderCert, missingHashes, timer, missingMinRound, parkedAt: nowMs(), det: true };", "      _pendingAnchorCommit = { voteRound, anchorCert: leaderCert, missingHashes, timer, det: true };"],
   ["restart-below-too", "restart also marks every certificate below the last old-rule anchor", B, "    _rebuildOrdered(anchor);\n    _lastCommittedRound = resumeRound;", "    _rebuildOrdered(anchor);\n    if (!underRule) for (let r = 1; r <= anchor.round; r++) for (const c of dag.getCertificatesByRound(r)) _orderedCertHashes.add(c.hash);\n    _lastCommittedRound = resumeRound;"],
+  // Acks bind the parent set (certificate equivocation).
+  ["parent-digest-off", "the bound batch hash leaves the parents out (acks do not cover them)", CE,
+    "return shake256(`batchp:${round}:${authorNodeId}:${_txIdsOf(txs)}:${parentsDigest(parentHashes)}`);", "return shake256(`batchp:${round}:${authorNodeId}:${_txIdsOf(txs)}:`);"],
+  ["receiver-match-off", "a receiver checks the batch signature, not that its hash covers the certificate's parents", CE,
+    "  const batchResult = batchVerified ? _verifyBatchHash(cert.batch, hashOpts) : verifyBatch(cert.batch, authorKey, hashOpts);",
+    "  const batchResult = bound ? { valid: mldsaVerify(cert.batch.hash, cert.batch.signature, authorKey) } : (batchVerified ? _verifyBatchHash(cert.batch, hashOpts) : verifyBatch(cert.batch, authorKey, hashOpts));"],
+  ["double-ack", "an acker signs a second batch for one (round, author)", N, "      if (priorVote.batch_hash !== batch.hash) {", "      if (false && priorVote.batch_hash !== batch.hash) {"],
+  ["format-early", "parents bound one round early (from R* - 1)", CE, "function parentsBoundAt(round) {\n  return activeAtRound(round);", "function parentsBoundAt(round) {\n  return activeAtRound(Number(round) + 1);", ["mixed"]],
+  ["format-late", "parents bound one round late (from R* + 1)", CE, "function parentsBoundAt(round) {\n  return activeAtRound(round);", "function parentsBoundAt(round) {\n  return activeAtRound(Number(round) - 1);"],
+  ["acker-parents-off", "an acker signs a batch without checking its parents", N, "    if (parentsBoundAt(batch.round)) {\n      const pc = _batchParentsCheck(batch);", "    if (false) {\n      const pc = _batchParentsCheck(batch);"],
+  ["acker-no-hold", "an acker signs a batch whose parents it does not hold", N, "      if (pc.missing) {\n        _parkBatchForParents(batch, data, pc.missing);\n        return;\n      }", "      if (false) {\n        _parkBatchForParents(batch, data, pc.missing);\n        return;\n      }"],
+  ["restart-new-batch", "after a restart a node signs a new batch for the same round", N, "      if (kept) return _sendOwnBatch(kept, true);", "      if (false) return _sendOwnBatch(kept, true);"],
+  ["parent-wait-off", "no wait for a member still producing", N, "      if (_parentWaitRound !== _currentRound && _lateParentAuthors(_currentRound, parents).length > 0) {", "      if (false) {"],
 ];
 
 function jest(suites, env = {}) {
