@@ -75,6 +75,9 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     } finally { F.wipeContext(ctx); }
   }
 
+  // Give up this device's own upload that never finished, at one place (place feature
+  // "upload-abort"): its upload slot and bytes are freed at once.
+  const abortUpload = ({ place, id }) => call(place, "POST", `/v1/vault/objects/${id}/abort`, {});
   async function meta(place, id) { return call(place, "GET", `/v1/vault/objects/${id}`); }
 
   // Download and open from one place. Works from any single place on its own.
@@ -829,26 +832,6 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   // restores it (SPEC sections 13a and 19). Same changes as trash and restore.
   const payerTrash = ({ coord, id }) => propose({ coord, id, ops: [{ op: "trash" }], retries: 0 });
   const payerRestore = ({ coord, id }) => propose({ coord, id, ops: [{ op: "restore" }], retries: 0 });
-  // The creator of a file its payer moved to Trash keeps it at their own cost: out of Trash,
-  // billed to the creator from now (their room and standing apply), and taken back from
-  // everyone else (the folder's owner and people), so it leaves the shared folder. Returns
-  // { kept, taken: [TIP-ID], failed: [{ to, error }] }.
-  async function keepAtMyCost({ coord, places, id, identity }) {
-    const kept = await propose({ coord, id, ops: [{ op: "keep" }], retries: 0 });
-    const st = await status(coord, id);
-    const others = [...(st.file?.owners ?? []).map((x) => x.tip_id).filter((t) => t !== tipId).map((t) => ({ to: t, op: "remove-owner" })), ...(st.file?.readers ?? []).map((x) => ({ to: x.tip_id, op: "unshare" }))];
-    const taken = [], failed = [];
-    for (let i = 0; i < others.length; i += 7) {
-      const part = others.slice(i, i + 7);
-      try {
-        const cur = await status(coord, id);
-        const kids = part.flatMap((p) => lockOf(cur, p.to));
-        await withKeyAny(places, id, identity, async (ctx, mt) => propose({ coord, id, ...(await withHeader(part.map((p) => ({ op: p.op, to: p.to })), await newHeader(ctx, mt, { removeKids: kids }))), retries: 0 }));
-        taken.push(...part.map((p) => p.to));
-      } catch (e) { for (const p of part) failed.push({ to: p.to, error: e.message }); }
-    }
-    return { kept, taken, failed };
-  }
   // A file uploaded with a payer ticket names its payer in its history before it goes into the
   // folder (createFileEntry and addVersion do this by themselves).
   async function ensurePayer(coord, objectId) {
@@ -921,7 +904,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   const sharing = (coord) => call(coord, "GET", "/v1/coord/sharing");
   const setSharing = (coord, change) => call(coord, "POST", "/v1/coord/sharing", change);
 
-  return { uploadTicket, payerTrash, payerRestore, keepAtMyCost, call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, trash, askTrash, restore, askRestore, cancelRestore, ticket, createFolder, createFileEntry, itemName, renameItem, moveItem, addVersion, selectVersion, trashItem, restoreItem, children, spaceChanges, itemHistory, restorePlan, applyRestorePlan, shareFolder, inviteMember, setMemberRole, removeMember, rotateScopeKey, stopSharing, acceptFolder, leaveFolder, scopeWrap, scopes, allScopes, scopeItems, scopeKeyOf, memberScopeKey, scopeRing, itemKeyOf, scopedName, settleScope, settleAll, settleFile, createLink, revokeLink, links, addComment, removeComment, comments, commentCounts, createDropRequest, revokeDropRequest, dropRequests, waitingDrops, settleDrop, openDrop, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
+  return { uploadTicket, payerTrash, payerRestore, abortUpload, call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, trash, askTrash, restore, askRestore, cancelRestore, ticket, createFolder, createFileEntry, itemName, renameItem, moveItem, addVersion, selectVersion, trashItem, restoreItem, children, spaceChanges, itemHistory, restorePlan, applyRestorePlan, shareFolder, inviteMember, setMemberRole, removeMember, rotateScopeKey, stopSharing, acceptFolder, leaveFolder, scopeWrap, scopes, allScopes, scopeItems, scopeKeyOf, memberScopeKey, scopeRing, itemKeyOf, scopedName, settleScope, settleAll, settleFile, createLink, revokeLink, links, addComment, removeComment, comments, commentCounts, createDropRequest, revokeDropRequest, dropRequests, waitingDrops, settleDrop, openDrop, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
 }
 
 // A settle watermark store kept in a Storage (localStorage), one entry per person and shared

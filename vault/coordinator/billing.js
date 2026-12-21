@@ -24,6 +24,24 @@ const HTTPError = (status, message, extra = {}) => Object.assign(new Error(messa
 
 export { sha256hex, signStd, verifyStd };
 
+// VP's intake rules for one ledger entry (VP server/vault_billing.py _check_entry), so no entry
+// this service writes can ever be refused there and stall the usage push. Returns the name of
+// the first field VP would refuse, or null. ENTRY_SOURCES must match VP's list.
+export const OBJ_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+export const ENTRY_SOURCES = new Set(["register", "census", "history-delete", "tombstone", "billing-delete", "trash", "payer-delete"]);
+const intOk = (x, lo = 0, hi = 2 ** 53 - 1) => Number.isSafeInteger(x) && x >= lo && x <= hi;
+export function vpEntryProblem(e, nowMs, replayWindowMs = 10 * 60e3) {
+  if (!e || typeof e !== "object") return "entry is not an object";
+  if (!intOk(e.seq, 1)) return "seq";
+  if (!intOk(e.at_ms, 1_700_000_000_000, nowMs + replayWindowMs)) return "at_ms";
+  if (!TIP_ID_RE.test(String(e.tip_id ?? ""))) return "tip_id";
+  if (!OBJ_ID_RE.test(String(e.object_id ?? ""))) return "object_id";
+  if (e.kind !== "add" && e.kind !== "remove") return "kind";
+  if (!intOk(e.bytes)) return "bytes";
+  if (e.source != null && !ENTRY_SOURCES.has(e.source)) return "source";
+  return null;
+}
+
 // The size a file is billed at: the plaintext size the creator's receipt declares (`plain_len`)
 // when it fits the padded size, else the smallest plaintext size that pads to it (Padme).
 export function billedBytes(rb) {
@@ -79,7 +97,14 @@ export async function createBilling({ dir, now = () => Date.now(), signer, log =
       if (index.has(keyOf(object_id, kind))) return null;
       const add = index.get(keyOf(object_id, "add"));
       if (kind === "remove" && !add) return null;
-      const row = { seq: entries.length + 1, at_ms: kind === "remove" ? Math.max(at_ms, add.at_ms) : at_ms, tip_id: kind === "remove" ? add.tip_id : tip_id, object_id, kind, bytes: kind === "remove" ? add.bytes : bytes, source, plain_len_declared: kind === "remove" ? add.plain_len_declared : !!plain_len_declared };
+      // A date in a month already sent to VP moves to the start of the month after the last one
+      // sent, so a month VP holds a statement for never changes.
+      const sentEnd = Object.keys(push.months_sent).sort().map((m) => monthBounds(m)[1]).pop() ?? 0;
+      // (never past now: only months already over are sent, but a forced send may name this one).
+      const at = Math.max(kind === "remove" ? Math.max(at_ms, add.at_ms) : at_ms, Math.min(sentEnd, now()));
+      const row = { seq: entries.length + 1, at_ms: at, tip_id: kind === "remove" ? add.tip_id : tip_id, object_id, kind, bytes: kind === "remove" ? add.bytes : bytes, source, plain_len_declared: kind === "remove" ? add.plain_len_declared : !!plain_len_declared };
+      const why = vpEntryProblem(row, now());
+      if (why) { log("usage entry refused before writing", why, object_id); throw HTTPError(500, `A usage entry would be refused by VP (${why}).`); }
       await appendFile(ledgerFile, JSON.stringify(row) + "\n");
       entries.push(row); index.set(keyOf(object_id, kind), row);
       return row;

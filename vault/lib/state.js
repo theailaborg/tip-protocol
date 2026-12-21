@@ -250,9 +250,8 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
       case "restore": {
         if (!s.trash) bad("this file is not in Trash");
         if (b.at > s.trash.until - RESTORE_CUTOFF_MS) bad("it is too late to restore this file");
-        // Moved to Trash by its payer: only the payer restores it (the creator may keep it at
-        // their own cost instead, "keep"). Otherwise the creator, the file's payer, or a second
-        // owner approving another owner's waiting request.
+        // Moved to Trash by its payer: only the payer restores it. Otherwise the creator, the
+        // file's payer, or a second owner approving another owner's waiting request.
         if (payerTrashed(s) && actor !== s.payer) bad("the file's payer moved it to Trash; only the payer restores it");
         if (actor !== s.creator && !(s.payer && actor === s.payer)) {
           const r = s.restore;
@@ -289,18 +288,10 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
         if (!s.deletion || s.deleted) bad("no deletion is waiting");
         s.deletion = null; break;
       }
-      // The creator takes back a file its payer moved to Trash and pays for it from now on: out
-      // of Trash, no payer any more (SPEC section 19). The audit service moves the bill.
-      case "keep": {
-        if (actor !== s.creator || b.as != null) bad("only the creator keeps a file at their own cost");
-        if (!payerTrashed(s)) bad("only a file its payer moved to Trash is kept this way");
-        if (b.at > s.trash.until - RESTORE_CUTOFF_MS) bad("it is too late to restore this file");
-        s.trash = null; s.restore = null; s.kept = { by: actor, at: b.at, seq: b.seq, payer: s.payer }; delete s.payer; break;
-      }
       case "payer": {
         // The creator names who pays for the file, once (SPEC section 19).
         if (actor !== s.creator || b.as != null) bad("only the creator names who pays for a file");
-        if (s.payer || s.kept) bad("this file already names who pays for it");
+        if (s.payer) bad("this file already names who pays for it");
         if (!TIP_ID_RE.test(op.to ?? "") || op.to === s.creator) bad("bad payer");
         s.payer = op.to; break;
       }
@@ -380,5 +371,5 @@ export const eraseScope = (v) => (v && Array.isArray(v.scope) ? v.scope.includes
 
 // What the page shows: owners with who added them, readers, a waiting deletion, linked CTIDs.
 export function summary(st) {
-  return { kids: st.kids, departed: Object.keys(st.departed ?? {}), creator: st.creator, seq: st.seq, head: st.head, owners: Object.entries(st.owners).map(([tip, o]) => ({ tip_id: tip, kind: o.kind, added_by: o.added_by, ...(o.via ? { via: o.via } : {}), at: o.at })), readers: Object.entries(st.readers).map(([tip, r]) => ({ tip_id: tip, by: r.by, at: r.at })), editors: Object.entries(st.editors ?? {}).map(([tip, e]) => ({ tip_id: tip, org: e.org, by: e.by, at: e.at })), deletion: st.deletion, deleted: st.deleted, trash: st.trash ?? null, restore: st.restore ?? null, ctids: st.ctids, payer: st.payer ?? null, kept: st.kept ?? null, shared_ever: !!st.shared_ever };
+  return { kids: st.kids, departed: Object.keys(st.departed ?? {}), creator: st.creator, seq: st.seq, head: st.head, owners: Object.entries(st.owners).map(([tip, o]) => ({ tip_id: tip, kind: o.kind, added_by: o.added_by, ...(o.via ? { via: o.via } : {}), at: o.at })), readers: Object.entries(st.readers).map(([tip, r]) => ({ tip_id: tip, by: r.by, at: r.at })), editors: Object.entries(st.editors ?? {}).map(([tip, e]) => ({ tip_id: tip, org: e.org, by: e.by, at: e.at })), deletion: st.deletion, deleted: st.deleted, trash: st.trash ?? null, restore: st.restore ?? null, ctids: st.ctids, payer: st.payer ?? null, shared_ever: !!st.shared_ever };
 }

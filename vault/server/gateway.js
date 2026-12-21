@@ -27,7 +27,7 @@ import { AUDIT_BLOCK, createLeafBuilder, levelsFromLeaves, rootOf, prove, segmen
 
 // What this place's history rules accept, so the audit service never sends a change an older
 // place would refuse and stall on (review 2026-12-17, finding 4).
-export const PLACE_FEATURES = ["self-leave", "trash", "upload-ticket", "link-pass", "drop-pass", "payer-ticket"];
+export const PLACE_FEATURES = ["self-leave", "trash", "upload-ticket", "link-pass", "drop-pass", "payer-ticket", "upload-abort"];
 
 export const VERSION = "0.9.0";
 const HTTPError = (status, message) => Object.assign(new Error(message), { status });
@@ -86,6 +86,9 @@ export async function createGateway(cfg) {
   // With tickets on, a file its owner's device stored is kept only once the audit service has
   // taken it in (registered it), so nobody keeps files here that no bill counts (SPEC 16a).
   const unregisteredTtlMs = cfg.unregisteredTtlMs ?? 7 * 86400e3;
+  // A payer upload (SPEC section 19) waits at most as long as the audit service reserves its
+  // bytes against the payer, so the two never disagree about what the payer is charged.
+  const PAYER_UNREGISTERED_MS = 25 * 3600e3;
   // One writer at a time per file for the record's history and state: the changes route and the
   // Trash sweep both read, change and write it (review 2026-12-19 round 2, finding 4).
   const fileLocks = new Map();
@@ -454,13 +457,24 @@ export async function createGateway(cfg) {
           const open = mine.filter((x) => x.state === "uploading" && x.expires_at > now()).length;
           if (open >= maxConcurrent) throw HTTPError(429, `You can upload ${maxConcurrent} files at a time. Wait for one to finish.`);
         }
-        await store.putMeta(id, { id, owner, ...(payer ? { payer } : {}), header, header_hash: await headerHash(header), first_header: firstHeader, file_state: fileState, log, self_locks: selfLocks, receipt, owner_cert: ownerCert, record, slot, n, stored_len, places: Array.isArray(places) ? places.filter((x) => isStr(x, 64)).slice(0, 16) : [], state: "uploading", created_at: now(), expires_at: now() + uploadTtlMs , ...(!a.service && ((cfg.requireTicket ?? false) || payer) ? { needs_registration: true, unregistered_until: now() + unregisteredTtlMs } : {})});
+        await store.putMeta(id, { id, owner, ...(payer ? { payer } : {}), header, header_hash: await headerHash(header), first_header: firstHeader, file_state: fileState, log, self_locks: selfLocks, receipt, owner_cert: ownerCert, record, slot, n, stored_len, places: Array.isArray(places) ? places.filter((x) => isStr(x, 64)).slice(0, 16) : [], state: "uploading", created_at: now(), expires_at: now() + uploadTtlMs , ...(!a.service && ((cfg.requireTicket ?? false) || payer) ? { needs_registration: true, unregistered_until: now() + (payer ? Math.min(unregisteredTtlMs, PAYER_UNREGISTERED_MS) : unregisteredTtlMs) } : {})});
       } finally { release(); }
       return json(res, 201, { ok: true, state: "uploading" });
     }
 
     if (seg[2] === "objects" && isStr(seg[3], 64)) {
       const id = seg[3];
+      // Its creator gives up an upload that never finished: nothing was ever stored for anyone,
+      // so it goes at once, with its upload slot and its bytes, and no tombstone.
+      if (m === "POST" && seg[4] === "abort" && seg.length === 5) {
+        return await withFile(id, async () => {
+          const mt = await store.getMeta(id);
+          if (!mt || mt.drop || !isCreator(a, mt)) throw HTTPError(404, "No such upload.");
+          if (mt.state !== "uploading" || mt.registered || mt.receipt || mt.completed_at) throw HTTPError(409, "This upload is finished; it can only be deleted.");
+          await store.deleteObjectData(id); levelCache.delete(id);
+          return json(res, 200, { ok: true });
+        });
+      }
       if (m === "PUT" && seg[4] === "segments" && seg.length === 6) {
         const mt = await loadMeta(id); const i = Number(seg[5]);
         if (!(a.service || isCreator(a, mt)) || mt.state !== "uploading") throw HTTPError(403, "You cannot add to this file.");
@@ -575,8 +589,6 @@ export async function createGateway(cfg) {
           const kept = e.header ? { change: e.change, cert: e.cert, seq: e.seq, header: e.header } : { change: e.change, cert: e.cert, seq: e.seq };
           if (!isRemovalOnly(st, e.change.body) && !historyRoom(st, e.change.body, bytes + entryBytes(kept))) { if (changed) break; throw HTTPError(413, "This file's history is full."); }
           ({ state: st, header } = await applyChange(st, e, header, { isEditor, erase: eraseScope(ev), eraseFrom }).catch(asState));
-          // Kept by its creator at their own cost: billed to the creator here from now on.
-          if (st.kept && mt.payer) delete mt.payer;
           mt.log.push(kept); bytes += entryBytes(kept); changed = true;
         }
         if (changed) {

@@ -70,7 +70,7 @@ async function sharedFolder(o, members, name = "Team", Cx = C) {
 const addEntry = async (p, folderId, objectId, name = "f.txt", Cx = C) => p.client.createFileEntry({ coord: Cx, ownerKey: owner(p), parent: folderId, name, objectId, ring: await ringOf(p, folderId, Cx) });
 
 let team;
-test("HIGH 1: once the payer moves a file to Trash only the payer restores it; the creator may keep it at their own cost", async () => {
+test("HIGH 1: once the payer moves a file to Trash only the payer restores it; nobody moves the bill to the creator", async () => {
   team = await sharedFolder(ana, [[ben, "editor"], [vic, "viewer"]]);
   const f = await forFolder(ben, team.id);
   await addEntry(ben, team.id, f.id);
@@ -79,22 +79,12 @@ test("HIGH 1: once the payer moves a file to Trash only the payer restores it; t
   await ana.client.payerTrash({ coord: C, id: f.id });
   await refused(() => ben.client.restore({ coord: C, id: f.id }), /only the payer restores it/);
   await refused(() => ben.client.askRestore({ coord: C, id: f.id }), /only the payer restores it/);
-  // Keeping needs room of Ben's own.
-  await standing(C, ben, { state: "active", cap_bytes: 1000 });
-  await refused(() => ben.client.keepAtMyCost({ coord: C, places: net.places, id: f.id, identity: ids(ben) }), /no storage room to keep/);
-  await standing(C, ben, { state: "active", cap_bytes: 50_000_000 });
-  const r = await ben.client.keepAtMyCost({ coord: C, places: net.places, id: f.id, identity: ids(ben) });
-  assert.deepEqual(r.failed, []); assert.deepEqual(r.taken.sort(), [ana.tipId, vic.tipId].sort());
-  const st = await ben.client.status(C, f.id);
-  assert.equal(st.payer, ben.tipId); assert.equal(st.file.trash, null); assert.equal(st.file.payer, null); assert.equal(st.file.kept.payer, ana.tipId);
-  // The bill moved now: Ana's ends, Ben's starts under a new billing id.
-  const rows = ledger(coord, f.id).map((e) => [e.kind, e.tip_id, e.source]);
-  assert.deepEqual(rows, [["add", ana.tipId, "register"], ["remove", ana.tipId, "kept"], ["add", ben.tipId, "kept"]]);
-  assert.ok(ledger(coord, f.id)[2].object_id.startsWith(f.id + "_k"));
-  // Out of the folder's people's reach, and billed to Ben at the place.
-  await refused(() => opens(ana, f.id)); await refused(() => opens(vic, f.id));
-  assert.equal((await ben.client.meta(net.places[0], f.id)).payer, undefined);
+  await refused(() => ben.client.propose({ coord: C, id: f.id, ops: [{ op: "keep" }] }), /unknown operation/);
+  assert.equal(ben.client.keepAtMyCost, undefined);
+  // Ben, still its creator and an owner, can download it until day 30.
   assert.ok(await opens(ben, f.id));
+  assert.deepEqual(ledger(coord, f.id).map((e) => [e.kind, e.tip_id]), [["add", ana.tipId]]);
+  await ana.client.payerRestore({ coord: C, id: f.id });
 });
 
 test("HIGH 2: a ticket again never changes the payer; a file uploaded without its payer ticket is not registered", async () => {
@@ -112,19 +102,23 @@ test("HIGH 2: a ticket again never changes the payer; a file uploaded without it
   await refused(() => forFolder(ben, f2.id, 300_000, { ticketBytes: 1000 }), /larger than its upload ticket allows/);
 });
 
-test("MEDIUM 3/4: a file waiting for its folder is shared with nobody; after a day it is attached, removed, or billed to its creator", async () => {
+test("MEDIUM 3/4: a file waiting for its folder is shared with nobody; after a day it is attached or removed, never billed to its creator", async () => {
   const f3 = await sharedFolder(ana, [[ben, "editor"], [vic, "viewer"]], "Three");
   const w = await forFolder(ben, f3.id);
   await refused(() => ben.client.share({ coord: C, places: net.places, id: w.id, identity: ids(ben), recipientTipId: vic.tipId, recipientKemPub: vic.session.shareIdentity.pub }), /into its shared folder first/);
   // The place keeps it waiting for registration whatever its ticket switch, until the vault registers it.
   const unreg = await forFolder(ben, f3.id, 1500, { register: false });
   assert.equal((await ben.client.library(net.places[0])).objects.find((o) => o.object_id === unreg.id)?.unregistered, true);
-  // Shared all the same (an older engine let it): billed to its creator, not removed.
-  let o = await coord.load(w.id); o.state.shared_ever = true; o.created_at -= 2 * DAY; await coord.save(o);
+  // Not added within a day: removed, billed to nobody.
+  let o = await coord.load(w.id); o.created_at -= 2 * DAY; await coord.save(o);
+  const gone = await forFolder(ben, f3.id);
+  // Shared all the same (impossible here; an altered store): left as it is and logged, never billed to its creator.
+  o = await coord.load(gone.id); o.state.shared_ever = true; o.created_at -= 2 * DAY; await coord.save(o);
   await coord.auditAll();
-  o = await coord.load(w.id);
-  assert.equal(o.tombstoned, false); assert.equal(o.payer_pending, undefined);
-  assert.equal(ledger(coord, w.id)[0].tip_id, ben.tipId);
+  assert.equal((await coord.load(w.id)).tombstoned, true); assert.deepEqual(ledger(coord, w.id), []);
+  o = await coord.load(gone.id);
+  assert.equal(o.tombstoned, false); assert.equal(o.payer_pending, ana.tipId); assert.deepEqual(ledger(coord, gone.id), []);
+  assert.ok(o.events.some((e) => /shared all the same: not removed/.test(e.what)));
   // A file a folder item points at but still waiting (a crash between the two writes): attached.
   const z = await forFolder(ben, f3.id);
   await addEntry(ben, f3.id, z.id);
@@ -141,7 +135,6 @@ test("MEDIUM 4: after a crash between the folder change and its billing, the nex
   await addEntry(ben, f.id, up.id, "c.txt", X);
   // Undo the billing as if the service stopped right after the folder change.
   const o = await s.c.load(up.id); o.payer_pending = o.payer; delete o.payer; o.bill = { rb: { created_at: Date.now(), stored_len: 1, n: 1, plain_len: 2000 }, stored_at: Date.now() }; await s.c.save(o);
-  s.c.repo.kv.put("payer-pending", { [up.id]: { payer: ana.tipId, root: f.id, owner: ben.tipId, charge: 1, at: Date.now() } });
   await s.c.close();
   const again = await startCoord({ fetch: fetchOld }, s.d);
   assert.equal((await again.c.load(up.id)).payer, ana.tipId);
@@ -255,4 +248,89 @@ test("download without the thumbnail: no thumbnail request, the file still check
   urls.length = 0;
   assert.equal((await c.download({ place: net.places[0], id: up.object_id, identity: ana.session.owner })).thumb.length, 800);
   assert.ok(urls.some((u) => u.endsWith("/thumb")));
+});
+
+test("MEDIUM 3: what waits for a folder is read from the files: a deleted upload stops counting, a restart keeps the total", async () => {
+  const s = await startCoord(); const X = s.C;
+  const f = await sharedFolder(ana, [[ben, "editor"]], "Pending", X);
+  const a = await forFolder(ben, f.id, 2000, { Cx: X }), b = await forFolder(ben, f.id, 2000, { Cx: X });
+  const one = plan(2000).storedLen + OBJECT_OVERHEAD;
+  assert.equal(s.c.repo.objects.pendingFor(ana.tipId), 2 * one);
+  // Ben deletes one of them before adding it: it stops counting.
+  const { tombstone: TOMB } = await import("../lib/signed.js");
+  const t = TOMB.sign({ t: "tip-vault-tombstone", v: 1, object_id: a.id, owner: ben.tipId, at: Date.now() }, ben.dev.secretKey);
+  await ben.client.call(X, "POST", `/v1/coord/objects/${a.id}/delete`, { tombstone: t });
+  assert.equal(s.c.repo.objects.pendingFor(ana.tipId), one);
+  assert.equal(s.c.repo.objects.pendingOf(ben.tipId, f.id), one);
+  await s.c.close();
+  const again = await startCoord({}, s.d);
+  assert.equal(again.c.repo.objects.pendingFor(ana.tipId), one);
+  assert.ok(b);
+});
+
+test("MEDIUM 4: a withdrawn ticket keeps its reservation and is never given again; places wait at most 25 hours for a payer upload", async () => {
+  const s = await startCoord(); const X = s.C;
+  const f = await sharedFolder(ana, [[ben, "editor"]], "Revoke", X);
+  const id = "h".repeat(43);
+  await ben.client.uploadTicket({ coord: X, id, placeId: "place-0", folderId: f.id, bytes: 50_000 });
+  const before = s.c.repo.tickets.reservedFor(ana.tipId, 0);
+  await ana.client.removeMember({ coord: X, id: f.id, tipId: ben.tipId, ownerKey: owner(ana), kemOf });
+  assert.equal(s.c.repo.tickets.reservedFor(ana.tipId, 0), before, "still reserved");
+  await ana.client.inviteMember({ coord: X, ownerKey: owner(ana), root: await get(ana, "folder", f.id, X), tipId: ben.tipId, kemPub: ben.session.shareIdentity.pub, role: "editor" });
+  await ben.client.acceptFolder({ coord: X, id: f.id });
+  await refused(() => ben.client.uploadTicket({ coord: X, id, placeId: "place-0", folderId: f.id, bytes: 50_000 }), /withdrawn/);
+  const up = await forFolder(ben, f.id, 2000, { Cx: X, register: false });
+  const mt = await net.places[0].gw.store.getMeta(up.id);
+  assert.ok(mt.needs_registration && mt.unregistered_until - mt.created_at <= 25 * 3600e3);
+});
+
+test("MEDIUM 5: parallel tickets for one payer: only those that fit pass", async () => {
+  const s = await startCoord(); const X = s.C;
+  const f = await sharedFolder(ana, [[ben, "editor"]], "Parallel", X);
+  const charge = plan(100_000).storedLen + OBJECT_OVERHEAD;
+  await standing(X, ana, { state: "active", cap_bytes: charge + 1000 });
+  const r = await Promise.allSettled([..."ijklm"].map((ch) => ben.client.uploadTicket({ coord: X, id: ch.repeat(43), placeId: "place-0", folderId: f.id, bytes: 100_000 })));
+  assert.equal(r.filter((x) => x.status === "fulfilled").length, 1, JSON.stringify(r.map((x) => x.reason?.message ?? "ok")));
+  await standing(X, ana, { state: "active", cap_bytes: 50_000_000 });
+});
+
+test("LOW 11: an entry dated into a month already sent to VP moves to the month after it", async () => {
+  const d = await mkdtemp(join(tmpdir(), "tip-vault-fbr-")); dirs.push(d);
+  const now = new Date(), cur = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
+  const prev = new Date(cur - DAY).toISOString().slice(0, 7);
+  const { writeFile } = await import("node:fs/promises");
+  await writeFile(join(d, "usage-push.json"), JSON.stringify({ cursor: 0, months_sent: { [prev]: Date.now() } }));
+  const s = await startCoord({}, d);
+  const row = await s.c.billing.record({ at_ms: cur - 10 * DAY, tip_id: ana.tipId, object_id: "n".repeat(43), kind: "add", bytes: 5, source: "census" });
+  assert.equal(row.at_ms, cur);
+});
+
+test("HIGH 1: no ledger entry this service writes could be refused by VP", async () => {
+  const { vpEntryProblem } = await import("../coordinator/billing.js");
+  // The rules themselves, as VP applies them.
+  const good = { seq: 1, at_ms: Date.now(), tip_id: ana.tipId, object_id: "o".repeat(43), kind: "add", bytes: 0, source: "register" };
+  assert.equal(vpEntryProblem(good, Date.now()), null);
+  for (const [k, v, why] of [["object_id", "o".repeat(65), "object_id"], ["object_id", "x.y_k1234567", "object_id"], ["source", "kept", "source"], ["tip_id", "tip://id/x", "tip_id"], ["bytes", -1, "bytes"], ["at_ms", 5, "at_ms"]]) assert.equal(vpEntryProblem({ ...good, [k]: v }, Date.now()), why);
+  // A bad entry is refused before it is written, so it can never reach VP.
+  await assert.rejects(coord.billing.record({ at_ms: Date.now(), tip_id: ana.tipId, object_id: "p".repeat(43), kind: "add", bytes: 1, source: "kept" }), /refused by VP \(source\)/);
+  // Every entry every coordinator in this file wrote.
+  for (const c of coords) for (const e of c.billing.entries()) assert.equal(vpEntryProblem(e, Date.now()), null, JSON.stringify(e));
+});
+
+test("a creator gives up their own unfinished upload: slot and bytes freed at once; nothing else can be aborted", async () => {
+  const P0 = net.places[0];
+  assert.ok((await (await fetch(P0.url + "/v1/vault/health")).json()).features.includes("upload-abort"));
+  const stuck = async () => { let id = null; await assert.rejects(vic.client.upload({ place: P0, slot: 0, length: 5000, readData: () => { throw new Error("interrupted"); }, recipients: [vic.session.owner], getTicket: async (x) => { id = x; return null; } }), /interrupted/); return id; };
+  const ids3 = [await stuck(), await stuck(), await stuck()];
+  const data = randomBytes(1000);
+  const one = () => vic.client.upload({ place: P0, slot: 0, length: data.length, readData: rd(data), recipients: [vic.session.owner] });
+  await refused(one, /at a time/);
+  // Someone else cannot abort it; its creator can.
+  await refused(() => ana.client.abortUpload({ place: P0, id: ids3[0] }), /No such upload/);
+  await vic.client.abortUpload({ place: P0, id: ids3[0] });
+  assert.equal(await P0.gw.store.getMeta(ids3[0]), null);
+  const done = await one();
+  // A finished upload is deleted, never aborted.
+  await refused(() => vic.client.abortUpload({ place: P0, id: done.object_id }), /finished/);
+  for (const id of ids3.slice(1)) await vic.client.abortUpload({ place: P0, id });
 });

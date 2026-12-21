@@ -135,9 +135,15 @@ export function openRepo(dir) {
   // section 19) names its payer, so the payer's billing reaches it.
   if (!db.prepare("PRAGMA table_info(objects)").all().some((c) => c.name === "payer")) db.exec("ALTER TABLE objects ADD COLUMN payer TEXT");
   db.exec("CREATE INDEX IF NOT EXISTS objects_payer ON objects (payer, tombstoned) WHERE payer IS NOT NULL");
+  // An editor's upload for a shared folder: the folder it is for, the payer while it waits to
+  // go in (pending_payer), and what it costs counted as places count (charge), so waiting and
+  // billed totals are read from the files themselves and never drift.
+  for (const [c, ty] of [["pending_payer", "TEXT"], ["payer_root", "TEXT"], ["charge", "INTEGER"]]) if (!db.prepare("PRAGMA table_info(objects)").all().some((x) => x.name === c)) db.exec(`ALTER TABLE objects ADD COLUMN ${c} ${ty}`);
+  db.exec("CREATE INDEX IF NOT EXISTS objects_pending ON objects (pending_payer, tombstoned) WHERE pending_payer IS NOT NULL");
+  db.exec("CREATE INDEX IF NOT EXISTS objects_payer_root ON objects (owner, payer_root, tombstoned) WHERE payer_root IS NOT NULL");
   // A ticket for an editor's upload into a shared folder names its payer, the folder and the
   // bytes reserved against the payer's room until the file is registered (SPEC section 19).
-  for (const [c, ty] of [["payer", "TEXT"], ["root", "TEXT"], ["bytes", "INTEGER"]]) if (!db.prepare("PRAGMA table_info(tickets)").all().some((x) => x.name === c)) db.exec(`ALTER TABLE tickets ADD COLUMN ${c} ${ty}`);
+  for (const [c, ty] of [["payer", "TEXT"], ["root", "TEXT"], ["bytes", "INTEGER"], ["revoked", "INTEGER"]]) if (!db.prepare("PRAGMA table_info(tickets)").all().some((x) => x.name === c)) db.exec(`ALTER TABLE tickets ADD COLUMN ${c} ${ty}`);
   db.exec("CREATE INDEX IF NOT EXISTS tickets_payer ON tickets (payer, expires_at) WHERE payer IS NOT NULL");
   // Items made inside a shared folder by an earlier release (after a rollback) lack the column:
   // give each the shared folder of its parent, level by level.
@@ -145,7 +151,11 @@ export function openRepo(dir) {
   const q = (sql) => db.prepare(sql);
   const st = {
     objGet: q("SELECT json FROM objects WHERE object_id = ?"),
-    objPut: q("INSERT INTO objects (object_id, owner, tombstoned, trash_until, json, payer) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (object_id) DO UPDATE SET owner = excluded.owner, tombstoned = excluded.tombstoned, trash_until = excluded.trash_until, json = excluded.json, payer = excluded.payer"),
+    objPut: q("INSERT INTO objects (object_id, owner, tombstoned, trash_until, json, payer, pending_payer, payer_root, charge) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (object_id) DO UPDATE SET owner = excluded.owner, tombstoned = excluded.tombstoned, trash_until = excluded.trash_until, json = excluded.json, payer = excluded.payer, pending_payer = excluded.pending_payer, payer_root = excluded.payer_root, charge = excluded.charge"),
+    objPendPayer: q("SELECT COALESCE(SUM(charge), 0) AS n FROM objects WHERE pending_payer = ? AND tombstoned = 0"),
+    objPendEditor: q("SELECT COALESCE(SUM(charge), 0) AS n FROM objects WHERE owner = ? AND payer_root = ? AND pending_payer IS NOT NULL AND tombstoned = 0"),
+    objBilledEditor: q("SELECT COALESCE(SUM(charge), 0) AS n FROM objects WHERE owner = ? AND payer_root = ? AND payer IS NOT NULL AND tombstoned = 0"),
+    objPendIds: q("SELECT object_id FROM objects WHERE pending_payer IS NOT NULL AND tombstoned = 0 AND object_id > ? ORDER BY object_id LIMIT ?"),
     objByPayer: q("SELECT json FROM objects WHERE payer = ? AND tombstoned = 0 AND object_id > ? ORDER BY object_id LIMIT ?"),
     objPage: q("SELECT object_id FROM objects WHERE object_id > ? ORDER BY object_id LIMIT ?"),
     objByOwner: q("SELECT json FROM objects WHERE owner = ? AND tombstoned = 0 AND object_id > ? ORDER BY object_id LIMIT ?"),
@@ -154,11 +164,11 @@ export function openRepo(dir) {
     docGet: q("SELECT json FROM person_docs WHERE kind = ? AND tip = ?"),
     docPut: q("INSERT INTO person_docs (kind, tip, json) VALUES (?, ?, ?) ON CONFLICT (kind, tip) DO UPDATE SET json = excluded.json"),
     docDel: q("DELETE FROM person_docs WHERE kind = ? AND tip = ?"),
-    tGet: q("SELECT owner, place_id, expires_at, kept_until, payer, root, bytes FROM tickets WHERE object_id = ?"),
+    tGet: q("SELECT owner, place_id, expires_at, kept_until, payer, root, bytes, revoked FROM tickets WHERE object_id = ?"),
     tPut: q("INSERT INTO tickets (object_id, owner, place_id, expires_at, kept_until, payer, root, bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (object_id) DO UPDATE SET owner = excluded.owner, place_id = excluded.place_id, expires_at = excluded.expires_at, kept_until = excluded.kept_until, payer = excluded.payer, root = excluded.root, bytes = excluded.bytes"),
     tReserved: q("SELECT COALESCE(SUM(bytes), 0) AS n FROM tickets WHERE payer = ? AND expires_at >= ?"),
     tPending: q("SELECT COALESCE(SUM(bytes), 0) AS n FROM tickets WHERE payer IS NOT NULL AND owner = ? AND root = ? AND expires_at >= ?"),
-    tRevoke: q("DELETE FROM tickets WHERE payer IS NOT NULL AND owner = ? AND root = ?"),
+    tRevoke: q("UPDATE tickets SET revoked = 1 WHERE payer IS NOT NULL AND owner = ? AND root = ? AND COALESCE(revoked, 0) = 0"),
     tDel: q("DELETE FROM tickets WHERE object_id = ?"),
     tCount: q("SELECT SUM(CASE WHEN expires_at >= ? THEN 1 ELSE 0 END) AS open, COUNT(*) AS kept FROM tickets WHERE owner = ? AND kept_until >= ?"),
     tPrune: q("DELETE FROM tickets WHERE kept_until < ?"),
@@ -213,7 +223,7 @@ export function openRepo(dir) {
     kvPut: q("INSERT INTO kv (k, json) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET json = excluded.json"),
   };
   const tx = (fn) => { db.exec("BEGIN IMMEDIATE"); try { const r = fn(); db.exec("COMMIT"); return r; } catch (e) { db.exec("ROLLBACK"); throw e; } };
-  const objectRow = (o) => [o.object_id, o.owner, o.tombstoned ? 1 : 0, !o.tombstoned && Number.isSafeInteger(o.state?.trash?.until) ? o.state.trash.until : null, JSON.stringify(o), o.payer && o.payer !== o.owner ? o.payer : null];
+  const objectRow = (o) => [o.object_id, o.owner, o.tombstoned ? 1 : 0, !o.tombstoned && Number.isSafeInteger(o.state?.trash?.until) ? o.state.trash.until : null, JSON.stringify(o), o.payer && o.payer !== o.owner ? o.payer : null, !o.tombstoned && o.payer_pending ? o.payer_pending : null, o.payer_root ?? null, Number.isSafeInteger(o.charge) ? o.charge : null];
 
   const repo = {
     db,
@@ -225,6 +235,13 @@ export function openRepo(dir) {
       *pages(limit = 1000) { let after = ""; for (;;) { const ids = st.objPage.all(after, limit).map((r) => r.object_id); if (!ids.length) return; yield ids; after = ids[ids.length - 1]; } },
       // Live files an account created, in pages (billing notices and orders).
       *byOwner(owner, limit = 500) { let after = ""; for (;;) { const rows = st.objByOwner.all(owner, after, limit).map((r) => JSON.parse(r.json)); if (!rows.length) return; yield rows; after = rows[rows.length - 1].object_id; } },
+      // Payer uploads (SPEC section 19): bytes waiting to go into a folder, for a payer or for one
+      // editor in one folder; bytes an editor added that the folder's owner pays for; and the
+      // waiting files, in pages.
+      pendingFor(payer) { return Number(st.objPendPayer.get(payer).n); },
+      pendingOf(owner, root) { return Number(st.objPendEditor.get(owner, root).n); },
+      billedFor(owner, root) { return Number(st.objBilledEditor.get(owner, root).n); },
+      *pendingIds(limit = 500) { let after = ""; for (;;) { const ids = st.objPendIds.all(after, limit).map((r) => r.object_id); if (!ids.length) return; yield ids; after = ids[ids.length - 1]; } },
       // Live files billed to an account that another person created (SPEC section 19), in pages.
       *byPayer(payer, limit = 500) { let after = ""; for (;;) { const rows = st.objByPayer.all(payer, after, limit).map((r) => JSON.parse(r.json)); if (!rows.length) return; yield rows; after = rows[rows.length - 1].object_id; } },
       trashDue(t, limit = 500) { return st.objTrashDue.all(t, limit).map((r) => r.object_id); },
@@ -236,13 +253,15 @@ export function openRepo(dir) {
       del(kind, tip) { st.docDel.run(kind, tip); },
     },
     tickets: {
-      get(id) { const r = st.tGet.get(String(id)); return r ? { owner: r.owner, place_id: r.place_id, expires_at: r.expires_at, kept_until: r.kept_until, payer: r.payer ?? null, root: r.root ?? null, bytes: r.bytes ?? null } : null; },
+      get(id) { const r = st.tGet.get(String(id)); return r ? { owner: r.owner, place_id: r.place_id, expires_at: r.expires_at, kept_until: r.kept_until, payer: r.payer ?? null, root: r.root ?? null, bytes: r.bytes ?? null, revoked: !!r.revoked } : null; },
       set(id, t) { st.tPut.run(String(id), t.owner, t.place_id, t.expires_at, t.kept_until, t.payer ?? null, t.root ?? null, t.bytes ?? null); },
       // Bytes reserved by payer tickets not yet registered, for a payer (since: tickets whose
       // upload window may still be open), or for one editor in one shared folder.
       reservedFor(payer, since) { return Number(st.tReserved.get(payer, since).n); },
       pendingOf(owner, root, since) { return Number(st.tPending.get(owner, root, since).n); },
       // An editor's open payer tickets for a shared folder, revoked when they stop being its editor.
+      // A revoked ticket registers nothing, but its bytes stay reserved until its upload window
+      // at the place closes, so revoking never makes room to fill again.
       revoke(owner, root) { return st.tRevoke.run(owner, root).changes; },
       del(id) { return st.tDel.run(String(id)).changes > 0; },
       counts(owner, t) { const r = st.tCount.get(t, owner, t); return { open: Number(r.open ?? 0), kept: Number(r.kept ?? 0) }; },

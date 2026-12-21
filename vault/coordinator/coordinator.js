@@ -661,7 +661,7 @@ export async function createCoordinator(cfg) {
   // counts toward the owner's storage and bill, at a place that knows payers ("payer-ticket").
   // bytes: the file's size, so a folder owner's full storage refuses it here already.
   async function issueTicket(owner, object_id, place_id, { folderId = null, bytes = null } = {}) {
-    if (typeof object_id !== "string" || !/^[A-Za-z0-9_-]{16,64}$/.test(object_id)) throw HTTPError(400, "Bad object id.");
+    if (typeof object_id !== "string" || !OBJ_ID_RE_STRICT.test(object_id)) throw HTTPError(400, "Bad object id.");
     if (!places.get(place_id)) throw HTTPError(400, "Unknown place.");
     let payer = null, payerRoot = null, reserve = null;
     if (folderId != null) {
@@ -671,37 +671,47 @@ export async function createCoordinator(cfg) {
         const root = rootIdOf(f);
         if (!root || !folderEditor(owner, root)) throw HTTPError(403, "You cannot add files to this folder.");
         if (!Number.isSafeInteger(bytes) || bytes < 0) throw HTTPError(400, "Say how large the file is (bytes) to add it to a shared folder.");
-        payer = ownerOf(f); payerRoot = root;
+        payer = ownerOf(f); payerRoot = root; reserve = placeCharge(bytes);
         if (!(await placesAccept({ copies: [{ place_id, state: "healthy" }] }, "payer-ticket"))) throw HTTPError(409, "This storage place cannot keep files for a shared folder's owner yet. Upload to another place.");
-        // Reserved against the owner's room until the file is registered or its upload window
-        // closes; waiting uploads of one editor in one folder are capped; the owner's limit for
-        // this editor counts what they added and what is waiting.
-        reserve = placeCharge(bytes);
-        const since = now() - UPLOAD_WINDOW_MS, prior = repo.tickets.get(object_id);
-        const mine = prior?.payer === payer && prior.expires_at >= since ? (prior.bytes ?? 0) : 0;
-        const waitingAll = repo.tickets.reservedFor(payer, since) - mine + pending.sum((x) => x.payer === payer);
-        if (!roomFor(payer, null, waitingAll + reserve)) throw HTTPError(403, NO_ROOM);
-        const waitingMine = repo.tickets.pendingOf(owner, root, since) - (prior?.root === root && prior?.owner === owner ? mine : 0) + pending.sum((x) => x.root === root && x.owner === owner);
-        const limit = repo.resources.get("folder", root)?.scope?.members?.[owner]?.limit_bytes ?? null;
-        if (waitingMine + reserve > Math.min(PENDING_MAX, limit ?? Infinity)) throw HTTPError(429, "You have too much waiting to go into this folder. Finish or remove those uploads first.");
-        if (limit != null && editorBilled(root, owner) + waitingMine + reserve > limit) throw HTTPError(403, "This would go over the storage the folder's owner lets you use in this folder.");
       }
     }
     if (!payer && billing.isHeld(owner)) throw HTTPError(403, "This vault is read-only while its storage bill is unpaid. Files still open, download and delete.");
-    if (await load(object_id)) throw HTTPError(409, "This file is already kept. Its other copy is made by the vault.");
-    const t = now(), cur = repo.tickets.get(object_id);
-    if (cur && (cur.kept_until ?? cur.expires_at) >= t && (cur.owner !== owner || cur.place_id !== place_id)) throw HTTPError(409, "This file already has an upload ticket for another place.");
-    // A ticket again for the same file never changes who pays for it, nor for which folder.
-    if (cur && (cur.kept_until ?? cur.expires_at) >= t && ((cur.payer ?? null) !== payer || (cur.root ?? null) !== payerRoot)) throw HTTPError(409, "This file already has an upload ticket for another folder.");
-    if (!cur || cur.expires_at < t) {
-      const { open, kept } = repo.tickets.counts(owner, t);
-      if (open >= (cfg.ticketsPerOwner ?? 500) || kept >= (cfg.ticketRecordsPerOwner ?? 5000)) throw HTTPError(429, "Too many uploads waiting. Finish some first.");
-    }
-    // max_stored: the most a place lets this file charge its payer.
-    const body = { t: "tip-vault-upload-ticket", v: 1, object_id, place_id, owner, ...(payer ? { payer, max_stored: F_plan(bytes).storedLen } : {}), issued_at: t, expires_at: t + TICKET_MS };
-    repo.tickets.set(object_id, { owner, place_id, expires_at: body.expires_at, kept_until: t + TICKET_KEEP_MS, ...(payer ? { payer, root: payerRoot, bytes: reserve } : {}) }); repo.tickets.prune(t);
-    return TICKET.sign(body, signer.sk);
+    // One payer's tickets are checked and reserved one at a time, so parallel requests cannot
+    // each find room that only one of them has.
+    const release = payer ? await lockFile("ticket:" + payer) : null;
+    try {
+      if (await load(object_id)) throw HTTPError(409, "This file is already kept. Its other copy is made by the vault.");
+      const t = now(), cur = repo.tickets.get(object_id);
+      if (cur && (cur.kept_until ?? cur.expires_at) >= t && (cur.owner !== owner || cur.place_id !== place_id)) throw HTTPError(409, "This file already has an upload ticket for another place.");
+      // A ticket again for the same file never changes who pays for it, nor for which folder,
+      // and a withdrawn one is never given again.
+      if (cur && (cur.kept_until ?? cur.expires_at) >= t && ((cur.payer ?? null) !== payer || (cur.root ?? null) !== payerRoot)) throw HTTPError(409, "This file already has an upload ticket for another folder.");
+      if (cur?.revoked && (cur.kept_until ?? cur.expires_at) >= t) throw HTTPError(403, "This upload ticket was withdrawn.");
+      if (payer) {
+        // Reserved against the owner's room until the file is registered or its upload window
+        // closes; waiting uploads of one editor in one folder are capped; the owner's limit for
+        // this editor counts what they added and what is waiting.
+        const since = t - UPLOAD_WINDOW_MS;
+        const mine = cur?.payer === payer && cur.expires_at >= since ? (cur.bytes ?? 0) : 0;
+        const waitingAll = repo.tickets.reservedFor(payer, since) - mine + repo.objects.pendingFor(payer);
+        if (!roomFor(payer, null, waitingAll + reserve)) throw HTTPError(403, NO_ROOM);
+        const waitingMine = repo.tickets.pendingOf(owner, payerRoot, since) - (cur?.root === payerRoot && cur?.owner === owner ? mine : 0) + repo.objects.pendingOf(owner, payerRoot);
+        const limit = repo.resources.get("folder", payerRoot)?.scope?.members?.[owner]?.limit_bytes ?? null;
+        if (waitingMine + reserve > Math.min(PENDING_MAX, limit ?? Infinity)) throw HTTPError(429, "You have too much waiting to go into this folder. Finish or remove those uploads first.");
+        if (limit != null && editorBilled(payerRoot, owner) + waitingMine + reserve > limit) throw HTTPError(403, "This would go over the storage the folder's owner lets you use in this folder.");
+      }
+      if (!cur || cur.expires_at < t) {
+        const { open, kept } = repo.tickets.counts(owner, t);
+        if (open >= (cfg.ticketsPerOwner ?? 500) || kept >= (cfg.ticketRecordsPerOwner ?? 5000)) throw HTTPError(429, "Too many uploads waiting. Finish some first.");
+      }
+      // max_stored: the most a place lets this file charge its payer.
+      const body = { t: "tip-vault-upload-ticket", v: 1, object_id, place_id, owner, ...(payer ? { payer, max_stored: F_plan(bytes).storedLen } : {}), issued_at: t, expires_at: t + TICKET_MS };
+      repo.tickets.set(object_id, { owner, place_id, expires_at: body.expires_at, kept_until: t + TICKET_KEEP_MS, ...(payer ? { payer, root: payerRoot, bytes: reserve } : {}) }); repo.tickets.prune(t);
+      return TICKET.sign(body, signer.sk);
+    } finally { release?.(); }
   }
+  // VP's object id rule, stricter at the low end: every object id the ledger names fits it.
+  const OBJ_ID_RE_STRICT = /^[A-Za-z0-9_-]{16,64}$/;
   // Whether an account can take bytes more: not on hold, and under its allowance.
   const NO_ROOM = "This shared folder's owner has no storage room right now.";
   // Counted the way places count (lib/format.js): each file's stored size plus OBJECT_OVERHEAD,
@@ -723,13 +733,14 @@ export async function createCoordinator(cfg) {
   // Only the owner of the first copy can register it, and only with seal keys that turn
   // that copy back into exactly the bytes the owner's signed receipt names (review H3).
   async function register({ owner, object_id, primary, residency, want = maxWant, seal_keys }) {
+    if (typeof object_id !== "string" || !OBJ_ID_RE_STRICT.test(object_id)) throw HTTPError(400, "Bad object id.");
     const existing = await load(object_id);
     if (existing) { if (existing.owner !== owner) throw HTTPError(404, "Unknown file."); return existing; }
     // With tickets on, the first copy must sit where its ticket said.
     const tk = repo.tickets.get(object_id);
     if (cfg.requireTicket && (!tk || tk.owner !== owner || tk.place_id !== primary?.place_id)) throw HTTPError(403, "This file was not uploaded with a ticket for that place.");
     // A file uploaded with a payer ticket, for a shared folder's owner (SPEC section 19).
-    const pdoc = tk && tk.owner === owner && tk.place_id === primary?.place_id && tk.payer ? { payer: tk.payer, root: tk.root } : null;
+    const pdoc = tk && tk.owner === owner && tk.place_id === primary?.place_id && tk.payer && !tk.revoked ? { payer: tk.payer, root: tk.root } : null;
     if (pdoc ? billing.isHeld(pdoc.payer) : billing.isHeld(owner)) throw HTTPError(403, pdoc ? NO_ROOM : "This vault is read-only while its storage bill is unpaid. Files still open, download and delete.");
     const pl = places.get(primary?.place_id); if (!pl) throw HTTPError(400, "Unknown place.");
     if (!Number.isSafeInteger(primary.slot) || primary.slot < 0 || primary.slot > 7) throw HTTPError(400, "Bad slot.");
@@ -748,13 +759,12 @@ export async function createCoordinator(cfg) {
     // The place must bill it to the same account the ticket names (or nobody but its creator).
     if ((mt.payer ?? null) !== (pdoc?.payer ?? null)) throw HTTPError(403, "This file was not uploaded with the ticket the vault gave for it.");
     const payer = pdoc?.payer ?? null;
-    const o = { object_id, owner, ...(payer ? { payer_pending: payer, payer_root: pdoc.root, bill: { rb: { created_at: rc.body.created_at, stored_len: rc.body.stored_len, n: rc.body.n, plain_len: rc.body.plain_len }, stored_at: mt.stored_at } } : {}), residency: residency ?? null, want: w, want_asked: Number.isSafeInteger(want) ? want : maxWant, sealKeys, unsealed_root: rc.body.unsealed_root, stored_at: rc.body.created_at, copies: [], tombstoned: false, created_at: now(), events: [], first_header: hist.first_header, header: r.header, state: r.state, log: hist.log ?? [] };
+    const o = { object_id, owner, ...(payer ? { payer_pending: payer, payer_root: pdoc.root, charge: placeCharge(rc.body.plain_len ?? 0), bill: { rb: { created_at: rc.body.created_at, stored_len: rc.body.stored_len, n: rc.body.n, plain_len: rc.body.plain_len }, stored_at: mt.stored_at } } : {}), residency: residency ?? null, want: w, want_asked: Number.isSafeInteger(want) ? want : maxWant, sealKeys, unsealed_root: rc.body.unsealed_root, stored_at: rc.body.created_at, copies: [], tombstoned: false, created_at: now(), events: [], first_header: hist.first_header, header: r.header, state: r.state, log: hist.log ?? [] };
     const first = { place_id: primary.place_id, slot: primary.slot, state: "healthy", misses: 0, seq: r.state.seq };
     Object.assign(first, await measure(o, first)); first.signed = signRoot(o, first); first.last_ok = now();
     o.copies.push(first);
     await save(o);
     repo.tickets.del(object_id);
-    if (payer) pending.add(object_id, { payer, root: pdoc.root, owner, charge: placeCharge(rc.body.plain_len ?? 0), at: now() });
     // Tell the first place the file is taken in, only now that every check passed (a place erases
     // a ticketed file nobody registered). The audit pass says it again if this fails.
     await svc.call(pl, "POST", `/v1/vault/objects/${object_id}/registered`, {}).catch(() => {});
@@ -856,9 +866,8 @@ export async function createCoordinator(cfg) {
   }
 
   // ---------- billing (coordinator/billing.js, SPEC section 16)
-  // The id a file is billed under in the ledger: its object id, or a new one from the moment its
-  // creator kept it at their own cost (one add and one remove per id).
-  function billId(o) { return o.bill_id ?? o.object_id; }
+  // The id a file is billed under in the ledger: its object id (one add and one remove).
+  function billId(o) { return o.object_id; }
   const GROWING_OPS = ["share", "add-owner", "team-lock", "ctid"];
   const billing = await createBilling({ dir, now, signer: () => signer, log, cfg: { usage: cfg.usage, billingPubs: cfg.billingPubs ?? (cfg.billingPub ? [cfg.billingPub] : []), closedTestBytes: cfg.closedTestBytes, paidSafetyCapBytes: cfg.paidSafetyCapBytes, fetch: cfg.fetch } });
   // A file counts once, at its plaintext size, from the earliest time a place saw it complete.
@@ -879,32 +888,16 @@ export async function createCoordinator(cfg) {
     await save(o);
     const d = new Date(now()), monthStart = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
     await noteAdd(o, { ...bill.rb, created_at: Math.max(bill.rb.created_at ?? 0, monthStart) }, Math.max(bill.stored_at ?? 0, monthStart), "register");
-    pending.del(oid);
-    if (o.payer_root) { const k = `${o.payer_root}|${o.owner}`; repo.docs.put("editor-objs", k, { ...repo.docs.get("editor-objs", k, {}), [oid]: placeCharge(bill.rb.plain_len ?? 0) }); }
   }
   async function attachPayer(oid) { const release = await lockFile(oid); try { await attachPayerLocked(oid); } finally { release(); } }
-  // Payer files registered and not yet in their folder: { object id: { payer, root, owner, charge, at } }.
-  const pending = {
-    all: () => repo.kv.get("payer-pending", {}),
-    add(oid, x) { const m = this.all(); m[oid] = x; repo.kv.put("payer-pending", m); },
-    del(oid) { const m = this.all(); if (m[oid]) { delete m[oid]; repo.kv.put("payer-pending", m); } },
-    sum(test) { return Object.values(this.all()).filter(test).reduce((a, x) => a + (x.charge ?? 0), 0); },
-  };
-  // Bytes an editor added to a shared folder that its owner still pays for.
-  const editorBilled = (root, tip) => Object.entries(repo.docs.get("editor-objs", `${root}|${tip}`, {})).filter(([oid]) => billing.live(oid)).reduce((a, [, c]) => a + c, 0);
-  // A file a payer's upload was for and that was shared all the same: its creator pays for it.
-  async function billCreator(o, why) {
-    delete o.payer_pending; const bill = o.bill; delete o.bill; o.events.push({ at: now(), what: why });
-    await save(o); pending.del(o.object_id);
-    if (bill) await noteAdd(o, bill.rb, bill.stored_at, "register");
-  }
+  // Bytes an editor added to a shared folder that its owner still pays for (from the files).
+  const editorBilled = (root, tip) => repo.objects.billedFor(tip, root);
   // Nobody but its creator has or ever had the file (places check the same before they delete).
+  const UNREMOVABLE = "uploaded for a shared folder, never added, and shared all the same: not removed";
   const neverShared = (st) => !!st && !st.shared_ever && Object.keys(st.owners ?? {}).length === 1 && !Object.keys(st.readers ?? {}).length && !Object.keys(st.editors ?? {}).length;
-  // The id a file is billed under: its object id, or a new one from when its creator kept it.
   // A file uploaded for a shared folder's owner that never went into the folder: removed here and
   // at every place keeping it, billed to nobody. A file in the folder goes through Trash instead.
   async function payerDelete(o, why) {
-    pending.del(o.object_id);
     const pd = PAYDEL.sign({ t: "tip-vault-payer-delete", v: 1, object_id: o.object_id, payer: o.payer ?? o.payer_pending, at: now() }, signer.sk);
     o.tombstoned = true; o.tombstone = { payer_delete: pd }; o.events.push({ at: now(), what: why });
     await save(o);
@@ -1100,8 +1093,9 @@ export async function createCoordinator(cfg) {
       // Files registered before the usage ledger existed are counted once ("census").
       // Uploaded for a shared folder and not put in it within a day: removed, billed to nobody.
       // Uploaded for a shared folder and not put in it within a day: put in it after all (an
-      // item points at it), else removed, billed to nobody, if nobody but its creator ever had it,
-      // else billed to its creator.
+      // item points at it), else removed, billed to nobody. Nobody but its creator can have had
+      // it (shares are refused until it is in the folder); if the history says otherwise, it is
+      // left as it is and logged, never billed to its creator.
       if (o.payer_pending && now() - (o.created_at ?? 0) > DAY_MS) {
         const release = await lockFile(id);
         try {
@@ -1109,7 +1103,7 @@ export async function createCoordinator(cfg) {
           if (o?.payer_pending && !o.tombstoned) {
             if (repo.resources.objectItem(id)) await attachPayerLocked(id);
             else if (neverShared(o.state)) await payerDelete(o, "uploaded for a shared folder and never added to it");
-            else await billCreator(o, "uploaded for a shared folder, never added to it and shared all the same: billed to its creator");
+            else if (!o.events.some((e) => e.what === UNREMOVABLE)) { o.events.push({ at: now(), what: UNREMOVABLE }); await save(o); log("payer upload shared before it was added", id); }
           }
         } finally { release(); }
         return;
@@ -1200,9 +1194,7 @@ export async function createCoordinator(cfg) {
       if (b.ops?.some((x) => x?.op === "payer" && x.to !== (o.payer ?? o.payer_pending))) throw HTTPError(403, "That is not who this file is billed to.");
       // A file uploaded for a shared folder goes to nobody before it is in the folder.
       if (o.payer_pending && b.ops?.some((x) => ["share", "add-owner", "team-lock"].includes(x?.op))) throw HTTPError(403, "Put this file into its shared folder first.");
-      // Kept at the creator's own cost: the creator's room and standing apply from now.
-      const keeping = b.ops?.some((x) => x?.op === "keep");
-      if (keeping && !roomFor(o.owner, billing.addOf(billId(o))?.bytes ?? 0)) throw HTTPError(403, "You have no storage room to keep this file.");
+
       if (leaving && !(await placesAccept(o, "self-leave"))) throw HTTPError(503, "Removing a shared file is not available on every storage place yet. Nothing changed. Try again later.");
       // Trash needs every copy to understand it: an older place would turn an approval into
       // a deletion for good, or stall on a restore (review 2026-12-19, finding 3).
@@ -1246,14 +1238,6 @@ export async function createCoordinator(cfg) {
       if (o.state.deleted && !o.tombstoned) { o.tombstoned = true; o.tombstone = { history_seq: b.seq }; o.events.push({ at: now(), what: "deleted by its owners" }); await billing.record({ at_ms: entry.seq.body.at, tip_id: o.owner, object_id: billId(o), kind: "remove", source: "history-delete" }); }
       o.events.push({ at: now(), what: `change ${b.seq} by ${b.by}: ${b.ops.map((x) => x.op).join(", ")}` }); if (o.events.length > 500) o.events = o.events.slice(-500);
       await save(o);
-      if (keeping && o.payer) {
-        // The bill moves now: the payer's ends, the creator's starts, under a new billing id.
-        const add = billing.addOf(billId(o));
-        await billing.record({ at_ms: now(), tip_id: o.payer, object_id: billId(o), kind: "remove", source: "kept" });
-        o.kept_from = o.payer; delete o.payer; o.bill_id = `${o.object_id}_k${b.seq}`;
-        o.events.push({ at: now(), what: "kept by its creator at their own cost" }); await save(o);
-        if (add) await billing.record({ at_ms: now(), tip_id: o.owner, object_id: billId(o), kind: "add", bytes: add.bytes, source: "kept", plain_len_declared: add.plain_len_declared });
-      }
       await noteShares(b.by, targets);
       // Took themselves off a share or an ownership: that file is not sent to them again.
       // Leaving a file of a shared folder one belongs to is not a refusal of that file.
@@ -1883,7 +1867,7 @@ export async function createCoordinator(cfg) {
   if (cfg.usage?.url && cfg.usage?.everyMs !== 0) { usageTimer = setInterval(() => billing.pushUsage().catch((e) => log("usage push error", e?.message)), cfg.usage.everyMs ?? 600e3); usageTimer.unref?.(); }
   // A folder change and its billing are two writes: a file a folder item already points at but
   // still waiting for its payer (a crash between them) is billed now.
-  for (const oid of Object.keys(pending.all())) if (repo.resources.objectItem(oid)) await attachPayer(oid).catch((e) => log("attach payer", e?.message));
+  for (const ids of repo.objects.pendingIds()) for (const oid of ids) if (repo.resources.objectItem(oid)) await attachPayer(oid).catch((e) => log("attach payer", e?.message));
   return { server, port: server.address().port, repo, issueTicket, register, fill, auditAll, auditSample, rotateKey, keyRing: ring, get signingPub() { return signer.pub; }, dueToday, get lastPass() { return lastPass; }, auditOne, deleteObject, setOps, get ops() { return { ...ops }; }, copyState, applyTombstone, learnDeletion, reconcile, change, pushChanges, notices, load, save, summary, choosePlaces, billing, takeStanding, billingDelete, allowanceFor, holdNotices, async close() { clearInterval(timer); clearInterval(usageTimer); clearInterval(lagTimer); await new Promise((r) => server.close(r)); if (!cfg.repo) repo.close(); } };
 }
 
