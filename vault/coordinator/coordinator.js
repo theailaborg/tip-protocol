@@ -7,10 +7,10 @@ import { mkdir, readFile, writeFile, rename, readdir } from "node:fs/promises";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import { createClient, unwrapSealKeysForAudit } from "../lib/client.js";
-import { placeSealer } from "../lib/format.js";
+import { placeSealer, plan as F_plan, OBJECT_OVERHEAD } from "../lib/format.js";
 import { createLeafBuilder, levelsFromLeaves, rootOf, challenge, verify as verifyBlock, segmentHash, segmentTableHash } from "../lib/merkle.js";
 import { placeRoot as PLACE, tombstone as TOMB, receipt as RECEIPT, change as CHANGE, selfLock as SELF, headerHash } from "../lib/signed.js";
-import { initialState, apply as applyChange, replay, isOwner, canOpen, isSelfLeave, summary as stateSummary, StateError, isRemovalOnly, historyRoom, logBytes, entryBytes, trashDue, ERASE_CHECK_FROM, people, servesTo, isReader, teamLock } from "../lib/state.js";
+import { isPayerAct, initialState, apply as applyChange, replay, isOwner, canOpen, isSelfLeave, summary as stateSummary, StateError, isRemovalOnly, historyRoom, logBytes, entryBytes, trashDue, ERASE_CHECK_FROM, people, servesTo, isReader, teamLock } from "../lib/state.js";
 import { makeEntryVerifier, sequence } from "../lib/history.js";
 import { backupQualifies, copiesWanted, copyStatus, DEFAULT_COPIES } from "../lib/places.js";
 import { createMembershipResolver } from "../server/membership.js";
@@ -691,10 +691,14 @@ export async function createCoordinator(cfg) {
   }
   // Whether an account can take bytes more: not on hold, and under its allowance.
   const NO_ROOM = "This shared folder's owner has no storage room right now.";
+  // Counted the way places count (lib/format.js): each file's stored size plus OBJECT_OVERHEAD,
+  // so a file this service lets through is not refused at the place for the same allowance.
+  const placeCharge = (plainBytes) => F_plan(Math.max(0, plainBytes)).storedLen + OBJECT_OVERHEAD;
   function roomFor(tip, bytes = null) {
     if (billing.isHeld(tip)) return false;
-    const max = billing.allowanceOf(tip).max_bytes, used = billing.storedNow(tip);
-    return used + (Number.isSafeInteger(bytes) && bytes > 0 ? bytes : 0) <= max && used < max;
+    const max = billing.allowanceOf(tip).max_bytes;
+    const used = billing.liveAdds(tip).reduce((a, e) => a + placeCharge(e.bytes), 0);
+    return used + (Number.isSafeInteger(bytes) && bytes >= 0 ? placeCharge(bytes) : 0) <= max && used < max;
   }
 
   // ---------- register a new file: owner tells us where the first copy is
@@ -853,8 +857,8 @@ export async function createCoordinator(cfg) {
       await noteAdd(o, bill.rb, bill.stored_at, "register");
     } finally { release(); }
   }
-  // A file billed to someone other than its creator, deleted by that payer (or by this service
-  // when it never went into the folder it was uploaded for). Every place keeping it is told.
+  // A file uploaded for a shared folder's owner that never went into the folder: removed here and
+  // at every place keeping it, billed to nobody. A file in the folder goes through Trash instead.
   async function payerDelete(o, why) {
     const pd = PAYDEL.sign({ t: "tip-vault-payer-delete", v: 1, object_id: o.object_id, payer: o.payer ?? o.payer_pending, at: now() }, signer.sk);
     o.tombstoned = true; o.tombstone = { payer_delete: pd }; o.events.push({ at: now(), what: why });
@@ -1131,7 +1135,10 @@ export async function createCoordinator(cfg) {
       if (!b || b.by !== tipId || !CHANGE.verify(ch, devicePub)) throw HTTPError(403, "A change must be signed by the owner who sends it.");
       // Owners and editors manage a file; a person it was shared with may only take themselves off.
       const leaving = isSelfLeave(o.state, b);
-      if (!leaving && !(await canManage(o, tipId))) throw HTTPError(404, "Unknown file.");
+      // A file's payer moves it to Trash or restores it without being an owner (SPEC section 19).
+      if (!leaving && !isPayerAct(o.state, b) && !(await canManage(o, tipId))) throw HTTPError(404, "Unknown file.");
+      // The payer a file's history names is the one it is billed to.
+      if (b.ops?.some((x) => x?.op === "payer" && x.to !== (o.payer ?? o.payer_pending))) throw HTTPError(403, "That is not who this file is billed to.");
       if (leaving && !(await placesAccept(o, "self-leave"))) throw HTTPError(503, "Removing a shared file is not available on every storage place yet. Nothing changed. Try again later.");
       // Trash needs every copy to understand it: an older place would turn an approval into
       // a deletion for good, or stall on a restore (review 2026-12-19, finding 3).
@@ -1356,6 +1363,8 @@ export async function createCoordinator(cfg) {
         if (used) return used.kind === kind && used.id === id;
         // A file uploaded for a shared folder's owner goes only into that owner's shared folder, by an editor.
         if (o.payer_pending && (!editor || ownerOf(rootState) !== o.payer_pending)) throw HTTPError(403, "This file was uploaded for a shared folder and can only be added there.");
+        // Its history names the folder's owner as payer first, so the owner can move it to Trash.
+        if (o.payer_pending && o.state?.payer !== o.payer_pending) throw HTTPError(409, "The file must name the folder's owner as its payer first.");
         return o.owner === tipId;
       };
       let next; try { next = await applyResource(cur, ch, { objectOk, rights: editor ? "editor" : rotator ? "rotator" : null, space: fresh && spaceOwner !== tipId ? spaceOwner : null }); } catch (e) { if (e instanceof ResourceError) throw HTTPError(403, "Change refused: " + e.message + "."); throw e; }
@@ -1724,17 +1733,6 @@ export async function createCoordinator(cfg) {
         const ticket = await issueTicket(v.tipId, b.object_id, b.place_id, { folderId: b.folder_id ?? null, bytes: Number.isSafeInteger(b.bytes) ? b.bytes : null });
         const payer = ticket.body.payer ?? null;
         return send(200, { ticket, ...(payer ? { payer, allowance: allowanceFor(payer) } : {}) });
-      }
-      // A shared folder's owner deletes a file an editor added that is billed to them.
-      if (req.method === "POST" && seg[2] === "objects" && seg[3] && seg[4] === "payer-delete" && seg.length === 5) {
-        const release = await lockFile(seg[3]);
-        try {
-          const o = await load(seg[3]);
-          if (!o || o.tombstoned || !o.payer || o.payer === o.owner || o.payer !== v.tipId) throw HTTPError(404, "Unknown file.");
-          const results = await payerDelete(o, `deleted by ${v.tipId}, who pays for it`);
-          for (const t of new Set([o.owner, ...Object.keys(o.state?.owners ?? {})])) if (t !== v.tipId) await addNotice(t, { id: `vault:${o.object_id}:payer_deleted`, kind: "payer_deleted", object_id: o.object_id, by: v.tipId, about: null, at: now() });
-          return send(200, { results });
-        } finally { release(); }
       }
       if (req.method === "POST" && url.pathname === "/v1/coord/objects") {
         const b = parseBody(body);

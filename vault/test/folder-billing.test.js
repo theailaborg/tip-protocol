@@ -12,6 +12,8 @@ import { wrapSealKeysForAudit } from "../lib/client.js";
 import { kem, sig } from "../lib/pq.js";
 import { randomBytes, equal } from "../lib/util.js";
 import { vpSigner, DAY } from "./vp-billing-stub.js";
+import { plan, OBJECT_OVERHEAD } from "../lib/format.js";
+import { payerDelete as PAYDEL } from "../lib/signed.js";
 
 const book = identityBook();
 const auditSig = sig.keygen(), auditKem = kem.keygen();
@@ -113,9 +115,13 @@ test("a version an editor adds is billed to the owner too; a folder ticket is no
   await refused(() => vic.client.uploadTicket({ coord: C, id: "x".repeat(22), placeId: "place-0", folderId: team.id }), /cannot add files/);
 });
 
-test("the owner's storage applies: on hold or full, the editor's additions are refused", async () => {
-  await standing(ana, { state: "active", cap_bytes: coord.billing.storedNow(ana.tipId) + 2_000_000 });
-  await refused(() => ben.client.uploadTicket({ coord: C, id: "w".repeat(22), placeId: "place-0", folderId: team.id, bytes: 3_000_000 }), /no storage room/);
+test("the owner's storage applies: on hold or full, the editor's additions are refused; the audit service counts as places do", async () => {
+  // Counted as places count: stored size plus the per-file overhead, so what passes here fits there.
+  const charge = (b) => plan(b).storedLen + OBJECT_OVERHEAD;
+  const used = coord.billing.liveAdds(ana.tipId).reduce((a, e) => a + charge(e.bytes), 0);
+  // Slack for what only places see: a deleted file counts there until it is purged.
+  await standing(ana, { state: "active", cap_bytes: used + charge(2000) + 200_000 });
+  await refused(() => ben.client.uploadTicket({ coord: C, id: "w".repeat(22), placeId: "place-0", folderId: team.id, bytes: 300_000 }), /no storage room/);
   const small = await forFolder(ben, team.id, 2000);
   await ben.client.createFileEntry({ coord: C, ownerKey: owner(ben), parent: team.id, name: "small.txt", objectId: small.id, ring: await ringOf(ben, team.id) });
   await standing(ana, { state: "hold_unpaid", hold_ends: Date.now() + 90 * DAY });
@@ -164,15 +170,37 @@ test("ledger totals per person: every file once, each to its payer", async () =>
   assert.ok(adds.filter((e) => e.tip_id === ana.tipId).some((e) => e.object_id === added.id));
 });
 
-test("the owner deletes a file billed to them; the folder owner's account deletion takes the editor's files with the owner's", async () => {
-  // Ana deletes the editor's file she pays for: Ben hears, the bill stops, places delete it.
-  const v = await coord.load(added.id);
-  await refused(() => ben.client.payerDelete({ coord: C, id: added.id }), /Unknown file/);
-  const res = await ana.client.payerDelete({ coord: C, id: added.id });
-  assert.ok(res.every((x) => x.ok));
-  assert.equal(ledger(added.id).filter((e) => e.kind === "remove").length, 1);
-  assert.ok((await ben.client.call(C, "GET", "/v1/coord/notices")).notices.some((n) => n.kind === "payer_deleted" && n.object_id === added.id));
-  await refused(() => ana.client.download({ place: net.places.find((x) => x.id === v.copies[0].place_id), id: added.id, identity: ids(ana) }));
+test("the owner moves a file billed to them to Trash without the creator; restorable 30 days, then gone", async () => {
+  const notices = async (p) => (await p.client.call(C, "GET", "/v1/coord/notices")).notices ?? [];
+  // The history names Ana as payer; nobody can name someone else, and Vic cannot trash it.
+  assert.equal((await ana.client.status(C, added.id)).file.payer, ana.tipId);
+  await refused(() => ben.client.propose({ coord: C, id: added.id, ops: [{ op: "payer", to: vic.tipId }] }), /not who this file is billed to|already names/);
+  await refused(() => vic.client.payerTrash({ coord: C, id: added.id }), /Unknown file/);
+  // Ana alone moves it to Trash; Ben, its creator, hears; nothing leaves the bill yet.
+  await ana.client.payerTrash({ coord: C, id: added.id });
+  let st = (await ana.client.status(C, added.id)).file;
+  assert.equal(st.trash.by, ana.tipId); assert.equal(st.trash.until - st.trash.at, 30 * DAY);
+  assert.ok((await notices(ben)).some((n) => n.kind === "trashed" && n.object_id === added.id));
+  assert.deepEqual(ledger(added.id).map((e) => e.kind), ["add"]);
+  // Places keep it until day 30; the payer still opens it, and the payer or the creator restores it.
+  assert.ok(equal((await ana.client.download({ place: net.places[0], id: added.id, identity: ids(ana) })).data, added.data));
+  await ana.client.payerRestore({ coord: C, id: added.id });
+  await ana.client.payerTrash({ coord: C, id: added.id });
+  await ben.client.restore({ coord: C, id: added.id });
+  await ana.client.payerTrash({ coord: C, id: added.id });
+  // The audit service's removal statement no longer deletes a file its people have.
+  const { createClient } = await import("../lib/client.js");
+  const svc = createClient({ tipId: "service", deviceSk: auditSig.secretKey, cert: null, service: true });
+  const pd = PAYDEL.sign({ t: "tip-vault-payer-delete", v: 1, object_id: added.id, payer: ana.tipId, at: Date.now() }, auditSig.secretKey);
+  await refused(() => svc.call(net.places[0], "DELETE", `/v1/vault/objects/${added.id}`, { payer_delete: pd }), /goes through Trash/);
+  st = (await ana.client.status(C, added.id)).file;
+  // Past its Trash date: deleted for good, the bill ends on that date.
+  offset = 31 * DAY; try { await coord.auditAll(); } finally { offset = 0; }
+  const rm = ledger(added.id).find((e) => e.kind === "remove");
+  assert.equal(rm.tip_id, ana.tipId); assert.equal(rm.source, "trash"); assert.equal(rm.at_ms, st.trash.until);
+});
+
+test("the folder owner's account deletion takes the editor's files with the owner's", async () => {
   // Cy's folder, Ben (paid again) as editor; Cy's account is deleted after a 90-day hold.
   await standing(ben, { state: "active", cap_bytes: 1000 });
   const T = Date.now(), hs = T - 95 * DAY, he = hs + 90 * DAY;

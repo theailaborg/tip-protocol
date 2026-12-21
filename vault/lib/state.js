@@ -28,7 +28,7 @@ export const CREATOR_RESERVE_BYTES = 512 << 10;
 // removal (review B, CR-B-2).
 const REMOVALS = ["remove-owner", "unshare", "team-unlock", "ctid-unlink"];
 export const isRemovalOnly = (st, b) => Array.isArray(b?.ops) && b.ops.length > 0
-  && b.ops.every((o) => [...REMOVALS, "header", "restore", "restore-request"].includes(o?.op) || (["delete-request", "trash"].includes(o?.op) && (b.as ?? b.by) === st.creator))
+  && b.ops.every((o) => [...REMOVALS, "header", "restore", "restore-request"].includes(o?.op) || (["delete-request", "trash"].includes(o?.op) && (b.as ?? b.by) === st.creator) || (o?.op === "trash" && !!st.payer && b.as == null && b.by === st.payer))
   && b.ops.some((o) => o?.op !== "header");
 // History size, counted one way everywhere (places and the audit service): the length of the
 // JSON of every stored entry (change, certificate, order and header) (review B, CR-B-6).
@@ -98,6 +98,12 @@ export const isSelfLeave = (st, b) => !!b && b.as == null && isReader(st, b.by) 
   && Array.isArray(b.ops) && b.ops.length === 1 && b.ops[0] && Object.keys(b.ops[0]).sort().join(",") === "op,to"
   && b.ops[0].op === "unshare" && b.ops[0].to === b.by
   && JSON.stringify(b).length <= 2048;
+// The account a file is billed to when it is not its creator (a file an editor added to someone's
+// shared folder, SPEC section 19), named once by the creator in the file's history. That payer
+// may move the file to Trash and restore it, alone, without being an owner and without the
+// creator's approval; the usual Trash rules then apply (30 days, then deleted for good).
+export const isPayerAct = (st, b) => !!b && b.as == null && !!st.payer && b.by === st.payer
+  && Array.isArray(b.ops) && b.ops.length === 1 && ["trash", "restore"].includes(b.ops[0]?.op);
 export const canOpen = (st, tip) => !st.deleted && (isOwner(st, tip) || isReader(st, tip) || !!teamLock(st, tip));
 // Who a place serves the file to right now. While it is in Trash only its owners (and editors of
 // an owning organization) can open it; people it was shared with keep their access, unused,
@@ -156,7 +162,7 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
     if (!TIP_ID_RE.test(b.as ?? "") || st.owners[b.as]?.kind !== "org" || !isOwner(st, b.as) || b.as === b.by) bad("only an owner, or an editor of an organization that owns it, can change this file");
     if (!(await editorOf(b.as, b.by))) bad("only an owner, or an editor of an organization that owns it, can change this file");
     actor = b.as;
-  } else if (!isOwner(st, b.by) && !isSelfLeave(st, b)) bad("only an owner, or an editor of an organization that owns it, can change this file");
+  } else if (!isOwner(st, b.by) && !isSelfLeave(st, b) && !isPayerAct(st, b)) bad("only an owner, or an editor of an organization that owns it, can change this file");
   const via = b.as != null ? { via: b.by } : {};
   // Deleting for good needs the fresh check. erase is true, false, or null (the caller cannot
   // tell, as a client replaying a history without certificates: then nothing is enforced here).
@@ -225,7 +231,7 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
         break;
       }
       case "trash": {
-        if (actor !== s.creator) bad("only the creator moves a file to Trash; another owner asks, and a second owner approves");
+        if (actor !== s.creator && !(s.payer && actor === s.payer)) bad("only the creator moves a file to Trash; another owner asks, and a second owner approves");
         if (s.trash) bad("this file is already in Trash");
         if (s.deletion) bad("a deletion is already waiting");
         s.trash = { by: actor, ...via, at: b.at, seq: b.seq, until: b.at + TRASH_MS }; break;
@@ -241,7 +247,8 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
         // The creator, or a second owner approving another owner's waiting request.
         if (!s.trash) bad("this file is not in Trash");
         if (b.at > s.trash.until - RESTORE_CUTOFF_MS) bad("it is too late to restore this file");
-        if (actor !== s.creator) {
+        // The creator, the file's payer, or a second owner approving another owner's waiting request.
+        if (actor !== s.creator && !(s.payer && actor === s.payer)) {
           const r = s.restore;
           if (!r || op.request_seq !== r.seq) bad("a second owner must approve a waiting restore");
           if (actor === r.requested_by) bad("a second owner must approve");
@@ -275,6 +282,13 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
       case "delete-cancel": {
         if (!s.deletion || s.deleted) bad("no deletion is waiting");
         s.deletion = null; break;
+      }
+      case "payer": {
+        // The creator names who pays for the file, once (SPEC section 19).
+        if (actor !== s.creator || b.as != null) bad("only the creator names who pays for a file");
+        if (s.payer) bad("this file already names who pays for it");
+        if (!TIP_ID_RE.test(op.to ?? "") || op.to === s.creator) bad("bad payer");
+        s.payer = op.to; break;
       }
       case "ctid": {
         if (!CTID_RE.test(op.ctid ?? "") || !/^[0-9a-f]{64}$/.test(op.media_id ?? "")) bad("bad CTID");
@@ -351,5 +365,5 @@ export const eraseScope = (v) => (v && Array.isArray(v.scope) ? v.scope.includes
 
 // What the page shows: owners with who added them, readers, a waiting deletion, linked CTIDs.
 export function summary(st) {
-  return { kids: st.kids, departed: Object.keys(st.departed ?? {}), creator: st.creator, seq: st.seq, head: st.head, owners: Object.entries(st.owners).map(([tip, o]) => ({ tip_id: tip, kind: o.kind, added_by: o.added_by, ...(o.via ? { via: o.via } : {}), at: o.at })), readers: Object.entries(st.readers).map(([tip, r]) => ({ tip_id: tip, by: r.by, at: r.at })), editors: Object.entries(st.editors ?? {}).map(([tip, e]) => ({ tip_id: tip, org: e.org, by: e.by, at: e.at })), deletion: st.deletion, deleted: st.deleted, trash: st.trash ?? null, restore: st.restore ?? null, ctids: st.ctids };
+  return { kids: st.kids, departed: Object.keys(st.departed ?? {}), creator: st.creator, seq: st.seq, head: st.head, owners: Object.entries(st.owners).map(([tip, o]) => ({ tip_id: tip, kind: o.kind, added_by: o.added_by, ...(o.via ? { via: o.via } : {}), at: o.at })), readers: Object.entries(st.readers).map(([tip, r]) => ({ tip_id: tip, by: r.by, at: r.at })), editors: Object.entries(st.editors ?? {}).map(([tip, e]) => ({ tip_id: tip, org: e.org, by: e.by, at: e.at })), deletion: st.deletion, deleted: st.deleted, trash: st.trash ?? null, restore: st.restore ?? null, ctids: st.ctids, payer: st.payer ?? null };
 }

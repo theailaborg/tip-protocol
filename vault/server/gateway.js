@@ -396,6 +396,7 @@ export async function createGateway(cfg) {
         log = Array.isArray(b.log) ? b.log : [];
         const r = await replay({ objectId: id, creator: owner, firstHeader, log, verifyEntry, notBefore: rb.created_at, isEditor, eraseFrom }).catch(asState);
         if (r.state.deleted || trashDue(r.state, now())) throw HTTPError(410, "This file was deleted.");
+        if (r.state.payer && r.state.payer !== (b.payer ?? null)) throw HTTPError(400, "The file's history names another payer.");
         if (await headerHash(r.header) !== await headerHash(header)) throw HTTPError(400, "The header does not match the file's history.");
         fileState = r.state;
         for (const [tip, sl] of Object.entries(b.self_locks && typeof b.self_locks === "object" ? b.self_locks : {}).slice(0, 256)) {
@@ -559,6 +560,8 @@ export async function createGateway(cfg) {
             if (JSON.stringify(mt.log[sq - 1]?.change) !== JSON.stringify(e.change)) throw HTTPError(409, "This place holds a different change at that position.");
             continue;
           }
+          // The payer a file's history names is the one this place bills it to (SPEC section 19).
+          if (e?.change?.body?.ops?.some?.((x) => x?.op === "payer" && x.to !== mt.payer)) throw HTTPError(403, "That is not who this file is billed to here.");
           const ev = await verifyEntry(e, st, { notBefore: mt.receipt?.body?.created_at ?? mt.created_at }).catch(asState);
           // Counted exactly as the audit service counts (review B, CR-B-6). A change that only
           // removes someone is always taken, so a removal can never be held back by size.
@@ -619,12 +622,14 @@ export async function createGateway(cfg) {
           if (mt.state !== "deleted") { mt.state = "deleted"; mt.purge_after = now() + purgeDelayMs; await store.putMeta(id, mt); }
           return json(res, 200, { ok: true, purge_after: mt.purge_after });
         }
-        // A file billed to someone other than its creator (SPEC section 19), deleted by its payer
-        // through the audit service, which signs for this file and this payer.
+        // A file uploaded for a shared folder's owner and never put into the folder (SPEC section
+        // 19), removed by the audit service, which signs for this file and this payer. Only while
+        // nobody but its creator ever had it: a file the folder's people have goes through Trash.
         if (b.payer_delete != null) {
           if (!a.service) throw HTTPError(403, "Audit service only.");
-          const pd = b.payer_delete, pb = pd?.body;
+          const pd = b.payer_delete, pb = pd?.body, fs = mt.file_state;
           if (pb?.t !== "tip-vault-payer-delete" || pb.v !== 1 || pb.object_id !== id || !mt.payer || pb.payer !== mt.payer || !Number.isSafeInteger(pb.at) || Math.abs(now() - pb.at) > MAX_SKEW_MS || !auditPub?.verifyAt([pb.at, now()], (pub) => PAYDEL.verify(pd, pub))) throw HTTPError(403, "The audit service did not sign this deletion for the file's payer.");
+          if (!fs || Object.keys(fs.owners ?? {}).length !== 1 || Object.keys(fs.readers ?? {}).length || Object.keys(fs.editors ?? {}).length) throw HTTPError(403, "This file has been shared; it goes through Trash.");
           await store.putTombstone(id, { payer_delete: pd, at: now(), owner: mt.owner });
           if (mt.state !== "deleted") { mt.state = "deleted"; mt.purge_after = now() + purgeDelayMs; await store.putMeta(id, mt); }
           return json(res, 200, { ok: true, purge_after: mt.purge_after });

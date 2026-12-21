@@ -261,6 +261,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   async function createItem({ coord, ownerKey, kind, parent = null, name, objectId = null, ring = null, tries = 4 }) {
     const id = newResId(), key = newItemKey();
     try {
+      if (kind === "file" && objectId && ring) await ensurePayer(coord, objectId);
       for (let attempt = 1; ; attempt++) {
         const op = { op: "create", parent, name: await sealName(key, kind, id, { name }), key: await wrapItemKey(ownerKey, kind, id, key), ...(kind === "file" ? { object_id: objectId } : {}) };
         if (ring) sealable(ring);
@@ -311,7 +312,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     } finally { key.fill(0); fresh?.fill(0); }
   }
   const moveItem = ({ coord, kind, id, parent = null }) => resPropose({ coord, kind, id, ops: [{ op: "move", parent }] });
-  const addVersion = ({ coord, id, objectId }) => resPropose({ coord, kind: "file", id, ops: [{ op: "version-add", object_id: objectId }] });
+  const addVersion = async ({ coord, id, objectId }) => { await ensurePayer(coord, objectId); return resPropose({ coord, kind: "file", id, ops: [{ op: "version-add", object_id: objectId }] }); };
   const selectVersion = ({ coord, id, objectId }) => resPropose({ coord, kind: "file", id, ops: [{ op: "version-select", object_id: objectId }] });
   const trashItem = ({ coord, kind, id }) => resPropose({ coord, kind, id, ops: [{ op: "trash" }] });
   const restoreItem = ({ coord, kind, id }) => resPropose({ coord, kind, id, ops: [{ op: "restore" }] });
@@ -819,8 +820,18 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   // whole from upload's getTicket. Otherwise { ticket }. bytes: the file's size, so a folder
   // owner without room refuses it before the upload.
   const uploadTicket = async ({ coord, id, placeId, folderId = null, bytes = null }) => call(coord, "POST", "/v1/coord/ticket", { object_id: id, place_id: placeId, ...(folderId ? { folder_id: folderId } : {}), ...(Number.isSafeInteger(bytes) ? { bytes } : {}) });
-  // A shared folder's owner deletes a file an editor added that is billed to them.
-  const payerDelete = async ({ coord, id }) => (await call(coord, "POST", `/v1/coord/objects/${id}/payer-delete`, {})).results;
+  // A shared folder's owner moves a file an editor added, billed to them, to Trash, without the
+  // creator's approval; it is deleted for good 30 days later unless the payer or the creator
+  // restores it (SPEC sections 13a and 19). Same changes as trash and restore.
+  const payerTrash = ({ coord, id }) => propose({ coord, id, ops: [{ op: "trash" }], retries: 0 });
+  const payerRestore = ({ coord, id }) => propose({ coord, id, ops: [{ op: "restore" }], retries: 0 });
+  // A file uploaded with a payer ticket names its payer in its history before it goes into the
+  // folder (createFileEntry and addVersion do this by themselves).
+  async function ensurePayer(coord, objectId) {
+    let st; try { st = await status(coord, objectId); } catch { return; }
+    if (!st?.payer_pending || st.file?.payer === st.payer_pending) return;
+    await propose({ coord, id: objectId, ops: [{ op: "payer", to: st.payer_pending }] });
+  }
   // Link a CTID made for this file on the TIP network (media_id is SHAKE-256 of the file).
   const linkCtid = ({ coord, id, ctid, mediaId, as = null }) => propose({ coord, id, as, ops: [{ op: "ctid", ctid, media_id: mediaId }] });
   const unlinkCtid = ({ coord, id, ctid, as = null }) => propose({ coord, id, as, ops: [{ op: "ctid-unlink", ctid }], retries: 0 });
@@ -886,7 +897,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   const sharing = (coord) => call(coord, "GET", "/v1/coord/sharing");
   const setSharing = (coord, change) => call(coord, "POST", "/v1/coord/sharing", change);
 
-  return { uploadTicket, payerDelete, call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, trash, askTrash, restore, askRestore, cancelRestore, ticket, createFolder, createFileEntry, itemName, renameItem, moveItem, addVersion, selectVersion, trashItem, restoreItem, children, spaceChanges, itemHistory, restorePlan, applyRestorePlan, shareFolder, inviteMember, setMemberRole, removeMember, rotateScopeKey, stopSharing, acceptFolder, leaveFolder, scopeWrap, scopes, allScopes, scopeItems, scopeKeyOf, memberScopeKey, scopeRing, itemKeyOf, scopedName, settleScope, settleAll, settleFile, createLink, revokeLink, links, addComment, removeComment, comments, commentCounts, createDropRequest, revokeDropRequest, dropRequests, waitingDrops, settleDrop, openDrop, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
+  return { uploadTicket, payerTrash, payerRestore, call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, trash, askTrash, restore, askRestore, cancelRestore, ticket, createFolder, createFileEntry, itemName, renameItem, moveItem, addVersion, selectVersion, trashItem, restoreItem, children, spaceChanges, itemHistory, restorePlan, applyRestorePlan, shareFolder, inviteMember, setMemberRole, removeMember, rotateScopeKey, stopSharing, acceptFolder, leaveFolder, scopeWrap, scopes, allScopes, scopeItems, scopeKeyOf, memberScopeKey, scopeRing, itemKeyOf, scopedName, settleScope, settleAll, settleFile, createLink, revokeLink, links, addComment, removeComment, comments, commentCounts, createDropRequest, revokeDropRequest, dropRequests, waitingDrops, settleDrop, openDrop, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
 }
 
 // A settle watermark store kept in a Storage (localStorage), one entry per person and shared
