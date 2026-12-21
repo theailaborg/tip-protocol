@@ -498,3 +498,47 @@ describe("presence from the binding round", () => {
     expect(credited(null).has(X)).toBe(true);
   });
 });
+
+describe("a snapshot whose boundary anchor was lifted", () => {
+  // Raw anchor times fall after round 9, so every later anchor is lifted past the previous one; only round 9
+  // carries a record, so the lifted anchors write no commit row a joiner could read the lift from.
+  const ts = (r) => (r <= 9 ? T + r * 1000 : T + 9000 - r);
+  const txs = (r, a) => (r === 9 && a === NODES[0] ? [{ tx_id: "t9" }] : []);
+
+  function joinAt(live, byRound, boundary, lastAnchorTs) {
+    const dag = initDAG({ dbPath: ":memory:" });
+    for (let r = 1; r <= boundary; r++) for (const c of byRound[r]) dag.saveCertificate(c);
+    for (const row of live.dag.getCommitsFromRound(0)) if (row.round <= boundary) dag.saveCommit(row);
+    const { b } = makeBullshark(dag);
+    b.alignToSnapshot(boundary, (boundary - 2) / 2 + 1, lastAnchorTs);
+    b.resetBftTimeFloor();
+    feed(dag, b, byRound, byRound.length - 1, boundary + 1);
+    return b;
+  }
+
+  test("the joiner's next anchors get the same times as on a node that applied every anchor", () => {
+    process.env[ENV] = "5";                          // W* = 2
+    const byRound = fullDag(26, { ts: (r) => ts(r), txs });
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b: live } = makeBullshark(dag);
+    feed(dag, live, byRound, 18);
+    const boundary = live.lastCommittedRound();
+    expect(boundary).toBe(18);
+    const served = live.detLastAnchorTime();
+    expect(served).toBeGreaterThan(ts(17));        // the boundary anchor was lifted
+    feed(dag, live, byRound, 26, 19);
+    const after = (b) => b.detAppliedAnchors().filter((a) => a.wave > 8).map((a) => `${a.wave}:${a.time}`);
+    const joiner = joinAt({ dag }, byRound, boundary, served);
+    expect(after(joiner).length).toBeGreaterThan(0);
+    expect(after(joiner)).toEqual(after(live));
+    // Control: a snapshot without the server's anchor time (the old header) gives other times.
+    expect(after(joinAt({ dag }, byRound, boundary, 0))).not.toEqual(after(live));
+  });
+
+  test("before the activation a node reports no anchor time for a snapshot", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b } = makeBullshark(dag);
+    feed(dag, b, fullDag(10));
+    expect(b.detLastAnchorTime()).toBe(0);
+  });
+});

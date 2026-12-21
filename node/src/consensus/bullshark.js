@@ -1535,6 +1535,8 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
 
     /** Get the last committed round */
     lastCommittedRound: () => _lastCommittedRound,
+    // The last applied anchor's time under the deterministic rule, for a snapshot header; 0 before it.
+    detLastAnchorTime: () => (_lastCommittedRound >= 2 * activationWave() + 2 ? _lastAnchorTimestamp : 0),
 
     pauseOrdering() { _orderingPaused = true; },
 
@@ -1643,7 +1645,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
      * committed past it (during the install, or on the state it replaces) commit again, or their
      * txs, pruned with the stale history, never apply.
      */
-    alignToSnapshot(boundaryRound, consensusIndex) {
+    alignToSnapshot(boundaryRound, consensusIndex, lastAnchorTs = 0) {
       _resetShadow();
       if (Number.isFinite(activationWave())) {
         const w = waveOfRound(Math.max(1, Number(boundaryRound) || 0) - 1);
@@ -1654,12 +1656,13 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
             const leader = _getLeader(2 * w + 1);
             const anchor = leader ? dag.getCertificateByAuthorRound(leader, 2 * w + 1) : null;
             const latest = dag.getLatestCommit ? dag.getLatestCommit() : null;
-            // The boundary anchor's time: its own (lifted only if it was not
-            // past the previous anchor's, which the snapshot does not carry),
-            // never below the last commit row's.
+            // The boundary anchor's time as the serving node applied it (lifted past the previous
+            // anchor's); a snapshot without it falls back to the anchor's own, never below the last
+            // commit row's. An empty anchor writes no commit row, so only the server knows its lift.
             const ts = Math.max(
               latest && latest.cert_timestamp ? Number(latest.cert_timestamp) : 0,
               anchor && Number.isInteger(anchor.timestamp) ? anchor.timestamp : 0,
+              Number.isSafeInteger(lastAnchorTs) ? lastAnchorTs : 0,
             );
             dag.setConsensusMeta("det_last_applied_wave", w);
             dag.setConsensusMeta("det_last_applied_anchor", anchor ? anchor.hash : "");

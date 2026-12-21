@@ -24,6 +24,7 @@ const { createStreamPair } = require("./stream-pair");
 // midStream(destHandler) runs once the client has read half the stream (past the header, mid-install).
 async function attemptInstall(sourceDag, destDag, {
   chunkSize = 8, truncateAfterFraction = 1, onFirstServerFrame = null, destOptions = {}, midStream = null, requestOptions = {},
+  sourceOptions = {},
 } = {}) {
   const { client, server } = createStreamPair();
   let streamBytes = 0;
@@ -62,6 +63,7 @@ async function attemptInstall(sourceDag, destDag, {
     dag: sourceDag,
     network: { node: {}, handle: async () => { } },
     isAuthorizedPeer: () => true,
+    ...sourceOptions,
   });
   const destHandler = createSnapshotHandler({
     dag: destDag,

@@ -523,7 +523,7 @@ function createInProcessCluster({ nodeCount = 3, committeeSize = nodeCount, acti
     nodes[i] = n;
     n.narwhal.enterSyncMode();
     n.narwhal.markSnapshotInstalled(boundary, boundary);
-    n.bullshark.alignToSnapshot(boundary, index);
+    n.bullshark.alignToSnapshot(boundary, index, src.bullshark.detLastAnchorTime());
     n.bullshark.resetBftTimeFloor();
     const seen = new Set();
     for (const tx of ownPending) {

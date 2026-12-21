@@ -523,6 +523,12 @@ message SnapshotHeader {
   // show a real install percentage (installed / total_rows) instead of only a
   // running byte counter. Advisory/display-only , not hashed, not signed.
   uint64 total_rows = 18;
+
+  // From the deterministic-commit activation: the serving node's last applied
+  // anchor time (lifted past the previous anchor's) at peer_committed_round.
+  // An empty anchor writes no commit row, so the joiner cannot rebuild it; its
+  // next anchor is lifted past this value, as on every other node. 0 before.
+  int64 peer_last_anchor_ts = 19;
 }
 
 /**

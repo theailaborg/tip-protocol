@@ -120,6 +120,8 @@ const MUTATIONS = [
     "const targetRound = activeAtRound(reported + 1)", "const targetRound = false"],
   ["old-park-folded", "the rule decides past an old-rule anchor parked across the activation", B,
     "    if (_pendingAnchorCommit && !_pendingAnchorCommit.det) return;\n", "\n"],
+  ["snapshot-anchor-time-off", "a snapshot install ignores the server's lifted anchor time", B,
+    "              Number.isSafeInteger(lastAnchorTs) ? lastAnchorTs : 0,\n", "\n"],
   ["window-scan-stop", "the window scan stops at the newest direct anchor whose chain fails", "node/src/consensus/shadow-decide.js",
     "if (!gate(anchor.hash, w)) { _metrics.shadow_undecided_waits++; continue; }", "if (!gate(anchor.hash, w)) { _metrics.shadow_undecided_waits++; return \"wait\"; }"],
   ["acker-no-hold", "an acker signs a batch whose parents it does not hold", N, "      if (pc.missing) {\n        _parkBatchForParents(batch, data, pc.missing);\n        return;\n      }", "      if (false) {\n        _parkBatchForParents(batch, data, pc.missing);\n        return;\n      }"],
