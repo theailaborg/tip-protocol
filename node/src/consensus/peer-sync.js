@@ -361,7 +361,12 @@ async function onPeerAuthorized(peerId, tipNodeId, deps) {
       // bootstrap); genesis-vs-established does not (counter caught up, state never
       // installed). Can't confirm: stay syncing, AE triggers the resync.
       if (peerRoot !== null && selfRoot === peerRoot) {
-        const targetRound = result.peerLatestRound || effectiveSnapRound || 0;
+        const reported = result.peerLatestRound || effectiveSnapRound || 0;
+        // From the activation the node rejoins at the rounds it imported and checked: a peer's
+        // reported round past its stored certificates would leave it waiting for parents there.
+        const targetRound = activeAtRound(reported + 1)
+          ? Math.max(result.toRound || 0, effectiveSnapRound || 0)
+          : reported;
         narwhal.exitSyncMode(targetRound);
       } else {
         log.warn(
