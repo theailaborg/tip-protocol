@@ -128,4 +128,29 @@ describe("#91 KnexAdapter.runInTransaction atomicity (file-SQLite via Knex)", ()
     const row = await a.knex("content").where("tip_ctid", "trx-escape-ct").first();
     expect(row.origin_code).toBe("OH");
   });
+
+  test("a nested runInTransaction joins the enclosing one: the outer failure rolls back its writes too", async () => {
+    a.runInTransaction(() => {
+      a.saveCommitteeRotation(rot(20, 2000));
+      a.runInTransaction(() => { a.saveCommitteeRotation(rot(21, 2100)); });
+      a._ff(() => { throw new Error("forced mid-batch failure"); });
+    });
+    await drain();
+    const rows = await a.knex("committee_history").whereIn("rotation_number", [20, 21]).select("*");
+    expect(rows).toHaveLength(0);
+  });
+
+  test("a throw inside a nested runInTransaction drops only that call's writes", async () => {
+    a.runInTransaction(() => {
+      a.saveCommitteeRotation(rot(30, 3000));
+      try {
+        a.runInTransaction(() => { a.saveCommitteeRotation(rot(31, 3100)); throw new Error("inner"); });
+      } catch { /* the caller handles it, as commit-handler does */ }
+      a.saveCommitteeRotation(rot(32, 3200));
+    });
+    await drain();
+    const got = (await a.knex("committee_history").whereIn("rotation_number", [30, 31, 32]).select("rotation_number"))
+      .map((r) => Number(r.rotation_number)).sort((x, y) => x - y);
+    expect(got).toEqual([30, 32]);
+  });
 });

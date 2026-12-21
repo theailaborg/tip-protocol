@@ -613,3 +613,24 @@ describe("a snapshot whose boundary anchor was lifted", () => {
     expect(b.detLastAnchorTime()).toBe(0);
   });
 });
+
+describe("an applied anchor and its cursor", () => {
+  test("its records, presence, commit row and cursor are written in one transaction", () => {
+    process.env[ENV] = "1";                          // every anchor under the rule
+    const dag = initDAG({ dbPath: ":memory:" });
+    let depth = 0;
+    const outside = [];
+    const run = dag.runInTransaction.bind(dag);
+    dag.runInTransaction = (fn) => { depth++; try { return run(fn); } finally { depth--; } };
+    for (const name of ["incrementRotationParticipation", "saveCommit"]) {
+      const orig = dag[name].bind(dag);
+      dag[name] = (...args) => { if (depth === 0) outside.push(name); return orig(...args); };
+    }
+    const meta = dag.setConsensusMeta.bind(dag);
+    dag.setConsensusMeta = (k, v) => { if (depth === 0 && String(k).startsWith("det_last_")) outside.push(k); return meta(k, v); };
+    const { b } = makeBullshark(dag);
+    feed(dag, b, fullDag(16, { txs: (r, a) => (a === NODES[0] ? [{ tx_id: `t${r}` }] : []) }));
+    expect(b.stats().deterministic.last_applied_wave).toBeGreaterThan(4);
+    expect(outside).toEqual([]);
+  });
+});

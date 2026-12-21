@@ -271,7 +271,19 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       const a = _detQueue[0];
       const anchorCert = dag.getCertificate(a.anchor);
       if (!anchorCert) { log.warn(`Deterministic commit: decided anchor ${a.anchor.slice(0, 12)} not stored, waiting`); return; }
-      const r = _checkAnchorCommit(a.round + 1, { det: { anchorCert, leader: a.leader, wave: a.wave, direct: a.direct } });
+      // One transaction: the anchor's records, presence, commit row and the cursor. A crash between
+      // them would leave the anchor applied with the old cursor, and a restart would apply it twice.
+      let r;
+      try {
+        r = _inTransaction(() => {
+          const res = _checkAnchorCommit(a.round + 1, { det: { anchorCert, leader: a.leader, wave: a.wave, direct: a.direct } });
+          if (res === "applied") _saveDetCursor(a.wave, a.anchor);
+          return res;
+        });
+      } catch (err) {
+        log.error(`Deterministic commit: applying wave ${a.wave} failed: ${err.message}`);
+        return;
+      }
       if (r !== "applied") return;
       _detQueue.shift();
       _detLastAppliedWave = a.wave;
@@ -279,14 +291,20 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       if (_detApplied.length > DET_APPLIED_KEPT) _detApplied.shift();
       _metrics.det_anchors_applied++;
       if (!a.direct) _metrics.anchors_committed_linked++;
-      if (dag.setConsensusMeta) {
-        try {
-          dag.setConsensusMeta("det_last_applied_wave", a.wave);
-          dag.setConsensusMeta("det_last_applied_anchor", a.anchor);
-          dag.setConsensusMeta("det_last_anchor_ts", _lastAnchorTimestamp);
-        } catch (err) { log.warn(`Deterministic commit: cursor write failed: ${err.message}`); }
-      }
     }
+  }
+
+  function _inTransaction(fn) {
+    return typeof dag.runInTransaction === "function" ? dag.runInTransaction(fn) : fn();
+  }
+
+  function _saveDetCursor(wave, anchorHash) {
+    if (!dag.setConsensusMeta) return;
+    try {
+      dag.setConsensusMeta("det_last_applied_wave", wave);
+      dag.setConsensusMeta("det_last_applied_anchor", anchorHash);
+      dag.setConsensusMeta("det_last_anchor_ts", _lastAnchorTimestamp);
+    } catch (err) { log.warn(`Deterministic commit: cursor write failed: ${err.message}`); }
   }
 
   function _resetDet() {
