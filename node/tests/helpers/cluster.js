@@ -338,7 +338,7 @@ function makeNode(nodeId, kp, registered, committeeIds, bus, rejections, mods = 
     return body.tx_id;
   }
 
-  return { nodeId, kp, dag, mempool, narwhal, bullshark, commitHandler, submitTx, committedGroups, getCommittee, seq: () => _seq, mods };
+  return { nodeId, kp, dag, mempool, narwhal, bullshark, commitHandler, submitTx, committedGroups, getCommittee, seq: () => _seq, mods, dbPath: opts.dbPath || null };
 }
 
 // ── the cluster ────────────────────────────────────────────────────────────────
@@ -428,11 +428,23 @@ function createInProcessCluster({ nodeCount = 3, committeeSize = nodeCount, acti
    * Restart node x as a process restart does: the same database, fresh
    * narwhal, bullshark, mempool and commit handler built from it.
    */
-  function restartNode(x) {
+  function restartNode(x, mods = null) {
     const i = idxOf(x);
     const old = nodes[i];
     try { old.narwhal.stop(); } catch (_e) { /* ignore */ }
-    const n = makeNode(all[i].nodeId, all[i], all, committeeIds, bus, rejections, old.mods,
+    // Another module set (a node moved to another release): the database is
+    // closed and opened again by that release, as a process restart does.
+    if (mods && old.dbPath) {
+      try { old.dag.close(); } catch (_e) { /* ignore */ }
+      const n = makeNode(all[i].nodeId, all[i], all, committeeIds, bus, rejections, mods,
+        { activationMs, committee, dbPath: old.dbPath, installed: true, committedGroups: old.committedGroups, seq: old.seq() });
+      if (old.installedAt) n.installedAt = old.installedAt;
+      nodes[i] = n;
+      n.narwhal.start();
+      attachBackfill(i);
+      return n;
+    }
+    const n = makeNode(all[i].nodeId, all[i], all, committeeIds, bus, rejections, mods || old.mods,
       { activationMs, committee, dag: old.dag, committedGroups: old.committedGroups, seq: old.seq() });
     nodes[i] = n;
     n.narwhal.start();
@@ -473,7 +485,7 @@ function createInProcessCluster({ nodeCount = 3, committeeSize = nodeCount, acti
    * callbacks run as index.js runs them (narwhal.markSnapshotInstalled,
    * bullshark.alignToSnapshot, resetBftTimeFloor) on fresh processes.
    */
-  function snapshotInstall(x, peer) {
+  function snapshotInstall(x, peer, mods = null) {
     if (!dbDir) throw new Error("snapshotInstall needs a SQLite cluster (dbDir)");
     const Database = require("better-sqlite3");
     const i = idxOf(x);
@@ -504,7 +516,7 @@ function createInProcessCluster({ nodeCount = 3, committeeSize = nodeCount, acti
       try { db.prepare(`DELETE FROM ${t}`).run(); } catch (_e) { /* table may not exist */ }
     }
     db.close();
-    const n = makeNode(all[i].nodeId, all[i], all, committeeIds, bus, rejections, old.mods,
+    const n = makeNode(all[i].nodeId, all[i], all, committeeIds, bus, rejections, mods || old.mods,
       { activationMs, committee, dbPath: file, installed: true, committedGroups: [], seq: old.seq() });
     // The node was installed from a snapshot: its own commit log restarts at the cut.
     n.installedAt = boundary;
@@ -550,4 +562,4 @@ function createInProcessCluster({ nodeCount = 3, committeeSize = nodeCount, acti
   };
 }
 
-module.exports = { createInProcessCluster, loadTree, indexCertificates };
+module.exports = { createInProcessCluster, loadTree, indexCertificates, THIS_TREE };

@@ -16,7 +16,7 @@ const { nowMs } = require("../../../shared/time");
 
 const { shake256, mldsaSign, mldsaVerify, computeTxId } = require("../../../shared/crypto");
 const { getLogger } = require("../logger");
-const { activeAtRound } = require("./deterministic-commit");
+const { bindingActiveAtRound } = require("./deterministic-commit");
 
 const log = getLogger("tip.certificate");
 
@@ -30,9 +30,13 @@ const log = getLogger("tip.certificate");
  * per (round, author) (votes_seen) can never help build two certificates
  * with different parents for one (round, author). Before R* nothing changes:
  * the hash input and the batch object are byte for byte main's.
+ *
+ * "R*" in this file is the binding round (deterministic-commit.js
+ * bindingRound): R* itself unless TIP_DETERMINISTIC_COMMIT_BINDING_ROUND
+ * sets a later one.
  */
 function parentsBoundAt(round) {
-  return activeAtRound(round);
+  return bindingActiveAtRound(round);
 }
 
 function _txIdsOf(txs) {
