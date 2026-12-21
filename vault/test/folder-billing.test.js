@@ -186,8 +186,7 @@ test("the owner moves a file billed to them to Trash without the creator; restor
   assert.ok(equal((await ana.client.download({ place: net.places[0], id: added.id, identity: ids(ana) })).data, added.data));
   await ana.client.payerRestore({ coord: C, id: added.id });
   await ana.client.payerTrash({ coord: C, id: added.id });
-  await ben.client.restore({ coord: C, id: added.id });
-  await ana.client.payerTrash({ coord: C, id: added.id });
+  await refused(() => ben.client.restore({ coord: C, id: added.id }), /only the payer restores it/);
   // The audit service's removal statement no longer deletes a file its people have.
   const { createClient } = await import("../lib/client.js");
   const svc = createClient({ tipId: "service", deviceSk: auditSig.secretKey, cert: null, service: true });

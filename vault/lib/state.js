@@ -102,6 +102,7 @@ export const isSelfLeave = (st, b) => !!b && b.as == null && isReader(st, b.by) 
 // shared folder, SPEC section 19), named once by the creator in the file's history. That payer
 // may move the file to Trash and restore it, alone, without being an owner and without the
 // creator's approval; the usual Trash rules then apply (30 days, then deleted for good).
+const payerTrashed = (s) => !!s.trash && !!s.payer && s.trash.by === s.payer;
 export const isPayerAct = (st, b) => !!b && b.as == null && !!st.payer && b.by === st.payer
   && Array.isArray(b.ops) && b.ops.length === 1 && ["trash", "restore"].includes(b.ops[0]?.op);
 export const canOpen = (st, tip) => !st.deleted && (isOwner(st, tip) || isReader(st, tip) || !!teamLock(st, tip));
@@ -177,6 +178,7 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
   for (const op of b.ops) {
     switch (op?.op) {
       case "share": {
+        s.shared_ever = true;
         if (!TIP_ID_RE.test(op.to ?? "") || isOwner(s, op.to) || isReader(s, op.to) || Object.hasOwn(s.editors, op.to)) bad("cannot share with that TIP-ID");
         if (typeof op.kid !== "string" || !op.kid.startsWith("xw:") || op.kid.length > 64) bad("bad lock id");
         s.readers[op.to] = { by: actor, ...via, kid: op.kid, at: b.at }; named.set(op.kid, op.to);
@@ -193,6 +195,7 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
         break;
       }
       case "add-owner": {
+        s.shared_ever = true;
         if (!TIP_ID_RE.test(op.to ?? "") || isOwner(s, op.to) || !KINDS.has(op.kind)) bad("cannot add that owner");
         if (typeof op.kid !== "string" || !op.kid.startsWith("xw:") || op.kid.length > 64) bad("bad lock id");
         delete s.readers[op.to]; delete s.editors[op.to];
@@ -238,16 +241,19 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
       }
       case "restore-request": {
         if (!s.trash) bad("this file is not in Trash");
+        if (payerTrashed(s) && actor !== s.payer) bad("the file's payer moved it to Trash; only the payer restores it");
         if (actor === s.creator) bad("the creator restores directly");
         if (s.restore) bad("a restore is already waiting");
         if (b.at > s.trash.until - RESTORE_CUTOFF_MS) bad("it is too late to restore this file");
         s.restore = { requested_by: actor, ...via, seq: b.seq, at: b.at }; break;
       }
       case "restore": {
-        // The creator, or a second owner approving another owner's waiting request.
         if (!s.trash) bad("this file is not in Trash");
         if (b.at > s.trash.until - RESTORE_CUTOFF_MS) bad("it is too late to restore this file");
-        // The creator, the file's payer, or a second owner approving another owner's waiting request.
+        // Moved to Trash by its payer: only the payer restores it (the creator may keep it at
+        // their own cost instead, "keep"). Otherwise the creator, the file's payer, or a second
+        // owner approving another owner's waiting request.
+        if (payerTrashed(s) && actor !== s.payer) bad("the file's payer moved it to Trash; only the payer restores it");
         if (actor !== s.creator && !(s.payer && actor === s.payer)) {
           const r = s.restore;
           if (!r || op.request_seq !== r.seq) bad("a second owner must approve a waiting restore");
@@ -283,10 +289,18 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
         if (!s.deletion || s.deleted) bad("no deletion is waiting");
         s.deletion = null; break;
       }
+      // The creator takes back a file its payer moved to Trash and pays for it from now on: out
+      // of Trash, no payer any more (SPEC section 19). The audit service moves the bill.
+      case "keep": {
+        if (actor !== s.creator || b.as != null) bad("only the creator keeps a file at their own cost");
+        if (!payerTrashed(s)) bad("only a file its payer moved to Trash is kept this way");
+        if (b.at > s.trash.until - RESTORE_CUTOFF_MS) bad("it is too late to restore this file");
+        s.trash = null; s.restore = null; s.kept = { by: actor, at: b.at, seq: b.seq, payer: s.payer }; delete s.payer; break;
+      }
       case "payer": {
         // The creator names who pays for the file, once (SPEC section 19).
         if (actor !== s.creator || b.as != null) bad("only the creator names who pays for a file");
-        if (s.payer) bad("this file already names who pays for it");
+        if (s.payer || s.kept) bad("this file already names who pays for it");
         if (!TIP_ID_RE.test(op.to ?? "") || op.to === s.creator) bad("bad payer");
         s.payer = op.to; break;
       }
@@ -301,6 +315,7 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
         s.ctids = s.ctids.filter((c) => c.ctid !== op.ctid); break;
       }
       case "team-lock": {
+        s.shared_ever = true;
         // A lock of their own for a current editor of an organization that owns the file.
         if (s.owners[op.org]?.kind !== "org" || !TIP_ID_RE.test(op.to ?? "") || isOwner(s, op.to) || isReader(s, op.to) || Object.hasOwn(s.editors, op.to)) bad("cannot give that TIP-ID a team lock");
         if (typeof op.kid !== "string" || !op.kid.startsWith("xw:") || op.kid.length > 64) bad("bad lock id");
@@ -365,5 +380,5 @@ export const eraseScope = (v) => (v && Array.isArray(v.scope) ? v.scope.includes
 
 // What the page shows: owners with who added them, readers, a waiting deletion, linked CTIDs.
 export function summary(st) {
-  return { kids: st.kids, departed: Object.keys(st.departed ?? {}), creator: st.creator, seq: st.seq, head: st.head, owners: Object.entries(st.owners).map(([tip, o]) => ({ tip_id: tip, kind: o.kind, added_by: o.added_by, ...(o.via ? { via: o.via } : {}), at: o.at })), readers: Object.entries(st.readers).map(([tip, r]) => ({ tip_id: tip, by: r.by, at: r.at })), editors: Object.entries(st.editors ?? {}).map(([tip, e]) => ({ tip_id: tip, org: e.org, by: e.by, at: e.at })), deletion: st.deletion, deleted: st.deleted, trash: st.trash ?? null, restore: st.restore ?? null, ctids: st.ctids, payer: st.payer ?? null };
+  return { kids: st.kids, departed: Object.keys(st.departed ?? {}), creator: st.creator, seq: st.seq, head: st.head, owners: Object.entries(st.owners).map(([tip, o]) => ({ tip_id: tip, kind: o.kind, added_by: o.added_by, ...(o.via ? { via: o.via } : {}), at: o.at })), readers: Object.entries(st.readers).map(([tip, r]) => ({ tip_id: tip, by: r.by, at: r.at })), editors: Object.entries(st.editors ?? {}).map(([tip, e]) => ({ tip_id: tip, org: e.org, by: e.by, at: e.at })), deletion: st.deletion, deleted: st.deleted, trash: st.trash ?? null, restore: st.restore ?? null, ctids: st.ctids, payer: st.payer ?? null, kept: st.kept ?? null, shared_ever: !!st.shared_ever };
 }

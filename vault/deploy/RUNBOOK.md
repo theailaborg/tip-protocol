@@ -106,6 +106,7 @@ Step 9. Run `./preflight.sh` and keep the output with the change record.
 3. Set `VAULT_IMAGE` in `.env` to the new version, for example `tip-vault:0.2.0`.
 4. Run `./install.sh`. It tags the image it replaces as `tip-vault:rollback`, builds, recreates only the vault services, waits for health and runs preflight.
 5. Upgrade one machine at a time, the same way the node is upgraded, and watch the node's round timing for 10 minutes after each one.
+6. Shared folder editors (SPEC section 19): upgrade BOTH places to 0.9.0 or later (health lists `payer-ticket`) before switching `VAULT_FOLDER_EDITORS` on. A file an editor adds is billed to the folder's owner and is placed, and copied a second time, only at places that list `payer-ticket`: with one upgraded place such files keep a single copy (their status does not say "protected") until the other is upgraded; with none, editors cannot add files at all. The owners' own files are not affected.
 
 ## Rollback
 
@@ -113,7 +114,7 @@ Step 9. Run `./preflight.sh` and keep the output with the change record.
 2. Set `VAULT_IMAGE=tip-vault:rollback` in `.env`, or the exact older tag.
 3. Run `./install.sh --skip-build`.
 4. A place rolled back below 0.8.0 keeps any uploads from request links (SPEC section 22) in quarantine but can no longer serve, sweep or delete them, and the audit service stops sending uploads there. Upgrade it again within 14 days so they are served or swept; meanwhile they count toward nothing the owner pays for.
-5. A place rolled back below 0.9.0 still holds files an editor added to someone's shared folder (SPEC section 19), but counts them toward the editor again, cannot take their history (the `payer` change and the owner's Trash), cannot delete them for the folder owner's deletion order, and the audit service stops sending such files there. Upgrade it again before a deletion order for a folder owner is carried out.
+5. A place rolled back below 0.9.0 still holds files an editor added to someone's shared folder (SPEC section 19) and deletes none of them; the audit service's ledger is unchanged, so nothing is billed twice. That place counts them toward the editor again (its own allowance check only), refuses their later history changes (the `payer` change, the owner's Trash, keeping), which the audit service keeps and retries (the copy shows as behind), cannot delete them for the folder owner's deletion order, and is sent no new such files or copies. Upgrade it again before a deletion order for a folder owner is carried out.
 6. If the upgrade changed the stored data format, the release notes say so and say how to roll back. Never roll back over such a change without them.
 
 ## If the node slows down

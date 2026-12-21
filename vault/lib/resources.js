@@ -39,6 +39,7 @@ export const RES_TRASH_MS = 30 * 86400e3;                 // as files (SPEC sect
 export class ResourceError extends Error { constructor(msg) { super(msg); this.status = 400; } }
 const bad = (msg) => { throw new ResourceError(msg); };
 const envelopeOk = (x) => x != null && typeof x === "object" && typeof x.kem === "string" && typeof x.iv === "string" && typeof x.ct === "string" && x.kem.length + x.ct.length <= MAX_ENVELOPE && x.iv.length <= 32 && Object.keys(x).every((k) => ["kem", "iv", "ct", "v"].includes(k));
+const limitOk = (x) => x === undefined || x === null || (Number.isSafeInteger(x) && x >= 0);
 const chainOk = (x) => sealedOk(x) && x.ct.length <= 128;
 const skeyOk = (x) => sealedOk({ iv: x?.iv, ct: x?.ct }) && RES_ID_RE.test(x?.root ?? "") && Number.isSafeInteger(x?.epoch) && x.epoch >= 1 && Object.keys(x).every((k) => ["iv", "ct", "v", "root", "epoch"].includes(k));
 const sealedOk = (x) => x != null && typeof x === "object" && typeof x.iv === "string" && typeof x.ct === "string" && x.iv.length <= 32 && x.ct.length <= MAX_SEALED && Object.keys(x).every((k) => ["iv", "ct", "v"].includes(k));
@@ -194,7 +195,8 @@ export async function applyResource(st, change, { objectOk = null, rights = null
         const m = s.scope.members[op.to];
         if (m) bad(m.status === "accepted" ? "already a member" : "already invited");
         if (Object.keys(s.scope.members).length >= MAX_MEMBERS) bad("this folder is shared with as many people as it can be");
-        s.scope.members[op.to] = { role: op.role, status: "invited", by: b.by, at: b.at, epoch: s.scope.epoch, wrap: op.wrap };
+        if (!limitOk(op.limit_bytes)) bad("bad storage limit");
+        s.scope.members[op.to] = { role: op.role, status: "invited", by: b.by, at: b.at, epoch: s.scope.epoch, wrap: op.wrap, ...(op.limit_bytes != null ? { limit_bytes: op.limit_bytes } : {}) };
         if (s.scope.gone) delete s.scope.gone[op.to];
         break;
       }
@@ -202,8 +204,13 @@ export async function applyResource(st, change, { objectOk = null, rights = null
         const m = s.scope?.members?.[op.to];
         if (!m) bad("not a member");
         if (!MEMBER_ROLES.has(op.role)) bad("bad role");
-        if (m.role === op.role) bad("that is their role already");
-        m.role = op.role; m.role_at = b.at; break;
+        // limit_bytes: how much of the owner's storage this editor may fill in the folder (null: no
+        // limit); left out, unchanged.
+        if (!limitOk(op.limit_bytes)) bad("bad storage limit");
+        if (m.role === op.role && (op.limit_bytes === undefined || (op.limit_bytes ?? null) === (m.limit_bytes ?? null))) bad("that is their role already");
+        m.role = op.role; m.role_at = b.at;
+        if (op.limit_bytes !== undefined) { if (op.limit_bytes === null) delete m.limit_bytes; else m.limit_bytes = op.limit_bytes; }
+        break;
       }
       case "member-remove": {
         if (!s.scope?.members?.[op.to]) bad("not a member");
@@ -288,5 +295,5 @@ export async function resourceAt(kind, id, creator, log, at, { signerOk = null, 
 // viewer: who asks. The owner sees every member and wrap; a member sees the member list with
 // roles, only their own envelope, the key chain (each older key sealed under the next, so only a
 // holder of a newer key opens it) and whether a new key is owed, never the owner's own wraps.
-export const scopeView = (scope, viewer, creator) => !scope ? null : viewer === creator ? { ...scope, rotation_pending: !!scope.rotation_pending, chain: scope.chain ?? {} } : { epoch: scope.epoch, opened_at: scope.opened_at, rotation_pending: !!scope.rotation_pending, chain: scope.chain ?? {}, members: Object.fromEntries(Object.entries(scope.members).map(([t, m]) => [t, t === viewer ? m : { role: m.role, status: m.status, at: m.at }])) };
+export const scopeView = (scope, viewer, creator) => !scope ? null : viewer === creator ? { ...scope, rotation_pending: !!scope.rotation_pending, chain: scope.chain ?? {} } : { epoch: scope.epoch, opened_at: scope.opened_at, rotation_pending: !!scope.rotation_pending, chain: scope.chain ?? {}, members: Object.fromEntries(Object.entries(scope.members).map(([t, m]) => [t, t === viewer ? m : { role: m.role, status: m.status, at: m.at, ...(m.limit_bytes != null ? { limit_bytes: m.limit_bytes } : {}) }])) };
 export const resourceSummary = (s, viewer = s.creator) => ({ kind: s.kind, id: s.id, creator: s.creator, space: ownerOf(s), past: viewer === ownerOf(s) ? s.past ?? null : null, seq: s.seq, last_epoch: s.last_epoch ?? null, head: s.head, parent: s.parent, name: s.name, key: viewer === s.creator ? s.key : null, created_at: s.created_at, trash: s.trash, current: s.current, versions: s.versions.length, scope: scopeView(s.scope ?? null, viewer, ownerOf(s)), skey: s.skey ?? null, ...(s.kind === "file" ? { current_at: s.versions.find((v) => v.object_id === s.current)?.at ?? null, version_list: s.versions.map((v) => ({ object_id: v.object_id, at: v.at })) } : {}) });

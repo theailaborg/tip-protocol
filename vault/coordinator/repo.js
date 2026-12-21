@@ -135,6 +135,10 @@ export function openRepo(dir) {
   // section 19) names its payer, so the payer's billing reaches it.
   if (!db.prepare("PRAGMA table_info(objects)").all().some((c) => c.name === "payer")) db.exec("ALTER TABLE objects ADD COLUMN payer TEXT");
   db.exec("CREATE INDEX IF NOT EXISTS objects_payer ON objects (payer, tombstoned) WHERE payer IS NOT NULL");
+  // A ticket for an editor's upload into a shared folder names its payer, the folder and the
+  // bytes reserved against the payer's room until the file is registered (SPEC section 19).
+  for (const [c, ty] of [["payer", "TEXT"], ["root", "TEXT"], ["bytes", "INTEGER"]]) if (!db.prepare("PRAGMA table_info(tickets)").all().some((x) => x.name === c)) db.exec(`ALTER TABLE tickets ADD COLUMN ${c} ${ty}`);
+  db.exec("CREATE INDEX IF NOT EXISTS tickets_payer ON tickets (payer, expires_at) WHERE payer IS NOT NULL");
   // Items made inside a shared folder by an earlier release (after a rollback) lack the column:
   // give each the shared folder of its parent, level by level.
   for (let i = 0; i < 70; i++) if (!db.prepare("UPDATE resources SET scope = (SELECT p.scope FROM resources p WHERE p.kind = 'folder' AND p.id = resources.parent) WHERE scope IS NULL AND parent IS NOT NULL AND EXISTS (SELECT 1 FROM resources p WHERE p.kind = 'folder' AND p.id = resources.parent AND p.scope IS NOT NULL)").run().changes) break;
@@ -150,8 +154,11 @@ export function openRepo(dir) {
     docGet: q("SELECT json FROM person_docs WHERE kind = ? AND tip = ?"),
     docPut: q("INSERT INTO person_docs (kind, tip, json) VALUES (?, ?, ?) ON CONFLICT (kind, tip) DO UPDATE SET json = excluded.json"),
     docDel: q("DELETE FROM person_docs WHERE kind = ? AND tip = ?"),
-    tGet: q("SELECT owner, place_id, expires_at, kept_until FROM tickets WHERE object_id = ?"),
-    tPut: q("INSERT INTO tickets (object_id, owner, place_id, expires_at, kept_until) VALUES (?, ?, ?, ?, ?) ON CONFLICT (object_id) DO UPDATE SET owner = excluded.owner, place_id = excluded.place_id, expires_at = excluded.expires_at, kept_until = excluded.kept_until"),
+    tGet: q("SELECT owner, place_id, expires_at, kept_until, payer, root, bytes FROM tickets WHERE object_id = ?"),
+    tPut: q("INSERT INTO tickets (object_id, owner, place_id, expires_at, kept_until, payer, root, bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (object_id) DO UPDATE SET owner = excluded.owner, place_id = excluded.place_id, expires_at = excluded.expires_at, kept_until = excluded.kept_until, payer = excluded.payer, root = excluded.root, bytes = excluded.bytes"),
+    tReserved: q("SELECT COALESCE(SUM(bytes), 0) AS n FROM tickets WHERE payer = ? AND expires_at >= ?"),
+    tPending: q("SELECT COALESCE(SUM(bytes), 0) AS n FROM tickets WHERE payer IS NOT NULL AND owner = ? AND root = ? AND expires_at >= ?"),
+    tRevoke: q("DELETE FROM tickets WHERE payer IS NOT NULL AND owner = ? AND root = ?"),
     tDel: q("DELETE FROM tickets WHERE object_id = ?"),
     tCount: q("SELECT SUM(CASE WHEN expires_at >= ? THEN 1 ELSE 0 END) AS open, COUNT(*) AS kept FROM tickets WHERE owner = ? AND kept_until >= ?"),
     tPrune: q("DELETE FROM tickets WHERE kept_until < ?"),
@@ -229,8 +236,14 @@ export function openRepo(dir) {
       del(kind, tip) { st.docDel.run(kind, tip); },
     },
     tickets: {
-      get(id) { const r = st.tGet.get(String(id)); return r ? { owner: r.owner, place_id: r.place_id, expires_at: r.expires_at, kept_until: r.kept_until } : null; },
-      set(id, t) { st.tPut.run(String(id), t.owner, t.place_id, t.expires_at, t.kept_until); },
+      get(id) { const r = st.tGet.get(String(id)); return r ? { owner: r.owner, place_id: r.place_id, expires_at: r.expires_at, kept_until: r.kept_until, payer: r.payer ?? null, root: r.root ?? null, bytes: r.bytes ?? null } : null; },
+      set(id, t) { st.tPut.run(String(id), t.owner, t.place_id, t.expires_at, t.kept_until, t.payer ?? null, t.root ?? null, t.bytes ?? null); },
+      // Bytes reserved by payer tickets not yet registered, for a payer (since: tickets whose
+      // upload window may still be open), or for one editor in one shared folder.
+      reservedFor(payer, since) { return Number(st.tReserved.get(payer, since).n); },
+      pendingOf(owner, root, since) { return Number(st.tPending.get(owner, root, since).n); },
+      // An editor's open payer tickets for a shared folder, revoked when they stop being its editor.
+      revoke(owner, root) { return st.tRevoke.run(owner, root).changes; },
       del(id) { return st.tDel.run(String(id)).changes > 0; },
       counts(owner, t) { const r = st.tCount.get(t, owner, t); return { open: Number(r.open ?? 0), kept: Number(r.kept ?? 0) }; },
       prune(t) { st.tPrune.run(t); },

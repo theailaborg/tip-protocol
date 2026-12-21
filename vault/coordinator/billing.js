@@ -95,6 +95,9 @@ export async function createBilling({ dir, now = () => Date.now(), signer, log =
     return { t: "tip-vault-usage-month", tip_id: tip, month, start_bytes: p.start_bytes, peak_bytes: p.peak_bytes, peak_at: p.peak_at, end_bytes: p.end_bytes, to_seq: entries.length };
   }
   function storedNow(tip) { return peak(entries.filter((e) => e.tip_id === tip), now() + 1, now() + 2).end_bytes; }
+  // Whether a billing id has an add and no remove yet.
+  const addOf = (id) => index.get(keyOf(id, "add")) ?? null;
+  const live = (id) => index.has(keyOf(id, "add")) && !index.has(keyOf(id, "remove"));
   // The adds billed to an account that have no remove yet: the files it pays for now.
   function liveAdds(tip) { return entries.filter((e) => e.tip_id === tip && e.kind === "add" && !index.has(keyOf(e.object_id, "remove"))); }
 
@@ -207,7 +210,7 @@ export async function createBilling({ dir, now = () => Date.now(), signer, log =
   }
 
   return {
-    record, hasAdd, liveAdds, entries: () => entries, get cursor() { return push.cursor; }, monthStatement, storedNow, pushUsage, dueMonths,
+    record, hasAdd, addOf, live, liveAdds, entries: () => entries, get cursor() { return push.cursor; }, monthStatement, storedNow, pushUsage, dueMonths,
     acceptStanding, standingOf, isHeld, heldAccounts, standingRecord: (tip) => standing[tip] ?? null, allowanceOf, allowanceStatement,
     checkOrder, orders, saveOrders,
   };
