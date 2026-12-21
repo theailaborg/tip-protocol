@@ -125,7 +125,8 @@ describe("never a commit over a missing certificate", () => {
       if (r % 2 === 0) b.onRoundComplete(byRound[r], r);
     }
     expect(b.stats().metrics.det_anchors_applied).toBe(0);
-    expect(b.stats().deterministic.queued).toBeGreaterThan(0);
+    // The parked old-rule anchor commits first: the rule decides nothing past it.
+    expect(b.stats().deterministic.queued).toBe(0);
     // The gap is visible to the restart back-fill, which pulls it from a peer.
     const gap = b.parkedAnchorGap();
     expect(gap).not.toBeNull();
@@ -137,6 +138,30 @@ describe("never a commit over a missing certificate", () => {
     const s = b.stats();
     expect(s.metrics.det_anchors_applied).toBeGreaterThan(5);
     expect(s.deterministic.queued).toBe(0);
+  });
+
+  test("an old-rule anchor parked across the activation commits on its own, as on a node that had the certificate", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "7";                          // W* = 3
+    const tx = (r, a) => [{ tx_id: `t${r}${a.slice(-1)}` }];
+    const byRound = fullDag(20, { txs: tx });
+    // On A, round 4's certificate by d lands only after round 8 completed; B has it on time.
+    const late = byRound[4].find(c => c.author_node_id === NODES[3]);
+    const dagA = initDAG({ dbPath: ":memory:" });
+    const A = makeBullshark(dagA);
+    for (let r = 1; r <= 8; r++) {
+      for (const c of byRound[r]) if (c !== late) dagA.saveCertificate(c);
+      if (r % 2 === 0) A.b.onRoundComplete(byRound[r], r);
+    }
+    dagA.saveCertificate(late);
+    A.b.onCertSaved(late.hash);
+    feed(dagA, A.b, byRound, 20, 9);
+    const dagB = initDAG({ dbPath: ":memory:" });
+    const B = makeBullshark(dagB);
+    feed(dagB, B.b, byRound, 20);
+    const shape = (groups) => groups.map(g => ({ round: g.round, ids: g.ids }));
+    expect(shape(A.groups)).toEqual(shape(B.groups));
+    expect(A.b.stats().metrics.det_anchors_applied).toBe(B.b.stats().metrics.det_anchors_applied);
   });
 
   test("once the rule has applied an anchor, the old rule never commits again (a parked old anchor stays silent)", () => {
@@ -394,6 +419,38 @@ describe("past the committee-change window", () => {
       const top = [...certs3.values()].find(c => c.round === 11 && c.author_node_id === NODES[1]).hash;
       expect({ eff, w, free: b3._chainIsRotationFree(top, w) }).toEqual({ eff, w, free: expected });
     }
+  });
+});
+
+describe("past the committee-change window, after a restart", () => {
+  test("a node that restarts once a long leader stall is over decides the same waves as one that saw every round", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "5";                                   // W* = 2
+    const LEAD = CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS;
+    const lastStalled = 2 + LEAD / 2 + 3;                     // leaders' votes withheld until past the window
+    const eff = 70;                                           // a committee change taking effect later
+    const rounds = 120;
+    const byRound = [[]];
+    for (let r = 1; r <= rounds; r++) {
+      const w = Math.floor((r - 1) / 2);
+      const leaderPrev = NODES[Math.floor((r - 2) / 2) % NODES.length];
+      const stalled = r % 2 === 0 && w >= 2 && w <= lastStalled;
+      const prev = byRound[r - 1];
+      byRound.push(NODES.map(a => cert(r, a, stalled && a !== leaderPrev ? prev.filter(c => c.author_node_id !== leaderPrev) : prev,
+        undefined, r === 7 && a === NODES[1] ? [{ tx_id: "rot", tx_type: "COMMITTEE_ROTATION", data: { effective_round: eff } }] : [])));
+    }
+    const dagB = initDAG({ dbPath: ":memory:" });
+    const B = makeBullshark(dagB);
+    feed(dagB, B.b, byRound, rounds);
+    // A has the same certificates but restarts after the stall, then sees only new rounds.
+    const dagA = initDAG({ dbPath: ":memory:" });
+    let A = makeBullshark(dagA);
+    feed(dagA, A.b, byRound, 62);
+    for (let r = 63; r <= 70; r++) for (const c of byRound[r]) dagA.saveCertificate(c);
+    A = makeBullshark(dagA);
+    feed(dagA, A.b, byRound, rounds, 71);
+    expect(B.b.stats().deterministic.last_applied_wave).toBeGreaterThan(lastStalled);
+    expect(A.b.stats().deterministic.last_applied_wave).toBe(B.b.stats().deterministic.last_applied_wave);
   });
 });
 

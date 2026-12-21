@@ -226,6 +226,9 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
 
   function _detStep(voteRound) {
     if (_orderingPaused) { _metrics.anchor_checks_paused++; return; }
+    // An old-rule anchor parked for a missing certificate commits on its own first, as on a node
+    // that had the certificate; deciding past it would fold its records into the rule's first anchor.
+    if (_pendingAnchorCommit && !_pendingAnchorCommit.det) return;
     if (!_detDecider) _detDecider = _newDetDecider();
     if (!_detDecider) return;
     try {
@@ -240,7 +243,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
   function _detDrain() {
     while (_detQueue.length > 0) {
       if (_orderingPaused) return;
-      if (_pendingAnchorCommit && _pendingAnchorCommit.det) return;   // parked: wait
+      if (_pendingAnchorCommit) return;   // parked (either rule): wait
       const a = _detQueue[0];
       const anchorCert = dag.getCertificate(a.anchor);
       if (!anchorCert) { log.warn(`Deterministic commit: decided anchor ${a.anchor.slice(0, 12)} not stored, waiting`); return; }
