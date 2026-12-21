@@ -98,6 +98,10 @@ function endpointTx(cluster, i) {
  * @param {Object} o.oldMods   the old release's module set (cluster.loadTree)
  * @param {Object} [o.newMods] this release's (null: this tree)
  * @param {boolean} [o.noBinding] leave the binding round unset (it must then fail)
+ * @param {string} [o.indexCheckFromWave] "binding": check the index rule from
+ *   the binding wave only (a run that crosses R* on this release: before R_b the index is the
+ *   wave unless the old rule's counter already reached it, see
+ *   deterministic-commit.js)
  * @returns {Promise<Object>} { name, seed, nodeCount, ok, failures, info }
  */
 async function runSwitch(name, o = {}) {
@@ -379,7 +383,7 @@ async function runSwitch(name, o = {}) {
       const w = (Number(c.round) - 2) / 2;
       if (w < W) continue;
       const want = w < WB ? w : w + 1;
-      if (Number(c.consensus_index) !== want) badIndex++;
+      if (Number(c.consensus_index) !== want && w >= (o.indexCheckFromWave === "binding" ? WB : 0)) badIndex++;
       if (w < WB) rowsBefore++; else rowsAfter++;
     }
     info.rows_before_binding = rowsBefore;

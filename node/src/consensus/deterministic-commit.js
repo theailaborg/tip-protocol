@@ -65,7 +65,9 @@ function canDecideWave(w, lastCommittedRound) {
 // before R_b and every stored certificate and commit row stays valid.
 // Between R* and R_b the node keeps that earlier behaviour: an unbound batch
 // hash, the seal on a parent quorum, index = wave, votes counted on the
-// propose round's committee.
+// propose round's committee. Only for such a network: one that crosses R*
+// with this release sets no binding round (index = wave there could meet
+// the old rule's counter at R*).
 const BINDING_ENV = "TIP_DETERMINISTIC_COMMIT_BINDING_ROUND";
 
 /** The env value as an odd safe integer, null when unset, NaN when unusable. */
