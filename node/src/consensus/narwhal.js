@@ -806,13 +806,13 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
    * or the back-fill, and the node moves on through the normal round advance.
    * Based on PR 374 (0c489076, Tushar Bhendarkar).
    */
-  function _joinRound(proposed) {
+  function _joinRound(proposed, { fallback = proposed } = {}) {
     if (!activeAtRound(proposed)) return proposed;
     const floor = Math.max(2, proposed - CONSENSUS.VOTES_RETENTION_ROUNDS);
     for (let r = proposed; r >= floor; r--) {
       if (_hasParentQuorum(r)) return r;
     }
-    return proposed;
+    return fallback;
   }
 
   // The round rules (#369, #378) start one round before the activation round
@@ -919,7 +919,9 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // front-loads its txs back into the mempool so they drain ahead of
     // newer arrivals at the next round. Don't duplicate the requeue
     // here.
-    const ffTarget = batch.round > _currentRound ? _joinRound(batch.round) : 0;
+    // A peer's batch names a round, nothing more: from the activation it moves this node only to a
+    // round it can seal in, never to one a batch claims (a far-future one would strand it there).
+    const ffTarget = batch.round > _currentRound ? _joinRound(batch.round, { fallback: _currentRound }) : 0;
     if (ffTarget > _currentRound) {
       _metrics.fast_forwards++;
       log.info(`Round ${_currentRound}: peer ${batch.author_node_id} is at round ${batch.round} — fast-forwarding to ${ffTarget}`);

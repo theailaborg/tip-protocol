@@ -286,9 +286,11 @@ function createCertificate(round, authorNodeId, batch, acknowledgments, parentHa
  * @param {boolean}  [opts.batchVerified]  The batch signature was already
  *   checked by this node on arrival; recompute the batch hash but skip the
  *   second signature check.
+ * @param {string[]} [opts.committee]  The committee of the certificate's
+ *   round: every acker must be in it (set from the binding round).
  * @returns {{ valid: boolean, error?: string }}
  */
-function verifyCertificate(cert, getNodeKey, quorum, { batchVerified = false, parentsBound } = {}) {
+function verifyCertificate(cert, getNodeKey, quorum, { batchVerified = false, parentsBound, committee } = {}) {
   if (!cert || !cert.hash || !cert.signature || !cert.batch) {
     return { valid: false, error: "Certificate missing required fields" };
   }
@@ -348,12 +350,18 @@ function verifyCertificate(cert, getNodeKey, quorum, { batchVerified = false, pa
     return { valid: false, error: `Insufficient acks: ${acks.length} < ${quorum}` };
   }
 
+  // Sealing already keeps only committee acks; counting an outsider's would let two
+  // certificates for one round and author each reach a quorum from disjoint signers.
+  const members = Array.isArray(committee) ? new Set(committee) : null;
   const seenAckers = new Set();
   for (const ack of acks) {
     if (seenAckers.has(ack.acker_node_id)) {
       return { valid: false, error: `Duplicate ack from ${ack.acker_node_id}` };
     }
     seenAckers.add(ack.acker_node_id);
+    if (members && !members.has(ack.acker_node_id)) {
+      return { valid: false, error: `Acker ${ack.acker_node_id} is not in the round ${cert.round} committee` };
+    }
 
     const ackerKey = getNodeKey(ack.acker_node_id);
     if (!ackerKey) {

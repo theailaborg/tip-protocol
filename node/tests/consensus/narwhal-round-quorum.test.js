@@ -296,17 +296,17 @@ describe("narwhal: a node that fast-forwards without parents keeps its txs", () 
     expect(ownBatch(fx, r)).toBeNull();
     expect(fx.mempool.has(tx.tx_id)).toBe(true);
 
-    // A peer batch one round ahead fast-forwards the node; still no parents there.
+    // A peer batch one round ahead names no parents this node holds: it does not move the node.
     fx.narwhal.handleIncomingBatch(encode("Batch", serializeBatch(createBatch(r + 1, B, [], fx.kp[B].privateKey, []))));
     await sleep(50);
-    expect(fx.narwhal.currentRound()).toBe(r + 1);
-    expect(ownBatch(fx, r + 1)).toBeNull();
+    expect(fx.narwhal.currentRound()).toBe(r);
+    expect(ownBatch(fx, r)).toBeNull();
     expect(fx.mempool.has(tx.tx_id)).toBe(true);
 
     // Its parents arrive: the batch goes out with the tx in it.
-    await deliverPreviousRound(fx, r + 1);
+    await deliverPreviousRound(fx, r);
     await sleep(20);
-    const next = ownBatch(fx, r + 1);
+    const next = ownBatch(fx, r);
     expect(next.txs.map((t) => t.tx_id)).toEqual([tx.tx_id]);
     expect(next.parent_hashes).toHaveLength(2);
     fx.narwhal.stop();
@@ -393,6 +393,37 @@ describe("narwhal: a node joins no later than one past the newest round with a p
     await sleep(50);
     expect(fx.narwhal.currentRound()).toBe(R);
     expect(fx.narwhal.stats().metrics.fast_forwards).toBe(0);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("a peer batch claiming a far-future round does not move it, and its own round still completes", async () => {
+    const fx = build();
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(999);
+    await sleep(50);
+    const r = fx.narwhal.currentRound();
+    await deliverPreviousRound(fx, r);
+    await sleep(20);
+    const before = fx.narwhal.stats().metrics.fast_forwards;
+    fx.narwhal.handleIncomingBatch(encode("Batch", serializeBatch(createBatch(r + 1000, B, [], fx.kp[B].privateKey, []))));
+    await sleep(50);
+    expect(fx.narwhal.currentRound()).toBe(r);
+    expect(fx.narwhal.stats().metrics.fast_forwards).toBe(before);
+    ackOwn(fx, r, B);
+    await sleep(20);
+    expect(fx.dag.getCertificateByAuthorRound(SELF, r)).toBeTruthy();
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("before the activation a peer batch ahead still fast-forwards it (old rule unchanged)", async () => {
+    const fx = build({ activationMs: LEGACY });
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(999);
+    await sleep(50);
+    const r = fx.narwhal.currentRound();
+    fx.narwhal.handleIncomingBatch(encode("Batch", serializeBatch(createBatch(r + 5, B, [], fx.kp[B].privateKey))));
+    await sleep(50);
+    expect(fx.narwhal.currentRound()).toBe(r + 5);
     fx.narwhal.stop();
   }, 10000);
 
