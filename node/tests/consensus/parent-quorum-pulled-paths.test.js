@@ -42,7 +42,7 @@ const committee = () => nodes.map((n) => n.nodeId).sort();
 
 function makeCert(round, authorIdx, parents = [], ackers = [0, 1, 2, 3]) {
   const author = nodes[authorIdx];
-  const batch = createBatch(round, author.nodeId, [], author.privateKey);
+  const batch = createBatch(round, author.nodeId, [], author.privateKey, parents.map((p) => p.hash));
   const acks = ackers.map((i, k) => createBatchAck(batch.hash, nodes[i].nodeId, T0 + round * 1000 + k, nodes[i].privateKey));
   return createCertificate(round, author.nodeId, batch, acks, parents.map((p) => p.hash), author.privateKey);
 }

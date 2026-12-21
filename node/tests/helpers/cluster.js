@@ -88,6 +88,7 @@ function createBus() {
   let tick = 0;
   let jitter = null;               // (from, to) => extra ticks for one message
   const transforms = new Map();    // nodeId -> (topic, buf, toId) => buf | null (null drops it)
+  const taps = new Map();          // nodeId -> (channel, buf, fromId) => void, sees every message it receives
 
   const fakeStream = (buf) => ({
     source: (async function* () { yield buf; })(),
@@ -114,6 +115,8 @@ function createBus() {
     const TOPICS = { MEMPOOL: "mempool", CONSENSUS: "consensus", CERTIFICATES: "certificates" };
     const conn = () => ({ remotePeer: { toString: () => nodeId } });
     const toStream = (toId, protocol, buf) => enqueue(nodeId, toId, () => {
+      const t = taps.get(toId);
+      if (t) t(protocol, buf, nodeId);
       const h = protoHandlers.get(toId)?.[protocol];
       if (h) return h({ stream: fakeStream(buf), connection: conn() });
     });
@@ -131,7 +134,7 @@ function createBus() {
           const buf = tf ? tf(topic, buf0, otherId) : buf0;
           if (!buf) continue;
           if (topic === TOPICS.CERTIFICATES && !certBufs.includes(buf)) certBufs.push(buf); // captured for cert-tail replay
-          if (fn) enqueue(nodeId, otherId, () => fn(buf), topicDelays.get(`${nodeId}->${otherId}:${topic}`) || 0);
+          if (fn) enqueue(nodeId, otherId, () => { const t = taps.get(otherId); if (t) t(topic, buf, nodeId); return fn(buf); }, topicDelays.get(`${nodeId}->${otherId}:${topic}`) || 0);
         }
         if (topic === TOPICS.CERTIFICATES && !tf && !certBufs.includes(buf0)) certBufs.push(buf0);
         return Promise.resolve();
@@ -178,6 +181,19 @@ function createBus() {
     setJitter: (fn) => { jitter = fn; },
     isPartitioned: (nodeId) => partitioned.has(nodeId),
     setTransform: (nodeId, fn) => { if (fn) transforms.set(nodeId, fn); else transforms.delete(nodeId); },
+    setTap: (nodeId, fn) => { if (fn) taps.set(nodeId, fn); else taps.delete(nodeId); },
+    // A message from one node to one other on a gossip topic, past the
+    // sender's transform (an adversary sending different things to different nodes).
+    inject(fromId, toId, topic, buf) {
+      if (topic === "certificates" && !certBufs.includes(buf)) certBufs.push(buf);
+      enqueue(fromId, toId, () => {
+        const fn = topicHandlers.get(toId)?.[topic];
+        if (!fn) return undefined;
+        const t = taps.get(toId);
+        if (t) t(topic, buf, fromId);
+        return fn(buf);
+      });
+    },
     certBufs,
     advanceTick: () => { tick += 1; },
     drain,
@@ -520,6 +536,8 @@ function createInProcessCluster({ nodeCount = 3, committeeSize = nodeCount, acti
     setTopicDelay: (from, to, topic, ticks) => bus.setTopicDelay(idOf(from), idOf(to), topic, ticks),
     setJitter: (fn) => bus.setJitter(fn ? (a, b, t, n) => fn(idxOf(a), idxOf(b), t, n) : null),
     setTransform: (x, fn) => bus.setTransform(idOf(x), fn),
+    setTap: (x, fn) => bus.setTap(idOf(x), fn),
+    inject: (from, to, topic, buf) => bus.inject(idOf(from), idOf(to), topic, buf),
     partition: (x) => bus.partition(idOf(x)),
     heal: (x) => bus.heal(idOf(x)),
     feedCertTail,

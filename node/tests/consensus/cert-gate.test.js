@@ -48,7 +48,7 @@ const committee = () => nodes.map(n => n.nodeId).sort();
 
 function makeCert(round, { authorIdx = 0, ackers = [0, 1, 2, 3], parents = [] } = {}) {
   const author = nodes[authorIdx];
-  const batch = createBatch(round, author.nodeId, [], author.privateKey);
+  const batch = createBatch(round, author.nodeId, [], author.privateKey, parents);
   const t0 = 1_800_000_000_000 + round * 1000;
   const acks = ackers.map((i, k) => createBatchAck(batch.hash, nodes[i].nodeId, t0 + k, nodes[i].privateKey));
   return createCertificate(round, author.nodeId, batch, acks, parents, author.privateKey);
@@ -130,7 +130,7 @@ describe("cert gate", () => {
     const cert = makeCert(8);
     g.noteVerifiedBatch(cert.batch);
     expect((await g.verify(cert)).valid).toBe(true);
-    expect(calls).toEqual([{ quorum: 4, opts: { batchVerified: true }, keys: 4 }]);
+    expect(calls).toEqual([{ quorum: 4, opts: { batchVerified: true, parentsBound: false }, keys: 4 }]);
   });
 });
 

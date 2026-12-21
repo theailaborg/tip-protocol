@@ -68,7 +68,8 @@ function rowsFrom(node, R) {
 async function runScenario(seed, { rounds = 70, activation = 15 } = {}) {
   process.env[ENV] = String(activation);
   const rand = rng(seed);
-  const cluster = createInProcessCluster({ nodeCount: 6 });
+  // Today's clock: the sealed-record requeue in force on the network is in force here.
+  const cluster = createInProcessCluster({ nodeCount: 6, startMs: Date.UTC(2026, 11, 20, 12, 0, 0) });
   const submitted = [];
   try {
     for (let t = 0; t < rounds; t++) {
@@ -83,9 +84,13 @@ async function runScenario(seed, { rounds = 70, activation = 15 } = {}) {
       if (rand() < 0.5) submitted.push(cluster.nodes[Math.floor(rand() * 6)].submitTx());
       await cluster.tickRound();
     }
-    // Heal and let everything settle.
+    // Heal and let everything settle: long enough for the sealed-record
+    // requeue (30 rounds) and its commit. From the activation a batch names
+    // its parents when it is made, so a certificate that lands two rounds
+    // late (delays here go up to two rounds) can be left out of every later
+    // parent set; its records then commit through the requeue.
     for (let a = 0; a < 6; a++) for (let b = 0; b < 6; b++) if (a !== b) cluster.setDelay(a, b, 0);
-    await cluster.tickRounds(25);
+    await cluster.tickRounds(45);
     return { cluster, submitted };
   } catch (e) {
     cluster.stop();

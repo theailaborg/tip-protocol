@@ -41,7 +41,7 @@ function setup() {
     prev_rotation: 0, signer_node_ids: [], signatures: [], payload_hash: "test-join-cap", committed_at: 1767225600000,
   });
   const cert = (round, author, parents) => {
-    const b = createBatch(round, author, [], kp[author].privateKey);
+    const b = createBatch(round, author, [], kp[author].privateKey, parents);
     const acks = [author, author === A ? B : A].map((id) => createBatchAck(b.hash, id, nowMs(), kp[id].privateKey));
     return createCertificate(round, author, b, acks, parents, kp[author].privateKey);
   };
@@ -58,7 +58,7 @@ function setup() {
 }
 
 function peerBatch(kp, round, author) {
-  return encode("Batch", serializeBatch(createBatch(round, author, [], kp[author].privateKey)));
+  return encode("Batch", serializeBatch(createBatch(round, author, [], kp[author].privateKey, [])));
 }
 
 describe("join cap after the activation", () => {

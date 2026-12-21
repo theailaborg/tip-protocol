@@ -101,7 +101,7 @@ describe("end to end: back-fill through the real catch-up sync", () => {
       return dag;
     };
     const cert = (round, author, parents) => {
-      const b = createBatch(round, author, [], kp[author].privateKey);
+      const b = createBatch(round, author, [], kp[author].privateKey, parents);
       const acks = [author, author === A ? B : A].map((id) => createBatchAck(b.hash, id, nowMs(), kp[id].privateKey));
       return createCertificate(round, author, b, acks, parents, kp[author].privateKey);
     };
@@ -162,7 +162,7 @@ describe("parked certificates and a parked anchor resume after a back-fill", () 
       prev_rotation: 0, signer_node_ids: [], signatures: [], payload_hash: "test-backfill", committed_at: 1767225600000,
     });
     const cert = (round, author, parents) => {
-      const b = createBatch(round, author, [], kp[author].privateKey);
+      const b = createBatch(round, author, [], kp[author].privateKey, parents);
       const acks = [author, author === A ? B : A].map((id) => createBatchAck(b.hash, id, nowMs(), kp[id].privateKey));
       return createCertificate(round, author, b, acks, parents, kp[author].privateKey);
     };
