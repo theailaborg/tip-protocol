@@ -10,9 +10,10 @@
  * root. A sensitivity run, where the new nodes switch rules early, must not
  * match, so the comparison does catch a behaviour change.
  *
- * Liveness (LIVENESS_TREES = "name=/path,...", LIVENESS_OUT = a file): under
- * the same far-node, crash and normal runs, anchors committed per 100 waves
- * by each tree and by this one, one JSON line per run.
+ * Liveness (LIVENESS_TREES = "name=/path[@R],...", LIVENESS_OUT = a file):
+ * under the same far-node, crash and normal runs, anchors committed per 100
+ * waves, rounds per 100 ticks and honest certificates no later certificate
+ * names, by each tree and by this one, one JSON line per run.
  *
  * Both are skipped without their variables. Seeds: VERSIONS_SEED_FROM / _TO
  * (default 1 to 3).
@@ -36,9 +37,11 @@ const { loadTree } = require(path.join(__dirname, "..", "helpers", "cluster"));
 const { runScenario, ENV } = require(path.join(__dirname, "..", "helpers", "det-scenarios"));
 
 const OLD_REPO = process.env.OLD_REPO ? path.resolve(process.env.OLD_REPO) : null;
+// "name=/path" (activation unset) or "name=/path@21" (that tree's round activation set to 21).
 const TREES = (process.env.LIVENESS_TREES || "").split(",").filter(Boolean).map((x) => {
-  const [name, root] = x.split("=");
-  return { name, root: path.resolve(root) };
+  const [name, rest] = x.split("=");
+  const [root, at] = rest.split("@");
+  return { name, root: path.resolve(root), activation: at ? Number(at) : null };
 });
 const LIVENESS_OUT = process.env.LIVENESS_OUT || null;
 const from = Number(process.env.VERSIONS_SEED_FROM || 1);
@@ -125,13 +128,13 @@ maybeLive("liveness: anchors committed per 100 waves (LIVENESS_TREES)", () => {
   test.each(cases)("%s, %i nodes, seed %i", async (name, n, seed) => {
     const R = 21;
     const runs = [{ tree: "this", modsFor: null, envActivation: R }]
-      .concat(TREES.map((t) => ({ tree: t.name, modsFor: () => trees[t.name], envActivation: null })));
+      .concat(TREES.map((t) => ({ tree: t.name, modsFor: () => trees[t.name], envActivation: t.activation })));
     for (const run of runs) {
       const r = await runScenario(name, {
         seed, nodeCount: n, past: 200, checks: false, modsFor: run.modsFor, envActivation: run.envActivation,
         // A tree with a time-based activation: on from the start.
         activationMs: Date.UTC(2026, 11, 20, 12, 0, 0),
-        admitCert: run.tree === "this" ? undefined : null,
+        admitCert: run.tree === "this" || run.envActivation ? undefined : null,
       });
       try {
         const p = r.progress;
@@ -141,11 +144,22 @@ maybeLive("liveness: anchors committed per 100 waves (LIVENESS_TREES)", () => {
         const waves = (b.refCommitted - a.refCommitted) / 2;
         const anchors = b.refAnchors - a.refAnchors;
         const rounds = b.round - a.round;
+        // Time: one progress sample per tick of the simulated network.
+        const ticks = endIdx - startIdx;
+        // Certificates of live honest nodes in the window that no stored certificate names.
+        const dag0 = r.cluster.nodes[r.honest[0]].dag;
+        const inWin = [...dag0.iterateCertsByRoundRange(a.round, b.round)];
+        const named = new Set();
+        for (const c of dag0.iterateCertsByRoundRange(a.round, b.round + 3)) for (const h of c.parent_hashes || []) named.add(h);
+        const honestIds = new Set(r.honest.map((i) => r.cluster.all[i].nodeId));
+        const own = inWin.filter((c) => honestIds.has(c.author_node_id));
         const line = {
           scenario: name, nodes: n, seed, tree: run.tree,
           rounds, waves_committed_span: waves, anchors,
           // Over the rounds the network made: anchors per 100 waves of DAG.
           anchors_per_100_waves: rounds > 0 ? Math.round((anchors / (rounds / 2)) * 1000) / 10 : null,
+          ticks, rounds_per_100_ticks: ticks > 0 ? Math.round((rounds / ticks) * 1000) / 10 : null,
+          honest_certs: own.length, honest_certs_unnamed: own.filter((c) => !named.has(c.hash)).length,
         };
         if (LIVENESS_OUT) fs.appendFileSync(LIVENESS_OUT, JSON.stringify(line) + "\n");
         expect(rounds).toBeGreaterThan(100);

@@ -195,6 +195,7 @@ function equivocator(cluster, byzIdx, { colluderIdx = null, rand, fromRound, for
     }
     if (!changed) {
       if (txs.length > 0) txs = txs.slice(0, txs.length - 1);
+      else if (st.quiet) return null;   // settling: no new records
       else txs = [endpointTxFor(cluster, byzIdx)];
     }
     const alt = { round: batch.round, author_node_id: kp.nodeId, txs, hash: null, signature: null };
@@ -267,6 +268,7 @@ function equivocator(cluster, byzIdx, { colluderIdx = null, rand, fromRound, for
         let v = variants.get(batch.round);
         if (!v || v.origHash !== batch.hash) {
           const alt = otherBatch(batch);
+          if (!alt) { out.set(key, buf); return buf; }
           v = { orig: batch, alt, origHash: batch.hash, altHash: alt.hash, altBuf: encode("Batch", serializeBatch(alt)) };
           variants.set(batch.round, v);
           roundOfHash.set(batch.hash, batch.round);
@@ -583,7 +585,17 @@ async function runScenario(name, o = {}) {
     cluster.setJitter(null);
     if (name === "far" || name === "oneway") { /* healed above */ }
     // Long enough for the sealed-record requeue (30 rounds) and its commit.
+    if (byz) byz.quiet = true;
     for (let t = 0; t < (o.settle || 80); t++) { await cluster.tickRound(); sample(); }
+    // Then until every honest node has applied the same last anchor (the
+    // end state is compared node for node; rows and digests are compared
+    // up to the last anchor all of them applied either way).
+    {
+      const hon = [...Array(N).keys()].filter(i => !excluded.has(i));
+      for (let t = 0; t < 40 && new Set(hon.map(i => cluster.nodes[i].bullshark.lastCommittedRound())).size > 1; t++) {
+        await cluster.tickRound(); sample();
+      }
+    }
 
     const honest = [...Array(N).keys()].filter(i => !excluded.has(i));
     const H = honest.map(i => cluster.nodes[i]);
