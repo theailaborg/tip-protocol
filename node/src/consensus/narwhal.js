@@ -157,6 +157,12 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   // certificates (or is too far behind) cannot slow every round.
   const PARENT_WAIT_BACKOFF_ROUNDS = 10;
   const _noParentWaitUntil = new Map();             // author → first round it is waited for again
+  // Certificates are immutable by hash: their round and author, and a
+  // parent-rule verdict reached with every parent stored, never change.
+  // Bounded caches so the parent checks do not re-read whole certificates.
+  const CERT_CACHE_CAP = 8192;
+  const _certMetaCache = new Map();                 // hash → { round, author_node_id }
+  const _parentRuleOkCache = new Set();             // hashes that passed the parent rule with every parent stored
 
   // #64: per-peer rate limiter for the late-batch ack WARN log. During
   // warm-up (quorum=1, no peers) every round advances faster than gossip
@@ -425,7 +431,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       // A certificate that fails the parent-quorum rule (stored through a
       // pull before its parents were) is never referenced: peers refuse it,
       // so a certificate naming it would never be stored by them.
-      if (parentQuorumRefusal(p, { getCertificate: (h) => dag.getCertificate(h), committeeAt: _getCommittee }) !== null) continue;
+      if (!_passesParentRule(p)) continue;
       byAuthor.set(p.author_node_id, p);
     }
     const parentCommittee = new Set(_getCommittee(r - 1));
@@ -433,6 +439,31 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     for (const a of byAuthor.keys()) if (parentCommittee.has(a)) backers++;
     if (backers < quorumSize(parentCommittee.size)) return null;
     return [...byAuthor.values()];
+  }
+
+  function _cacheAdd(mapOrSet, key, value) {
+    if (mapOrSet.size >= CERT_CACHE_CAP) mapOrSet.delete(mapOrSet.keys().next().value);
+    if (mapOrSet instanceof Map) mapOrSet.set(key, value); else mapOrSet.add(key);
+  }
+
+  /** Round and author of a stored certificate, or null. */
+  function _certMeta(hash) {
+    const hit = _certMetaCache.get(hash);
+    if (hit) return hit;
+    let c = null;
+    try { c = dag.getCertificate(hash); } catch { c = null; }
+    if (!c) return null;
+    const meta = { round: c.round, author_node_id: c.author_node_id, parent_hashes: c.parent_hashes || [] };
+    _cacheAdd(_certMetaCache, hash, meta);
+    return meta;
+  }
+
+  /** parentQuorumRefusal(p) === null, remembered once every parent of p is stored. */
+  function _passesParentRule(p) {
+    if (_parentRuleOkCache.has(p.hash)) return true;
+    const ok = parentQuorumRefusal(p, { getCertificate: (h) => _certMeta(h), committeeAt: _getCommittee }) === null;
+    if (ok && (p.parent_hashes || []).every(h => _certMeta(h))) _cacheAdd(_parentRuleOkCache, p.hash);
+    return ok;
   }
 
   /**
@@ -1131,8 +1162,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     const missing = [];
     for (const h of ph) {
       if (typeof h !== "string" || h.length === 0) return { error: "names an empty parent hash" };
-      let c = null;
-      try { c = dag.getCertificate(h); } catch { c = null; }
+      const c = _certMeta(h);
       if (c) parents.push(c); else missing.push(h);
     }
     if (missing.length > 0) return { missing };
