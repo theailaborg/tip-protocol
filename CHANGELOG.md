@@ -9,10 +9,70 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+**Node 2.9.30: public content lookup, "is this file, text or page on the record?"** (read path and a node-local index, no consensus change, no activation date)
+
+- `POST /v1/content/lookup` takes, per item, a file's exact SHAKE-256 (`exact`) and/or its tip-content-fingerprint output (`perceptual`) and returns exact matches (`match: "file"` by `media[].media_id`, `"content"` by the whole-record `content_hash`) and near copies (`"near"`, with the per-modality score). Up to 8 items and 10 cards each, retracted records and replies left out. Read-only, no-store, POST so hashes stay out of URLs and logs. Schema in `node/src/schemas/content-lookup.js`.
+- Exact file matches come from a new in-memory `media_id` index on the content map, built from consensus state, so every node gives the same answer.
+- New node-local index `phash_key32` (migration 030): each PDQ is cut into 8 chunks of 32 bits; a query probes each chunk and its one-bit neighbours (264 keys). Complete recall within Hamming 15, and tens of rows read per picture at a billion pictures. Keys are written with every picture row; rows from before the migration are filled in the background on boot from a saved cursor (`phash_key32_state`), and lookups use the 16-bit index until then. `node/src/perceptual/key32.js`.
+- Bounded cost: candidate rows capped per modality (a full query is reported as `truncated`), audio matched on a 90-second middle window, at most 8 lookups at once (`TIP_LOOKUP_MAX_IN_FLIGHT`, then 503 `lookup_busy`), a 2 MB body cap (`TIP_LOOKUP_BODY_MAX_BYTES`) and its own limit of 30 a minute per IP or the API key's limit (`TIP_LOOKUP_RATE_LIMIT_MAX`).
+- Counted by the lookup meter as `content_lookup`.
+- A caller that answers for many visitors, such as the Verification Portal on the private network, is trusted only when its raw socket address is in `TIP_LOOKUP_TRUSTED_CALLERS` AND it sends `X-TIP-Lookup-Key` equal to `TIP_LOOKUP_TRUSTED_SECRET` (constant-time); never through Cloudflare or `X-Forwarded-For`. It gets `TIP_LOOKUP_TRUSTED_RATE_MAX` (30,000) a minute, its own in-flight budget (`TIP_LOOKUP_TRUSTED_MAX_IN_FLIGHT`, 4; anonymous callers 3) and skips the global per-IP limit for lookups. Keyless callers are counted per IPv6 /64.
+- Match thresholds are unchanged (31 for pictures and video frames). Through `phash_key32` every copy within 15 bits is a candidate for certain and further copies usually are; video lookups probe 32 frames so one close frame is enough. An image query must carry its quality; codes below the quality floor (image 49, video 50) are never written to `phash_key32`, so flat or black frames cannot make one key point at millions of rows.
+- Bounded lookup reads take rows in index order with no DISTINCT or ORDER BY, stop at the limit, and are cancelled after `TIP_LOOKUP_QUERY_TIMEOUT_MS` (1,500). Audio is matched on the densest 90-second window of the query.
+- `phash_key32` writes run after the codes are saved, off the fail-stop persistence chain: a failure warns and never stops the node. The backfill cursor leads with `tip_ctid >=` so each batch is an index range on every driver, and a failed backfill retries from its cursor after 1 to 30 minutes.
+- Lookups stay open during a consensus halt (they read only).
+- Simulation on Postgres with 1,000,000 pictures: about 4,100 rows and 50 ms per lookup with the 16-bit index (54,000 rows and up to 14 s for blank-like pictures) against 1 to 23 rows and 3 to 20 ms with `phash_key32`, every copy within 15 bits found. `node/tests/sim/content-lookup-scale-sim.js`.
+
+### Changed
+
+**Indian organizations register with their PAN; a company's identity stays its CIN** (scripts only; no
+consensus, schema or node change)
+- `register-org.js` and `attach-org-registry.js` take `--pan`, required for India. Its 4th
+  letter decides the identity: a company (C) also passes its CIN, which stays its identity;
+  a firm and an LLP (both F) are identified by the PAN, so one can never return as the
+  other: an LLP also passes its LLPIN, which is checked too, and a partnership firm passes
+  `--partnership-firm`; a trust or any other organization type is identified by its PAN. A person's or a Hindu
+  undivided family's PAN is refused, and so is a GSTIN, naming the PAN inside it.
+- Before registering, the scripts check every number the organization holds (a company's
+  CIN and PAN, for example) against `GET /v1/identity/by-dedup-hash/:hash` and stop if one
+  already backs an identity (`scripts/org-dedup-check.js`). Rules in
+  `docs/ORGANIZATION_IDS.md`, section India.
+- The partner bundle README states the network (mainnet; `make-secure-bundle.sh` switches it
+  for a test bundle), says the classifier key is the partner's own while the metrics token
+  is shared, and adds running the node key on one machine only and installing releases
+  before their activation date.
+- `scripts/org-key-handover.js` (new) puts an organization's credentials on one VP handover link once
+  its node is registered: the key file kept with `register-org.js --no-handover` and its 12 words and,
+  with `--node-dir`, the node key, node.env and the partner README, never a genesis (VP 3.36.0 carries
+  them). It tells mainnet from the test network by the chain's genesis hash, which sets the README's
+  network line and keeps a test metrics token off mainnet. It checks the words, the organization and
+  its node on chain, and that node.env names this node, reads its key from `genesis-data/backups/`
+  (`register-node.js --production`) and carries its secrets, then deletes the local key file;
+  `register-org.js --no-handover` prints the next commands, `--partner` included. The partner README
+  says everything arrives on that link and nothing is to be shared with anyone.
+
+**Node 2.9.29: a held media allowance is given back when an upload ends without a record** (upload path only, no consensus change, no activation date)
+
+- The billing service holds an allowed upload's size and any top-up credits until the node records the file. The node now calls `POST /api/media-quota/release` (`media-quota-client.release`) when an upload ends without a record: a signed abort of an uploading session, a failed finalize, an expired session in `cleanupExpired`, a document refused for its pages after the size check, or any other failure in init after an allowed size check.
+- The call names when the upload began (`started_at_ms`), so a newer upload of the same file keeps its own hold. It runs only after the upload's signature or upload pass is verified, is never awaited, never throws into the caller, and an older billing service (404) or an unreachable one just lets the hold lapse after 25 hours.
+- `402 media_quota_exceeded` details also carry `pending_bytes`, the room held by uploads in progress.
+
+### Changed
+
+**Node 2.9.28: identity search is indexed and shows organizations** (read path only, no consensus change, no activation date)
+
+- `/v1/identity/search` reads prefix indexes (`node/src/services/name-index.js`) instead of walking every identity: O(log n) plus at most 2,000 reads per search, about 1 ms with 2 million people. The whole name is looked up first, so a common name still finds the exact person.
+- A name matches when every query word starts a word of the name, in any order, ignoring accents and case. A piece inside a word no longer matches.
+- The index is built when the service starts (in slices on a big network, with 503 until ready), kept current through `dag.onIdentitySaved` and rebuilt after a snapshot sync through `dag.onIdentitiesReset`. Each search counts as one TIP-ID lookup.
+- Each result lists up to three organizations the person is an active member of, with their published names.
+- Design for billions: `docs/IDENTITY_SEARCH.md`.
+
 ### Fixed
 
 **Node 2.9.27: a review no reviewer decided closes with no penalty** (new tx type, gated
-on `PRESCAN_REVIEW_CAP.CLOSE_ACTIVATION_MS` = 2026-12-21 12:00 UTC; every node, partners
+on `PRESCAN_REVIEW_CAP.CLOSE_ACTIVATION_MS` = 2026-12-17 16:08 UTC; every node, partners
 included, on 2.9.27 before it)
 - `PRESCAN_REVIEW_CLOSED`, node-signed, closes a review as "no reviewer decided". From
   activation it replaces the no-show cap's auto-confirm: the post stays `registered` with
@@ -38,7 +98,7 @@ included, on 2.9.27 before it)
 **Node 2.9.26: an organization changes a team member's roles** (new tx type, gated on
 `ORG_MEMBER_ROLES_CHANGE.ACTIVATION_MS` = 2026-12-15 20:00 UTC; every node, partners
 included, on 2.9.26 before it)
-- `ORG_MEMBER_ROLES_CHANGED`, signed by the organization alone (founder, 2026-12-13),
+- `ORG_MEMBER_ROLES_CHANGED`, signed by the organization alone,
   sets an active member's `role` and optional `extra_roles` with the same rules as an
   invite (`ORG_MEMBER_ROLES` order, each once, at most four extras). Signed payload:
   `add_tx_id`, `changed_at`, `extra_roles` (when present), `member_tip_id`,
@@ -556,7 +616,7 @@ on 2.9.12 before it)
 no consensus change and no activation; mixed versions are safe)
 - The billing answer to `POST /api/email-signs/check` may now carry
   `pool: { org_tip_id, limit, member_limit }` (VP sends it from January 1, 2027,
-  founder 2026-11-19: a TIPCL-1.0 commercial license includes 5,000 signed emails a
+  A TIPCL-1.0 commercial license includes 5,000 signed emails a
   month for the whole organization, and each member can sign up to 500 of them).
 - After the signer's own check (`limit`, 500 for a member), the node adds up the
   month's emails of the organization's TIP-ID and of its active team members on its
@@ -611,7 +671,7 @@ run 2.9.9 before it)
   have not started (`enforced: false`), lets the email through.
 - API time only. Nothing about a tx, its hash or consensus changes, so no
   activation is needed and a node without the billing key behaves as before.
-- The AI Lab's allowances (founder, 2026-11-13): Free 100, Plus 500, Pro 1,000,
+- The AI Lab's allowances: Free 100, Plus 500, Pro 1,000,
   Max 5,000, a commercial licence 5,000, enforced from 2026-12-14.
 
 **Node 2.9.6: My Content sections, dates and search on the content list**

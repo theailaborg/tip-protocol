@@ -3,6 +3,7 @@
 // Similar documents (cf-doc-1): candidates by same wording, shared passages and
 // shared scanned pages, each measured with the library's compareDocument.
 
+const { mergedQueryKeys32 } = require("./key32");
 const { compareDocument } = require("tip-content-fingerprint/src/document/compare");
 const { sampleKeys } = require("tip-content-fingerprint/src/document/passages");
 const { MIN_SHARED_CHARS } = require("tip-content-fingerprint/src/document/constants");
@@ -91,7 +92,7 @@ async function matchDocument(dag, queryFp, opts = {}) {
     for (const r of await dag.findDocumentPassageCandidates(profile, group)) add(r.ctid, r.component_idx, TIER.PASSAGES, r.shared / (1 + n));
   }
 
-  const imageHits = await _matchImages(dag, queryFp, exclude, add);
+  const imageHits = await _matchImages(dag, queryFp, exclude, add, opts);
 
   const ranked = [...candidates.values()]
     .sort((a, b) => (a.tier - b.tier) || (b.weight - a.weight) || (a.ctid < b.ctid ? -1 : a.ctid > b.ctid ? 1 : a.component_idx - b.component_idx))
@@ -117,23 +118,32 @@ async function matchDocument(dag, queryFp, opts = {}) {
 // Pictures and scanned pages, probed in one candidate query. Only a shared
 // scanned page makes another document a candidate (a shared picture never lists
 // one); a picture or page that matches an image posted alone is an image hit.
-async function _matchImages(dag, queryFp, exclude, add) {
+async function _matchImages(dag, queryFp, exclude, add, opts = {}) {
   const usable = (list, page) => (list || [])
     .filter((p) => typeof p.pdq === "string" && p.quality >= MIN_QUALITY)
     .map((p) => ({ pdq: p.pdq, page }));
   const probes = evenSample([...usable(queryFp.images, false), ...usable(queryFp.textless_pages, true)], DOCUMENT_MATCH.IMAGE_PROBES);
   if (!probes.length) return [];
   const best = new Map();
-  for (const c of await dag.findPhashCandidates(IMAGE_PROFILE, "image", mergedProbeKeys(probes.map((p) => p.pdq)))) {
+  // A public lookup bounds this query (opts.maxRows.image) and reports a full one.
+  const maxRows = opts.maxRows ? opts.maxRows.image : undefined;
+  const key32 = opts.key32 && typeof dag.phashKey32Ready === "function" && dag.phashKey32Ready();
+  const bounded = opts.key32 ? { minQuality: MIN_QUALITY, timeoutMs: 1500 } : undefined;
+  const rows = key32
+    ? await dag.findPhashKey32Candidates(IMAGE_PROFILE, "image", mergedQueryKeys32(probes.map((p) => p.pdq)), maxRows, bounded)
+    : await dag.findPhashCandidates(IMAGE_PROFILE, "image", mergedProbeKeys(probes.map((p) => p.pdq)), maxRows, bounded);
+  const maxDistance = DISTANCE_THRESHOLD;
+  if (maxRows && rows.length >= maxRows && opts.stats) opts.stats.truncated = true;
+  for (const c of rows) {
     if (c.ctid === exclude || c.quality < MIN_QUALITY) continue;
     let distance = Infinity;
     let page = false;
     for (const p of probes) {
       const d = hammingHex(p.pdq, c.pdq);
       if (d < distance) distance = d;
-      if (p.page && d <= DISTANCE_THRESHOLD) page = true;
+      if (p.page && d <= maxDistance) page = true;
     }
-    if (distance > DISTANCE_THRESHOLD) continue;
+    if (distance > maxDistance) continue;
     const key = `${c.ctid}|${c.component_idx}`;
     const b = best.get(key);
     if (!b) best.set(key, { ctid: c.ctid, component_idx: c.component_idx, distance, page });

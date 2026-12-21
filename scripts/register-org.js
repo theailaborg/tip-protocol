@@ -26,7 +26,15 @@
  *
  * Options:
  *   --name "Legal Name"       Registered legal name (required; orgs must attest one)
- *   --reg-number 16846775     Company registration number (required unless --lab-issued)
+ *   --reg-number 16846775     Company registration number (required unless --lab-issued, or a
+ *                             PAN-only Indian organization)
+ *   --pan ABCFD1234E          India only, required there: the organization's PAN. A company
+ *                             (4th letter C) also passes its CIN, which becomes its identity; an
+ *                             LLP passes its LLPIN, which is checked; any other organization's
+ *                             identity is the PAN.
+ *                             Every number given is checked against the node first
+ *   --partnership-firm        India only: a PAN with 4th letter F is a partnership firm, not an
+ *                             LLP (check "Partnership" on the GST portal). Never a GSTIN
  *   --lab-issued              No registry number yet: generate a Lab-issued org ID, reserve
  *                             it in the VP's ledger, register as lab_issued, confirm the
  *                             TIP-ID to the VP. Needs --vp-url
@@ -34,7 +42,8 @@
  *                             --lab-issued, keeps the Lab ID (e.g. https://vp.theailab.org).
  *                             Required unless --no-handover
  *   --no-handover             Keep the key file here and print the 12 words once instead of
- *                             handing both to the VP (the older way, for local tests)
+ *                             handing both to the VP. Use it when the organization also runs
+ *                             a node: register-node.js needs both, then org-key-handover.js
  *   --incorporated YYYY-MM-DD Date of incorporation, or of founding for a --lab-issued org (required)
  *   --region GB               ISO-3166-1 alpha-2 country of incorporation (default GB)
  *   --node-url URL            API to register against (default http://localhost:4000)
@@ -61,9 +70,11 @@
  * print the words.
  *
  * If the handover fails, the file stays here and the words are printed once.
- * With --no-handover the same happens on purpose. In both cases deliver the file
- * over a secure channel, hand the words over separately, never in the same
- * message, bundle or folder, and have the organization store the file at mode 0600.
+ * With --no-handover the same happens on purpose: register the organization's
+ * node with the file and the words, then hand both to the VP with
+ * scripts/org-key-handover.js. Without a VP, deliver the file over a secure
+ * channel and the words separately, never in the same message, bundle or folder,
+ * and have the organization store the file at mode 0600.
  *
  * © 2026 The AI Lab Intelligence Unobscured, Inc.
  */
@@ -84,7 +95,8 @@ const {
   generateTIPID,
 } = require("../shared/crypto");
 const { generateDedupProof } = require("../shared/zk");
-const { resolveIdScheme, generateLabOrgId, parseLabOrgId } = require("../shared/org-id-schemes");
+const { resolveOrgId, generateLabOrgId, parseLabOrgId } = require("../shared/org-id-schemes");
+const { findRegistered } = require("./org-dedup-check");
 const labLedger = require("./vp-lab-ledger");
 const registerIdentitySchema = require("../node/src/schemas/register-identity");
 const { loadVpBackup } = require("./genesis-backups");
@@ -116,6 +128,8 @@ function getArg(name, fallback) {
 
 const orgName = getArg("--name", null);
 const regNumber = getArg("--reg-number", null);
+const pan = getArg("--pan", null);
+const partnershipFirm = args.includes("--partnership-firm");
 const labIssuedFlag = args.includes("--lab-issued");
 const vpUrl = getArg("--vp-url", null);
 const handover = !args.includes("--no-handover");
@@ -175,7 +189,7 @@ async function main() {
   //    here mints an identity that can never be reconciled with the real one.
   const missing = [];
   if (!orgName) missing.push("--name");
-  if (!regNumber && !labIssuedFlag) missing.push("--reg-number (or --lab-issued)");
+  if (!regNumber && !pan && !labIssuedFlag) missing.push("--reg-number (or --pan for India, or --lab-issued)");
   if (labIssuedFlag && !vpUrl) missing.push("--vp-url");
   else if (handover && !vpUrl) missing.push("--vp-url (for the key file handover, or pass --no-handover)");
   if (!incorporated) missing.push("--incorporated");
@@ -184,8 +198,8 @@ async function main() {
     console.log("\n  see the header of this file for usage\n");
     process.exit(1);
   }
-  if (regNumber && labIssuedFlag) {
-    fail("pass --reg-number or --lab-issued, not both: an organization has one identifier at registration");
+  if ((regNumber || pan || partnershipFirm) && labIssuedFlag) {
+    fail("pass --reg-number / --pan / --partnership-firm or --lab-issued, not both: an organization has one identifier at registration");
     process.exit(1);
   }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(incorporated)) {
@@ -209,12 +223,16 @@ async function main() {
   // identifier costs nothing; past this point the inputs are permanent.
   let scheme;
   try {
-    scheme = labIssuedFlag ? parseLabOrgId(generateLabOrgId(region), region) : resolveIdScheme(region, regNumber);
+    scheme = labIssuedFlag
+      ? parseLabOrgId(generateLabOrgId(region), region)
+      : resolveOrgId(region, { regNumber, pan, partnershipFirm });
   } catch (err) {
     fail(err.message);
     process.exit(1);
   }
   const labIssued = scheme.key === "lab";
+  // The key file keeps the number as typed; a PAN-only organization typed no --reg-number.
+  const idAsProvided = scheme.key === "pan" ? pan : regNumber;
   ok(`${region} identifier: ${scheme.name} (${labIssued ? scheme.display : scheme.normalized})`);
   if (labIssued) warn("Lab-issued: not a government registration. Reserved in the VP's ledger before registering.");
 
@@ -244,6 +262,26 @@ async function main() {
     await generateDedupProof(scheme.normalized, incorporated, region);
   ok(`Dedup hash: ${String(dedupHash).slice(0, 24)}...`);
 
+  // 4b. None of the organization's numbers may already back an identity.
+  if (!labIssued) {
+    const ids = [scheme.normalized, ...scheme.checkIds];
+    let hits;
+    try {
+      hits = await findRegistered({ ids, incorporated, region, nodeUrl, knownHashes: { [scheme.normalized]: dedupHash } });
+    } catch (err) {
+      if (!dryRun) {
+        fail(`${err.message}; nothing registered`);
+        process.exit(1);
+      }
+      warn(`--dry-run: ${err.message}`);
+    }
+    if (hits && hits.length) {
+      for (const h of hits) fail(`${h.id} already backs ${h.tipId}`);
+      process.exit(1);
+    }
+    if (hits) ok(`Not registered yet: ${ids.join(", ")}`);
+  }
+
   // 5. Canonical payload, attested by the VP.
   const idFields = {
     region,
@@ -266,7 +304,7 @@ async function main() {
   try {
     buildOrgKeyFile({
       tipId, keypair, phrase: generatePhrase(), incorporated, vpId: vp.vp_id, orgName, region,
-      scheme, regNumber, labIssued, vpUrl, dedupHash, registeredAt: nowMs(), registeredOn: nodeUrl, exportedAt: nowIso(),
+      scheme, regNumber: idAsProvided, labIssued, vpUrl, dedupHash, registeredAt: nowMs(), registeredOn: nodeUrl, exportedAt: nowIso(),
     });
   } catch (err) {
     fail(`Key file check failed, nothing registered: ${err.message}`);
@@ -278,6 +316,7 @@ async function main() {
   label("TIP-ID", tipId);
   label("Region", region);
   label("Reg number", `${labIssued ? scheme.display : scheme.normalized} (${scheme.name})`);
+  if (scheme.checkIds && scheme.checkIds.length) label("Also holds", scheme.checkIds.join(", "));
   label(labIssued ? "Founded" : "Incorporated", incorporated);
   if (labIssued) label("On-chain flag", ORG_ID_BASIS.LAB_ISSUED);
   if (labIssued) label("VP ledger", `${vpUrl} (reserve, then confirm the TIP-ID)`);
@@ -354,7 +393,7 @@ async function main() {
     orgName,
     region,
     scheme,
-    regNumber,
+    regNumber: idAsProvided,
     labIssued,
     vpUrl,
     dedupHash,
@@ -438,16 +477,26 @@ async function main() {
 
   if (handover) {
     warn("The handover did not happen, so the key file stays here and the words are shown below once.");
-    warn("Deliver the file and the words yourself, over two separate secure channels.");
+    warn("Retry with org-key-handover.js (below) once the VP answers.");
   }
   console.log("");
   console.log(`${T.bold}  Recovery phrase. Shown once, saved nowhere.${T.reset}`);
   phrase.split(" ").forEach((w, i) => console.log(`    ${String(i + 1).padStart(2)}. ${w}`));
   console.log("");
   warn("Write these 12 words down now. Without them the file can never be opened.");
-  warn("The AI Lab hands the words to the organization separately from the file.");
   warn("Never send them in the same message, bundle or folder, and never save them next to the file.");
   warn("Anyone holding the file and the words can sign as this organization.");
+  console.log("");
+  const keyRel = path.relative(process.cwd(), credPath);
+  const nodeRel = path.join(path.dirname(path.dirname(keyRel)), "node");
+  // register-node.js writes into generated/<--partner>/node, so it needs the same --partner.
+  const partnerFlag = outDirOverride ? "" : ` --partner ${path.basename(partnerRoot)}`;
+  info("If the organization runs a node, register it with these flags:");
+  console.log(`   ${partnerFlag} --operated-by "${finalTipId}" --operator-key-file ${keyRel} --operator-key-phrase "<the 12 words>"`);
+  info("Then fill node.env and hand everything to the VP on one link for the key holder:");
+  console.log(`    node scripts/org-key-handover.js --key-file ${keyRel} --phrase "<the 12 words>" \\`);
+  console.log(`      --node-dir ${nodeRel} --vp-url ${vpUrl || "<VP_URL>"} --vp-file <VP_KEY_FILE> --node-url ${nodeUrl}`);
+  info("An organization that runs no node uses --org-only instead of --node-dir.");
   console.log("");
 }
 

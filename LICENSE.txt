@@ -72,10 +72,12 @@ outstanding voting securities or equity interests of an entity, or the
 contractual or practical ability to direct or cause the direction of the
 management and policies of an entity.
 
-"Commercial Use" means any Use of the Software in connection with a product
-or service where Your Annual Revenue exceeds USD $100,000 (one hundred
-thousand United States dollars). Use by an entity with Annual Revenue of
-exactly USD $100,000 does not constitute Commercial Use.
+"Commercial Use" means any Use of the Software by a legal entity in
+connection with a product or service where that entity's Annual Revenue
+exceeds USD $100,000 (one hundred thousand United States dollars). Use by
+an entity with Annual Revenue of exactly USD $100,000 does not constitute
+Commercial Use. Use by a natural person in their own right is not
+Commercial Use at any income level.
 
 "Free Use" means any Use that does not constitute Commercial Use and that
 qualifies under one of the categories in Section 2.1.
@@ -123,10 +125,10 @@ worldwide, royalty-free, non-exclusive, non-transferable license to Use
 the Software if You fall into any of the following categories at the time
 of Use:
 
-(a) Individual Person. You are a natural person and Your Annual Revenue
-    does not exceed USD $100,000. An individual whose Annual Revenue
-    exceeds USD $100,000 may qualify under category (b) if a business
-    entity they operate meets that definition.
+(a) Individual Person. You are a natural person using the Software in
+    your own right, at any income level. A business entity that an
+    individual operates qualifies for Free Use only under category (b) or
+    another category below.
 
 (b) Small Business. Your Annual Revenue does not exceed USD $100,000 in
     the preceding twelve (12) calendar months.

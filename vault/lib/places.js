@@ -1,5 +1,5 @@
-// Where copies live. A file is kept in two places by default (founder decision, 2026-12-14), and
-// the owner may choose one place instead (founder decision, 2026-12-15); two copies is the most
+// Where copies live. A file is kept in two places by default, and
+// the owner may choose one place instead; two copies is the most
 // for now, at the same price. The AI Lab can switch
 // the second copy off (an operations switch, because the machines are backed up); that switch
 // keeps a file in one place only where the place keeps a separate backup that meets every rule

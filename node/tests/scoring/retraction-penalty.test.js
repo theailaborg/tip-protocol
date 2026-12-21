@@ -1,6 +1,6 @@
 "use strict";
 
-// Retraction penalty 10 (founder, 2026-11-28). The value lives in code, not
+// Retraction penalty 10. The value lives in code, not
 // genesis: genesis keeps its founding -50, the node applies -10 to new
 // retractions, and GET /v1/constants reports -10 so VP shows the real cost.
 

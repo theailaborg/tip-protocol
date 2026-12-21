@@ -39,10 +39,11 @@ function canonicalWords(words) {
 
 /**
  * Build the signed body. Exactly these fields plus `signature`:
- * vp_id, requested_at, org_tip_id, org_name, key_file, words.
+ * vp_id, requested_at, org_tip_id, org_name, key_file, words, and node_files
+ * when the node's files ride on the same link ([{ name, content }], sorted).
  * `keyFileText` is the exact JSON text of the written .tip.json.
  */
-function buildHandover({ vpId, orgTipId, orgName, keyFileText, words }, vpPrivateKey, at = nowMs()) {
+function buildHandover({ vpId, orgTipId, orgName, keyFileText, words, nodeFiles = null }, vpPrivateKey, at = nowMs()) {
   _requireString("vp_id", vpId);
   _requireString("org_tip_id", orgTipId);
   _requireString("org_name", orgName);
@@ -55,6 +56,12 @@ function buildHandover({ vpId, orgTipId, orgName, keyFileText, words }, vpPrivat
     vp_id: vpId,
     words: canonicalWords(words),
   };
+  if (nodeFiles) {
+    if (!Array.isArray(nodeFiles) || !nodeFiles.length) throw new Error("recovery handover: node_files must be a non-empty list");
+    body.node_files = nodeFiles
+      .map(({ name, content }) => ({ content, name }))
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  }
   return { ...body, signature: signPayload(body, vpPrivateKey) };
 }
 

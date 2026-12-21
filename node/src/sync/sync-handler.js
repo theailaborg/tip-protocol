@@ -52,7 +52,7 @@ const SYNC_PROTOCOL = "/tip/sync/1.0.0";
  * @param {Object} options.network     libp2p network node
  * @param {Function} options.isAuthorizedPeer  (peerId) => boolean
  */
-function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCertsImported = null, preVerifyTxs = null, onCertSyncRequest = null, verifyCert = null }) {
+function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCertsImported = null, preVerifyTxs = null, onCertSyncRequest = null, verifyCert = null, admitCert = null }) {
   // Pulled certificates pass the same check as gossip (cert-gate.js). The
   // node always wires it; only bare test harnesses run without it.
   if (typeof verifyCert !== "function") {
@@ -481,6 +481,15 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
           rejected++;
           _syncMetrics.certs_rejected++;
           log.warn(`Sync: refused certificate ${cert.hash.slice(0, 16)} (round ${cert.round}, author ${String(cert.author_node_id || "").slice(-8)}) from ${peerId.slice(0, 12)}: ${(verdicts[i] && verdicts[i].error) || "check failed"}`);
+          continue;
+        }
+        // Rules that read the DAG (the parent quorum) run here, in the peer's
+        // round order, so parents stored earlier in this response count.
+        const refusal = typeof admitCert === "function" ? admitCert(cert) : null;
+        if (refusal) {
+          rejected++;
+          _syncMetrics.certs_rejected++;
+          log.warn(`Sync: refused certificate ${cert.hash.slice(0, 16)} (round ${cert.round}) from ${peerId.slice(0, 12)}: ${refusal}`);
           continue;
         }
         try {

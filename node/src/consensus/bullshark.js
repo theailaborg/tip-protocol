@@ -33,10 +33,10 @@ const { shake256, canonicalJson, mldsaSign } = require("../../../shared/crypto")
 const { nowMs } = require("../../../shared/time");
 const { computeNextRotationCommittee, epochIndexOfTime } = require("./participants");
 const { getLogger } = require("../logger");
-const { TX_REJECTION_REASON } = require("../../../shared/constants");
+const { TX_REJECTION_REASON, TX_TYPES } = require("../../../shared/constants");
 const { createRejectionSink } = require("./tx-rejection-sink");
 const { createShadowDecider, waveOfRound } = require("./shadow-decide");
-const { activeAtRound, activationWave } = require("./deterministic-commit");
+const { activeAtRound, activationWave, canDecideWave } = require("./deterministic-commit");
 
 const log = getLogger("tip.bullshark");
 
@@ -173,12 +173,52 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       floorWave: W,
       lastCommittedWave: _detLastAppliedWave,
       requireParentQuorum: true,
+      votesAtVoteRound: true,
       maxWalkWaves: Infinity,
-      // A rotation starts at least LEAD rounds after the anchor that commits
-      // it, so a wave is decidable once anchors up to LEAD rounds before it
-      // are applied: its committee is then known.
-      canDecide: (w) => 2 * w + 1 <= _lastCommittedRound + CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS,
+      // Never past a wave whose committee could still change (deterministic-commit.js),
+      // unless nothing inside that window can commit and the chain past it
+      // commits no committee change (else the rule would wait forever).
+      canDecide: (w) => canDecideWave(w, _lastCommittedRound),
+      extendWindow: (anchorHash, w) => _chainIsRotationFree(anchorHash, w),
     });
+  }
+
+  /**
+   * True when committing this anchor's chain cannot change a committee the
+   * decision for wave `w` reads (rounds up to 2w + 2): every certificate it
+   * would order (its stored history not yet ordered) is present, and no
+   * COMMITTEE_ROTATION record in them could take effect by then. A rotation
+   * whose effective round is past 2w + 2 cannot matter, and one taking effect
+   * fewer than LEAD rounds after the earliest round the chain can commit it
+   * is refused by the lead rule (business-rules). Anything else: false (wait).
+   */
+  function _chainIsRotationFree(anchorHash, w) {
+    const start = dag.getCertificate(anchorHash);
+    if (!start) return false;
+    const readsUpTo = Number.isFinite(w) ? 2 * w + 2 : Infinity;
+    const earliestCommit = _lastCommittedRound + 1;
+    const seen = new Set();
+    const stack = [start];
+    while (stack.length > 0) {
+      const c = stack.pop();
+      if (seen.has(c.hash) || _orderedCertHashes.has(c.hash)) continue;
+      seen.add(c.hash);
+      for (const tx of (c.batch && c.batch.txs) || []) {
+        if (!tx || tx.tx_type !== TX_TYPES.COMMITTEE_ROTATION) continue;
+        const eff = Number(tx.data && tx.data.effective_round);
+        if (!Number.isFinite(eff)) return false;
+        if (eff > readsUpTo) continue;
+        if (eff < earliestCommit + CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS) continue;
+        return false;
+      }
+      for (const h of c.parent_hashes || []) {
+        if (seen.has(h) || _orderedCertHashes.has(h)) continue;
+        const p = dag.getCertificate(h);
+        if (!p) return false;
+        stack.push(p);
+      }
+    }
+    return true;
   }
 
   function _detStep(voteRound) {
@@ -205,13 +245,15 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       if (r !== "applied") return;
       _detQueue.shift();
       _detLastAppliedWave = a.wave;
-      _detApplied.push({ wave: a.wave, anchor: a.anchor, index: _consensusIndex, time: _lastAnchorTimestamp });
+      _detApplied.push({ wave: a.wave, anchor: a.anchor, index: _consensusIndex, time: _lastAnchorTimestamp, direct: !!a.direct });
       if (_detApplied.length > DET_APPLIED_KEPT) _detApplied.shift();
       _metrics.det_anchors_applied++;
+      if (!a.direct) _metrics.anchors_committed_linked++;
       if (dag.setConsensusMeta) {
         try {
           dag.setConsensusMeta("det_last_applied_wave", a.wave);
           dag.setConsensusMeta("det_last_applied_anchor", a.anchor);
+          dag.setConsensusMeta("det_last_anchor_ts", _lastAnchorTimestamp);
         } catch (err) { log.warn(`Deterministic commit: cursor write failed: ${err.message}`); }
       }
     }
@@ -226,6 +268,8 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
   const _metrics = {
     anchors_committed: 0,
     det_anchors_applied: 0,     // anchors applied under the deterministic rule
+    anchors_committed_linked: 0, // of those, anchors reached by a later direct commit
+    det_index_floor_lifts: 0,   // a wave index at or below the old counter (must stay 0)
     anchors_no_support: 0,
     txs_committed: 0,
     certs_pruned: 0,
@@ -311,38 +355,67 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
   }
 
   /**
-   * Under the deterministic rule a restart must not treat every stored
-   * certificate as ordered (#385): certificates sealed after the last applied
-   * anchor would then never commit here while other nodes commit them. The
-   * ordered set is rebuilt as the history of the last applied anchor (every
-   * earlier committed anchor lies in it) and the committed round is that
-   * anchor's vote round.
+   * Restart once an activation round is set (#385). Treating every stored
+   * certificate as ordered drops the certificates sealed after the last
+   * applied anchor: other nodes commit them in their next anchors, this node
+   * never would. The ordered set is rebuilt from the last applied anchor:
+   *   - under the deterministic rule, exactly its history (every earlier
+   *     applied anchor lies in it), and the committed round is its vote round;
+   *   - before the rule applied an anchor, the history of the last anchor
+   *     the old rule applied, and the committed round its vote round (also
+   *     marking every stored certificate at or below it, as a restart did
+   *     before, left those certificates' records unapplied on that node).
+   * With no activation set (the release default) this does nothing.
    */
   function _initDeterministicCursor() {
     const W = activationWave();
     if (!Number.isFinite(W)) return;
-    let wave = NaN, anchorHash = null;
+    const meta = (k) => (dag.getConsensusMeta ? dag.getConsensusMeta(k) : null);
+    let anchorHash = null, resumeRound = NaN, underRule = false, wave = NaN;
     try {
-      wave = Number(dag.getConsensusMeta ? dag.getConsensusMeta("det_last_applied_wave") : NaN);
-      anchorHash = dag.getConsensusMeta ? dag.getConsensusMeta("det_last_applied_anchor") : null;
+      wave = Number(meta("det_last_applied_wave"));
+      anchorHash = meta("det_last_applied_anchor");
+      if (Number.isSafeInteger(wave) && wave >= W && anchorHash) {
+        resumeRound = 2 * wave + 2;
+        underRule = true;
+      } else {
+        anchorHash = meta("det_prev_anchor");
+        resumeRound = Number(meta("det_prev_anchor_round"));
+        if (!anchorHash || !Number.isSafeInteger(resumeRound)) return;
+      }
     } catch { return; }
-    if (!Number.isSafeInteger(wave) || wave < W || !anchorHash) return;
     const anchor = dag.getCertificate(anchorHash);
     if (!anchor) { log.warn(`Deterministic commit: last applied anchor ${String(anchorHash).slice(0, 12)} not stored; keeping the full ordered set`); return; }
-    _orderedCertHashes.clear();
+    _rebuildOrdered(anchor);
+    _lastCommittedRound = resumeRound;
+    if (underRule) {
+      const ts = Number(meta("det_last_anchor_ts"));
+      if (Number.isSafeInteger(ts) && ts > _lastAnchorTimestamp) _lastAnchorTimestamp = ts;
+    }
+    log.info(`Deterministic commit: resumed after round ${_lastCommittedRound} (${underRule ? "rule" : "before the rule"}), ${_orderedCertHashes.size} certificates ordered`);
+  }
+
+  /**
+   * The ordered set becomes `anchor`'s stored history, inserted oldest first
+   * as commits insert them, so the ordered-set cap drops the oldest entries.
+   */
+  function _rebuildOrdered(anchor) {
+    const marked = new Map();
     const stack = [anchor];
     while (stack.length > 0) {
       const c = stack.pop();
-      if (_orderedCertHashes.has(c.hash)) continue;
-      _orderedCertHashes.add(c.hash);
+      if (marked.has(c.hash)) continue;
+      marked.set(c.hash, c);
       for (const h of c.parent_hashes || []) {
-        if (_orderedCertHashes.has(h)) continue;
+        if (marked.has(h)) continue;
         const p = dag.getCertificate(h);
         if (p) stack.push(p);
       }
     }
-    _lastCommittedRound = 2 * wave + 2;
-    log.info(`Deterministic commit: resumed after wave ${wave} (round ${_lastCommittedRound}), ${_orderedCertHashes.size} certificates ordered`);
+    _orderedCertHashes.clear();
+    for (const c of [...marked.values()].sort((a, b) => a.round - b.round || String(a.author_node_id).localeCompare(String(b.author_node_id)))) {
+      _orderedCertHashes.add(c.hash);
+    }
   }
 
   _initFromDAG();
@@ -406,6 +479,10 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       _detStep(voteRound);
       return;
     }
+    // Once the deterministic rule has applied an anchor, the old rule never
+    // commits again (a late or parked anchor of an earlier wave is folded into
+    // the rule's history instead). Before the activation this never holds.
+    if (!det && _lastCommittedRound >= 2 * activationWave() + 2) return;
     const leader = det ? det.leader : _getLeader(proposeRound);
     if (!leader) {
       log.warn(`Round ${voteRound}: no leader for propose round ${proposeRound}`);
@@ -505,11 +582,18 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     // Persisted via consensus_meta so the value survives restart on
     // idle federations (where commit rows are sparse and the column-on-
     // commits recovery path would under-report).
-    // Under the deterministic rule the index is the anchor's wave: unique,
-    // increasing and the same on every node (above every earlier index,
-    // because an index never exceeds the number of waves).
+    // Under the deterministic rule the index is the anchor's wave plus one
+    // (waves count from 0): unique, increasing and the same on every node,
+    // and above every earlier index, because the old counter counts at most
+    // one anchor a wave, so it is at most the activation wave.
     _detPrevIndex = _consensusIndex;
-    _consensusIndex = det ? det.wave : _consensusIndex + 1;
+    const detIndex = det ? det.wave + 1 : 0;
+    if (det && detIndex <= _consensusIndex) {
+      // Only a corrupted counter gets here; kept unique and logged.
+      _metrics.det_index_floor_lifts++;
+      log.error(`Deterministic commit: wave ${det.wave} index ${detIndex} is not above consensus index ${_consensusIndex}`);
+    }
+    _consensusIndex = det ? Math.max(detIndex, _consensusIndex + 1) : _consensusIndex + 1;
     if (dag.setConsensusMeta) {
       try { dag.setConsensusMeta("last_consensus_index", _consensusIndex); }
       catch (err) { log.warn(`Round ${voteRound}: consensus_meta write failed: ${err.message}`); }
@@ -546,7 +630,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     // BULLSHARK_DEFER_MS to prevent liveness stall if certs were GC'd by peers.
     // force=true skips re-parking — used by the timeout fallback to prevent
     // an infinite defer→timeout→defer loop when missing certs are GC'd by peers.
-    if (missingHashes.size > 0 && det && (!_pendingAnchorCommit || _pendingAnchorCommit.det)) {
+    if (missingHashes.size > 0 && det) {
       // A decided anchor waits for its full history; the queue behind it waits
       // too. Never a truncated commit. The index tick above is undone.
       _consensusIndex = _detPrevIndex;
@@ -568,7 +652,10 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
           }
         }
       }, DEFER_MS);
-      _pendingAnchorCommit = { voteRound, anchorCert: leaderCert, missingHashes, timer, det: true };
+      // missingMinRound and parkedAt let the restart back-fill find the gap
+      // (parkedAnchorGap); without them a decided anchor waited for the
+      // timer's snapshot resync instead of a pull from a peer.
+      _pendingAnchorCommit = { voteRound, anchorCert: leaderCert, missingHashes, timer, missingMinRound, parkedAt: nowMs(), det: true };
       return "parked";
     }
     if (missingHashes.size > 0 && !_pendingAnchorCommit && !force) {
@@ -796,6 +883,14 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     // on persistence success). Future rounds' anchors must beat this value.
     _lastAnchorTimestamp = certTs;
     _lastCommittedRound = voteRound;
+    if (!det && Number.isFinite(activationWave()) && dag.setConsensusMeta) {
+      // Node-local resume point for a restart after the activation round
+      // that comes before the rule applied its first anchor (#385).
+      try {
+        dag.setConsensusMeta("det_prev_anchor", leaderCert.hash);
+        dag.setConsensusMeta("det_prev_anchor_round", voteRound);
+      } catch { /* best effort */ }
+    }
     _pruneOrderedCache();
     _maybeRunCertGC();
     return "applied";
@@ -1308,6 +1403,13 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     }
   }
 
+  /** The anchor (leader certificate) of the wave whose vote round is `voteRound`, if stored. */
+  function _anchorAt(voteRound) {
+    const proposeRound = voteRound - 1;
+    const leader = proposeRound >= 1 ? _getLeader(proposeRound) : null;
+    try { return leader ? dag.getCertificateByAuthorRound(leader, proposeRound) : null; } catch { return null; }
+  }
+
   function _getLeader(round) {
     // Committee is wave-stable, so use this round's wave to pick leader
     // consistently across both propose and vote rounds of the wave.
@@ -1480,7 +1582,14 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       try {
         const latestCommit = dag.getLatestCommit ? dag.getLatestCommit() : null;
         if (latestCommit && latestCommit.cert_timestamp) {
-          const ts = Number(latestCommit.cert_timestamp) || 0;
+          let ts = Number(latestCommit.cert_timestamp) || 0;
+          // Under the deterministic rule the floor is the last applied
+          // anchor's time, which an empty anchor past the last commit row
+          // moves too (alignToSnapshot records it).
+          if (_lastCommittedRound >= 2 * activationWave() + 2) {
+            const detTs = Number(dag.getConsensusMeta ? dag.getConsensusMeta("det_last_anchor_ts") : NaN);
+            if (Number.isSafeInteger(detTs) && detTs > ts) ts = detTs;
+          }
           if (ts !== _lastAnchorTimestamp) {
             log.notice(`Bullshark: BFT-time floor reset ${_lastAnchorTimestamp} → ${ts} (post-snapshot)`);
             _lastAnchorTimestamp = ts;
@@ -1523,7 +1632,23 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       if (Number.isFinite(activationWave())) {
         const w = waveOfRound(Math.max(1, Number(boundaryRound) || 0) - 1);
         if (w >= activationWave() && dag.setConsensusMeta) {
-          try { dag.setConsensusMeta("det_last_applied_wave", w); } catch { /* best effort */ }
+          // The cursor is the snapshot's last anchor, so a restart before the
+          // next applied anchor resumes from it, not from a stale one.
+          try {
+            const leader = _getLeader(2 * w + 1);
+            const anchor = leader ? dag.getCertificateByAuthorRound(leader, 2 * w + 1) : null;
+            const latest = dag.getLatestCommit ? dag.getLatestCommit() : null;
+            // The boundary anchor's time: its own (lifted only if it was not
+            // past the previous anchor's, which the snapshot does not carry),
+            // never below the last commit row's.
+            const ts = Math.max(
+              latest && latest.cert_timestamp ? Number(latest.cert_timestamp) : 0,
+              anchor && Number.isInteger(anchor.timestamp) ? anchor.timestamp : 0,
+            );
+            dag.setConsensusMeta("det_last_applied_wave", w);
+            dag.setConsensusMeta("det_last_applied_anchor", anchor ? anchor.hash : "");
+            if (ts > 0) dag.setConsensusMeta("det_last_anchor_ts", ts);
+          } catch { /* best effort */ }
         }
         _resetDet();
       }
@@ -1540,7 +1665,11 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       _lastCommittedRound = boundaryRound;
       // Ordered at the snapshot is exactly the last anchor's causal history: marking it keeps the
       // next anchor from re-collecting shipped certs, and from skipping one only a later anchor orders.
-      _markAnchorHistoryOrdered(boundaryRound);
+      // Under the deterministic rule the set is rebuilt to exactly that history: a certificate
+      // outside it was never ordered by the network, whatever this process marked before.
+      const detAnchor = boundaryRound >= 2 * activationWave() + 2 ? _anchorAt(boundaryRound) : null;
+      if (detAnchor) _rebuildOrdered(detAnchor);
+      else _markAnchorHistoryOrdered(boundaryRound);
       if (consensusIndex > 0 && consensusIndex !== _consensusIndex) {
         _consensusIndex = consensusIndex;
         if (dag.setConsensusMeta) {
@@ -1565,6 +1694,9 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
         decider: _detDecider ? _detDecider.stats() : null,
       } : null,
     }),
+
+    /** Test hook: the rotation-free check that lets the rule decide past its window. */
+    _chainIsRotationFree,
 
     /** Recent anchors applied under the deterministic rule (oldest first). */
     detAppliedAnchors: () => _detApplied.map(a => ({ ...a })),

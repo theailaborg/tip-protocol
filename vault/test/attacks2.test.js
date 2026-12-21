@@ -27,7 +27,7 @@ const LAYOUT = [
 const net = await startPlaces(4, book, { cfg: (i) => ({ auditPub: auditSig.publicKey, region: LAYOUT[i].region, domain: LAYOUT[i].domain, identity: counting }) });
 const placesCfg = net.places.map((p, i) => ({ id: p.id, url: p.url, ...LAYOUT[i] }));
 const coordDir = await mkdtemp(join(tmpdir(), "tip-vault-attack2-"));
-const coord = await createCoordinator({ dataDir: coordDir, copies: 3, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, placeTimeoutMs: 5000 });
+const coord = await createCoordinator({ dataDir: coordDir, copies: 3, copiesCap: 3, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, placeTimeoutMs: 5000 });
 const C = { url: `http://127.0.0.1:${coord.port}`, aud: "audit" };
 const svc = createClient({ tipId: "service", deviceSk: auditSig.secretKey, cert: null, service: true });
 test.after(async () => { await coord.close(); await net.stop(); await rm(coordDir, { recursive: true, force: true }); });
@@ -72,10 +72,14 @@ test("R2-H2: an expired device key cannot backdate a deletion or a change", asyn
   await assert.rejects(svc.call(P, "POST", `/v1/vault/objects/${up.object_id}/changes`, { entries: [{ change: ch, cert: oldCert, seq: await sequence(ch, auditSig.secretKey, Date.now()) }] }), /long after it was made/);
   // Even ordered at its own (old) time, it predates the file, so it is refused.
   await assert.rejects(svc.call(P, "POST", `/v1/vault/objects/${up.object_id}/changes`, { entries: [{ change: ch, cert: oldCert, seq: await sequence(ch, auditSig.secretKey, longAgo + 1000) }] }), /before the file was stored/);
-  // A real deletion dated 6 days back: the purge clock still starts when the place receives it.
+  // A device's own deletion dated 6 days back is refused (review 2026-12-19, finding 1: a
+  // backdated deletion could slip under the date the fresh check starts).
   const before = Date.now();
   const back = TOMB.sign({ t: "tip-vault-tombstone", v: 1, object_id: up.object_id, owner: ana.tipId, at: before - 6 * 24 * 3600e3 }, ana.dev.secretKey);
-  const res = await ana.client.call(P, "DELETE", `/v1/vault/objects/${up.object_id}`, { tombstone: back });
+  await assert.rejects(ana.client.call(P, "DELETE", `/v1/vault/objects/${up.object_id}`, { tombstone: back }), /dated now/);
+  // One dated now: the purge clock starts when the place receives it, a full delay.
+  const fresh = TOMB.sign({ t: "tip-vault-tombstone", v: 1, object_id: up.object_id, owner: ana.tipId, at: Date.now() }, ana.dev.secretKey);
+  const res = await ana.client.call(P, "DELETE", `/v1/vault/objects/${up.object_id}`, { tombstone: fresh });
   assert.ok(res.purge_after >= before + 6.9 * 24 * 3600e3, "purge is a full delay after the place got it");
 });
 

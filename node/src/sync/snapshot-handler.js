@@ -95,7 +95,7 @@ const SNAPSHOT_PROTOCOL = NETWORK.SNAPSHOT_PROTOCOL;
  * @param {Function} options.isAuthorizedPeer  (peerIdString) => boolean
  * @returns {Object}
  */
-function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, bullshark = null, narwhal = null, onSnapshotInstalled = null, verifyCert = null }) {
+function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, bullshark = null, narwhal = null, onSnapshotInstalled = null, verifyCert = null, admitCert = null }) {
   // Snapshot tail certificates pass the same check as gossip (cert-gate.js).
   // Their phase root comes from the serving peer itself, so it proves the
   // stream arrived whole, not that the certificates are genuine.
@@ -925,9 +925,10 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
             const check = typeof verifyCert === "function"
               ? await verifyCert(c).catch(err => ({ valid: false, error: err.message }))
               : { valid: true };
-            if (!check || !check.valid) {
+            const refusal = check && check.valid && typeof admitCert === "function" ? admitCert(c) : null;
+            if (!check || !check.valid || refusal) {
               _metrics.certs_rejected++;
-              log.warn(`Snapshot: refused tail certificate ${String(c && c.hash || "").slice(0, 16)} (round ${c && c.round}): ${(check && check.error) || "check failed"}`);
+              log.warn(`Snapshot: refused tail certificate ${String(c && c.hash || "").slice(0, 16)} (round ${c && c.round}): ${refusal || (check && check.error) || "check failed"}`);
               break;
             }
             enqueue(() => dag.saveCertificate(c));

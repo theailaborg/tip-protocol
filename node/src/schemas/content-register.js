@@ -1022,6 +1022,8 @@ module.exports = {
   mediaCanonicalHash,
   fingerprintsCommit,
   parseFingerprintItems,
+  validateDocumentItem: _validateDocumentItem,
+  isMinhash: _isMinhash,
   sign,
   verifySignature,
   verifyTx,

@@ -406,6 +406,10 @@ function narwhalSection(s) {
     counter("tip_narwhal_sealed_requeue_before_activation_total", "Txs that were due for requeue before the activation and were left alone", nm.sealed_requeue_before_activation),
     counter("tip_narwhal_sealed_requeue_budget_spent_total", "Txs left alone after the requeue budget; the cert GC sweep records them if they never commit", nm.sealed_requeue_budget_spent),
     counter("tip_narwhal_certs_unblocked_total", "Parked certs unblocked when parents arrived", nm.certs_unblocked),
+    counter("tip_narwhal_certs_rejected_parents_total", "Peer certs refused for referencing fewer than a quorum of the previous round's committee (deterministic commit rule)", nm.certs_rejected_parents),
+    counter("tip_narwhal_seals_waiting_parents_total", "Own batches held because fewer than a quorum of previous-round committee parents were stored", nm.seals_waiting_parents),
+    counter("tip_narwhal_batches_rejected_parents_total", "Peer batches not signed: their parent set would not form a valid certificate (deterministic commit rule)", nm.batches_rejected_parents),
+    counter("tip_narwhal_batches_parked_parents_total", "Peer batches held until every parent they name is stored (deterministic commit rule)", nm.batches_parked_parents),
     counter("tip_narwhal_pending_certs_pruned_total", "Stale parked certs dropped by §2 GC on round advance", nm.pending_certs_pruned),
     counter("tip_narwhal_equivocation_refused_total", "§1 equivocation attempts refused (vote-digest mismatch)", nm.equivocation_refused),
     counter("tip_narwhal_fast_forwards_total", "Round fast-forwards triggered by higher-round batch", nm.fast_forwards),
@@ -425,6 +429,8 @@ function bullsharkSection(s) {
     gauge("tip_bullshark_consensus_index", "Monotonic commit counter (§15) — advances on every real activity-commit", b.consensusIndex),
     counter("tip_bullshark_anchors_committed_total", "Total anchor certs committed by Bullshark", bm.anchors_committed),
     counter("tip_bullshark_anchors_no_support_total", "Anchor candidates that failed the 2f+1 support check", bm.anchors_no_support),
+    counter("tip_bullshark_det_anchors_applied_total", "Anchors applied under the deterministic commit rule", bm.det_anchors_applied),
+    counter("tip_bullshark_anchors_committed_linked_total", "Anchors committed because a later directly committed anchor reaches them (deterministic commit rule)", bm.anchors_committed_linked),
     counter("tip_bullshark_txs_committed_total", "Transactions committed to derived state", bm.txs_committed),
     counter("tip_bullshark_certs_pruned_total", "Certs pruned from SQLite by §2 GC", bm.certs_pruned),
     counter("tip_bullshark_gc_runs_total", "Successful §2 GC runs", bm.gc_runs),
@@ -762,7 +768,7 @@ function lookupSection(meter) {
   if (!meter || typeof meter.totalsSinceStart !== "function") return null;
   const name = "tip_lookups_total";
   const out = [
-    `# HELP ${name} Public lookups served since start, by type (tipid, ctid, similar, history)`,
+    `# HELP ${name} Public lookups served since start, by type (tipid, ctid, similar, history, content_lookup)`,
     `# TYPE ${name} counter`,
   ];
   const totals = meter.totalsSinceStart();

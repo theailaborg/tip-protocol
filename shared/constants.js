@@ -103,8 +103,7 @@ const PRESCAN_JOB = Object.freeze({
 // PROTOCOL_PARAM_UPDATE ships; changing genesis on a live chain is not an option.
 const PRESCAN_FAIL_OPEN_AFTER_MS = 2 * 60 * 60_000;
 
-// Points a voluntary retraction takes off the author's score (founder,
-// 2026-11-28): 10, down from the genesis 50. In code (not genesis) until
+// Points a voluntary retraction takes off the author's score: 10, down from the genesis 50. In code (not genesis) until
 // PROTOCOL_PARAM_UPDATE ships; changing genesis on a live chain is not an
 // option, so genesis keeps -50 as the founding record and GET /v1/constants
 // reports this value instead. No activation epoch is needed: the node that
@@ -419,7 +418,7 @@ const DOCUMENT_FINGERPRINT = Object.freeze({
   TEXTLESS_REASONS: Object.freeze(["no-text", "rejected", "scrambled", "ocr-layer"]),
 });
 
-// Plan page limits for documents (founder, 2026-11-02). A page or slide unit
+// Plan page limits for documents. A page or slide unit
 // counts itself; any other document counts one page per CHARS_PER_PAGE
 // characters (perceptual/document-pages.js, same vectors as the VP). The
 // billing service decides the limit per TIP-ID; upload-init accepts a declared
@@ -1371,7 +1370,7 @@ const PRESCAN_REVIEW_CAP = Object.freeze({
   ACTIVATION_MS: 1793275200000, // 2026-10-29 12:00:00 UTC
   AUTO_DECISION_NOTE: "reviewer_pool_no_show",
   AUTO_SUGGESTED_ORIGIN: "AG",
-  CLOSE_ACTIVATION_MS: 1797854400000, // 2026-12-21 12:00:00 UTC
+  CLOSE_ACTIVATION_MS: 1797523680000, // 2026-12-17 16:08:00 UTC
 });
 
 // Review desk. Roster members of the genesis organization holding ROLE may
@@ -1440,7 +1439,7 @@ const ORG_MEMBER_EXTRA_ROLES = Object.freeze({
   ACTIVATION_MS: 1797192000000, // 2026-12-13 20:00:00 UTC mainnet activation
 });
 // The organization changes an active member's roles with ORG_MEMBER_ROLES_CHANGED,
-// signed by the organization alone (founder, 2026-12-13). New tx type, so a
+// signed by the organization alone. New tx type, so a
 // node without this code rejects it; before ACTIVATION_MS every node rejects
 // it too, so a mixed fleet agrees until all nodes run 2.9.26.
 const ORG_MEMBER_ROLES_CHANGE = Object.freeze({
@@ -1466,6 +1465,11 @@ const KEY_RETIREMENT_ACTIVATION_MS = 1791504000000; // 2026-10-09 00:00:00 UTC m
 // the current key could otherwise keep its window open past the owner's
 // recovery. API-enforced always; commit-enforced from the activation above.
 const KEY_ROTATION_MAX_LEAD_MS = 24 * 60 * 60 * 1000;
+// Restart back-fill: a certificate parked for a missing parent longer than
+// BACKFILL_AFTER_MS makes the node pull certificates from a peer from just
+// below the gap (the catch-up sync request), checked every BACKFILL_INTERVAL_MS.
+const BACKFILL_AFTER_MS = 3000;
+const BACKFILL_INTERVAL_MS = 5000;
 // Deterministic commit (Phase 1): from this DAG round (a propose round) every
 // node commits anchors by the same rule from the certificates alone (direct
 // commit at V votes, earlier anchors through paths, oldest first), seals only
@@ -1474,11 +1478,6 @@ const KEY_ROTATION_MAX_LEAD_MS = 24 * 60 * 60 * 1000;
 // carried in certificates, so every node crosses it at the same point. Set at
 // release to a round reached after every node runs the release; never means off.
 const DETERMINISTIC_COMMIT_ACTIVATION_ROUND = Number.MAX_SAFE_INTEGER;
-// Restart back-fill: a certificate parked for a missing parent longer than
-// BACKFILL_AFTER_MS makes the node pull certificates from a peer from just
-// below the gap (the catch-up sync request), checked every BACKFILL_INTERVAL_MS.
-const BACKFILL_AFTER_MS = 3000;
-const BACKFILL_INTERVAL_MS = 5000;
 // A node with TIP_API_ENDPOINT announces it on chain once it is ready, retrying
 // until the chain shows it: first after a minute, doubling up to every 10 minutes.
 const ENDPOINT_ANNOUNCE_RETRY_FIRST_MS = 60 * 1000;
@@ -1568,6 +1567,10 @@ const TEXT_LSH = Object.freeze({
   SHADOW_MAX_IN_FLIGHT: 1,
 });
 
+// A test registration swaps genesis-data/genesis.json, so scripts tell mainnet from
+// the test network by the chain's genesis_hash, never by the checkout's file.
+const MAINNET_GENESIS_HASH = "d4666ce12479a5bc3ce074f8cb71f18a81d0d8011bb0552fe55513a9aa9ad52c";
+
 module.exports = {
   LOCALLY_VERIFIED_TX_CACHE_CAP,
   CLASSIFIER_BREAK_AFTER,
@@ -1590,9 +1593,9 @@ module.exports = {
   KEY_RETIREMENT_GRACE_MS,
   KEY_RETIREMENT_ACTIVATION_MS,
   SCORE_CAUSE_CHECK_ACTIVATION_MS,
-  DETERMINISTIC_COMMIT_ACTIVATION_ROUND,
   BACKFILL_AFTER_MS,
   BACKFILL_INTERVAL_MS,
+  DETERMINISTIC_COMMIT_ACTIVATION_ROUND,
   ENDPOINT_ANNOUNCE_RETRY_FIRST_MS,
   ENDPOINT_ANNOUNCE_RETRY_MAX_MS,
   KEY_ROTATION_MAX_LEAD_MS,
@@ -1616,6 +1619,7 @@ module.exports = {
   VIDEO_MATCH_SCORE_FRAMES,
   VIDEO_MATCH_YIELD_ROWS,
   TEXT_LSH,
+  MAINNET_GENESIS_HASH,
   NATIVE_MLDSA_KEY_CACHE_CAP,
   MLDSA65_PUBKEY_BYTES,
   MLDSA65_PRIVKEY_BYTES,

@@ -1,0 +1,420 @@
+/**
+ * @file tests/consensus/narwhal-round-quorum.test.js
+ * @description Round advance, own-cert sealing, cert acceptance and batch requeue under a peer whose
+ * certs land late, from the deterministic-commit activation and (where it differs) before it.
+ * From PR 374 (Tushar Bhendarkar), with the activation keyed on the DAG round
+ * (TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND) instead of a time.
+ *
+ * © 2026 The AI Lab Intelligence Unobscured, Inc.
+ * License: TIPCL-1.0
+ */
+
+"use strict";
+
+const { nowMs } = require("../../../shared/time");
+const path = require("path");
+
+const SRC = path.resolve(__dirname, "../../src");
+const SHARED = path.resolve(__dirname, "../../../shared");
+const { initCrypto, generateMLDSAKeypair, shake256, computeTxId } = require(path.join(SHARED, "crypto"));
+const { initDAG } = require(path.join(SRC, "dag"));
+const { createMempool } = require(path.join(SRC, "consensus", "mempool"));
+const { createNarwhal } = require(path.join(SRC, "consensus", "narwhal"));
+const { createBatch, createBatchAck, createCertificate } = require(path.join(SRC, "consensus", "certificate"));
+const { serializeBatch, serializeBatchAck, serializeCertificate, deserializeBatch } = require(path.join(SRC, "consensus", "certificate-codec"));
+const { loadTypes, encode, decode } = require(path.join(SRC, "network", "proto"));
+const { getActiveCommittee } = require(path.join(SRC, "consensus", "participants"));
+
+beforeAll(async () => {
+  await initCrypto();
+  await loadTypes();
+});
+
+const SELF = "tip://node/self";
+const B = "tip://node/peerB";
+const C = "tip://node/peerC";
+const OUT = "tip://node/outsider";   // registered, not in the committee
+// The activation round seen by the node under test: on from round 1, or never.
+const ACTIVE = 1;
+const LEGACY = null;
+const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
+afterEach(() => { delete process.env[ENV]; });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function build({ activationMs = ACTIVE, seed } = {}) {
+  if (activationMs === LEGACY) delete process.env[ENV]; else process.env[ENV] = String(activationMs);
+  const kp = { [SELF]: generateMLDSAKeypair(), [B]: generateMLDSAKeypair(), [C]: generateMLDSAKeypair(), [OUT]: generateMLDSAKeypair() };
+  const dag = initDAG({ inMemory: true });
+  const published = [];
+  for (const id of [SELF, B, C, OUT]) {
+    dag.saveNode({ node_id: id, name: id, public_key: kp[id].publicKey, status: "active", registered_at: 1767225600000 });
+  }
+  dag.saveCommitteeRotation({
+    rotation_number: 1, effective_round: 1,
+    committee: [SELF, B, C].map((id) => ({ node_id: id, public_key: kp[id].publicKey })),
+    prev_rotation: 0, signer_node_ids: [], signatures: [], payload_hash: "test-stale-round-certs", committed_at: 1767225600000,
+  });
+  const network = {
+    TOPICS: { MEMPOOL: "tip/mempool", CERTIFICATES: "tip/certificates", CONSENSUS: "tip/consensus" },
+    publish: (topic, buf) => { published.push({ topic, buf }); },
+    authorizedPeers: () => ({ [B]: { publicKey: kp[B].publicKey }, [C]: { publicKey: kp[C].publicKey } }),
+  };
+  if (seed) seed({ dag, kp });
+  const mempool = createMempool({ dag });
+  const narwhal = createNarwhal({
+    dag, mempool, network,
+    config: {
+      nodeId: SELF, nodeRegisteredId: SELF, nodePrivateKey: kp[SELF].privateKey, nodePublicKey: kp[SELF].publicKey,
+    },
+    getNodeKey: (id) => dag.getNode(id)?.public_key || null,
+    getNodeCount: () => 3,
+    getCommittee: (round) => getActiveCommittee(dag, round != null ? round : narwhal.currentRound()),
+    onCommit: () => {},
+    onCertSaved: () => {},
+  });
+  return { narwhal, dag, kp, mempool, published };
+}
+
+function makeCert(fx, round, author, ackers, parentHashes) {
+  const batch = createBatch(round, author, [], fx.kp[author].privateKey, parentHashes);
+  const acks = ackers.map((id) => createBatchAck(batch.hash, id, nowMs(), fx.kp[id].privateKey));
+  return createCertificate(round, author, batch, acks, parentHashes, fx.kp[author].privateKey);
+}
+
+function peerCert(fx, round, author, ackers, parentHashes) {
+  return encode("Certificate", serializeCertificate(makeCert(fx, round, author, ackers, parentHashes)));
+}
+
+// History a node already holds below the rounds under test (stored as-is, not re-validated).
+function seedRound(fx, round) {
+  return [B, C].map((id) => {
+    const cert = makeCert(fx, round, id, [B, C], []);
+    fx.dag.saveCertificate(cert);
+    return cert.hash;
+  });
+}
+
+// The previous round's certs, as any node that reached round r holds them.
+async function deliverPreviousRound(fx, r) {
+  const below = seedRound(fx, r - 2);
+  await fx.narwhal.handleIncomingCertificate(peerCert(fx, r - 1, B, [B, C], below));
+  await fx.narwhal.handleIncomingCertificate(peerCert(fx, r - 1, C, [C, B], below));
+}
+
+// This node's batch for `round` as it went out (from the activation it names
+// parents chosen by the node, so the test reads it instead of rebuilding it).
+function ownBatch(fx, round) {
+  const mine = fx.published.filter((m) => m.topic === "tip/mempool")
+    .map((m) => deserializeBatch(decode("Batch", m.buf))).filter((b) => b.author_node_id === SELF && b.round === round);
+  return mine.length ? mine[mine.length - 1] : null;
+}
+
+function ackOwn(fx, round, acker) {
+  const own = ownBatch(fx, round);
+  expect(own).toBeTruthy();
+  fx.narwhal.handleIncomingAck(encode("BatchAck", serializeBatchAck(createBatchAck(own.hash, acker, nowMs(), fx.kp[acker].privateKey))));
+  return own;
+}
+
+async function advanceToNextRound(fx) {
+  fx.narwhal.start();
+  fx.narwhal.exitSyncMode(999);
+  await sleep(50);
+  const r = fx.narwhal.currentRound();
+  await deliverPreviousRound(fx, r);
+  const prev = fx.dag.getCertificatesByRound(r - 1).map((c) => c.hash);
+  await sleep(20);
+  if (!ownBatch(fx, r)) {
+    // Before the activation the node's first batch went out before its parents.
+    fx.narwhal.handleIncomingAck(encode("BatchAck", serializeBatchAck(createBatchAck(createBatch(r, SELF, [], fx.kp[SELF].privateKey).hash, B, nowMs(), fx.kp[B].privateKey))));
+  } else {
+    ackOwn(fx, r, B);
+  }
+  await sleep(20);
+  expect(fx.dag.getCertificateByAuthorRound(SELF, r)).toBeTruthy();
+  await fx.narwhal.handleIncomingCertificate(peerCert(fx, r, B, [B, SELF], prev));
+  expect(fx.narwhal.currentRound()).toBe(r + 1);
+  return r;
+}
+
+describe("narwhal: round quorum counts only certs of the current round", () => {
+  test("one peer cert for the new round does not advance it on the previous round's certs", async () => {
+    const fx = build();
+    const r = await advanceToNextRound(fx);
+    const parents = fx.dag.getCertificatesByRound(r).map((c) => c.hash);
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r + 1, C, [C, B], parents));
+    expect(fx.dag.getCertificatesByRound(r + 1)).toHaveLength(1);
+    expect(fx.narwhal.currentRound()).toBe(r + 1);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("control: a quorum of new-round certs does advance it", async () => {
+    const fx = build();
+    const r = await advanceToNextRound(fx);
+    const parents = fx.dag.getCertificatesByRound(r).map((c) => c.hash);
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r + 1, C, [C, B], parents));
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r + 1, B, [B, C], parents));
+    expect(fx.narwhal.currentRound()).toBe(r + 2);
+    fx.narwhal.stop();
+  }, 10000);
+});
+
+describe("narwhal: only committee certs count toward the round quorum", () => {
+  async function outsiderPlusOne(fx) {
+    const r = await advanceToNextRound(fx);
+    const parents = fx.dag.getCertificatesByRound(r).map((c) => c.hash);
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r + 1, OUT, [C, B], parents));
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r + 1, C, [C, B], parents));
+    expect(fx.dag.getCertificatesByRound(r + 1)).toHaveLength(2);
+    return r;
+  }
+
+  test("a cert from a registered node outside the committee does not advance the round", async () => {
+    const fx = build();
+    const r = await outsiderPlusOne(fx);
+    expect(fx.narwhal.currentRound()).toBe(r + 1);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("the round rules start one round before the activation round (R* - 1 counts committee certs only)", async () => {
+    const fx = build({ activationMs: LEGACY });
+    const r = await advanceToNextRound(fx);
+    // r is even here; R* = r + 3 (odd), so r + 2 = R* - 1 already runs the round rules
+    // while r + 1 still runs the old ones.
+    expect(r % 2).toBe(0);
+    process.env[ENV] = String(r + 3);
+    const p1 = fx.dag.getCertificatesByRound(r).map((c) => c.hash);
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r + 1, C, [C, B], p1));
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r + 1, B, [B, C], p1));
+    expect(fx.narwhal.currentRound()).toBe(r + 2);
+    const p2 = fx.dag.getCertificatesByRound(r + 1).map((c) => c.hash);
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r + 2, OUT, [C, B], p2));
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r + 2, C, [C, B], p2));
+    expect(fx.dag.getCertificatesByRound(r + 2)).toHaveLength(2);
+    expect(fx.narwhal.currentRound()).toBe(r + 2);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("before the activation the outsider's cert still counts (old rule unchanged)", async () => {
+    const fx = build({ activationMs: LEGACY });
+    const r = await outsiderPlusOne(fx);
+    expect(fx.narwhal.currentRound()).toBe(r + 2);
+    fx.narwhal.stop();
+  }, 10000);
+});
+
+describe("narwhal: own cert needs a quorum of previous-round parents", () => {
+  test("a fast-forwarded node holds its batch until the previous round's certs arrive, then seals on them", async () => {
+    const fx = build();
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(999);
+    await sleep(50);
+    const r = fx.narwhal.currentRound();
+    // From the activation the batch names its parents, so it is not made without a quorum of them.
+    expect(ownBatch(fx, r)).toBeNull();
+    expect(fx.dag.getCertificateByAuthorRound(SELF, r)).toBeFalsy();
+
+    await deliverPreviousRound(fx, r);
+    await sleep(20);
+    const own = ackOwn(fx, r, B);
+    expect(own.parent_hashes).toHaveLength(2);
+    await sleep(20);
+    const cert = fx.dag.getCertificateByAuthorRound(SELF, r);
+    expect(cert).toBeTruthy();
+    expect([...cert.parent_hashes].sort()).toEqual([...own.parent_hashes].sort());
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("without a parent quorum it makes no batch and never seals, not even after the round timer", async () => {
+    const fx = build();
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(999);
+    await sleep(50);
+    const r = fx.narwhal.currentRound();
+    await sleep(2300);
+    expect(ownBatch(fx, r)).toBeNull();
+    expect(fx.dag.getCertificateByAuthorRound(SELF, r)).toBeFalsy();
+    expect(fx.narwhal.stats().metrics.seals_waiting_parents).toBeGreaterThan(0);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("before the activation it seals at once on whatever parents it holds (old rule unchanged)", async () => {
+    const fx = build({ activationMs: LEGACY });
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(999);
+    await sleep(50);
+    const r = fx.narwhal.currentRound();
+    const own = createBatch(r, SELF, [], fx.kp[SELF].privateKey);
+    fx.narwhal.handleIncomingAck(encode("BatchAck", serializeBatchAck(createBatchAck(own.hash, B, nowMs(), fx.kp[B].privateKey))));
+    await sleep(20);
+    expect(fx.dag.getCertificateByAuthorRound(SELF, r)).toBeTruthy();
+    fx.narwhal.stop();
+  }, 10000);
+});
+
+describe("narwhal: a peer cert needs a quorum of previous-round committee parents", () => {
+  async function thinPeerCert(fx) {
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(999);
+    await sleep(50);
+    const r = fx.narwhal.currentRound();
+    const below = seedRound(fx, r - 2);
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r - 1, B, [B, C], [below[0]]));
+    return fx.dag.getCertificateByAuthorRound(B, r - 1);
+  }
+
+  test("a cert on a single parent is refused", async () => {
+    const fx = build();
+    expect(await thinPeerCert(fx)).toBeFalsy();
+    expect(fx.narwhal.stats().metrics.certs_rejected_parents).toBe(1);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("before the activation the same cert is accepted (old rule unchanged)", async () => {
+    const fx = build({ activationMs: LEGACY });
+    expect(await thinPeerCert(fx)).toBeTruthy();
+    fx.narwhal.stop();
+  }, 10000);
+});
+
+function testTx(i) {
+  const body = { tx_type: "REGISTER_CONTENT", timestamp: 1767225600000 + i, prev: [], data: { ctid: `tip://content/requeue-${i}`, content_hash: shake256(`requeue-${i}`), seq: i } };
+  body.tx_id = computeTxId(body);
+  return body;
+}
+
+describe("narwhal: a node that fast-forwards without parents keeps its txs", () => {
+  test("its txs stay in the mempool while it has no parents, and go into its first batch once it has them", async () => {
+    const fx = build();
+    const tx = testTx(2);
+    expect(fx.mempool.add(tx).added).toBe(true);
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(999);
+    await sleep(50);
+    const r = fx.narwhal.currentRound();
+    // No parent quorum: no batch, so nothing is drained from the mempool.
+    expect(ownBatch(fx, r)).toBeNull();
+    expect(fx.mempool.has(tx.tx_id)).toBe(true);
+
+    // A peer batch one round ahead fast-forwards the node; still no parents there.
+    fx.narwhal.handleIncomingBatch(encode("Batch", serializeBatch(createBatch(r + 1, B, [], fx.kp[B].privateKey, []))));
+    await sleep(50);
+    expect(fx.narwhal.currentRound()).toBe(r + 1);
+    expect(ownBatch(fx, r + 1)).toBeNull();
+    expect(fx.mempool.has(tx.tx_id)).toBe(true);
+
+    // Its parents arrive: the batch goes out with the tx in it.
+    await deliverPreviousRound(fx, r + 1);
+    await sleep(20);
+    const next = ownBatch(fx, r + 1);
+    expect(next.txs.map((t) => t.tx_id)).toEqual([tx.tx_id]);
+    expect(next.parent_hashes).toHaveLength(2);
+    fx.narwhal.stop();
+  }, 10000);
+});
+
+describe("narwhal: adopting an existing own cert never drops the new batch's txs", () => {
+  test("txs of a batch superseded by an already-sealed own cert go back to the mempool", async () => {
+    const fx = build();
+    const tx = testTx(1);
+    expect(fx.mempool.add(tx).added).toBe(true);
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(999);
+    await sleep(50);
+    const r = fx.narwhal.currentRound();
+    await deliverPreviousRound(fx, r);
+    await sleep(20);
+    const mine = ownBatch(fx, r);
+    expect(mine.txs.map((t) => t.tx_id)).toEqual([tx.tx_id]);
+    expect(fx.mempool.has(tx.tx_id)).toBe(false);
+
+    // A late seal already put an earlier batch under this round's label.
+    const earlier = createBatch(r - 1, SELF, [], fx.kp[SELF].privateKey, []);
+    const acks = [SELF, B].map((id) => createBatchAck(earlier.hash, id, nowMs(), fx.kp[id].privateKey));
+    // Stored as such a seal left it (its batch is labelled with the earlier round).
+    fx.dag.saveCertificate({ ...createCertificate(r - 1, SELF, earlier, acks, [], fx.kp[SELF].privateKey), round: r });
+
+    fx.narwhal.handleIncomingAck(encode("BatchAck", serializeBatchAck(createBatchAck(mine.hash, B, nowMs(), fx.kp[B].privateKey))));
+    await sleep(20);
+    expect(fx.mempool.has(tx.tx_id)).toBe(true);
+    fx.narwhal.stop();
+  }, 10000);
+});
+
+// A restart mid-round left round R with one committee cert while every node moved on to R + 1 (test cluster,
+// 2026-11-09): nobody could seal R + 1 and nobody went back to fill R.
+describe("narwhal: a node joins no later than one past the newest round with a parent quorum", () => {
+  const R = 1000;
+
+  function hole({ dag, kp }) {
+    const fx = { dag, kp };
+    const below = seedRound(fx, R - 2);
+    const prev = [B, C].map((id) => {
+      const cert = makeCert(fx, R - 1, id, [B, C], below);
+      dag.saveCertificate(cert);
+      return cert.hash;
+    });
+    dag.saveCertificate(makeCert(fx, R, B, [B, C], prev));
+  }
+
+  function ackOwnBatch(fx, round) {
+    ackOwn(fx, round, C);
+  }
+
+  test("on start it joins the short round, seals on its parents and completes it", async () => {
+    const fx = build({ seed: hole });
+    fx.narwhal.start();
+    await sleep(50);
+    expect(fx.narwhal.currentRound()).toBe(R);
+    ackOwnBatch(fx, R);
+    await sleep(20);
+    const cert = fx.dag.getCertificateByAuthorRound(SELF, R);
+    expect(cert).toBeTruthy();
+    expect(cert.parent_hashes).toHaveLength(2);
+    expect(fx.narwhal.currentRound()).toBe(R + 1);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("after a sync it joins the short round, not one past the peer's head", async () => {
+    const fx = build({ seed: hole });
+    fx.narwhal.enterSyncMode();
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(R);
+    await sleep(50);
+    expect(fx.narwhal.currentRound()).toBe(R);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("a peer batch one round ahead does not pull it past the short round", async () => {
+    const fx = build({ seed: hole });
+    fx.narwhal.start();
+    await sleep(50);
+    fx.narwhal.handleIncomingBatch(encode("Batch", serializeBatch(createBatch(R + 1, B, [], fx.kp[B].privateKey, []))));
+    await sleep(50);
+    expect(fx.narwhal.currentRound()).toBe(R);
+    expect(fx.narwhal.stats().metrics.fast_forwards).toBe(0);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("control: with a full previous round it still joins one past the DAG head", async () => {
+    const fx = build({
+      seed: ({ dag, kp }) => {
+        const f = { dag, kp };
+        const below = seedRound(f, R - 1);
+        for (const id of [B, C]) dag.saveCertificate(makeCert(f, R, id, [B, C], below));
+      },
+    });
+    fx.narwhal.start();
+    await sleep(50);
+    expect(fx.narwhal.currentRound()).toBe(R + 1);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("before the activation it joins one past the DAG head (old rule unchanged)", async () => {
+    const fx = build({ activationMs: LEGACY, seed: hole });
+    fx.narwhal.start();
+    await sleep(50);
+    expect(fx.narwhal.currentRound()).toBe(R + 1);
+    fx.narwhal.stop();
+  }, 10000);
+});

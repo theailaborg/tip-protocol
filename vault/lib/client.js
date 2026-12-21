@@ -6,9 +6,15 @@ import { createLeafBuilder, levelsFromLeaves, rootOf, segmentHash, segmentTableH
 import { signRequest } from "./request.js";
 import { receipt as RECEIPT, library as LIB, tombstone as TOMB, selfLock as SELF, change as CHANGE, seqSig as SEQ, headerHash, libraryRoot } from "./signed.js";
 import { initialState, apply as applyChange, changeHash, startHash, canOpen } from "./state.js";
-import { te, b64, unb64, sha256, canon, readU64be, parseStrict, concat, equal } from "./util.js";
+import { te, b64, unb64, sha256, canon, readU64be, parseStrict, concat, equal, hkdf, gcmSeal, gcmOpen, randomBytes } from "./util.js";
 import { kem } from "./pq.js";
 import { verifyDeviceCert } from "./keys.js";
+import { resourceChange as RCHANGE, resourceSeq as RSEQ } from "./signed.js";
+import { resStartHash, resourceAt, resChangeHash } from "./resources.js";
+import { newItemKey, sealName, openName, wrapItemKey, unwrapItemKey } from "./resource-crypto.js";
+import { readObject, linkKeys, newLinkId, newLinkSecret, sealLinkPackage, LINK_MAX_MS } from "./links.js";
+import { linkStatement as LINKST, dropRequest as DROPREQ, comment as COMMENT } from "./signed.js";
+import { commentKey, sealComment, openComment, newCommentId, COMMENT_ID_RE } from "./comments.js";
 
 // keyOf(tipId, at) returns the TIP-ID's identity public key that was valid at time `at` (from a
 // TIP read replica). Every file a client opens is checked against its creator's signed receipt
@@ -29,13 +35,16 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   // plaintext; it is called segment by segment so a 25 GB file never sits in memory.
   // allowance: the account's signed allowance statement from the audit service
   // (GET /v1/coord/allowance), which the place checks before it takes the file (SPEC section 16).
-  async function upload({ place, slot = 0, length, readData, recipients, meta, thumb, onProgress, places = [], allowance = null, now = Date.now() }) {
+  // getTicket(objectId): the audit service's upload ticket for this file at this place
+  // (POST /v1/coord/ticket, SPEC section 16a), needed where places require one.
+  async function upload({ place, slot = 0, length, readData, recipients, meta, thumb, onProgress, places = [], allowance = null, getTicket = null, now = Date.now() }) {
     const { header, ctx, plan: p } = await F.createFile(length, recipients, { owner: tipId });
     try {
       const id = await F.objectId(header);
       const sealer = await F.placeSealer(await F.placeKeyRaw(ctx, slot));
       const record = await F.sealRecord(ctx, meta ?? {});
-      await call(place, "POST", "/v1/vault/objects", { object_id: id, header, record, slot, n: p.n, stored_len: p.storedLen, places, ...(allowance ? { allowance } : {}) });
+      const ticket = getTicket ? await getTicket(id) : null;
+      await call(place, "POST", "/v1/vault/objects", { object_id: id, header, record, slot, n: p.n, stored_len: p.storedLen, places, ...(allowance ? { allowance } : {}), ...(ticket ? { ticket } : {}) });
       // One pass: lock, seal for this place, hash, send, drop. Memory stays at one segment
       // plus 32 bytes per 64 KiB, so a 25 GB file never sits in memory.
       const unsealedLeaves = createLeafBuilder(), storedLeaves = createLeafBuilder(), table = new Uint8Array(32 * p.n);
@@ -105,30 +114,10 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     const mt = await meta(place, id);
     const ctx = await openMeta(mt, identity, id);
     try {
-      const rc = mt.receipt.body;
-      const table = await call(place, "GET", `/v1/vault/objects/${id}/table`, null, { raw: true });
-      if (table.length !== 32 * rc.n || (await segmentTableHash(rc.n, table)) !== rc.seg_table) throw new Error("The segment table does not match its creator's receipt.");
-      const unseal = await F.placeSealer(await F.placeKeyRaw(ctx, mt.slot));
-      const unsealedLeaves = createLeafBuilder();
-      let L = -1, out = null, written = 0, first = null, last = null, total = 0;
-      for (let i = 0; i < mt.n; i++) {
-        const stored = await call(place, "GET", `/v1/vault/objects/${id}/segments/${i}`, null, { raw: true });
-        const ct = await unseal(i, stored);
-        if (!equal(await segmentHash(i, ct), table.subarray(32 * i, 32 * i + 32))) throw new Error(`Segment ${i} does not match its creator's receipt.`);
-        total += ct.length; await unsealedLeaves.push(ct);
-        const pt = await F.openSegment(ctx, i, mt.n, ct);
-        if (i === 0) { first = pt; L = readU64be(pt, 0); if (L > mt.n * ctx.seg) throw new Error("bad length"); if (!sink) out = new Uint8Array(L); }
-        if (i === mt.n - 1) last = pt;
-        F.checkPadding(i, pt, L, ctx.seg);
-        const start = i * ctx.seg, from = Math.max(0, 8 - start), to = Math.min(pt.length, L + 8 - start);
-        if (to > from) { const chunk = pt.subarray(from, to); if (sink) await sink(chunk); else out.set(chunk, written); written += chunk.length; }
-        onProgress?.({ done: i + 1, total: mt.n });
-      }
-      if (F.finish(first, last, mt.n, ctx.seg) !== L || written !== L) throw new Error("length mismatch");
-      if (total !== rc.stored_len || b64(await rootOf(await levelsFromLeaves(await unsealedLeaves.finish()))) !== rc.unsealed_root) throw new Error("The file does not match its creator's receipt.");
+      const r = await readObject({ get: (path, raw) => call(place, "GET", path, null, { raw }), id, mt, ctx, onProgress, sink });
       const record = await F.openRecord(ctx, mt.record);
       const thumb = await thumbOf(place, id, mt, ctx);
-      return { data: out, length: L, record, thumb, meta: mt };
+      return { data: r.data, length: r.length, record, thumb, meta: mt };
     } finally { F.wipeContext(ctx); }
   }
 
@@ -161,32 +150,43 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     try { return await fn(ctx, mt); } finally { F.wipeContext(ctx); }
   }
   const lockOf = (st, tip) => Object.entries(st.file?.kids ?? {}).filter(([, t]) => t === tip).map(([k]) => k);
+  // Every header an owner rewrites also drops the locks of people who left (they are marked
+  // departed and can no longer open the file), so departed locks never pile up (review
+  // 2026-12-17, finding 5). A lock being added now is kept. Null when nothing changes.
+  async function newHeader(ctx, mt, { add = [], removeKids = [] }) {
+    const keep = new Set(add.map((r) => r.kid));
+    const dep = (mt?.file?.departed ?? []).filter((k) => !keep.has(k));
+    const drop = [...new Set([...removeKids, ...dep])].filter((k) => ctx.header.stanzas.some((x) => x.kid === k));
+    const adds = add.filter((r) => !ctx.header.stanzas.some((x) => x.kid === r.kid));
+    if (!drop.length && !adds.length) return null;
+    return F.rewriteStanzas(ctx, { add: adds, removeKids: drop });
+  }
+  const withHeader = async (ops, h) => (h ? { ops: [...ops, { op: "header", header_hash: await headerHash(h) }], header: h } : { ops });
 
   // Share with another TIP-ID: one new lock in the header plus a "share" change, together.
   async function share({ coord, places, id, identity, recipientTipId, recipientKemPub, as = null }) {
-    return withKey(places[0], id, identity, async (ctx) => {
+    return withKey(places[0], id, identity, async (ctx, mt) => {
       const r = await F.kemRecipient(recipientKemPub);
-      const h = await F.rewriteStanzas(ctx, { add: [r] });
-      return propose({ coord, id, as, ops: [{ op: "share", to: recipientTipId, kid: r.kid }, { op: "header", header_hash: await headerHash(h) }], header: h, retries: 0 });
+      // Their lock may still be in the header from before they left: then it only needs naming.
+      const x = await withHeader([{ op: "share", to: recipientTipId, kid: r.kid }], await newHeader(ctx, mt, { add: [r] }));
+      return propose({ coord, id, as, ...x, retries: 0 });
     });
   }
   // A lock of their own for a current editor of an organization that owns the file.
   async function teamLock({ coord, places, id, identity, org, editorTipId, editorKemPub, as = null }) {
-    return withKey(places[0], id, identity, async (ctx) => {
+    return withKey(places[0], id, identity, async (ctx, mt) => {
       const r = await F.kemRecipient(editorKemPub);
-      const h = await F.rewriteStanzas(ctx, { add: [r] });
-      return propose({ coord, id, as, ops: [{ op: "team-lock", org, to: editorTipId, kid: r.kid }, { op: "header", header_hash: await headerHash(h) }], header: h, retries: 0 });
+      const x = await withHeader([{ op: "team-lock", org, to: editorTipId, kid: r.kid }], await newHeader(ctx, mt, { add: [r] }));
+      return propose({ coord, id, as, ...x, retries: 0 });
     });
   }
   async function teamUnlock({ coord, places, id, identity, editorTipId, as = null }) { return removePerson({ coord, places, id, identity, tip: editorTipId, op: "team-unlock", as }); }
   // Add an owner (a person's or an organization's TIP-ID). They open with their own vault.
   async function addOwner({ coord, places, id, identity, ownerTipId, kind = "person", ownerKemPub, as = null }) {
-    return withKey(places[0], id, identity, async (ctx) => {
+    return withKey(places[0], id, identity, async (ctx, mt) => {
       const r = await F.kemRecipient(ownerKemPub);
-      const h = await F.rewriteStanzas(ctx, { add: [r] });
-      const ops = [{ op: "add-owner", to: ownerTipId, kind, kid: r.kid }];
-      if (h.stanzas.length !== ctx.header.stanzas.length) ops.push({ op: "header", header_hash: await headerHash(h) });
-      return propose({ coord, id, as, ops, header: ops.length > 1 ? h : undefined, retries: 0 });
+      const x = await withHeader([{ op: "add-owner", to: ownerTipId, kind, kid: r.kid }], await newHeader(ctx, mt, { add: [r] }));
+      return propose({ coord, id, as, ...x, retries: 0 });
     });
   }
   // Remove a reader or an owner: the change, and their locks out of the header, together.
@@ -198,20 +198,306 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
     // An organization that leaves takes its editors' team locks with it.
     const gone_people = [tip, ...(op === "remove-owner" ? (st.file?.editors ?? []).filter((e) => e.org === tip).map((e) => e.tip_id) : [])];
     const kids = gone_people.flatMap((t) => lockOf(st, t));
-    return withKey(places[0], id, identity, async (ctx) => {
-      const gone = kids.filter((k) => ctx.header.stanzas.some((s) => s.kid === k));
-      const ops = [{ op, to: tip }];
-      if (!gone.length) return propose({ coord, id, as, ops, retries: 0 });
-      const h = await F.rewriteStanzas(ctx, { removeKids: gone });
-      ops.push({ op: "header", header_hash: await headerHash(h) });
-      return propose({ coord, id, as, ops, header: h, retries: 0 });
+    return withKey(places[0], id, identity, async (ctx, mt) => {
+      const x = await withHeader([{ op, to: tip }], await newHeader(ctx, mt, { removeKids: kids }));
+      return propose({ coord, id, as, ...x, retries: 0 });
     });
+  }
+  // Take this TIP-ID off a file someone shared with it, so it leaves its Shared with me list
+  // everywhere. No header change: only owners rewrite headers. The file's place in its history
+  // comes from the places (only owners may read it from the coordinator): the furthest one, and
+  // again if the coordinator says the file moved on meanwhile.
+  async function leave({ coord, places, id }) {
+    for (let attempt = 0; ; attempt++) {
+      const metas = (await Promise.allSettled(places.map((p) => meta(p, id)))).filter((r) => r.status === "fulfilled").map((r) => r.value);
+      if (!metas.length) throw Object.assign(new Error("No place answered for this file. Try again in a minute."), { status: 503 });
+      const mt = metas.reduce((a, m) => (m.seq > a.seq ? m : a));
+      const change = CHANGE.sign({ t: "tip-vault-change", v: 1, object_id: id, seq: mt.seq + 1, prev: mt.head, by: tipId, at: Date.now(), ops: [{ op: "unshare", to: tipId }] }, deviceSk);
+      try { return await call(coord, "POST", `/v1/coord/objects/${id}/changes`, { change }); }
+      catch (e) { if (e.status !== 409 || attempt >= 3) throw e; await new Promise((r) => setTimeout(r, 1500 * (attempt + 1))); }
+    }
   }
   // Deletion. The creator alone may delete; any other owner asks, and a second owner who did
   // not bring them in (and was not brought in by them) approves. Any owner may cancel.
   const requestDelete = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "delete-request" }] });
   const approveDelete = ({ coord, id, requestSeq, as = null }) => propose({ coord, id, as, ops: [{ op: "delete-approve", request_seq: requestSeq }], retries: 0 });
   const cancelDelete = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "delete-cancel" }], retries: 0 });
+  // Trash (SPEC section 13a). The creator moves a file to Trash; any other owner asks, and a
+  // second owner approves with approveDelete. Restore: the creator directly, or one owner asks
+  // and a second approves. Deleting for good is requestDelete signed under an erase
+  // certificate (a client made with the short certificate from a fresh check).
+  const trash = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "trash" }], retries: 0 });
+  const askTrash = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "delete-request", trash: true }], retries: 0 });
+  const restore = ({ coord, id, requestSeq = null, as = null }) => propose({ coord, id, as, ops: [{ op: "restore", ...(requestSeq != null ? { request_seq: requestSeq } : {}) }], retries: 0 });
+  const askRestore = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "restore-request" }], retries: 0 });
+  const cancelRestore = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "restore-cancel" }], retries: 0 });
+  // ---------- folders and logical files (SPEC section 18). ownerKey: the vault's owner key (the
+  // symmetric key this person's own locks use); item keys are wrapped under it, names sealed.
+  const newResId = () => b64(F.randomId16());
+  const resStatus = (coord, kind, id, { history = false, after = 0 } = {}) => call(coord, "GET", `/v2/coord/resources/${kind}/${id}${history ? `?history=1&after=${after}` : ""}`);
+  async function resPropose({ coord, kind, id, ops, fresh = false, retries = 2 }) {
+    for (let attempt = 0; ; attempt++) {
+      const cur = fresh ? { seq: 0, head: await resStartHash(kind, id) } : await resStatus(coord, kind, id);
+      const change = RCHANGE.sign({ t: "tip-vault-resource-change", v: 1, kind, id, seq: cur.seq + 1, prev: cur.head, by: tipId, at: Date.now(), ops: typeof ops === "function" ? await ops(cur) : ops }, deviceSk);
+      try { return await call(coord, "POST", `/v2/coord/resources/${kind}/${id}/changes`, { change }); }
+      catch (e) { if (e.status !== 409 || fresh || attempt >= retries) throw e; }
+    }
+  }
+  async function createItem({ coord, ownerKey, kind, parent = null, name, objectId = null }) {
+    const id = newResId(), key = newItemKey();
+    try {
+      const op = { op: "create", parent, name: await sealName(key, kind, id, { name }), key: await wrapItemKey(ownerKey, kind, id, key), ...(kind === "file" ? { object_id: objectId } : {}) };
+      return await resPropose({ coord, kind, id, ops: [op], fresh: true });
+    } finally { key.fill(0); }
+  }
+  const createFolder = ({ coord, ownerKey, parent = null, name }) => createItem({ coord, ownerKey, kind: "folder", parent, name });
+  const createFileEntry = ({ coord, ownerKey, parent = null, name, objectId }) => createItem({ coord, ownerKey, kind: "file", parent, name, objectId });
+  async function itemName({ ownerKey, item }) {
+    const key = await unwrapItemKey(ownerKey, item.kind, item.id, item.key);
+    try { return (await openName(key, item.kind, item.id, item.name)).name; } finally { key.fill(0); }
+  }
+  async function renameItem({ coord, ownerKey, item, name }) {
+    const key = await unwrapItemKey(ownerKey, item.kind, item.id, item.key);
+    try { return await resPropose({ coord, kind: item.kind, id: item.id, ops: [{ op: "rename", name: await sealName(key, item.kind, item.id, { name }) }] }); } finally { key.fill(0); }
+  }
+  const moveItem = ({ coord, kind, id, parent = null }) => resPropose({ coord, kind, id, ops: [{ op: "move", parent }] });
+  const addVersion = ({ coord, id, objectId }) => resPropose({ coord, kind: "file", id, ops: [{ op: "version-add", object_id: objectId }] });
+  const selectVersion = ({ coord, id, objectId }) => resPropose({ coord, kind: "file", id, ops: [{ op: "version-select", object_id: objectId }] });
+  const trashItem = ({ coord, kind, id }) => resPropose({ coord, kind, id, ops: [{ op: "trash" }] });
+  const restoreItem = ({ coord, kind, id }) => resPropose({ coord, kind, id, ops: [{ op: "restore" }] });
+  async function children({ coord, parent = null }) {
+    const out = []; let after = null;
+    for (;;) {
+      const q = new URLSearchParams(); if (parent) q.set("parent", parent); if (after) q.set("after", after);
+      const qs = q.toString(); const r = await call(coord, "GET", "/v2/coord/children" + (qs ? "?" + qs : ""));
+      out.push(...r.items); if (!r.next || r.items.length < 200) return out; after = r.next;
+    }
+  }
+  const spaceChanges = ({ coord, after = 0 }) => call(coord, "GET", `/v2/coord/space/changes?after=${after}`);
+  // An item's signed history. With audit (the audit service's key ring) every change is checked
+  // here: signed by a device of its author (through keyOf), numbered and countersigned by the
+  // audit service, each one following the last. A history that does not check out is refused.
+  async function itemHistory({ coord, kind, id, audit = null }) {
+    const log = []; let after = 0;
+    for (;;) {
+      const r = await resStatus(coord, kind, id, { history: true, after }); log.push(...r.history);
+      if (r.history.length < 200) { if (audit) await checkHistory(kind, id, r, log, audit); return { item: r, log }; }
+      after = log[log.length - 1].change.body.seq;
+    }
+  }
+  async function checkHistory(kind, id, item, log, audit) {
+    if (!keyOf) throw new Error("Cannot check this history here.");
+    const ring = asRing("audit", audit);
+    let prev = await resStartHash(kind, id);
+    for (const [i, e] of log.entries()) {
+      const b = e.change?.body;
+      if (!b || b.kind !== kind || b.id !== id || b.seq !== i + 1 || b.prev !== prev) throw new Error("This item's history does not check out.");
+      const v = await verifyDeviceCert(e.cert, await keyOf(b.by, b.at), b.at);
+      if (!v.ok || v.tipId !== b.by || !RCHANGE.verify(e.change, v.devicePub)) throw new Error("This item's history does not check out.");
+      const h = await resChangeHash(e.change);
+      const sb = e.seq?.body;
+      if (!sb || sb.kind !== kind || sb.id !== id || sb.seq !== b.seq || sb.change_hash !== h || !ring.verifyAt(sb.at, (pub) => RSEQ.verify(e.seq, pub))) throw new Error("This item's history does not check out.");
+      prev = h;
+    }
+    if (item.seq !== log.length || item.head !== prev) throw new Error("This item's history does not check out.");
+  }
+  // Point-in-time restore of a folder and every folder inside it: which files would go back to
+  // the version they had at that moment. Worked out here from each file's signed history;
+  // nothing changes until applyRestorePlan. Files added after the moment, and anything in Trash,
+  // are left as they are. isLive(objectId), when given, skips a version that is no longer kept.
+  async function restorePlan({ coord, parent = null, at, audit = null, isLive = null }) {
+    const plan = []; const folders = [parent]; let seen = 0;
+    while (folders.length) {
+      const f = folders.shift();
+      for (const it of await children({ coord, parent: f })) {
+        if (++seen > 100000) throw new Error("This folder holds too much to restore at once. Restore a folder inside it.");
+        if (it.trash) continue;
+        if (it.kind === "folder") { folders.push(it.id); continue; }
+        if (it.created_at > at) continue;
+        const { item, log } = await itemHistory({ coord, kind: "file", id: it.id, audit });
+        const then = await resourceAt("file", item.id, item.creator, log, at);
+        if (then.current && then.current !== item.current && (!isLive || isLive(then.current))) plan.push({ id: item.id, from: item.current, to: then.current });
+      }
+    }
+    return plan;
+  }
+  // ---------- shared folders (SPEC section 19). A shared folder has a random scope key. The
+  // creator keeps it wrapped under their owner key; each member gets it in an X-Wing envelope to
+  // their sharing key, bound to the folder, the member and the key's epoch. Every item inside
+  // carries its own item key wrapped under the scope key (skey), so members open names; the
+  // files themselves reach members through ordinary file shares.
+  const scopeKeyOf = ({ ownerKey, root }) => unwrapItemKey(ownerKey, "scope", root.id, root.scope.owner_wrap);
+  async function memberScopeKey({ shareIdentity, root }) {
+    const m = root.scope?.members?.[tipId]; if (!m?.wrap) throw new Error("This folder was not shared with you.");
+    return openScopeKey(m.wrap, shareIdentity.sk, root.id, tipId, m.epoch ?? root.scope.epoch);
+  }
+  async function skeyFor(K, root, epoch, kind, id, itemKey) {
+    const iv = randomBytes(12);
+    return { v: 1, root, epoch, iv: b64(iv), ct: b64(await gcmSeal(K, iv, itemKey, te.encode(`tip-vault scope item key v1|${root}|${epoch}|${kind}|${id}`))) };
+  }
+  // An item's name, opened with the shared folder's key.
+  async function scopedName({ scopeKey, item }) {
+    const sk = item.skey; if (!sk) throw new Error("This item is not ready yet.");
+    const key = await gcmOpen(scopeKey, unb64(sk.iv), unb64(sk.ct), te.encode(`tip-vault scope item key v1|${sk.root}|${sk.epoch}|${item.kind}|${item.id}`));
+    try { return (await openName(key, item.kind, item.id, item.name)).name; } finally { key.fill(0); }
+  }
+  async function shareFolder({ coord, ownerKey, folder }) {
+    const K = newItemKey(); const ik = await unwrapItemKey(ownerKey, "folder", folder.id, folder.key);
+    try {
+      const owner_wrap = await wrapItemKey(ownerKey, "scope", folder.id, K);
+      return await resPropose({ coord, kind: "folder", id: folder.id, ops: async (cur) => {
+        const epoch = (cur.last_epoch ?? 0) + 1;
+        return [{ op: "share-open", owner_wrap }, { op: "scope-wrap", skey: await skeyFor(K, folder.id, epoch, "folder", folder.id, ik) }];
+      } });
+    } finally { K.fill(0); ik.fill(0); }
+  }
+  async function inviteMember({ coord, ownerKey, root, tipId: to, kemPub, role = "viewer" }) {
+    const K = await scopeKeyOf({ ownerKey, root });
+    try { return await resPropose({ coord, kind: "folder", id: root.id, ops: [{ op: "member-invite", to, role, wrap: await sealScopeKey(kemPub, root.id, to, root.scope.epoch, K) }] }); } finally { K.fill(0); }
+  }
+  const removeMember = ({ coord, id, tipId: to }) => resPropose({ coord, kind: "folder", id, ops: [{ op: "member-remove", to }] });
+  const stopSharing = ({ coord, id }) => resPropose({ coord, kind: "folder", id, ops: [{ op: "share-close" }] });
+  const acceptFolder = ({ coord, id }) => resPropose({ coord, kind: "folder", id, ops: [{ op: "member-accept", future: true }] });
+  const leaveFolder = ({ coord, id }) => resPropose({ coord, kind: "folder", id, ops: [{ op: "member-leave" }] });
+  // The creator wraps an item's key under the shared folder's key, so members can open its name.
+  async function scopeWrap({ coord, ownerKey, item, root, scopeKey }) {
+    const ik = await unwrapItemKey(ownerKey, item.kind, item.id, item.key);
+    try { return await resPropose({ coord, kind: item.kind, id: item.id, ops: [{ op: "scope-wrap", skey: await skeyFor(scopeKey, root.id, root.scope.epoch, item.kind, item.id, ik) }] }); } finally { ik.fill(0); }
+  }
+  const scopes = async ({ coord }) => (await call(coord, "GET", "/v2/coord/scopes")).scopes;
+  async function scopeItems({ coord, id, max = 200000 }) {
+    const out = new Map(); let after = 0;
+    for (;;) {
+      const r = await call(coord, "GET", `/v2/coord/scopes/${id}/items?after=${after}`);
+      for (const x of r.items) out.set(x.item.id, x.item);
+      if (r.items.length < 500 || r.next === after || out.size >= max) return [...out.values()];
+      after = r.next;
+    }
+  }
+  async function applyRestorePlan({ coord, plan }) {
+    const done = [];
+    for (const p of plan) { try { await selectVersion({ coord, id: p.id, objectId: p.to }); done.push({ ...p, ok: true }); } catch (e) { done.push({ ...p, ok: false, error: e.message }); } }
+    return done;
+  }
+
+  // ---------- share links (SPEC section 20). The creator's device opens the file, seals its key
+  // with name, type and size under the link key, and signs the link's terms. Returns the link
+  // id and the secret for the part of the URL after "#".
+  async function createLink({ coord, places, id, identity, days = 30, maxDownloads = null, password = null }) {
+    const linkId = newLinkId(), secret = newLinkSecret();
+    const { key, check } = await linkKeys(secret, linkId, password);
+    try {
+      return await withKey(places[0], id, identity, async (ctx, mt) => {
+        const rec = await F.openRecord(ctx, mt.record);
+        const pkg = { v: 1, by: tipId, fk: b64(ctx.fk), name: String(rec.name ?? "file").slice(0, 300), mime: String(rec.mime ?? "application/octet-stream").slice(0, 200), size: Number(rec.size) || 0 };
+        const at = Date.now();
+        const statement = LINKST.sign({ t: "tip-vault-link", v: 1, op: "create", link_id: linkId, object_id: id, by: tipId, at, expires_at: at + Math.min(Math.max(1, days), 30) * 86400e3, max_downloads: maxDownloads, check, package: await sealLinkPackage(key, linkId, id, pkg) }, deviceSk);
+        const r = await call(coord, "POST", "/v1/coord/links", { statement });
+        return { ...r, link_id: linkId, secret: b64(secret) };
+      });
+    } finally { key.fill(0); secret.fill(0); }
+  }
+  async function revokeLink({ coord, linkId, objectId }) {
+    const statement = LINKST.sign({ t: "tip-vault-link", v: 1, op: "revoke", link_id: linkId, object_id: objectId, by: tipId, at: Date.now() }, deviceSk);
+    return call(coord, "POST", "/v1/coord/links", { statement });
+  }
+  // ---------- comments (SPEC section 23). The comment key comes from the file key, so only people
+  // who can open the file read or write comments; each comment is signed by its author's device.
+  // The file key from the first place that serves the file, then the next if one fails.
+  async function withKeyAny(places, id, identity, fn) {
+    let mt = null, ctx = null, last = null;
+    for (const pl of places ?? []) { try { mt = await meta(pl, id); ctx = await openMeta(mt, identity, id); break; } catch (e) { last = e; } }
+    if (!ctx) throw last ?? new Error("No place was given for this file.");
+    try { return await fn(ctx, mt); } finally { F.wipeContext(ctx); }
+  }
+  async function addComment({ coord, places, id, identity, text, parent = null }) {
+    return withKeyAny(places, id, identity, async (ctx) => {
+      const key = await commentKey(ctx.fk, id);
+      try {
+        const fields = { object_id: id, comment_id: newCommentId(), by: tipId, at: Date.now(), parent: parent ?? null };
+        const ct = await sealComment(key, fields, text);
+        const statement = COMMENT.sign({ t: "tip-vault-comment", v: 1, op: "add", ...fields, ct }, deviceSk);
+        return await call(coord, "POST", "/v1/coord/comments", { statement });
+      } finally { key.fill(0); }
+    });
+  }
+  async function removeComment({ coord, objectId, commentId }) {
+    const statement = COMMENT.sign({ t: "tip-vault-comment", v: 1, op: "remove", comment_id: commentId, object_id: objectId, by: tipId, at: Date.now() }, deviceSk);
+    return call(coord, "POST", "/v1/coord/comments", { statement });
+  }
+  // A file's comments, oldest first: the newest `limit` (before the cursor `before`, which is the
+  // array's `before` from the previous call). The array carries `more` (earlier comments remain)
+  // and `before`. A comment whose signature, author or sealed text does not check out comes back
+  // with text null and verified false; this never throws for one.
+  // Removed comments (tombstones) only with includeRemoved.
+  async function comments({ coord, places, id, identity, limit = 200, before = null, includeRemoved = false }) {
+    const q = new URLSearchParams({ limit: String(limit) }); if (before) q.set("before", before); if (includeRemoved) q.set("removed", "1");
+    const r = await call(coord, "GET", `/v1/coord/comments/${encodeURIComponent(id)}?${q}`);
+    const list = r.comments ?? [];
+    const out = Object.assign([], { more: !!r.more, before: r.before ?? null });
+    if (!list.length) return out;
+    return withKeyAny(places, id, identity, async (ctx) => {
+      const key = await commentKey(ctx.fk, id);
+      const certs = new Map();
+      try {
+        for (const [i, c] of list.entries()) {
+          // A long thread never holds the page for long.
+          if (i && i % 25 === 0) await new Promise((res) => setTimeout(res, 0));
+          const row = { comment_id: c.comment_id, by: c.by, at: c.at, parent: c.parent ?? null, text: null, removed: c.removed_at != null, verified: false };
+          if (!row.removed) row.text = await checkComment(c, id, key, certs).catch(() => null);
+          row.verified = row.text != null;
+          out.push(row);
+        }
+        return out;
+      } finally { key.fill(0); }
+    });
+  }
+  // Live comment counts for files this person takes part in: { [object id]: n }.
+  const commentCounts = async ({ coord, ids }) => (await call(coord, "POST", "/v1/coord/comments/counts", { object_ids: ids })).counts;
+  // certs: device certificates already checked in this call, keyed by the certificate's hash and
+  // the TIP-ID key valid at this comment's time, so a key change is checked as without the cache.
+  async function checkComment(c, id, key, certs = new Map()) {
+    const s = c.statement, b = s?.body;
+    if (!b || b.t !== "tip-vault-comment" || b.v !== 1 || b.op !== "add" || b.object_id !== id || c.object_id !== id || b.comment_id !== c.comment_id || !COMMENT_ID_RE.test(b.comment_id) || b.by !== c.by || b.at !== c.at || (b.parent ?? null) !== (c.parent ?? null)) throw new Error("bad comment");
+    if (typeof keyOf !== "function") throw new Error("no key lookup");
+    const idKey = await keyOf(b.by, b.at);
+    const h = b64(await sha256(canon(c.device_cert ?? null))) + "|" + b64(await sha256(idKey));
+    let v = certs.get(h);
+    // A certificate is checked once per key per call; each comment's time must still fall inside it.
+    const nb = c.device_cert?.body?.not_before, na = c.device_cert?.body?.not_after;
+    if (!v || !(b.at >= nb - 60000 && b.at <= na)) { v = await verifyDeviceCert(c.device_cert, idKey, b.at); if (v.ok) certs.set(h, v); }
+    if (!v.ok || v.tipId !== b.by || !COMMENT.verify(s, v.devicePub)) throw new Error("bad signature");
+    return openComment(key, { object_id: id, comment_id: b.comment_id, by: b.by, at: b.at, parent: b.parent ?? null }, b.ct);
+  }
+  // ---------- request links (SPEC section 22). sharePub: this person's sharing key (X-Wing),
+  // which senders encrypt to; the request's terms are signed here so a sender's page can check
+  // that key against this TIP-ID before it encrypts anything.
+  async function createDropRequest({ coord, sharePub, days = 7, budgetBytes = 2 ** 30, maxFileBytes = null, maxFiles = 50, title = "", folderId = null }) {
+    const request_id = b64(F.randomId16()), at = Date.now();
+    const statement = DROPREQ.sign({ t: "tip-vault-drop-request", v: 1, op: "create", request_id, by: tipId, at, expires_at: at + Math.min(Math.max(1, days), 30) * 86400e3, budget_bytes: budgetBytes, max_file_bytes: maxFileBytes ?? Math.min(budgetBytes, 2 * 2 ** 30), max_files: maxFiles, title: String(title).slice(0, 120), folder_id: folderId, owner_kem: b64(sharePub) }, deviceSk);
+    return call(coord, "POST", "/v1/coord/drop-requests", { statement });
+  }
+  async function revokeDropRequest({ coord, requestId }) {
+    const statement = DROPREQ.sign({ t: "tip-vault-drop-request", v: 1, op: "revoke", request_id: requestId, by: tipId, at: Date.now() }, deviceSk);
+    return call(coord, "POST", "/v1/coord/drop-requests", { statement });
+  }
+  const dropRequests = async ({ coord }) => (await call(coord, "GET", "/v1/coord/drop-requests")).requests;
+  const waitingDrops = async ({ coord }) => (await call(coord, "GET", "/v1/coord/drops")).uploads;
+  const settleDrop = ({ coord, objectId, op }) => call(coord, "POST", `/v1/coord/drops/${objectId}`, { op });
+  // Open an upload waiting in quarantine with this person's sharing key: its name, type, size
+  // and note, and the bytes, every segment checked against the table that came with it.
+  async function openDrop({ place, id, shareIdentity, onProgress = null, sink = null }) {
+    const mt = await call(place, "GET", `/v1/vault/drops/${id}`);
+    if (mt.object_id !== id || (await F.objectId(mt.header)) !== id || mt.header.owner !== tipId) throw new Error("This upload is not the one it claims to be.");
+    const ctx = await F.openHeader(mt.header, shareIdentity);
+    try {
+      const record = await F.openRecord(ctx, mt.record);
+      const r = await readObject({ get: (path, raw) => call(place, "GET", path, null, { raw }), id, mt, ctx, onProgress, sink, base: "/v1/vault/drops", noReceipt: true });
+      return { data: r.data, length: r.length, record, request_id: mt.request_id };
+    } finally { F.wipeContext(ctx); }
+  }
+  const links = async ({ coord, id }) => (await call(coord, "GET", `/v1/coord/links?object_id=${encodeURIComponent(id)}`)).links;
+  const ticket = async ({ coord, id, placeId }) => (await call(coord, "POST", "/v1/coord/ticket", { object_id: id, place_id: placeId })).ticket;
   // Link a CTID made for this file on the TIP network (media_id is SHAKE-256 of the file).
   const linkCtid = ({ coord, id, ctid, mediaId, as = null }) => propose({ coord, id, as, ops: [{ op: "ctid", ctid, media_id: mediaId }] });
   const unlinkCtid = ({ coord, id, ctid, as = null }) => propose({ coord, id, as, ops: [{ op: "ctid-unlink", ctid }], retries: 0 });
@@ -272,8 +558,12 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   }
 
   async function putAccount(place, record) { return call(place, "PUT", "/v1/vault/account", { record }); }
+  // Who may put files in this vault (shares and ownerships), kept and enforced by the audit
+  // service: { nobody, blocked }. setSharing takes { nobody } or { block } or { unblock }.
+  const sharing = (coord) => call(coord, "GET", "/v1/coord/sharing");
+  const setSharing = (coord, change) => call(coord, "POST", "/v1/coord/sharing", change);
 
-  return { call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount };
+  return { call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, trash, askTrash, restore, askRestore, cancelRestore, ticket, createFolder, createFileEntry, itemName, renameItem, moveItem, addVersion, selectVersion, trashItem, restoreItem, children, spaceChanges, itemHistory, restorePlan, applyRestorePlan, shareFolder, inviteMember, removeMember, stopSharing, acceptFolder, leaveFolder, scopeWrap, scopes, scopeItems, scopeKeyOf, memberScopeKey, scopedName, createLink, revokeLink, links, addComment, removeComment, comments, commentCounts, createDropRequest, revokeDropRequest, dropRequests, waitingDrops, settleDrop, openDrop, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
 }
 
 // The encrypted account record is readable without sign-in (recovery with the code alone).
@@ -287,6 +577,19 @@ export async function fetchAccount(placeUrl, tipId, fetchImpl = fetch) {
 // object id and its creator (HKDF info and AEAD data), so a wrap made for one file can never
 // be presented for another (review A, CR-A-7).
 const auditWrapLabel = (objectId, owner) => { if (typeof objectId !== "string" || !objectId || typeof owner !== "string" || !owner) throw new Error("object id and owner are required"); return "tip-vault audit seal keys v2|" + objectId + "|" + owner; };
+// A shared folder's scope key in an X-Wing envelope to one member's sharing key, bound to the
+// folder, the member and the key's epoch.
+const scopeLabel = (root, tip, epoch) => `tip-vault scope key v1|${root}|${tip}|${epoch}`;
+export async function sealScopeKey(kemPub, root, tip, epoch, key) {
+  const label = scopeLabel(root, tip, epoch); const { ct, ss } = kem.encapsulate(kemPub);
+  const k = await hkdf(ss, new Uint8Array(32), label + "|" + b64(await sha256(ct))); const iv = randomBytes(12);
+  try { return { v: 1, kem: b64(ct), iv: b64(iv), ct: b64(await gcmSeal(k, iv, key, te.encode(label))) }; } finally { k.fill?.(0); ss.fill?.(0); }
+}
+export async function openScopeKey(env, kemSk, root, tip, epoch) {
+  const label = scopeLabel(root, tip, epoch); const ct = unb64(env.kem); const ss = kem.decapsulate(ct, kemSk);
+  const k = await hkdf(ss, new Uint8Array(32), label + "|" + b64(await sha256(ct)));
+  try { return await gcmOpen(k, unb64(env.iv), unb64(env.ct), te.encode(label)); } finally { k.fill?.(0); ss.fill?.(0); }
+}
 export async function wrapSealKeysForAudit(sealKeys, auditKemPub, objectId, owner) {
   const label = auditWrapLabel(objectId, owner);
   const { ct, ss } = kem.encapsulate(auditKemPub);

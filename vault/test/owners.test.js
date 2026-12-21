@@ -1,5 +1,4 @@
-// Co-owners, deletion by two owners, one place with a backup, and CTID links (founder,
-// 2026-12-13). Each rule is tried the way an attacker would try it, against the real services.
+// Co-owners, deletion by two owners, one place with a backup, and CTID links. Each rule is tried the way an attacker would try it, against the real services.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -28,7 +27,7 @@ const net = await startPlaces(4, book, { cfg: (i) => ({ auditPub: auditSig.publi
 const placesCfg = net.places.map((p, i) => ({ id: p.id, url: p.url, ...LAYOUT[i] }));
 const coordDir = await mkdtemp(join(tmpdir(), "tip-vault-owners-"));
 const RELAY = "relay-token-for-tests";
-const coord = await createCoordinator({ dataDir: coordDir, copies: 3, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, relayTokenSha256: createHash("sha256").update(RELAY).digest("hex") });
+const coord = await createCoordinator({ dataDir: coordDir, copies: 3, copiesCap: 3, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, relayTokenSha256: createHash("sha256").update(RELAY).digest("hex") });
 const C = { url: `http://127.0.0.1:${coord.port}`, aud: "audit" };
 test.after(async () => { await coord.close(); await net.stop(); await rm(coordDir, { recursive: true, force: true }); });
 
@@ -48,7 +47,7 @@ async function store(p, data, want = 3) {
 const add = (by, places, id, who, kind = "person") => by.client.addOwner({ coord: C, places, id, identity: [by.session.owner, by.session.shareIdentity], ownerTipId: who.tipId, kind, ownerKemPub: who.session.shareIdentity.pub });
 const status = (p, id) => p.client.status(C, id);
 
-test("one place is the owner's choice; a place with a qualifying backup says so (founder, 2026-12-15)", async () => {
+test("one place is the owner's choice; a place with a qualifying backup says so", async () => {
   assert.equal(backupQualifies(placesCfg[0]).ok, true);
   assert.equal(backupQualifies(placesCfg[1]).ok, false);
   assert.match(backupQualifies({ ...placesCfg[0], backup: { ...placesCfg[0].backup, region: "us-e" } }).why, /same region/);
@@ -104,12 +103,12 @@ test("a removed owner can change nothing, not even with a change made before the
   for (const P of places) assert.ok(!(await P.gw.store.getMeta(up.object_id)).header.stanzas.some((x) => x.kid === ben.session.shareIdentity.kid), "his lock left the header");
 });
 
-test("the last owner stays; only the creator can remove the creator; no owner's lock can be stripped", async () => {
+test("the last owner stays; the creator always stays an owner; no owner's lock can be stripped", async () => {
   const { up, places } = await store(ana, randomBytes(30_000));
   // The page would never offer it; the rule holds even for a hand-made change.
-  await assert.rejects(ana.client.propose({ coord: C, id: up.object_id, ops: [{ op: "remove-owner", to: ana.tipId }], retries: 0 }), /last owner/);
+  await assert.rejects(ana.client.propose({ coord: C, id: up.object_id, ops: [{ op: "remove-owner", to: ana.tipId }], retries: 0 }), /last owner|creator stays an owner/);
   await add(ana, places, up.object_id, ben);
-  await assert.rejects(ben.client.removeOwner({ coord: C, places, id: up.object_id, identity: ben.session.shareIdentity, ownerTipId: ana.tipId }), /only the creator can remove the creator/);
+  await assert.rejects(ben.client.removeOwner({ coord: C, places, id: up.object_id, identity: ben.session.shareIdentity, ownerTipId: ana.tipId }), /only the creator can remove the creator|creator stays an owner/);
   // Ben tries to strip Ana's lock out of the header while she stays an owner.
   const ctx = await F.openHeader((await ben.client.meta(places[0], up.object_id)).header, ben.session.shareIdentity);
   const h = await F.rewriteStanzas(ctx, { removeKids: [ana.session.owner.kid] }); F.wipeContext(ctx);
@@ -118,13 +117,14 @@ test("the last owner stays; only the creator can remove the creator; no owner's 
   const ctx2 = await F.openHeader((await ben.client.meta(places[0], up.object_id)).header, ben.session.shareIdentity);
   const h2 = await F.rewriteStanzas(ctx2, { add: [await F.kemRecipient(kem.keygen().publicKey)] }); F.wipeContext(ctx2);
   await assert.rejects(ben.client.propose({ coord: C, id: up.object_id, ops: [{ op: "header", header_hash: await headerHash(h2) }], header: h2, retries: 0 }), /for nobody/);
-  // The creator may leave once another owner stays; the file still opens for Ben.
-  await ana.client.removeOwner({ coord: C, places, id: up.object_id, identity: ana.session.owner, ownerTipId: ana.tipId });
-  const s = await status(ben, up.object_id);
-  assert.deepEqual(s.file.owners.map((o) => o.tip_id), [ben.tipId]);
-  assert.ok((await ben.client.download({ place: places[0], id: up.object_id, identity: ben.session.shareIdentity })).data.length === 30_000);
-  // Ana is no longer an owner, so her direct deletion at a place is refused too.
-  await assert.rejects(ana.client.remove({ places: [places[0]], id: up.object_id }).then((r) => { if (!r[0].ok) throw new Error(r[0].error); }), /No such file|Only the creator/);
+  // The creator stays an owner even when another owner stays (review 2026-12-17): otherwise a
+  // stranger could make someone an owner and step out, leaving them as the last owner of a file
+  // they never wanted. Ben can still take himself off; the file stays Ana's.
+  await assert.rejects(ana.client.removeOwner({ coord: C, places, id: up.object_id, identity: ana.session.owner, ownerTipId: ana.tipId }), /creator stays an owner/);
+  await ben.client.removeOwner({ coord: C, places, id: up.object_id, identity: ben.session.shareIdentity, ownerTipId: ben.tipId });
+  const s = await status(ana, up.object_id);
+  assert.deepEqual(s.file.owners.map((o) => o.tip_id), [ana.tipId]);
+  assert.ok((await ana.client.download({ place: places[0], id: up.object_id, identity: ana.session.owner })).data.length === 30_000);
 });
 
 test("deletion: the creator alone, or two owners who did not bring each other in", async () => {

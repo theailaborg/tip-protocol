@@ -23,7 +23,7 @@ const LAYOUT = [
 const net = await startPlaces(5, book, { cfg: (i) => ({ auditPub: auditSig.publicKey, region: LAYOUT[i].region, domain: LAYOUT[i].domain }) });
 const coordDir = await mkdtemp(join(tmpdir(), "tip-vault-coord-"));
 const placesCfg = net.places.map((p, i) => ({ id: p.id, url: p.url, ...LAYOUT[i] }));
-const coord = await createCoordinator({ dataDir: coordDir, copies: 3, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true });
+const coord = await createCoordinator({ dataDir: coordDir, copies: 3, copiesCap: 3, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true });
 const C = { url: `http://127.0.0.1:${coord.port}`, aud: "audit" };
 test.after(async () => { await coord.close(); await net.stop(); await rm(coordDir, { recursive: true, force: true }); });
 
@@ -143,6 +143,118 @@ test("share through the history: every copy gets it; the reader adopts a lock, t
   for (const P of places) await assert.rejects(ben.client.meta(P, up.object_id), /No such file/);
   for (const P of places) { const m = await P.gw.store.getMeta(up.object_id); assert.equal(m.self_locks[ben.tipId], undefined); assert.ok(!m.header.stanzas.some((x) => x.kid === ben.session.shareIdentity.kid)); }
   assert.ok(equal((await ana.client.download({ place: places[2], id: up.object_id, identity: ana.session.owner })).data, data));
+});
+
+test("a person a file was shared with can take themselves off it, and nothing more", async () => {
+  const data = randomBytes(120_000);
+  const { up, r } = await storeAndRegister(data);
+  const places = r.copies.map((c) => net.places.find((p) => p.id === c.place_id));
+  await ana.client.share({ coord: C, places, id: up.object_id, identity: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
+  assert.equal((await ben.client.library(places[0])).shared_with_me.filter((o) => o.object_id === up.object_id).length, 1);
+  // Ben still cannot make any other change: no deletion, no removing someone else, no sharing on.
+  await assert.rejects(ben.client.requestDelete({ coord: C, id: up.object_id }), /Unknown file|only an owner/);
+  await assert.rejects(ben.client.unshare({ coord: C, places, id: up.object_id, identity: ben.session.shareIdentity, recipientTipId: ana.tipId }), /Unknown file|only an owner|no access/);
+  // A reader can never rewrite the header, even on the way out: places cannot check its seal, so a
+  // damaged one would lock every owner out (review 2026-12-17).
+  const mt0 = await ben.client.meta(places[0], up.object_id);
+  const { change: CH } = await import("../lib/signed.js");
+  const badLeave = CH.sign({ t: "tip-vault-change", v: 1, object_id: up.object_id, seq: mt0.seq + 1, prev: mt0.head, by: ben.tipId, at: Date.now(), ops: [{ op: "unshare", to: ben.tipId }, { op: "header", header_hash: mt0.header_hash }] }, ben.dev.secretKey);
+  await assert.rejects(ben.client.call(C, "POST", `/v1/coord/objects/${up.object_id}/changes`, { change: badLeave, header: mt0.header }), /Unknown file|only an owner/);
+  const padded = CH.sign({ t: "tip-vault-change", v: 1, object_id: up.object_id, seq: mt0.seq + 1, prev: mt0.head, by: ben.tipId, at: Date.now(), ops: [{ op: "unshare", to: ben.tipId }], junk: "x".repeat(5000) }, ben.dev.secretKey);
+  await assert.rejects(ben.client.call(C, "POST", `/v1/coord/objects/${up.object_id}/changes`, { change: padded }), /Unknown file|only an owner/);
+  // He takes himself off: the file leaves his list on every copy; his lock stays, marked departed.
+  const res = await ben.client.leave({ coord: C, places, id: up.object_id });
+  assert.equal(res.seq, 2);
+  for (const P of places) await assert.rejects(ben.client.meta(P, up.object_id), /No such file/);
+  for (const P of places) { const m = await P.gw.store.getMeta(up.object_id); assert.equal(m.file_state.readers[ben.tipId], undefined); assert.ok(Object.keys(m.file_state.departed ?? {}).length >= 1); }
+  assert.equal((await ben.client.library(places[0])).shared_with_me.filter((o) => o.object_id === up.object_id).length, 0);
+  // The owner keeps the file and can still change who has it; leaving twice is refused.
+  assert.ok(equal((await ana.client.download({ place: places[1], id: up.object_id, identity: ana.session.owner })).data, data));
+  // A file Ben took out cannot be sent to him again, by sharing or as an owner.
+  await assert.rejects(ana.client.share({ coord: C, places, id: up.object_id, identity: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub }), /took this file out/);
+  await assert.rejects(ana.client.addOwner({ coord: C, places, id: up.object_id, identity: ana.session.owner, ownerTipId: ben.tipId, ownerKemPub: ben.session.shareIdentity.pub }), /took this file out/);
+  // Ana's next header change drops Ben's departed lock, so departed locks never pile up.
+  const cy = await person(book, "tip://id/US-c100000000000003");
+  await ana.client.share({ coord: C, places, id: up.object_id, identity: ana.session.owner, recipientTipId: cy.tipId, recipientKemPub: cy.session.shareIdentity.pub });
+  for (const P of places) { const m = await P.gw.store.getMeta(up.object_id); assert.equal(m.file_state.departed, undefined); assert.ok(!m.header.stanzas.some((x) => x.kid === ben.session.shareIdentity.kid)); assert.ok(m.header.stanzas.some((x) => x.kid === cy.session.shareIdentity.kid)); }
+  assert.ok(equal((await cy.client.download({ place: places[0], id: up.object_id, identity: cy.session.shareIdentity })).data, data));
+  assert.ok(equal((await ana.client.download({ place: places[2], id: up.object_id, identity: ana.session.owner })).data, data));
+  await assert.rejects(ben.client.leave({ coord: C, places, id: up.object_id }), /No such file|Unknown file|no access|No place answered/);
+  // Ana heard that Ben left; Ben's own "shared with you" notice for it is gone.
+  assert.ok((await coord.notices(ana.tipId)).some((n) => n.kind === "share_left" && n.object_id === up.object_id && n.about === ben.tipId));
+  assert.ok(!(await coord.notices(ben.tipId)).some((n) => n.kind === "shared_with_you" && n.object_id === up.object_id));
+});
+
+test("consent: a person decides who may put files in their vault, and the audit service enforces it", async () => {
+  const data = randomBytes(60_000);
+  const { up, r } = await storeAndRegister(data);
+  const places = r.copies.map((c) => net.places.find((p) => p.id === c.place_id));
+  const dee = await person(book, "tip://id/US-d100000000000004");
+  const share = (to) => ana.client.share({ coord: C, places, id: up.object_id, identity: ana.session.owner, recipientTipId: to.tipId, recipientKemPub: to.session.shareIdentity.pub });
+  assert.deepEqual(await dee.client.sharing(C), { nobody: false, blocked: [] });
+  // Nobody: shares and ownerships are refused.
+  assert.deepEqual(await dee.client.setSharing(C, { nobody: true }), { nobody: true, blocked: [] });
+  await assert.rejects(share(dee), /does not take files from you/);
+  await assert.rejects(ana.client.addOwner({ coord: C, places, id: up.object_id, identity: ana.session.owner, ownerTipId: dee.tipId, ownerKemPub: dee.session.shareIdentity.pub }), /does not take files from you/);
+  // Anyone but Ana.
+  await dee.client.setSharing(C, { nobody: false });
+  assert.deepEqual(await dee.client.setSharing(C, { block: ana.tipId }), { nobody: false, blocked: [ana.tipId] });
+  await assert.rejects(share(dee), /does not take files from you/);
+  await assert.rejects(dee.client.setSharing(C, { block: dee.tipId }), /another TIP-ID/);
+  await assert.rejects(dee.client.setSharing(C, { block: "javascript:x" }), /another TIP-ID/);
+  // Only Dee can read or change Dee's choice.
+  assert.deepEqual(await ana.client.sharing(C), { nobody: false, blocked: [] });
+  await dee.client.setSharing(C, { unblock: ana.tipId });
+  await share(dee);
+  assert.equal((await dee.client.library(places[0])).shared_with_me.filter((o) => o.object_id === up.object_id).length, 1);
+});
+
+test("the creator always stays an owner, so nobody is left as the last owner of a file they never wanted (review 2026-12-17)", async () => {
+  const data = randomBytes(40_000);
+  const { up, r } = await storeAndRegister(data);
+  const places = r.copies.map((c) => net.places.find((p) => p.id === c.place_id));
+  const eve = await person(book, "tip://id/US-e100000000000005");
+  await ana.client.addOwner({ coord: C, places, id: up.object_id, identity: ana.session.owner, ownerTipId: eve.tipId, ownerKemPub: eve.session.shareIdentity.pub });
+  await assert.rejects(ana.client.removeOwner({ coord: C, places, id: up.object_id, identity: ana.session.owner, ownerTipId: ana.tipId }), /creator stays an owner/);
+  // Eve can always say no: she takes herself off, and it is not sent to her again.
+  await eve.client.removeOwner({ coord: C, places, id: up.object_id, identity: eve.session.shareIdentity, ownerTipId: eve.tipId });
+  const st = await ana.client.status(C, up.object_id);
+  assert.deepEqual(st.file.owners.map((o) => o.tip_id), [ana.tipId]);
+  await assert.rejects(ana.client.addOwner({ coord: C, places, id: up.object_id, identity: ana.session.owner, ownerTipId: eve.tipId, ownerKemPub: eve.session.shareIdentity.pub }), /took this file out/);
+});
+
+test("operator switches: sharing and owners off at the audit service refuse them whatever the page does", async () => {
+  const dir2 = await mkdtemp(join(tmpdir(), "tip-vault-coord-off-"));
+  const c2 = await createCoordinator({ dataDir: dir2, copies: 2, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, allowShare: false, allowOwners: false });
+  try {
+    const C2 = { url: `http://127.0.0.1:${c2.port}`, aud: "audit" };
+    const data = randomBytes(30_000); const P = net.places[0];
+    const up = await ana.client.upload({ place: P, slot: 0, length: data.length, readData: rd(data), recipients: [ana.session.owner], meta: { name: "y.bin" } });
+    const reg = await ana.client.call(C2, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: P.id, slot: 0 }, want: 2, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey, up.object_id, ana.tipId) });
+    const places = reg.copies.map((c) => net.places.find((p) => p.id === c.place_id));
+    await assert.rejects(ana.client.share({ coord: C2, places, id: up.object_id, identity: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub }), /Sharing is switched off/);
+    // Health says which switches are on, so a deploy can be checked from outside.
+    assert.deepEqual((await (await fetch(C2.url + "/v1/coord/health")).json()).features, { consent: true, sharing: false, owners: false, trash: true, links: false, drops: false, comments: false, upload_ticket: false, max_copies: 2 });
+    assert.deepEqual((await (await fetch(C.url + "/v1/coord/health")).json()).features, { consent: true, sharing: true, owners: true, trash: true, links: true, drops: true, comments: false, upload_ticket: false, max_copies: 3 });
+    await assert.rejects(ana.client.addOwner({ coord: C2, places, id: up.object_id, identity: ana.session.owner, ownerTipId: ben.tipId, ownerKemPub: ben.session.shareIdentity.pub }), /Adding owners is switched off/);
+  } finally { await c2.close(); await rm(dir2, { recursive: true, force: true }); }
+});
+
+test("a leave waits until every place that keeps the file accepts it, so an older place never stalls (review 2026-12-17)", async () => {
+  const { PLACE_FEATURES } = await import("../server/gateway.js");
+  const saved = [...PLACE_FEATURES]; PLACE_FEATURES.length = 0;
+  const dir3 = await mkdtemp(join(tmpdir(), "tip-vault-coord-old-"));
+  const c3 = await createCoordinator({ dataDir: dir3, copies: 2, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true });
+  try {
+    const C3 = { url: `http://127.0.0.1:${c3.port}`, aud: "audit" };
+    const data = randomBytes(20_000); const P = net.places[1];
+    const up = await ana.client.upload({ place: P, slot: 0, length: data.length, readData: rd(data), recipients: [ana.session.owner], meta: { name: "z.bin" } });
+    const reg = await ana.client.call(C3, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: P.id, slot: 0 }, want: 2, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey, up.object_id, ana.tipId) });
+    const places = reg.copies.map((c) => net.places.find((p) => p.id === c.place_id));
+    await ana.client.share({ coord: C3, places, id: up.object_id, identity: ana.session.owner, recipientTipId: ben.tipId, recipientKemPub: ben.session.shareIdentity.pub });
+    await assert.rejects(ben.client.leave({ coord: C3, places, id: up.object_id }), /not available on every storage place/);
+    for (const Pl of places) assert.equal((await Pl.gw.store.getMeta(up.object_id)).file_state.seq, 1, "only the share; the leave was not sent");
+  } finally { PLACE_FEATURES.push(...saved); await c3.close(); await rm(dir3, { recursive: true, force: true }); }
 });
 
 test("the owner sees copy states; another person cannot", async () => {

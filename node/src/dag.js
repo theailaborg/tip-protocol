@@ -26,6 +26,7 @@
 
 "use strict";
 
+const { storeKeys32, usableForKey32 } = require("./perceptual/key32");
 const path = require("path");
 const fs = require("fs");
 const { randomUUID } = require("crypto");
@@ -790,6 +791,10 @@ class ContentMap extends SmtMap {
   constructor(owner, table) {
     super(owner, table);
     this._byHash = new Map();
+    // Each file's own SHAKE-256 (media[].media_id) -> ctid, for "is this file
+    // on the record?" lookups. Same bare-string-until-repeated layout as
+    // _byHash. Built from consensus state, so every node answers alike.
+    this._byMedia = new Map();
     this._byAuthor = new OwnerIndex(_contentAuthor);     // 2.9.16
     this._byByline = new OwnerIndex(_contentBylines);
   }
@@ -799,6 +804,8 @@ class ContentMap extends SmtMap {
     super.set(k, v);
     if (prev && prev.content_hash !== v?.content_hash) this._unindex(k, prev.content_hash);
     if (v?.content_hash) this._index(k, v.content_hash);
+    if (prev) for (const id of _mediaIds(prev)) _unindexInto(this._byMedia, k, id);
+    for (const id of _mediaIds(v)) _indexInto(this._byMedia, k, id);
     if (!this._bulk) { this._byAuthor.onSet(this, k, prev, v, isNew); this._byByline.onSet(this, k, prev, v, isNew); }
     return this;
   }
@@ -806,12 +813,14 @@ class ContentMap extends SmtMap {
     const prev = super.get(k);
     const r = super.delete(k);
     if (r && prev) this._unindex(k, prev.content_hash);
+    if (r && prev) for (const id of _mediaIds(prev)) _unindexInto(this._byMedia, k, id);
     if (r && !this._bulk) { this._byAuthor.onDelete(k, prev); this._byByline.onDelete(k, prev); }
     return r;
   }
   clear() {
     super.clear();
     this._byHash.clear();
+    this._byMedia.clear();
     this._byAuthor.clear();
     this._byByline.clear();
   }
@@ -823,27 +832,43 @@ class ContentMap extends SmtMap {
     try { return fn(); } finally { this._bulk = false; this._byAuthor.rebuildAll(this); this._byByline.rebuildAll(this); }
   }
   healthy() { return !this._byAuthor.broken && !this._byByline.broken; }
-  ctidsByHash(h) {
-    const cur = this._byHash.get(h);
-    if (cur === undefined) return [];
-    return typeof cur === "string" ? [cur] : [...cur];
+  ctidsByHash(h) { return _keysIn(this._byHash, h); }
+  ctidsByMedia(id) { return _keysIn(this._byMedia, id); }
+  _index(k, h) { _indexInto(this._byHash, k, h); }
+  _unindex(k, h) { _unindexInto(this._byHash, k, h); }
+}
+
+// value -> ctid indexes that hold a bare string until a value repeats.
+function _keysIn(map, v) {
+  const cur = map.get(v);
+  if (cur === undefined) return [];
+  return typeof cur === "string" ? [cur] : [...cur];
+}
+function _indexInto(map, k, v) {
+  const cur = map.get(v);
+  if (cur === undefined) map.set(v, k);
+  else if (typeof cur !== "string") cur.add(k);
+  else if (cur !== k) map.set(v, new Set([cur, k]));
+}
+function _unindexInto(map, k, v) {
+  const cur = map.get(v);
+  if (cur === undefined) return;
+  if (typeof cur === "string") {
+    if (cur === k) map.delete(v);
+    return;
   }
-  _index(k, h) {
-    const cur = this._byHash.get(h);
-    if (cur === undefined) this._byHash.set(h, k);
-    else if (typeof cur !== "string") cur.add(k);
-    else if (cur !== k) this._byHash.set(h, new Set([cur, k]));
+  cur.delete(k);
+  if (cur.size === 1) map.set(v, cur.values().next().value);
+}
+// A record's distinct file ids, lowercased 64-hex only.
+function _mediaIds(rec) {
+  if (!rec || !Array.isArray(rec.media)) return [];
+  const out = new Set();
+  for (const m of rec.media) {
+    const id = m && typeof m.media_id === "string" ? m.media_id.toLowerCase() : "";
+    if (/^[0-9a-f]{64}$/.test(id)) out.add(id);
   }
-  _unindex(k, h) {
-    const cur = this._byHash.get(h);
-    if (cur === undefined) return;
-    if (typeof cur === "string") {
-      if (cur === k) this._byHash.delete(h);
-      return;
-    }
-    cur.delete(k);
-    if (cur.size === 1) this._byHash.set(h, cur.values().next().value);
-  }
+  return out;
 }
 
 // Domain attestations keyed by domain and node, with a per-domain index.
@@ -1039,6 +1064,7 @@ class MemoryStore {
     this._minhashBandKeys = new Set();
     this._phashCodes = [];                      // image/video MIH index rows
     this._phashCodeKeys = new Set();
+    this._phashKey32 = new Map();               // profile|modality|key32 -> [phash row] (public lookup)
     this._audioClips = new Map();               // `${ctid}|${component_idx}` -> { clip_id, ctid, component_idx, landmark_count }
     this._audioClipById = new Map();            // clip_id -> the same clip row (matcher resolves clip_id -> ctid)
     this._audioClipSeq = 0;                     // surrogate clip_id allocator (§8.1)
@@ -1359,6 +1385,11 @@ class MemoryStore {
     if (!contentHash) return [];
     return this._content.ctidsByHash(contentHash).map(k => this._content.get(k));
   }
+  // Every record that carries this exact file (its media_id), from the index.
+  getContentByMediaId(mediaId) {
+    if (typeof mediaId !== "string" || !mediaId) return [];
+    return this._content.ctidsByMedia(mediaId.toLowerCase()).map(k => this._content.get(k)).filter(Boolean);
+  }
 
   hasVerification(ctid, tipId) {
     const hit = (tx) => tx.tx_type === "CONTENT_VERIFIED" && tx.data?.ctid === ctid && tx.data?.verifier_tip_id === tipId;
@@ -1559,6 +1590,10 @@ class MemoryStore {
       this._phashCodeKeys.delete(`${r.ctid}|${r.component_idx}|${r.frame}`);
       return false;
     });
+    for (const [k, list] of this._phashKey32) {
+      const keep = list.filter((r) => !drop.has(r.ctid));
+      if (keep.length) this._phashKey32.set(k, keep); else this._phashKey32.delete(k);
+    }
     for (const [k, list] of this._documentPassages) {
       const keep = list.filter((r) => {
         if (!drop.has(r.ctid)) return true;
@@ -2728,9 +2763,34 @@ class MemoryStore {
       const key = `${r.ctid}|${r.component_idx}|${r.frame}`;
       if (this._phashCodeKeys.has(key)) continue;
       this._phashCodeKeys.add(key);
-      this._phashCodes.push({ ...r });
+      const row = { ...r };
+      this._phashCodes.push(row);
+      if (!usableForKey32(r.modality, r.quality)) continue;
+      for (const k of storeKeys32(r.pdq)) {
+        const kk = `${r.profile}|${r.modality}|${k}`;
+        const list = this._phashKey32.get(kk);
+        if (list) list.push(row); else this._phashKey32.set(kk, [row]);
+      }
     }
   }
+  // 32-bit key candidate-gen for public lookups (see perceptual/key32.js):
+  // codes holding any of the keys, each once, at most `limit` rows.
+  findPhashKey32Candidates(profile, modality, keys, limit, opts = {}) {
+    const out = [];
+    const seen = new Set();
+    for (const k of keys) {
+      for (const row of this._phashKey32.get(`${profile}|${modality}|${k}`) || []) {
+        if (opts.minQuality != null && !(row.quality >= opts.minQuality)) continue;
+        const id = `${row.ctid}|${row.component_idx}|${row.frame}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        out.push(row);
+        if (limit && out.length >= limit) return out;
+      }
+    }
+    return out;
+  }
+  phashKey32Ready() { return true; }
   getPerceptualFingerprint(ctid, componentIdx = 0) {
     return this._perceptualFingerprints.get(`${ctid}|${componentIdx}`) || null;
   }
@@ -2823,11 +2883,14 @@ class MemoryStore {
     return out;
   }
   // LSH candidate-gen: ctids that share >= 1 band bucket with the query's bands.
-  findMinhashCandidates(profile, bandHashes) {
+  // limit (optional): stop after this many rows; callers that pass it treat a
+  // full answer as truncated. Same contract on every store.
+  findMinhashCandidates(profile, bandHashes, limit) {
     const want = new Set(bandHashes.map((h, i) => i + "|" + h));
     const ctids = new Set();
     for (const b of this._minhashBands) {
       if (b.profile === profile && want.has(b.band_idx + "|" + b.band_hash)) ctids.add(b.ctid);
+      if (limit && ctids.size >= limit) break;
     }
     return [...ctids];
   }
@@ -2843,7 +2906,7 @@ class MemoryStore {
     }
     return counts;
   }
-  findPhashCandidates(profile, modality, queryKeys) {
+  findPhashCandidates(profile, modality, queryKeys, limit) {
     const sets = queryKeys.map((keys) => new Set(keys));
     const out = [];
     for (const c of this._phashCodes) {
@@ -2851,6 +2914,7 @@ class MemoryStore {
       for (let i = 0; i < 16; i++) {
         if (sets[i].has(c["c" + i])) { out.push(c); break; }
       }
+      if (limit && out.length >= limit) break;
     }
     return out;
   }
@@ -2878,11 +2942,12 @@ class MemoryStore {
     for (const r of rows) this._audioLandmarks.push({ ...r });
   }
   // Inverted-index candidate-gen: landmark rows whose hash is one the query carries.
-  findAudioCandidates(profile, hashes) {
+  findAudioCandidates(profile, hashes, limit) {
     const want = new Set(hashes);
     const out = [];
     for (const l of this._audioLandmarks) {
       if (l.profile === profile && want.has(l.hash)) out.push(l);
+      if (limit && out.length >= limit) break;
     }
     return out;
   }
@@ -3554,6 +3619,7 @@ class SQLiteStore {
       deleteIndexFingerprints: this.db.prepare("DELETE FROM perceptual_fingerprint WHERE tip_ctid=?"),
       deleteIndexBands: this.db.prepare("DELETE FROM minhash_band WHERE tip_ctid=?"),
       deleteIndexCodes: this.db.prepare("DELETE FROM phash_code WHERE tip_ctid=?"),
+      deleteIndexKey32: this.db.prepare("DELETE FROM phash_key32 WHERE tip_ctid=?"),
       deleteIndexPassages: this.db.prepare("DELETE FROM document_passage WHERE tip_ctid=?"),
       getSitePage: this.db.prepare("SELECT * FROM site_page WHERE page_key=?"),
       listSitePages: this.db.prepare("SELECT * FROM site_page WHERE snapshot_tx=? ORDER BY page_key"),
@@ -4083,6 +4149,9 @@ class SQLiteStore {
       saveMinhashBand: this.db.prepare(
         `INSERT OR IGNORE INTO minhash_band (profile, band_idx, band_hash, tip_ctid) VALUES (?, ?, ?, ?)`
       ),
+      savePhashKey32: this.db.prepare(
+        `INSERT OR IGNORE INTO phash_key32 (profile, modality, key, tip_ctid, component_idx, frame) VALUES (?, ?, ?, ?, ?, ?)`
+      ),
       savePhashCode: this.db.prepare(
         `INSERT OR IGNORE INTO phash_code
            (tip_ctid, component_idx, frame, profile, modality, ts, quality, pdq,
@@ -4320,6 +4389,13 @@ class SQLiteStore {
   getContentByHash(contentHash) {
     if (!contentHash) return [];
     return this._stmts.contentByHash.all(contentHash).map(r => this._hydrateContent(r));
+  }
+  getContentByMediaId(mediaId) {
+    if (typeof mediaId !== "string" || !/^[0-9a-f]{64}$/i.test(mediaId)) return [];
+    const id = mediaId.toLowerCase();
+    return this.db.prepare("SELECT * FROM content WHERE instr(lower(media), ?) > 0")
+      .all('"media_id":"' + id + '"').map(r => this._hydrateContent(r))
+      .filter(r => Array.isArray(r.media) && r.media.some(m => m && String(m.media_id).toLowerCase() === id));
   }
   // Explorer list — see MemoryStore.listContent for the contract.
   // Filters vary per call, so the statement is built dynamically; the
@@ -4627,6 +4703,7 @@ class SQLiteStore {
         this._stmts.deleteIndexFingerprints.run(c);
         this._stmts.deleteIndexBands.run(c);
         this._stmts.deleteIndexCodes.run(c);
+        this._stmts.deleteIndexKey32.run(c);
         this._stmts.deleteIndexPassages.run(c);
       }
     })(ctids);
@@ -5530,8 +5607,40 @@ class SQLiteStore {
         r.c0, r.c1, r.c2, r.c3, r.c4, r.c5, r.c6, r.c7,
         r.c8, r.c9, r.c10, r.c11, r.c12, r.c13, r.c14, r.c15,
       );
+      if (usableForKey32(r.modality, r.quality)) {
+        for (const k of storeKeys32(r.pdq)) this._stmts.savePhashKey32.run(r.profile, r.modality, k, r.ctid, r.component_idx, r.frame);
+      }
     }
   }
+  // 32-bit key candidate-gen for public lookups (see perceptual/key32.js).
+  findPhashKey32Candidates(profile, modality, keys, limit, opts = {}) {
+    if (!keys || !keys.length) return [];
+    this._backfillPhashKey32();
+    const minQ = opts.minQuality != null ? " AND p.quality >= " + Math.floor(opts.minQuality) : "";
+    const sql =
+      `SELECT DISTINCT p.tip_ctid AS ctid, p.component_idx, p.profile, p.modality, p.frame, p.ts, p.quality, p.pdq
+         FROM phash_key32 k
+         JOIN phash_code p ON p.tip_ctid = k.tip_ctid AND p.component_idx = k.component_idx AND p.frame = k.frame
+        WHERE k.profile=? AND k.modality=? AND k.key IN (${keys.map(() => "?").join(",")})${minQ}
+        ORDER BY p.tip_ctid, p.frame${limit ? " LIMIT " + Math.floor(limit) : ""}`;
+    return this.db.prepare(sql).all(profile, modality, ...keys);
+  }
+  // A file-SQLite node (dev and tests) fills keys for older rows in one pass.
+  _backfillPhashKey32() {
+    if (this._phashKey32Filled) return;
+    const missing = this.db.prepare(
+      `SELECT p.tip_ctid AS ctid, p.component_idx, p.frame, p.profile, p.modality, p.quality, p.pdq FROM phash_code p
+        WHERE NOT EXISTS (SELECT 1 FROM phash_key32 k WHERE k.tip_ctid=p.tip_ctid AND k.component_idx=p.component_idx AND k.frame=p.frame)`).all();
+    const fill = this.db.transaction((rows) => {
+      for (const r of rows) {
+        if (!usableForKey32(r.modality, r.quality)) continue;
+        for (const k of storeKeys32(r.pdq)) this._stmts.savePhashKey32.run(r.profile, r.modality, k, r.ctid, r.component_idx, r.frame);
+      }
+    });
+    fill(missing);
+    this._phashKey32Filled = true;
+  }
+  phashKey32Ready() { return true; }
   getPerceptualFingerprint(ctid, componentIdx = 0) {
     return this._stmts.getPerceptualFingerprint.get(ctid, componentIdx) || null;
   }
@@ -5608,10 +5717,13 @@ class SQLiteStore {
     }
     return out;
   }
-  findMinhashCandidates(profile, bandHashes) {
+  findMinhashCandidates(profile, bandHashes, limit) {
     const ctids = new Set();
     for (let i = 0; i < bandHashes.length; i++) {
-      for (const r of this._stmts.findMinhashByBand.all(profile, i, bandHashes[i])) ctids.add(r.ctid);
+      for (const r of this._stmts.findMinhashByBand.all(profile, i, bandHashes[i])) {
+        ctids.add(r.ctid);
+        if (limit && ctids.size >= limit) return [...ctids];
+      }
     }
     return [...ctids];
   }
@@ -5629,7 +5741,7 @@ class SQLiteStore {
     if (parts.length) for (const r of this.db.prepare(parts.join(" UNION ALL ")).all(...params)) counts[r.i] = r.n;
     return counts;
   }
-  findPhashCandidates(profile, modality, queryKeys) {
+  findPhashCandidates(profile, modality, queryKeys, limit) {
     const conds = [];
     const params = [profile, modality];
     for (let i = 0; i < 16; i++) {
@@ -5643,7 +5755,7 @@ class SQLiteStore {
       `SELECT DISTINCT tip_ctid AS ctid, component_idx, profile, modality, frame, ts, quality, pdq
          FROM phash_code
         WHERE profile=? AND modality=? AND (${conds.join(" OR ")})
-        ORDER BY tip_ctid, frame, pdq`;
+        ORDER BY tip_ctid, frame, pdq${limit ? " LIMIT " + Math.floor(limit) : ""}`;
     return this.db.prepare(sql).all(...params);
   }
   getPhashCodesByCtid(ctid) {
@@ -5656,12 +5768,12 @@ class SQLiteStore {
     for (const r of rows) this._stmts.saveAudioLandmark.run(r.profile, r.hash, r.clip_id, r.t);
   }
   // Dynamic SQL (variable IN-list size); one indexed seek over (profile, hash).
-  findAudioCandidates(profile, hashes) {
+  findAudioCandidates(profile, hashes, limit) {
     if (!hashes || !hashes.length) return [];
     const sql =
       `SELECT clip_id, hash, t FROM audio_landmark
         WHERE profile=? AND hash IN (${hashes.map(() => "?").join(",")})
-        ORDER BY clip_id, t`;
+        ORDER BY clip_id, t${limit ? " LIMIT " + Math.floor(limit) : ""}`;
     return this.db.prepare(sql).all(profile, ...hashes);
   }
   getAudioClip(clipId) {
@@ -5771,6 +5883,10 @@ function _noteSealedTx(store, txType, data, txId) {
 // Called by both initDAG (SQLite/Memory) and initDAGAsync (Knex).
 // Returns the public dag API object.
 function _buildDagHandle(store, config) {
+  const identityWatchers = [], resetWatchers = [];
+  const identitiesReset = () => { for (const f of resetWatchers) { try { f(); } catch { /* never blocks a sync */ } } };
+  // Store calls may be sync (Memory, SQLite) or async (Knex): tell watchers once the change is in.
+  const afterReset = (r) => { if (r && typeof r.then === "function") return r.finally(identitiesReset); identitiesReset(); return r; };
   // ── Bootstrap: genesis block + founding VP ────────────────────────────────
   if (store.count() === 0) {
     _writeGenesisBlock(store, config);
@@ -5879,7 +5995,10 @@ function _buildDagHandle(store, config) {
     transactionIdSet: () => store.transactionIdSet(),
 
     // ── Identity ──────────────────────────────────────────────────────────
-    saveIdentity: (rec) => store.saveIdentity(rec),
+    // Readers that keep their own view of identities (the search index) hear of every save.
+    saveIdentity: (rec) => { store.saveIdentity(rec); for (const f of identityWatchers) { try { f(rec?.tip_id); } catch { /* a watcher never blocks a commit */ } } },
+    onIdentitySaved: (f) => { identityWatchers.push(f); },
+    onIdentitiesReset: (f) => { resetWatchers.push(f); },
     getIdentity: (id) => store.getIdentity(id),
     getAllIdentities: () => store.getAllIdentities(),
     identityCount: () => store.identityCount(),
@@ -5897,6 +6016,7 @@ function _buildDagHandle(store, config) {
     getContentByStatus: (s) => store.getContentByStatus(s),
     // Register-time near-duplicate warning (exact normalized content_hash).
     getContentByHash: (h) => store.getContentByHash(h),
+    getContentByMediaId: (id) => (typeof store.getContentByMediaId === "function" ? store.getContentByMediaId(id) : []),
     listContent: (opts) => store.listContent(opts),
     summarizeContent: (opts) => store.summarizeContent(opts),
     countEmailsByAuthors: (authors, fromMs, toMs) => store.countEmailsByAuthors(authors, fromMs, toMs),
@@ -5922,9 +6042,10 @@ function _buildDagHandle(store, config) {
     // Streaming iterator over all derived-state tables in deterministic
     // order. Consumed by consensus/state-root.js to hash row-by-row.
     iterateCanonicalState: (opts) => store.iterateCanonicalState(opts),
-    clearCanonicalState: () => store.clearCanonicalState(),
-    deleteCanonicalRow: (t, r) => store.deleteCanonicalRow(t, r),
-    pruneCanonicalStateExcept: (keep) => store.pruneCanonicalStateExcept(keep),
+    // Bulk changes outside saveIdentity (snapshot sync) tell identity readers to start over.
+    clearCanonicalState: () => afterReset(store.clearCanonicalState()),
+    deleteCanonicalRow: (t, r) => t === "identities" ? afterReset(store.deleteCanonicalRow(t, r)) : store.deleteCanonicalRow(t, r),
+    pruneCanonicalStateExcept: (keep) => afterReset(store.pruneCanonicalStateExcept(keep)),
     persistenceStats: () => (typeof store.persistenceStats === "function"
       ? store.persistenceStats()
       : { queue_depth: 0, oldest_pending_ms: 0, last_settled_age_ms: 0 }),
@@ -6171,13 +6292,16 @@ function _buildDagHandle(store, config) {
     countDocumentPassageOwners: (profile, keys, excludeOwner) => store.countDocumentPassageOwners(profile, keys, excludeOwner),
     findDocumentPassageCandidates: (profile, keys) => store.findDocumentPassageCandidates(profile, keys),
     getDocumentTextsByCtids: (ctids) => store.getDocumentTextsByCtids(ctids),
-    findMinhashCandidates: (profile, bandHashes) => store.findMinhashCandidates(profile, bandHashes),
+    findMinhashCandidates: (profile, bandHashes, limit, opts) => store.findMinhashCandidates(profile, bandHashes, limit, opts),
     countPhashChunkRows: (profile, modality, queryKeys, cap) => store.countPhashChunkRows(profile, modality, queryKeys, cap),
-    findPhashCandidates: (profile, modality, queryKeys) => store.findPhashCandidates(profile, modality, queryKeys),
+    findPhashCandidates: (profile, modality, queryKeys, limit, opts) => store.findPhashCandidates(profile, modality, queryKeys, limit, opts),
+    findPhashKey32Candidates: (profile, modality, keys, limit, opts) => (typeof store.findPhashKey32Candidates === "function" ? store.findPhashKey32Candidates(profile, modality, keys, limit, opts) : []),
+    phashKey32Ready: () => (typeof store.phashKey32Ready === "function" ? !!store.phashKey32Ready() : false),
+    backfillPhashKey32: (opts) => (typeof store.backfillPhashKey32 === "function" ? store.backfillPhashKey32(opts) : Promise.resolve({ done: true })),
     getPhashCodesByCtid: (ctid) => store.getPhashCodesByCtid(ctid),
     getOrCreateAudioClip: (ctid, idx, landmarkCount) => store.getOrCreateAudioClip(ctid, idx, landmarkCount),
     saveAudioLandmarks: (rows) => store.saveAudioLandmarks(rows),
-    findAudioCandidates: (profile, hashes) => store.findAudioCandidates(profile, hashes),
+    findAudioCandidates: (profile, hashes, limit, opts) => store.findAudioCandidates(profile, hashes, limit, opts),
     getAudioClip: (clipId) => store.getAudioClip(clipId),
     getPrescanJob: (jobId) => store.getPrescanJob(jobId),
     getPrescanJobByCtid: (ctid) => store.getPrescanJobByCtid(ctid),

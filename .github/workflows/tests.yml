@@ -1,0 +1,201 @@
+# Report results on each pull request. Release publishing runs separately.
+name: Tests
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # Decide which jobs the pull request needs. Draft pull requests wait until
+  # they are ready for review.
+  # Skipped jobs report as skipped, so these checks can later become required.
+  changes:
+    name: Changed areas
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      node: ${{ steps.areas.outputs.node }}
+      examples: ${{ steps.areas.outputs.examples }}
+      vault: ${{ steps.areas.outputs.vault }}
+      image: ${{ steps.areas.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The merge commit and its first parent, the current base branch.
+          fetch-depth: 2
+      - name: Check file moves
+        run: scripts/ci/test-changed-areas.sh
+      - id: areas
+        run: scripts/ci/changed-areas.sh
+
+  node:
+    name: Node suite
+    needs: changes
+    if: needs.changes.outputs.node == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - &install
+        run: npm install --no-audit --no-fund
+      # Run only the three long consensus suites in separate jobs below.
+      - name: Run shard
+        working-directory: node
+        env:
+          # The in-band suite can exceed the default V8 heap limit.
+          NODE_OPTIONS: --max-old-space-size=6144
+          CLUSTER_TESTS: '/tests/consensus/(partial-mesh-scale|sealed-cert-recovery|partial-mesh-relay)\.test\.js$'
+        run: npm test -- --shard=${{ matrix.shard }}/3 --testPathIgnorePatterns "$CLUSTER_TESTS"
+
+  cluster:
+    # The three long consensus suites share one runner, one after another.
+    name: Cluster suites
+    needs: changes
+    if: needs.changes.outputs.node == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *node
+      - *install
+      - name: Run the three cluster suites
+        working-directory: node
+        run: >-
+          npm test -- --runTestsByPath
+          tests/consensus/partial-mesh-scale.test.js
+          tests/consensus/sealed-cert-recovery.test.js
+          tests/consensus/partial-mesh-relay.test.js
+
+  postgres:
+    name: PostgreSQL store and adapters
+    needs: changes
+    if: needs.changes.outputs.node == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: tip
+          POSTGRES_DB: tip_test
+          POSTGRES_PASSWORD: local-test-only
+        ports: ['127.0.0.1:5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U tip -d tip_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - *checkout
+      - *node
+      - *install
+      - name: Run the store contract and both adapter suites
+        working-directory: node
+        env:
+          DB_DRIVER: postgres
+          DB_HOST: 127.0.0.1
+          DB_PORT: '5432'
+          DB_NAME: tip_test
+          DB_USER: tip
+          DB_PASSWORD: local-test-only
+          TIP_CONFORMANCE_PG: '1'
+        run: >-
+          npm test -- --runTestsByPath tests/store-conformance.test.js
+          tests/db/knex-adapter-committee.test.js tests/db/knex-adapter-snapshot.test.js
+
+  examples:
+    name: Agentic provenance
+    needs: changes
+    if: needs.changes.outputs.examples == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *node
+      - *install
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Run the example and verify the signed vectors
+        working-directory: examples/agentic-provenance
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pytest -q
+          node verify_interim_vectors.js
+          node verify_vectors.js
+      - name: Interim profile (18 checks)
+        working-directory: examples/agentic-provenance
+        run: |
+          python interim_conformance.py --json "$RUNNER_TEMP/interim.json"
+          python - "$RUNNER_TEMP/interim.json" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1]) as report:
+              result = json.load(report)
+          # Item 18 adds the approval device checks from spec 1.12.
+          checks = result["items"]
+          if result["not_covered"] or set(checks) != {str(i) for i in range(1, 19)}:
+              sys.exit("Expected all 18 interim checks")
+          # The runner can return success even if it skipped tests.
+          for number, check in checks.items():
+              if (check["status"] != "PASS" or check["passed"] < 1
+                      or check["failed"] or check["skipped"]):
+                  sys.exit(f"Check {number} did not pass in full")
+          PY
+
+  vault:
+    name: Vault
+    needs: changes
+    if: needs.changes.outputs.vault == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: vault
+    steps:
+      - *checkout
+      # Vault ships on Node 22 (vault/Dockerfile), so test it on the same version.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - *install
+      - run: npm test
+
+  image:
+    name: Node image and genesis
+    needs: changes
+    if: needs.changes.outputs.image == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - name: Check the same genesis hash as the release workflow
+        run: |
+          expected=d4666ce12479a5bc3ce074f8cb71f18a81d0d8011bb0552fe55513a9aa9ad52c
+          jq -e --arg hash "$expected" '.genesis_hash == $hash' genesis-data/genesis.json
+      - name: Build and boot a local image
+        run: |
+          version=$(jq -er '.version' node/package.json)
+          docker build --build-arg "TIP_BUILD_VERSION=$version" \
+            --build-arg "TIP_BUILD_COMMIT=$GITHUB_SHA" -t tip-node:ci .
+          scripts/ci/smoke-image.sh tip-node:ci "$version"

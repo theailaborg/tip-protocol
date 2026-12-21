@@ -239,6 +239,25 @@ An email is registered like any text: `content` is the subject, a newline, then 
 
 Node 2.9.4: an email can register by its hash alone, so its text never reaches any node. Send `content_hash` (64 lowercase hex, the hash of the normalized subject-newline-body text, exactly what the signature covers) and no `content`; no `media`, `media_canonical_hash`, fingerprints or `content_type_hint` other than `text`, and no `registered_urls` or `parent_url` (refused with `email_no_links` even before the activation below). The node cannot and does not check that the hash is an email: the signature binds the signer to that hash at that time, and whoever holds the email proves a copy by hashing it and comparing (`GET /v1/content-matches?hash=`). The CTID is the one the text would give. Sending `content` with an email still works for older clients. Either way the email's length is not put on the tx (`text_chars` is absent) and the email earns no registration credit, since nobody can dispute it. From `EMAIL_PRIVATE_ACTIVATION_MS` (2026-11-06 11:15 UTC), checked at API time and at commit (at the later of the tx time and the certificate time, so a backdated tx cannot dodge it): an email cannot carry `registered_urls` or `parent_url` and links cannot be added to it later (`email_no_links`); nobody can verify it (`email_not_verifiable`); nobody can dispute it, and no node files a dispute on it either, from a review escalation or a creator fast-forward (`email_not_disputable`); and it is never reviewed: a flagged verdict on it is dropped (`email_not_scanned`), and no review is triggered, claimed from the desk or confirmed (`email_not_reviewable`). A review already running on one can still be dismissed or time out, which returns it to registered. The sender can still change the declared origin or retract the record as for any post. Its origin is the sender's own statement, so records say `origin_basis: "self_declared"`. The marker also takes an optional `attachments` seal (64 lowercase hex, node 2.9.4): a commitment to the attachments' bytes, hashed on the sender's device and salted by the email's text, so a swapped attachment is caught while no file reaches a node. The node checks its shape only. Node 2.9.5: from `EMAIL_SEALS_REQUIRED_ACTIVATION_MS` (2026-11-06 11:55 UTC, API time and commit) every new email must carry `from`, `recipients` or `all` (`all` alone is a Bcc-only email), and `attachments` (made over an empty list when there are no files), and must not be empty text; without them a receiver cannot tell a copy replayed from another address or re-sent to someone else from the original. Older email records are unaffected.
 
+#### `POST /v1/content/lookup`
+Node 2.9.30. Is this file, text or page on the record? Public, read-only, never cached. The caller computes everything on its own device, so the file never reaches a node.
+
+**Request** (at most 2 MB, 8 items):
+```json
+{
+  "items": [
+    { "exact": "[SHAKE-256 hex of a file, or the whole-record content_hash]",
+      "perceptual": { "kind": "image", "profile": "cf-image-1", "pdq": "[64 hex]", "quality": 90 } }
+  ],
+  "limit": 10
+}
+```
+`perceptual` is the tip-content-fingerprint output (text `cf-text-3` char tier, image, video, audio, document `cf-doc-1`). Each item needs `exact`, `perceptual` or both.
+
+**Response 200:** one entry per item, `{ index, exact: [card], exact_total, near: [card], truncated?, near_unavailable? }`. A card is `{ ctid, match, origin_code, origin_label, author_tip_id, author_name, title, status, registered_at, media, similarity }`, where `match` is `file` (a record carries this exact file), `content` (the whole record hash) or `near` (a perceptual near copy, `similarity.score` 0 to 1 with the per-modality figure). Retracted records and replies are left out.
+
+Limits: 30 a minute per IP (IPv6 per /64), or the API key's own limit (`TIP_LOOKUP_RATE_LIMIT_MAX`), or 30,000 for a trusted caller (listed address in `TIP_LOOKUP_TRUSTED_CALLERS` plus `X-TIP-Lookup-Key`, never through Cloudflare); 503 `lookup_busy` past 3 anonymous or 4 trusted lookups at once. Pictures and video frames match within 31 of 256 bits: candidates come from the `phash_key32` index once it is filled (every copy within 15 bits, and usually beyond), from the 16-bit index before then. An image item must carry `quality`. Open during a consensus halt. Near copies are found among records registered through this node until fingerprints are shared between nodes; exact matches are the same on every node.
+
 #### `GET /v1/content/:ctid`
 Resolve a content provenance record.
 

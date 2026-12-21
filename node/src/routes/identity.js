@@ -24,7 +24,9 @@ function createRouter({ identityService, profileService, keyService, orgMemberSe
   // Type-ahead for the roster invite box. Same segment count as
   // /identity/:tipId, so it must be mounted first.
   router.get("/identity/search", asyncHandler((req, res) => {
-    res.json(identityService.search(req.query));
+    // A search is a TIP-ID lookup the Lab pays for: counted once per search, with no owner.
+    let out; try { out = identityService.search(req.query); } finally { countLookup(lookupMeter, "tipid", req, null); }
+    res.json(out);
   }));
 
   router.post("/identity/:tipId/registry", asyncHandler(async (req, res) => {

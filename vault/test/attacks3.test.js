@@ -24,7 +24,7 @@ const LAYOUT = [
 const net = await startPlaces(4, book, { cfg: (i) => ({ auditPub: auditSig.publicKey, region: LAYOUT[i].region, domain: LAYOUT[i].domain }) });
 const placesCfg = net.places.map((p, i) => ({ id: p.id, url: p.url, ...LAYOUT[i] }));
 const coordDir = await mkdtemp(join(tmpdir(), "tip-vault-attack3-"));
-const coord = await createCoordinator({ dataDir: coordDir, copies: 3, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, maxChangesPerDay: 120, now: () => Date.now() + clockOffset });
+const coord = await createCoordinator({ dataDir: coordDir, copies: 3, copiesCap: 3, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, maxChangesPerDay: 120, now: () => Date.now() + clockOffset });
 const C = { url: `http://127.0.0.1:${coord.port}`, aud: "audit" };
 test.after(async () => { await coord.close(); await net.stop(); await rm(coordDir, { recursive: true, force: true }); });
 
@@ -155,18 +155,25 @@ test("R3-6: repeated shares make one notice; one sender cannot push out other no
   const list = await coord.notices(h2.tipId);
   assert.ok(list.filter((n) => n.by === mal.tipId).length <= 20);
   assert.ok(list.some((n) => n.by === ana.tipId && n.object_id === a.id), "Ana's notice is still there");
-  const before = (await readdir(join(coordDir, "notices"))).length;
+  const before = coord.repo.db.prepare("SELECT COUNT(*) AS n FROM person_docs WHERE kind = 'notices-h'").get().n;
   await mal.client.share({ coord: C, places: m.places, id: m.id, identity: mal.session.owner, recipientTipId: "tip://id/US-0000000000000bad", recipientKemPub: kem.keygen().publicKey });
-  assert.equal((await readdir(join(coordDir, "notices"))).length, before, "no notice file for a TIP-ID that does not exist");
+  assert.equal(coord.repo.db.prepare("SELECT COUNT(*) AS n FROM person_docs WHERE kind = 'notices-h'").get().n, before, "no notices kept for a TIP-ID that does not exist");
 });
 
-test("R3-7: when a place's backup stops qualifying, a one-place file gets a second copy", async () => {
+// R3-7: one place is the owner's choice. When
+// that place's backup stops qualifying, the file stays in the one place the owner chose and its
+// status stops saying it has a locked backup. (The operations switch, which brings a file the
+// owner left at two copies down to one, still restores the second copy: test/copies.test.js.)
+test("R3-7: when a place's backup stops qualifying, a one-place file the owner chose stays in one place and says so", async () => {
   const f = await store(ana, randomBytes(8_000), 1);
   assert.equal(f.r.copies.length, 1);
+  assert.equal(coord.summary(await coord.load(f.id)).copy_state.text, "Kept in 1 place with a locked backup");
   clockOffset = 100 * 86400e3;
   try {
     await coord.auditAll();
     const o = await coord.load(f.id);
-    assert.equal(o.want, 2); assert.equal(o.copies.filter((c) => c.state === "healthy").length, 2, o.events.map((e) => e.what).join("; "));
+    assert.equal(o.want, 1); assert.equal(o.copies.filter((c) => c.state === "healthy").length, 1, o.events.map((e) => e.what).join("; "));
+    const st = coord.summary(o).copy_state;
+    assert.equal(st.text, "Kept in 1 place"); assert.equal(st.backup_locked, false);
   } finally { clockOffset = 0; }
 });

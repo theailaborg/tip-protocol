@@ -17,6 +17,7 @@ const { schemaError, verifyPayload, sortCosignatures } = require("../schemas/_co
 const { validateTransaction } = require("../validators/tx-validator");
 const rules = require("../validators/business-rules");
 const { withTxId, orgIdBasisOf } = require("./helpers");
+const { PrefixIndex, nameTokens, nameKeys } = require("./name-index");
 const { validate } = require("../middleware/validate");
 const { log } = require("../logger");
 
@@ -25,6 +26,15 @@ const ACTIVITY_MAX_LIMIT = 200;
 const SEARCH_MIN_QUERY = 2;
 const SEARCH_DEFAULT_LIMIT = 10;
 const SEARCH_MAX_LIMIT = 20;
+// Index entries one search may read, whatever the query: a short common prefix ("jo") reads at
+// most this many and returns the best of them.
+const SEARCH_SCAN = 2000;
+// A network up to this many identities indexes at once when the service starts; a bigger one
+// indexes in slices of SEARCH_BUILD_SLICE between other work. The count is checked for drift
+// every SEARCH_DRIFT_CHECK_MS, never on a request.
+const SEARCH_SYNC_BUILD = 50000;
+const SEARCH_BUILD_SLICE = 20000;
+const SEARCH_DRIFT_CHECK_MS = 10 * 60 * 1000;
 
 // Statuses the activity feed can include. Default is "committed" only —
 // preserves back-compat for clients that pre-date the no-loss work.
@@ -217,9 +227,51 @@ function createIdentityService({ dag, scoring, config, submitTx, seatAllowance }
     };
   }
 
-  // Type-ahead for the roster invite box: active identities whose TIP-ID
-  // starts with, or whose creator_name contains, the query. Bounded result,
-  // public fields only (creator_name is on-chain data).
+  // Search by name or TIP-ID, for the roster invite box and the vault's share box.
+  // Indexed (services/name-index.js): a lookup is O(log n) plus at most SEARCH_SCAN index reads and
+  // the identity records of those reads (from memory), however many identities exist.
+  // Public fields only (creator_name is on-chain data, and only there when its owner published it).
+  // A name matches when each word of the query starts a word of the name, in any order:
+  // "smi jo" finds "John Smith". Words inside a word ("ohn") do not match: it keeps lookups
+  // bounded and makes listing everyone harder.
+  //
+  // Three indexes: every name word, whole-name keys ("john smith", "smith john"), and the TIP-ID.
+  // They are built away from requests: at once for a small network, otherwise in slices between
+  // other work, while search answers 503 for those seconds. A save goes to the index at once
+  // through dag.onIdentitySaved; a timer rebuilds a fresh index if the count ever drifts
+  // (rows a snapshot sync removed), so no request ever pays for a rebuild.
+  const idKey = (tipId) => String(tipId).replace(/^tip:\/\/id\//, "").toLowerCase();
+  let ix = null;               // { words, phrases, ids } in use
+  let building = null;         // set of ids saved while a build runs
+  let again = false;           // a reset came in during a build: build once more after it
+  function freshIndex() { return { words: new PrefixIndex(), phrases: new PrefixIndex(), ids: new PrefixIndex() }; }
+  function put(into, rec) {
+    into.words.set(rec.tip_id, nameTokens(rec.creator_name));
+    into.phrases.set(rec.tip_id, nameKeys(rec.creator_name));
+    into.ids.set(rec.tip_id, [idKey(rec.tip_id)]);
+  }
+  function indexOne(tipId) {
+    if (building) building.add(tipId);
+    if (!ix || !tipId) return;
+    const rec = dag.getIdentity(tipId);
+    if (rec) put(ix, rec); else { ix.words.delete(tipId); ix.phrases.delete(tipId); ix.ids.delete(tipId); }
+  }
+  function build() {
+    if (building) { again = true; return; }
+    building = new Set();
+    const all = dag.getAllIdentities(), next = freshIndex();
+    const finish = () => { ix = next; const touched = building; building = null; for (const t of touched) indexOne(t); if (again) { again = false; build(); } };
+    if (all.length <= SEARCH_SYNC_BUILD) { for (const rec of all) put(next, rec); finish(); return; }
+    let i = 0;
+    const step = () => { const end = Math.min(all.length, i + SEARCH_BUILD_SLICE); for (; i < end; i++) put(next, all[i]); if (i < all.length) setImmediate(step); else finish(); };
+    setImmediate(step);
+  }
+  if (typeof dag.onIdentitySaved === "function") dag.onIdentitySaved((tipId) => indexOne(tipId));
+  if (typeof dag.onIdentitiesReset === "function") dag.onIdentitiesReset(() => build());
+  build();
+  const drift = setInterval(() => { try { if (ix && !building && ix.ids.size !== dag.identityCount()) build(); } catch { /* checked again next time */ } }, SEARCH_DRIFT_CHECK_MS);
+  if (drift.unref) drift.unref();
+
   function search(query = {}) {
     const q = String(query.q || "").trim();
     if (q.length < SEARCH_MIN_QUERY) {
@@ -237,23 +289,40 @@ function createIdentityService({ dag, scoring, config, submitTx, seatAllowance }
       }
       limit = n;
     }
-    const needle = q.toLowerCase();
-    const idNeedle = needle.replace(/^tip:\/\/id\//, "");
-    const ranked = [];
-    for (const rec of dag.getAllIdentities()) {
-      if (rec.status !== "active" || dag.isRevoked(rec.tip_id)) continue;
-      const recType = rec.tip_id_type || TIP_ID_TYPES.PERSONAL;
-      if (type !== "any" && recType !== type) continue;
-      const id = rec.tip_id.replace(/^tip:\/\/id\//, "").toLowerCase();
-      const name = (rec.creator_name || "").toLowerCase();
-      let rank;
-      if (id === idNeedle) rank = 0;
-      else if (id.startsWith(idNeedle)) rank = 1;
-      else if (name.startsWith(needle)) rank = 2;
-      else if (name.includes(needle)) rank = 3;
-      else continue;
-      ranked.push({ rank, rec });
+    if (!ix) throw { status: 503, error: "Search is starting. Try again in a few seconds.", code: "search_warming_up" };
+    const idNeedle = idKey(q.toLowerCase());
+    const words = nameTokens(q);
+    const full = words.join(" ");
+    const found = new Map();   // tipId -> { rank, rec }
+    const consider = (tipId, rank, known) => {
+      const prev = found.get(tipId); if (prev && prev.rank <= rank) return;
+      const rec = known ?? dag.getIdentity(tipId);
+      if (!rec || rec.status !== "active" || dag.isRevoked(tipId)) return;
+      if (type !== "any" && (rec.tip_id_type || TIP_ID_TYPES.PERSONAL) !== type) return;
+      found.set(tipId, { rank, rec });
+    };
+    // TIP-ID: exact first, then by prefix.
+    if (/^[a-z]{2}-[0-9a-f]{1,16}$/.test(idNeedle)) {
+      for (const hit of ix.ids.prefix(idNeedle, SEARCH_SCAN)) consider(hit.id, hit.key === idNeedle ? 0 : 1);
     }
+    if (words.length) {
+      // Whole name first ("john smith", "smith john", or the start of either): the exact person
+      // even when millions share one of the words.
+      for (const hit of ix.phrases.prefix(full, SEARCH_SCAN)) consider(hit.id, hit.key === full ? 2 : 3);
+      // Then word by word, starting from the word with the fewest matches.
+      const usable = words.filter((w) => Array.from(w).length >= 2);
+      if (usable.length && found.size < limit) {
+        const lead = usable.map((w) => ({ w, n: ix.words.count(w) })).sort((a, b) => a.n - b.n)[0].w;
+        for (const hit of ix.words.prefix(lead, SEARCH_SCAN)) {
+          if (found.has(hit.id)) continue;
+          const rec = dag.getIdentity(hit.id); if (!rec) continue;
+          const have = nameTokens(rec.creator_name);
+          if (!words.every((w) => have.some((t) => t.startsWith(w)))) continue;
+          consider(hit.id, have.includes(lead) ? 4 : 5, rec);
+        }
+      }
+    }
+    const ranked = [...found.values()];
     ranked.sort((a, b) => a.rank - b.rank || a.rec.tip_id.localeCompare(b.rec.tip_id));
     return {
       query: q,
@@ -266,9 +335,21 @@ function createIdentityService({ dag, scoring, config, submitTx, seatAllowance }
           region: rec.region,
           score: scoreData.score,
           tier: scoreData.tier.name,
+          orgs: orgsOf(rec.tip_id),
         };
       }),
     };
+  }
+  // The organizations a person is an active member of (their Team roster), at most three, with
+  // the organization's published name: an indexed lookup by member, so it adds little to a search.
+  function orgsOf(tipId) {
+    const out = [];
+    for (const m of roster.activeMemberships(dag, tipId)) {
+      const org = dag.getIdentity(m.org_tip_id);
+      if (!org || org.status !== "active" || dag.isRevoked(org.tip_id) || out.some((o) => o.tip_id === org.tip_id)) continue;
+      out.push({ tip_id: org.tip_id, name: org.creator_name || null });
+    }
+    return out.sort((a, b) => String(a.name ?? "~").localeCompare(String(b.name ?? "~")) || a.tip_id.localeCompare(b.tip_id)).slice(0, 3);
   }
 
   function resolve(tipId) {

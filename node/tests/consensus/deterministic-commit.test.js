@@ -12,6 +12,8 @@
 "use strict";
 
 const path = require("path");
+// Fast stand-in signatures (tests/helpers/fast-crypto.js): the consensus logic is what is under test.
+jest.mock("../../../shared/crypto", () => require("../helpers/fast-crypto")(jest.requireActual("../../../shared/crypto")));
 const SHARED = path.resolve(__dirname, "../../../shared");
 const SRC = path.resolve(__dirname, "../../src");
 const { initCrypto } = require(path.join(SHARED, "crypto"));
@@ -22,6 +24,10 @@ const det = require(path.join(SRC, "consensus", "deterministic-commit"));
 const { thresholds } = require(path.join(SHARED, "quorum"));
 
 const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
+// Every node logs every round: keep it out of jest's console buffer (a full
+// run otherwise holds gigabytes of log lines).
+beforeAll(() => { for (const m of ["log", "info", "warn", "error", "debug"]) jest.spyOn(console, m).mockImplementation(() => { }); });
+afterAll(() => { jest.restoreAllMocks(); });
 let saved;
 beforeAll(async () => { await initCrypto(); await loadTypes(); saved = process.env[ENV]; });
 afterAll(() => { if (saved === undefined) delete process.env[ENV]; else process.env[ENV] = saved; });
@@ -62,7 +68,8 @@ function rowsFrom(node, R) {
 async function runScenario(seed, { rounds = 70, activation = 15 } = {}) {
   process.env[ENV] = String(activation);
   const rand = rng(seed);
-  const cluster = createInProcessCluster({ nodeCount: 6 });
+  // Today's clock: the sealed-record requeue in force on the network is in force here.
+  const cluster = createInProcessCluster({ nodeCount: 6, startMs: Date.UTC(2026, 11, 20, 12, 0, 0) });
   const submitted = [];
   try {
     for (let t = 0; t < rounds; t++) {
@@ -77,9 +84,13 @@ async function runScenario(seed, { rounds = 70, activation = 15 } = {}) {
       if (rand() < 0.5) submitted.push(cluster.nodes[Math.floor(rand() * 6)].submitTx());
       await cluster.tickRound();
     }
-    // Heal and let everything settle.
+    // Heal and let everything settle: long enough for the sealed-record
+    // requeue (30 rounds) and its commit. From the activation a batch names
+    // its parents when it is made, so a certificate that lands two rounds
+    // late (delays here go up to two rounds) can be left out of every later
+    // parent set; its records then commit through the requeue.
     for (let a = 0; a < 6; a++) for (let b = 0; b < 6; b++) if (a !== b) cluster.setDelay(a, b, 0);
-    await cluster.tickRounds(25);
+    await cluster.tickRounds(45);
     return { cluster, submitted };
   } catch (e) {
     cluster.stop();
@@ -108,7 +119,7 @@ describe("deterministic commit across the activation", () => {
       for (const n of cluster.nodes.slice(1)) expect(applied(n)).toEqual(ref);
       for (const line of ref) {
         const [wave, , index] = line.split("|");
-        expect(Number(index)).toBe(Number(wave));           // anchors numbered by wave
+        expect(Number(index)).toBe(Number(wave) + 1);       // anchors numbered by wave (from 1)
       }
       // Commit rows (written when an anchor applies accepted records) agree too.
       const upto = 2 * lastWave + 2;

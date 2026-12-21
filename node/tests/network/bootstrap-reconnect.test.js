@@ -227,7 +227,9 @@ describe("createBootstrapReconnect", () => {
       bootstrapPeers: ["/ip4/1.1.1.1/tcp/4001/p2p/peer-A"],
       authorizedPeers: new Map(),
       log: silentLog(),
-      intervalMs: 200,
+      // Keep the pending retry far outside this test's window, so a pause on a
+      // busy runner cannot fire it early and look like an extra dial.
+      intervalMs: 60_000,
     });
     r.start();
     await delay(20);

@@ -33,7 +33,10 @@ export function createIndex() {
     const fs = m.file_state; const grantees = fs ? [...new Set([...Object.keys(fs.owners ?? {}), ...Object.keys(fs.readers ?? {}), ...Object.keys(fs.editors ?? {})])].filter((x) => x !== m.owner) : [];
     const e = { owner: m.owner, bytes: chargeOf(m), state: m.state, expires_at: m.expires_at ?? 0, grantees };
     entry.set(id, e);
-    if (!byOwner.has(m.owner)) byOwner.set(m.owner, new Map()); byOwner.get(m.owner).set(id, e);
+    // An upload from a request link is not the owner's yet: it never counts toward their uploads
+    // at a time, their file count or their allowance at this place (SPEC section 22).
+    const ok = m.drop ? "drop|" + m.owner : m.owner;
+    if (!byOwner.has(ok)) byOwner.set(ok, new Map()); byOwner.get(ok).set(id, e);
     for (const t of grantees) { if (!byGrantee.has(t)) byGrantee.set(t, new Set()); byGrantee.get(t).add(id); }
   }
   return {
@@ -70,6 +73,7 @@ export function createFsStore(dataDir) {
     async putAccount(tipId, rec) { await atomicWrite(p("accounts", acctFile(tipId)), JSON.stringify(rec)); },
     async getTombstone(id) { try { return JSON.parse(await readFile(p("tombstones", safeId(id) + ".json"), "utf8")); } catch { return null; } },
     async putTombstone(id, t) { await atomicWrite(p("tombstones", safeId(id) + ".json"), JSON.stringify(t)); },
+    async deleteTombstone(id) { await rm(p("tombstones", safeId(id) + ".json"), { force: true }); },
     async usedBytes(tipId) { return this.ownerObjects(tipId).reduce((a, e) => a + e.bytes, 0); },
     async exists(id) { try { await stat(p("objects", safeId(id), "meta.json")); return true; } catch { return false; } },
   };

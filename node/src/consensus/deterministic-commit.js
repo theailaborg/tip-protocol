@@ -40,4 +40,17 @@ function activationWave() {
   return a === NEVER ? Infinity : (a - 1) / 2;
 }
 
-module.exports = { activationRound, activeAtRound, activationWave, NEVER };
+/**
+ * May the rule decide wave `w` yet? A rotation takes effect at least
+ * ROTATION_ACTIVATION_LEAD_ROUNDS after the anchor that commits it
+ * (business-rules), so every committee wave w reads (rounds 2w to 2w + 2) is
+ * fixed once its vote round is within LEAD rounds of the last applied
+ * anchor. Rotations committed under the old rule are applied before the
+ * activation, so the round before it counts as applied.
+ */
+function canDecideWave(w, lastCommittedRound) {
+  const lead = require("../../../shared/protocol-constants").CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS;
+  return 2 * w + 2 <= Math.max(Number(lastCommittedRound) || 0, activationRound() - 1) + lead;
+}
+
+module.exports = { activationRound, activeAtRound, activationWave, canDecideWave, NEVER };

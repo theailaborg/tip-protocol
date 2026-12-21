@@ -1,6 +1,6 @@
 # Runbook for TIP Vault on a TIP node machine
 
-This folder runs TIP Vault in its own containers on the same machine as a TIP node. That placement is a founder decision of 2026-12-14. Each machine runs one vault place (copy 1). A second place (copy 2) can be switched on and off. One machine also runs the control services, which are the audit service and the key log.
+This folder runs TIP Vault in its own containers on the same machine as a TIP node. Each machine runs one vault place (copy 1). A second place (copy 2) can be switched on and off. One machine also runs the control services, which are the audit service and the key log.
 
 The node always comes first. Every rule below exists so the vault can be turned off, throttled or removed without touching the node, and so the vault can never read the node's keys or fill the node's disk.
 
@@ -109,9 +109,11 @@ Step 9. Run `./preflight.sh` and keep the output with the change record.
 
 ## Rollback
 
-1. Set `VAULT_IMAGE=tip-vault:rollback` in `.env`, or the exact older tag.
-2. Run `./install.sh --skip-build`.
-3. If the upgrade changed the stored data format, the release notes say so and say how to roll back. Never roll back over such a change without them.
+1. If the audit service ran a release with the SQLite store (SPEC section 17) and the older release keeps JSON files, write the JSON files first: `docker stop tip-vault-audit`, then `docker compose -f docker-compose.node-control.yml run --rm --no-deps vault-audit node coordinator/export-legacy.js /data`. It prints how many file records it wrote.
+2. Set `VAULT_IMAGE=tip-vault:rollback` in `.env`, or the exact older tag.
+3. Run `./install.sh --skip-build`.
+4. A place rolled back below 0.8.0 keeps any uploads from request links (SPEC section 22) in quarantine but can no longer serve, sweep or delete them, and the audit service stops sending uploads there. Upgrade it again within 14 days so they are served or swept; meanwhile they count toward nothing the owner pays for.
+5. If the upgrade changed the stored data format, the release notes say so and say how to roll back. Never roll back over such a change without them.
 
 ## If the node slows down
 

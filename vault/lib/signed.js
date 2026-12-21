@@ -19,7 +19,15 @@ export const witnessSig = make("tip-vault-witness", CTX.witness);    // outside 
 export const selfLock = make("tip-vault-self-lock", CTX.selfLock);   // reader or co-owner: its own symmetric lock
 export const change = make("tip-vault-change", CTX.change);          // an owner: one change to a file's history
 export const seqSig = make("tip-vault-seq", CTX.seq);                // audit service: puts a change in order
+export const resourceChange = make("tip-vault-resource-change", CTX.resourceChange); // an owner: one change to a folder or logical file
+export const resourceSeq = make("tip-vault-resource-seq", CTX.resourceSeq);           // audit service: puts a resource change in order
 export const allowance = make("tip-vault-allowance", CTX.allowance);  // audit service: what one account may store
+export const uploadTicket = make("tip-vault-upload-ticket", CTX.uploadTicket); // audit service: one file's first copy, at one place
+export const linkStatement = make("tip-vault-link", CTX.linkStatement); // a creator: makes or revokes a share link (SPEC section 20)
+export const linkPass = make("tip-vault-link-pass", CTX.linkPass);       // audit service: one place serves one file to a link holder, briefly
+export const dropRequest = make("tip-vault-drop-request", CTX.dropRequest); // a person: asks for files through a request link (SPEC section 22)
+export const dropPass = make("tip-vault-drop-pass", CTX.dropPass);       // audit service: one place takes one upload from a request link, briefly
+export const comment = make("tip-vault-comment", CTX.comment);            // a person who can open a file: adds or removes a comment on it (SPEC section 23)
 export const serviceDelete = make("tip-vault-service-delete", CTX.serviceDelete); // audit service: countersigns a billing deletion per file
 export const deletionReceipt = make("tip-vault-deletion-receipt", CTX.deletionReceipt); // audit service: tells an owner what was deleted
 
