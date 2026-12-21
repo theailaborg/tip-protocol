@@ -954,6 +954,14 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     // dedupes on rotation_number.
     if (!forceLeader && proposer.nodeId !== leader) return;
 
+    // None in the 2 x LEAD rounds before the deterministic-commit activation: committed on either side
+    // of it, a rotation would meet two lead rules (business-rules refuses one taking effect there too).
+    const holdLead = CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS;
+    if (!activeAtRound(boundaryRound) && activeAtRound(boundaryRound + 2 * holdLead)) {
+      log.info(`Rotation not proposed at round ${boundaryRound}: within ${2 * holdLead} rounds before the deterministic-commit activation`);
+      return;
+    }
+
     const latest = dag.getLatestRotation();
     if (!latest) return;  // initDAG bootstrap should've written rotation 0; defensive
 

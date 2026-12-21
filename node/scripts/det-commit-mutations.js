@@ -39,6 +39,7 @@ const UNIT = [
   "tests/consensus/certificate-parents-bound",
   "tests/consensus/cert-gate",
   "tests/consensus/sealed-unreachable-requeue",
+  "tests/consensus/bullshark-rotation-proposer",
 ];
 const SCEN = "tests/consensus/deterministic-commit-scenarios";
 const MIXED = "tests/consensus/deterministic-commit-versions";
@@ -122,6 +123,10 @@ const MUTATIONS = [
     "    if (_pendingAnchorCommit && !_pendingAnchorCommit.det) return;\n", "\n"],
   ["snapshot-anchor-time-off", "a snapshot install ignores the server's lifted anchor time", B,
     "              Number.isSafeInteger(lastAnchorTs) ? lastAnchorTs : 0,\n", "\n"],
+  ["rotation-hold-proposer-off", "a rotation is proposed in the 2 x LEAD rounds before the activation", B,
+    "    if (!activeAtRound(boundaryRound) && activeAtRound(boundaryRound + 2 * holdLead)) {", "    if (false) {"],
+  ["rotation-hold-rule-off", "a rotation taking effect around the activation is accepted", "node/src/validators/business-rules.js",
+    "    && effective_round >= detActivation - _rotationLead() && effective_round < detActivation + 2 * _rotationLead()) {", "    && false) {"],
   ["window-scan-stop", "the window scan stops at the newest direct anchor whose chain fails", "node/src/consensus/shadow-decide.js",
     "if (!gate(anchor.hash, w)) { _metrics.shadow_undecided_waits++; continue; }", "if (!gate(anchor.hash, w)) { _metrics.shadow_undecided_waits++; return \"wait\"; }"],
   ["acker-no-hold", "an acker signs a batch whose parents it does not hold", N, "      if (pc.missing) {\n        _parkBatchForParents(batch, data, pc.missing);\n        return;\n      }", "      if (false) {\n        _parkBatchForParents(batch, data, pc.missing);\n        return;\n      }"],

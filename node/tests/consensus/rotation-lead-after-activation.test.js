@@ -46,4 +46,18 @@ describe("rotation lead after the activation", () => {
     process.env[ENV] = "2001";
     expect(rules.canCommitteeRotation(dag, tx(1002), { commitRound: 1001 }).valid).toBe(true);
   });
+
+  test("no rotation takes effect in the hold around the activation, judged on the record alone", () => {
+    process.env[ENV] = "1001";
+    const refused = (eff, commitRound) => rules.canCommitteeRotation(dag, tx(eff), { commitRound }).valid === false;
+    expect(refused(1001 - LEAD, 10)).toBe(true);
+    expect(refused(1001 + 2 * LEAD - 1, 10)).toBe(true);
+    expect(rules.canCommitteeRotation(dag, tx(1001 - LEAD), { commitRound: 10 }).error.message).toMatch(/rotation hold/);
+    expect(refused(1001 - LEAD - 1, 10)).toBe(false);
+    expect(refused(1001 + 2 * LEAD, 1001 + LEAD)).toBe(false);
+  });
+
+  test("with no activation set there is no hold (old rule unchanged)", () => {
+    expect(rules.canCommitteeRotation(dag, tx(1001), { commitRound: 10 }).valid).toBe(true);
+  });
 });

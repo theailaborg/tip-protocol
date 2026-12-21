@@ -406,8 +406,16 @@ async function runScenario(name, o = {}) {
   });
 
   const LEAD = CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS;
+  // Rotation schedule. None takes effect in the hold [R - LEAD, R + 2 x LEAD): one proposed before R
+  // and taking effect past it is refused alike everywhere. Past R the proposer's lead is 2 x LEAD.
+  const RS = {
+    heldAt: R - 30, heldEff: R + 9,
+    firstAt: R + 20, firstEff: R + 20 + 2 * LEAD,
+    closeAt: R + 20 + LEAD + 40, closeEff: R + 20 + 2 * LEAD + 20,
+    secondAt: R + 20 + LEAD + 80, secondEff: R + 20 + 2 * LEAD + 110,
+  };
   let rounds = R + past;
-  if (rotation) rounds = Math.max(rounds, R + 40 + LEAD + 90);
+  if (rotation) rounds = Math.max(rounds, RS.secondEff + 30);
 
   const down = new Set();          // honest nodes currently cut off or stopped
   const excluded = new Set();      // nodes not held to the checks (crashed, Byzantine)
@@ -448,7 +456,7 @@ async function runScenario(name, o = {}) {
 
   const cutFrom = R + 10, cutTo = R + 50;
   const perRound = name === "heavy" ? 25 : 2;
-  const rot = { first: null, tooClose: null, second: null };
+  const rot = { held: null, first: null, tooClose: null, second: null };
 
   // Events fire on DAG rounds (the newest round a live honest node is at), not on ticks.
   // Records a node held in its own uncertified batch when its process
@@ -536,22 +544,23 @@ async function runScenario(name, o = {}) {
       }
       if (rotation) {
         const live = [...Array(N - 1).keys()];
-        if (at("rot1", R - 30)) {
-          // Committed under the old rule, takes effect on a vote round past the activation.
-          rot.first = rotationTx(cluster, live, { rotation_number: 1, effective_round: R + 9, members: [...Array(N - 2).keys(), N - 1] });
+        const swapIn = [...Array(N - 2).keys(), N - 1];
+        if (at("rotheld", RS.heldAt)) {
+          // Proposed under the old rule, takes effect past the activation: in the hold, refused alike.
+          rot.held = rotationTx(cluster, live, { rotation_number: 1, effective_round: RS.heldEff, members: swapIn });
+          for (const n of cluster.nodes) n.mempool.add(JSON.parse(JSON.stringify(rot.held)));
+        }
+        if (at("rot1", RS.firstAt)) {
+          rot.first = rotationTx(cluster, live, { rotation_number: 1, effective_round: RS.firstEff, members: swapIn });
           for (const n of cluster.nodes) n.mempool.add(JSON.parse(JSON.stringify(rot.first)));
         }
-        if (at("rot2close", R + 20)) {
+        if (at("rot2close", RS.closeAt)) {
           // Too close to its commit round: refused on every node alike.
-          const members = [...Array(N - 1).keys()];
-          const signers = [...Array(N - 2).keys(), N - 1];
-          rot.tooClose = rotationTx(cluster, signers, { rotation_number: 2, effective_round: R + 70, members });
+          rot.tooClose = rotationTx(cluster, swapIn, { rotation_number: 2, effective_round: RS.closeEff, members: live });
           for (const n of cluster.nodes) n.mempool.add(JSON.parse(JSON.stringify(rot.tooClose)));
         }
-        if (at("rot2", R + 40)) {
-          const members = [...Array(N - 1).keys()];
-          const signers = [...Array(N - 2).keys(), N - 1];
-          rot.second = rotationTx(cluster, signers, { rotation_number: 2, effective_round: R + 40 + LEAD + 30, members });
+        if (at("rot2", RS.secondAt)) {
+          rot.second = rotationTx(cluster, swapIn, { rotation_number: 2, effective_round: RS.secondEff, members: live });
           for (const n of cluster.nodes) n.mempool.add(JSON.parse(JSON.stringify(rot.second)));
         }
       }
@@ -599,7 +608,7 @@ async function runScenario(name, o = {}) {
 
     const honest = [...Array(N).keys()].filter(i => !excluded.has(i));
     const H = honest.map(i => cluster.nodes[i]);
-    if (rotation) info.rot_ids = { first: rot.first && rot.first.tx_id, tooClose: rot.tooClose && rot.tooClose.tx_id, second: rot.second && rot.second.tx_id };
+    if (rotation) info.rot_ids = { held: rot.held && rot.held.tx_id, first: rot.first && rot.first.tx_id, tooClose: rot.tooClose && rot.tooClose.tx_id, second: rot.second && rot.second.tx_id };
     if (o.checks === false) return { name, seed, nodeCount: N, cluster, honest, progress, info };
 
     // ── anchors ──
@@ -762,11 +771,13 @@ async function runScenario(name, o = {}) {
       const rows = H.map(n => [1, 2].map(k => { const r = n.dag.getCommitteeRotation(k); return r ? `${k}@${r.effective_round}` : `${k}-`; }).join(","));
       info.rotations = rows[0];
       if (new Set(rows).size !== 1) fail("rotation", rows);
-      if (!rows[0].includes(`1@${R + 9}`)) fail("rotation", `first rotation not in force: ${rows[0]}`);
-      if (!rows[0].includes(`2@${R + 40 + LEAD + 30}`)) fail("rotation", `second rotation not in force: ${rows[0]}`);
+      if (!rows[0].includes(`1@${RS.firstEff}`)) fail("rotation", `first rotation not in force: ${rows[0]}`);
+      if (!rows[0].includes(`2@${RS.secondEff}`)) fail("rotation", `second rotation not in force: ${rows[0]}`);
+      info.held_refused = cluster.commitHandlerRejections.has(rot.held.tx_id);
+      if (!info.held_refused) fail("rotation", "the rotation taking effect in the hold was not refused");
       info.too_close_refused = cluster.commitHandlerRejections.has(rot.tooClose.tx_id);
       if (!info.too_close_refused) fail("rotation", "the too-close rotation was not refused");
-      const comm = H.map(n => [R + 8, R + 9, R + 40 + LEAD + 30].map(r => n.getCommittee(r).map(x => x.slice(-2)).join("")).join("/"));
+      const comm = H.map(n => [RS.firstEff - 1, RS.firstEff, RS.secondEff].map(r => n.getCommittee(r).map(x => x.slice(-2)).join("")).join("/"));
       info.committees = comm[0];
       if (new Set(comm).size !== 1) fail("rotation", comm);
     }

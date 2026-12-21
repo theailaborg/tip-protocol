@@ -33,6 +33,7 @@
 
 // Lazy: consensus modules load after the validators in some entry points.
 function _detActiveAtRound(r) { return require("../consensus/deterministic-commit").activeAtRound(r); }
+function _detActivationRound() { return require("../consensus/deterministic-commit").activationRound(); }
 function _rotationLead() { return require("../../../shared/protocol-constants").CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS; }
 
 const {
@@ -860,6 +861,13 @@ function canCommitteeRotation(dag, { rotation_number, effective_round, new_commi
   }
   if (latest && effective_round <= latest.effective_round) {
     return fail(409, `effective_round ${effective_round} not > prev rotation's ${latest.effective_round}`);
+  }
+  // No rotation takes effect around the deterministic-commit activation R*: one proposed in the
+  // 2 x LEAD rounds before it could commit under either rule. Judged on the record alone.
+  const detActivation = _detActivationRound();
+  if (Number.isSafeInteger(detActivation) && detActivation < Number.MAX_SAFE_INTEGER
+    && effective_round >= detActivation - _rotationLead() && effective_round < detActivation + 2 * _rotationLead()) {
+    return fail(409, `effective_round ${effective_round} falls in the rotation hold around the deterministic-commit activation round ${detActivation}`);
   }
   // Future-activation gate: a rotation must commit BEFORE its activation
   // round so every node applies it to committee_history ahead of time. A
