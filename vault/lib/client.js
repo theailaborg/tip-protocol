@@ -39,15 +39,18 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   // allowance: the account's signed allowance statement from the audit service
   // (GET /v1/coord/allowance), which the place checks before it takes the file (SPEC section 16).
   // getTicket(objectId): the audit service's upload ticket for this file at this place
-  // (POST /v1/coord/ticket, SPEC section 16a), needed where places require one.
+  // (POST /v1/coord/ticket, SPEC section 16a), needed where places require one. It may also
+  // return { ticket, allowance } (uploadTicket's answer): an editor adding to someone's shared
+  // folder then uploads against the folder owner's allowance, which the ticket names as payer.
   async function upload({ place, slot = 0, length, readData, recipients, meta, thumb, onProgress, places = [], allowance = null, getTicket = null, now = Date.now() }) {
     const { header, ctx, plan: p } = await F.createFile(length, recipients, { owner: tipId });
     try {
       const id = await F.objectId(header);
       const sealer = await F.placeSealer(await F.placeKeyRaw(ctx, slot));
       const record = await F.sealRecord(ctx, meta ?? {});
-      const ticket = getTicket ? await getTicket(id) : null;
-      await call(place, "POST", "/v1/vault/objects", { object_id: id, header, record, slot, n: p.n, stored_len: p.storedLen, places, ...(allowance ? { allowance } : {}), ...(ticket ? { ticket } : {}) });
+      const got = getTicket ? await getTicket(id) : null;
+      const ticket = got?.ticket ?? got, al = got?.ticket ? (got.allowance ?? null) : allowance;
+      await call(place, "POST", "/v1/vault/objects", { object_id: id, header, record, slot, n: p.n, stored_len: p.storedLen, places, ...(al ? { allowance: al } : {}), ...(ticket ? { ticket } : {}) });
       // One pass: lock, seal for this place, hash, send, drop. Memory stays at one segment
       // plus 32 bytes per 64 KiB, so a 25 GB file never sits in memory.
       const unsealedLeaves = createLeafBuilder(), storedLeaves = createLeafBuilder(), table = new Uint8Array(32 * p.n);
@@ -811,6 +814,13 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   }
   const links = async ({ coord, id }) => (await call(coord, "GET", `/v1/coord/links?object_id=${encodeURIComponent(id)}`)).links;
   const ticket = async ({ coord, id, placeId }) => (await call(coord, "POST", "/v1/coord/ticket", { object_id: id, place_id: placeId })).ticket;
+  // An upload ticket for a file going into a folder (SPEC sections 16a and 19). For an editor of
+  // the shared folder it sits in: { ticket, payer, allowance }, the folder's owner paying; pass it
+  // whole from upload's getTicket. Otherwise { ticket }. bytes: the file's size, so a folder
+  // owner without room refuses it before the upload.
+  const uploadTicket = async ({ coord, id, placeId, folderId = null, bytes = null }) => call(coord, "POST", "/v1/coord/ticket", { object_id: id, place_id: placeId, ...(folderId ? { folder_id: folderId } : {}), ...(Number.isSafeInteger(bytes) ? { bytes } : {}) });
+  // A shared folder's owner deletes a file an editor added that is billed to them.
+  const payerDelete = async ({ coord, id }) => (await call(coord, "POST", `/v1/coord/objects/${id}/payer-delete`, {})).results;
   // Link a CTID made for this file on the TIP network (media_id is SHAKE-256 of the file).
   const linkCtid = ({ coord, id, ctid, mediaId, as = null }) => propose({ coord, id, as, ops: [{ op: "ctid", ctid, media_id: mediaId }] });
   const unlinkCtid = ({ coord, id, ctid, as = null }) => propose({ coord, id, as, ops: [{ op: "ctid-unlink", ctid }], retries: 0 });
@@ -876,7 +886,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   const sharing = (coord) => call(coord, "GET", "/v1/coord/sharing");
   const setSharing = (coord, change) => call(coord, "POST", "/v1/coord/sharing", change);
 
-  return { call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, trash, askTrash, restore, askRestore, cancelRestore, ticket, createFolder, createFileEntry, itemName, renameItem, moveItem, addVersion, selectVersion, trashItem, restoreItem, children, spaceChanges, itemHistory, restorePlan, applyRestorePlan, shareFolder, inviteMember, setMemberRole, removeMember, rotateScopeKey, stopSharing, acceptFolder, leaveFolder, scopeWrap, scopes, allScopes, scopeItems, scopeKeyOf, memberScopeKey, scopeRing, itemKeyOf, scopedName, settleScope, settleAll, settleFile, createLink, revokeLink, links, addComment, removeComment, comments, commentCounts, createDropRequest, revokeDropRequest, dropRequests, waitingDrops, settleDrop, openDrop, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
+  return { uploadTicket, payerDelete, call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, trash, askTrash, restore, askRestore, cancelRestore, ticket, createFolder, createFileEntry, itemName, renameItem, moveItem, addVersion, selectVersion, trashItem, restoreItem, children, spaceChanges, itemHistory, restorePlan, applyRestorePlan, shareFolder, inviteMember, setMemberRole, removeMember, rotateScopeKey, stopSharing, acceptFolder, leaveFolder, scopeWrap, scopes, allScopes, scopeItems, scopeKeyOf, memberScopeKey, scopeRing, itemKeyOf, scopedName, settleScope, settleAll, settleFile, createLink, revokeLink, links, addComment, removeComment, comments, commentCounts, createDropRequest, revokeDropRequest, dropRequests, waitingDrops, settleDrop, openDrop, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
 }
 
 // A settle watermark store kept in a Storage (localStorage), one entry per person and shared

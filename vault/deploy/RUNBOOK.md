@@ -113,7 +113,8 @@ Step 9. Run `./preflight.sh` and keep the output with the change record.
 2. Set `VAULT_IMAGE=tip-vault:rollback` in `.env`, or the exact older tag.
 3. Run `./install.sh --skip-build`.
 4. A place rolled back below 0.8.0 keeps any uploads from request links (SPEC section 22) in quarantine but can no longer serve, sweep or delete them, and the audit service stops sending uploads there. Upgrade it again within 14 days so they are served or swept; meanwhile they count toward nothing the owner pays for.
-5. If the upgrade changed the stored data format, the release notes say so and say how to roll back. Never roll back over such a change without them.
+5. A place rolled back below 0.9.0 still holds files an editor added to someone's shared folder (SPEC section 19), but counts them toward the editor again, cannot delete them for the folder owner's deletion order or the owner's own deletion, and the audit service stops sending such files there. Upgrade it again before a deletion order for a folder owner is carried out.
+6. If the upgrade changed the stored data format, the release notes say so and say how to roll back. Never roll back over such a change without them.
 
 ## If the node slows down
 

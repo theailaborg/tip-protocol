@@ -131,13 +131,18 @@ export function openRepo(dir) {
   // Shared folders (SPEC section 19): each item names the shared folder it sits in, if any.
   if (!db.prepare("PRAGMA table_info(resources)").all().some((c) => c.name === "scope")) db.exec("ALTER TABLE resources ADD COLUMN scope TEXT");
   db.exec("CREATE INDEX IF NOT EXISTS resources_scope ON resources (scope, space_seq) WHERE scope IS NOT NULL");
+  // A file billed to someone other than its creator (an editor's file in a shared folder, SPEC
+  // section 19) names its payer, so the payer's billing reaches it.
+  if (!db.prepare("PRAGMA table_info(objects)").all().some((c) => c.name === "payer")) db.exec("ALTER TABLE objects ADD COLUMN payer TEXT");
+  db.exec("CREATE INDEX IF NOT EXISTS objects_payer ON objects (payer, tombstoned) WHERE payer IS NOT NULL");
   // Items made inside a shared folder by an earlier release (after a rollback) lack the column:
   // give each the shared folder of its parent, level by level.
   for (let i = 0; i < 70; i++) if (!db.prepare("UPDATE resources SET scope = (SELECT p.scope FROM resources p WHERE p.kind = 'folder' AND p.id = resources.parent) WHERE scope IS NULL AND parent IS NOT NULL AND EXISTS (SELECT 1 FROM resources p WHERE p.kind = 'folder' AND p.id = resources.parent AND p.scope IS NOT NULL)").run().changes) break;
   const q = (sql) => db.prepare(sql);
   const st = {
     objGet: q("SELECT json FROM objects WHERE object_id = ?"),
-    objPut: q("INSERT INTO objects (object_id, owner, tombstoned, trash_until, json) VALUES (?, ?, ?, ?, ?) ON CONFLICT (object_id) DO UPDATE SET owner = excluded.owner, tombstoned = excluded.tombstoned, trash_until = excluded.trash_until, json = excluded.json"),
+    objPut: q("INSERT INTO objects (object_id, owner, tombstoned, trash_until, json, payer) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (object_id) DO UPDATE SET owner = excluded.owner, tombstoned = excluded.tombstoned, trash_until = excluded.trash_until, json = excluded.json, payer = excluded.payer"),
+    objByPayer: q("SELECT json FROM objects WHERE payer = ? AND tombstoned = 0 AND object_id > ? ORDER BY object_id LIMIT ?"),
     objPage: q("SELECT object_id FROM objects WHERE object_id > ? ORDER BY object_id LIMIT ?"),
     objByOwner: q("SELECT json FROM objects WHERE owner = ? AND tombstoned = 0 AND object_id > ? ORDER BY object_id LIMIT ?"),
     objTrashDue: q("SELECT object_id FROM objects WHERE trash_until IS NOT NULL AND trash_until <= ? AND tombstoned = 0 ORDER BY trash_until LIMIT ?"),
@@ -201,7 +206,7 @@ export function openRepo(dir) {
     kvPut: q("INSERT INTO kv (k, json) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET json = excluded.json"),
   };
   const tx = (fn) => { db.exec("BEGIN IMMEDIATE"); try { const r = fn(); db.exec("COMMIT"); return r; } catch (e) { db.exec("ROLLBACK"); throw e; } };
-  const objectRow = (o) => [o.object_id, o.owner, o.tombstoned ? 1 : 0, !o.tombstoned && Number.isSafeInteger(o.state?.trash?.until) ? o.state.trash.until : null, JSON.stringify(o)];
+  const objectRow = (o) => [o.object_id, o.owner, o.tombstoned ? 1 : 0, !o.tombstoned && Number.isSafeInteger(o.state?.trash?.until) ? o.state.trash.until : null, JSON.stringify(o), o.payer && o.payer !== o.owner ? o.payer : null];
 
   const repo = {
     db,
@@ -213,6 +218,8 @@ export function openRepo(dir) {
       *pages(limit = 1000) { let after = ""; for (;;) { const ids = st.objPage.all(after, limit).map((r) => r.object_id); if (!ids.length) return; yield ids; after = ids[ids.length - 1]; } },
       // Live files an account created, in pages (billing notices and orders).
       *byOwner(owner, limit = 500) { let after = ""; for (;;) { const rows = st.objByOwner.all(owner, after, limit).map((r) => JSON.parse(r.json)); if (!rows.length) return; yield rows; after = rows[rows.length - 1].object_id; } },
+      // Live files billed to an account that another person created (SPEC section 19), in pages.
+      *byPayer(payer, limit = 500) { let after = ""; for (;;) { const rows = st.objByPayer.all(payer, after, limit).map((r) => JSON.parse(r.json)); if (!rows.length) return; yield rows; after = rows[rows.length - 1].object_id; } },
       trashDue(t, limit = 500) { return st.objTrashDue.all(t, limit).map((r) => r.object_id); },
       count() { return st.objCount.get().n; },
     },

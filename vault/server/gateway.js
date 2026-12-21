@@ -19,7 +19,7 @@ import { join as joinPath } from "node:path";
 import { makeEntryVerifier } from "../lib/history.js";
 import { asRing } from "../lib/rotation.js";
 import { chargeOf } from "./store-fs.js";
-import { allowance as ALLOW, serviceDelete as SDEL, linkPass as LINKPASS, dropPass as DROPPASS } from "../lib/signed.js";
+import { allowance as ALLOW, serviceDelete as SDEL, linkPass as LINKPASS, dropPass as DROPPASS, payerDelete as PAYDEL } from "../lib/signed.js";
 import { headerCore } from "../lib/format.js";
 import { verifyStd, sha256hex, keyBytes } from "../lib/vpsig.js";
 import { CTX } from "../lib/pq.js";
@@ -27,9 +27,9 @@ import { AUDIT_BLOCK, createLeafBuilder, levelsFromLeaves, rootOf, prove, segmen
 
 // What this place's history rules accept, so the audit service never sends a change an older
 // place would refuse and stall on (review 2026-12-17, finding 4).
-export const PLACE_FEATURES = ["self-leave", "trash", "upload-ticket", "link-pass", "drop-pass"];
+export const PLACE_FEATURES = ["self-leave", "trash", "upload-ticket", "link-pass", "drop-pass", "payer-ticket"];
 
-export const VERSION = "0.8.0";
+export const VERSION = "0.9.0";
 const HTTPError = (status, message) => Object.assign(new Error(message), { status });
 const isStr = (x, max = 4096) => typeof x === "string" && x.length <= max;
 export const TIP_ID_RE = /^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/;
@@ -412,10 +412,17 @@ export async function createGateway(cfg) {
       // The first copy of a file comes from its owner's device only with the audit service's
       // ticket for this file at this place, one ticket per file. Every other copy is made by the
       // audit service, which keeps a file in at most the places its account allows (SPEC 16a).
-      if (!a.service && (cfg.requireTicket ?? false)) {
+      // A ticket that names a payer (an editor adding to someone's shared folder, SPEC section
+      // 19) is checked whatever the switch: the file then counts toward the payer's allowance here.
+      let payer = null;
+      if (!a.service && ((cfg.requireTicket ?? false) || b.ticket?.body?.payer != null)) {
         const tk = b.ticket, tb = tk?.body;
         if (!tb || tb.t !== "tip-vault-upload-ticket" || tb.v !== 1 || tb.object_id !== id || tb.place_id !== placeId || tb.owner !== owner || !Number.isSafeInteger(tb.expires_at) || tb.expires_at < now() || !Number.isSafeInteger(tb.issued_at) || tb.issued_at > now() + MAX_SKEW_MS || !auditPub || !auditPub.verifyAt([tb.issued_at], (pub) => TICKET.verify(tk, pub))) throw HTTPError(403, "Ask your vault for an upload ticket for this file, then upload again.");
+        if (tb.payer != null) { if (!TIP_ID_RE.test(tb.payer) || tb.payer === owner) throw HTTPError(403, "Ask your vault for an upload ticket for this file, then upload again."); payer = tb.payer; }
       }
+      // A copy the audit service makes carries the payer it keeps for the file.
+      if (a.service && b.payer != null) { if (!TIP_ID_RE.test(b.payer) || b.payer === owner) throw HTTPError(400, "Bad payer."); payer = b.payer; }
+      const billed = payer ?? owner;
       const existing = await store.getMeta(id);
       if (existing && (existing.owner !== owner || existing.drop)) throw HTTPError(409, "This object id is taken.");
       if (existing && existing.state === "stored") return json(res, 200, { ok: true, state: "stored" });
@@ -425,11 +432,12 @@ export async function createGateway(cfg) {
       try {
         const mine = store.ownerObjects(owner);
         if (mine.length >= maxObjects) throw HTTPError(413, "You have reached the number of files this place keeps for one person.");
-        const used = await store.usedBytes(owner), adding = stored_len + (record.ct?.length ?? 0) + OBJECT_OVERHEAD;
+        // Bytes count toward whoever pays for them here: their own files and files billed to them.
+        const used = await store.usedBytes(billed), adding = stored_len + (record.ct?.length ?? 0) + OBJECT_OVERHEAD;
         // The account's allowance from the audit service (SPEC section 16). A held account is
         // read-only: no new files, while open, download and delete keep working. Copies the
-        // audit service makes of existing files are not new files.
-        const al = await allowanceFor(owner, a.service ? null : (b.allowance ?? null));
+        // audit service makes of existing files are not new files. With a payer, the payer's.
+        const al = await allowanceFor(billed, a.service ? null : (b.allowance ?? null));
         if (!al && cfg.requireAllowance && !a.service) throw HTTPError(403, "Ask your vault for a fresh storage allowance, then upload again.");
         if (al?.read_only && !a.service) throw HTTPError(403, "This vault is read-only while its storage bill is unpaid. Files still open, download and delete.");
         if (used + adding > (al ? al.max_bytes : defaultAllowance)) throw HTTPError(413, "This would go over your storage allowance.");
@@ -438,7 +446,7 @@ export async function createGateway(cfg) {
           const open = mine.filter((x) => x.state === "uploading" && x.expires_at > now()).length;
           if (open >= maxConcurrent) throw HTTPError(429, `You can upload ${maxConcurrent} files at a time. Wait for one to finish.`);
         }
-        await store.putMeta(id, { id, owner, header, header_hash: await headerHash(header), first_header: firstHeader, file_state: fileState, log, self_locks: selfLocks, receipt, owner_cert: ownerCert, record, slot, n, stored_len, places: Array.isArray(places) ? places.filter((x) => isStr(x, 64)).slice(0, 16) : [], state: "uploading", created_at: now(), expires_at: now() + uploadTtlMs , ...(!a.service && (cfg.requireTicket ?? false) ? { needs_registration: true, unregistered_until: now() + unregisteredTtlMs } : {})});
+        await store.putMeta(id, { id, owner, ...(payer ? { payer } : {}), header, header_hash: await headerHash(header), first_header: firstHeader, file_state: fileState, log, self_locks: selfLocks, receipt, owner_cert: ownerCert, record, slot, n, stored_len, places: Array.isArray(places) ? places.filter((x) => isStr(x, 64)).slice(0, 16) : [], state: "uploading", created_at: now(), expires_at: now() + uploadTtlMs , ...(!a.service && (cfg.requireTicket ?? false) ? { needs_registration: true, unregistered_until: now() + unregisteredTtlMs } : {})});
       } finally { release(); }
       return json(res, 201, { ok: true, state: "uploading" });
     }
@@ -503,7 +511,7 @@ export async function createGateway(cfg) {
         // (GET .../history returns them) to keep this answer small.
         const log = (mt.log ?? []).map(({ header: _h, ...e }) => e);
         const mySelfLock = a.service ? null : mt.self_locks?.[a.tipId] ?? null;
-        return json(res, 200, { object_id: id, owner: mt.owner, header: mt.header, header_hash: mt.header_hash, receipt: mt.receipt, owner_cert: mt.owner_cert, record: mt.record, slot: mt.slot, n: mt.n, stored_len: mt.stored_len, place_root: mt.place_root, places: mt.places, file: stateSummary(mt.file_state), seq: mt.file_state.seq, head: mt.file_state.head, log, self_lock: mySelfLock, ...(a.service ? { self_locks: mt.self_locks ?? {} } : {}), state: mt.state, created_at: mt.created_at, stored_at: mt.stored_at ?? null, has_thumb: !!(await store.getThumb(id)), legal_hold: !!mt.legal_hold, purge_after: mt.purge_after ?? null });
+        return json(res, 200, { object_id: id, owner: mt.owner, header: mt.header, header_hash: mt.header_hash, receipt: mt.receipt, owner_cert: mt.owner_cert, record: mt.record, slot: mt.slot, n: mt.n, stored_len: mt.stored_len, place_root: mt.place_root, places: mt.places, file: stateSummary(mt.file_state), seq: mt.file_state.seq, head: mt.file_state.head, log, self_lock: mySelfLock, ...(a.service ? { self_locks: mt.self_locks ?? {} } : {}), ...(mt.payer ? { payer: mt.payer } : {}), state: mt.state, created_at: mt.created_at, stored_at: mt.stored_at ?? null, has_thumb: !!(await store.getThumb(id)), legal_hold: !!mt.legal_hold, purge_after: mt.purge_after ?? null });
       }
       if (m === "GET" && seg[4] === "segments" && seg.length === 6) {
         const mt = await loadMeta(id); await mustRead(a, mt);
@@ -603,9 +611,21 @@ export async function createGateway(cfg) {
           if (!verifyStd(b.billing_order, billingPubs, CTX.billingDelete) || ob.t !== "tip-vault-billing-delete") throw HTTPError(403, "The deletion order is not signed by VP's billing key.");
           // A place deletes only for an order VP signed as live (dry_run: false; missing is dry).
           if (ob.dry_run !== false) throw HTTPError(403, "The deletion order is a dry run.");
-          if (ob.tip_id !== mt.owner || !Number.isSafeInteger(ob.hold_start) || !Number.isSafeInteger(ob.hold_end) || ob.hold_end - ob.hold_start < 90 * 86400e3 || ob.hold_end > now() + MAX_SKEW_MS) throw HTTPError(403, "The deletion order does not cover this file.");
-          if (sb?.t !== "tip-vault-service-delete" || sb.object_id !== id || sb.order_id !== ob.order_id || sb.tip_id !== mt.owner || sb.order_sha256 !== sha256hex(canon(ob)) || !Number.isSafeInteger(sb.at) || Math.abs(now() - sb.at) > MAX_SKEW_MS || !auditPub?.verifyAt([sb.at, now()], (pub) => SDEL.verify(sd, pub))) throw HTTPError(403, "The audit service did not countersign this deletion.");
+          // The account billed for the file here: its payer, else its creator.
+          const billedTo = mt.payer ?? mt.owner;
+          if (ob.tip_id !== billedTo || !Number.isSafeInteger(ob.hold_start) || !Number.isSafeInteger(ob.hold_end) || ob.hold_end - ob.hold_start < 90 * 86400e3 || ob.hold_end > now() + MAX_SKEW_MS) throw HTTPError(403, "The deletion order does not cover this file.");
+          if (sb?.t !== "tip-vault-service-delete" || sb.object_id !== id || sb.order_id !== ob.order_id || sb.tip_id !== billedTo || sb.order_sha256 !== sha256hex(canon(ob)) || !Number.isSafeInteger(sb.at) || Math.abs(now() - sb.at) > MAX_SKEW_MS || !auditPub?.verifyAt([sb.at, now()], (pub) => SDEL.verify(sd, pub))) throw HTTPError(403, "The audit service did not countersign this deletion.");
           await store.putTombstone(id, { billing: { order: b.billing_order, service_delete: sd }, at: now(), owner: mt.owner });
+          if (mt.state !== "deleted") { mt.state = "deleted"; mt.purge_after = now() + purgeDelayMs; await store.putMeta(id, mt); }
+          return json(res, 200, { ok: true, purge_after: mt.purge_after });
+        }
+        // A file billed to someone other than its creator (SPEC section 19), deleted by its payer
+        // through the audit service, which signs for this file and this payer.
+        if (b.payer_delete != null) {
+          if (!a.service) throw HTTPError(403, "Audit service only.");
+          const pd = b.payer_delete, pb = pd?.body;
+          if (pb?.t !== "tip-vault-payer-delete" || pb.v !== 1 || pb.object_id !== id || !mt.payer || pb.payer !== mt.payer || !Number.isSafeInteger(pb.at) || Math.abs(now() - pb.at) > MAX_SKEW_MS || !auditPub?.verifyAt([pb.at, now()], (pub) => PAYDEL.verify(pd, pub))) throw HTTPError(403, "The audit service did not sign this deletion for the file's payer.");
+          await store.putTombstone(id, { payer_delete: pd, at: now(), owner: mt.owner });
           if (mt.state !== "deleted") { mt.state = "deleted"; mt.purge_after = now() + purgeDelayMs; await store.putMeta(id, mt); }
           return json(res, 200, { ok: true, purge_after: mt.purge_after });
         }
