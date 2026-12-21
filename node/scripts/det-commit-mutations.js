@@ -109,6 +109,7 @@ const MUTATIONS = [
   ["acker-parents-off", "an acker signs a batch without checking its parents", N, "    if (parentsBoundAt(batch.round)) {\n      const pc = _batchParentsCheck(batch);", "    if (false) {\n      const pc = _batchParentsCheck(batch);"],
   ["acker-no-hold", "an acker signs a batch whose parents it does not hold", N, "      if (pc.missing) {\n        _parkBatchForParents(batch, data, pc.missing);\n        return;\n      }", "      if (false) {\n        _parkBatchForParents(batch, data, pc.missing);\n        return;\n      }"],
   ["restart-new-batch", "after a restart a node signs a new batch for the same round", N, "      if (kept) return _sendOwnBatch(kept, true);", "      if (false) return _sendOwnBatch(kept, true);"],
+  ["stale-seal", "a late ack seals the previous round's batch under the new round", N, "    if (parentsBoundAt(_currentRound) && _myBatch.round !== _currentRound) return;\n", "\n"],
   ["parent-wait-off", "no wait for a member still producing", N, "      if (_parentWaitRound !== _currentRound && _lateParentAuthors(_currentRound, parents).length > 0) {", "      if (false) {"],
 ];
 

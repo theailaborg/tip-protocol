@@ -1331,6 +1331,11 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // and crash in computeMedianTimestamp. Suppress at every entry point.
     if (!_canProduce()) return;
     if (_myCertificateCreated || !_myBatch) return;
+    // From the activation a batch is sealed only in its own round: after the
+    // round moved on without it, a late ack must not seal it under the new
+    // round's label (its hash names the old round and the old parents). Its
+    // records go back to the mempool when the next round begins.
+    if (parentsBoundAt(_currentRound) && _myBatch.round !== _currentRound) return;
 
     // Filter to committee-member acks only. Non-committee peers (late-
     // joiners, recently-rotated-out nodes) may also send acks for

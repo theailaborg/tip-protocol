@@ -365,6 +365,25 @@ describe("the proposer from the activation", () => {
     fx.narwhal.stop();
   });
 
+  test("a late ack for its batch after the round moved on seals nothing (no stale batch under the new round)", async () => {
+    const fx = build({ seedRounds: 4 });
+    fx.narwhal.start(); fx.narwhal.exitSyncMode(0);
+    await new Promise((r) => setTimeout(r, 30));
+    const b = fx.sent.batches.find((x) => x.author_node_id === SELF);
+    expect(b.round).toBe(5);
+    // The round completes on B, C and D without this node's certificate.
+    const p4 = fx.byRound.get(4).map((c) => c.hash);
+    for (const id of [B, C, D]) await fx.narwhal.handleIncomingCertificate(certBuf(mkCert(5, id, p4)));
+    expect(fx.narwhal.currentRound()).toBe(6);
+    expect(() => {
+      for (const id of [B, C]) fx.narwhal.handleIncomingAck(encode("BatchAck", serializeBatchAck(createBatchAck(b.hash, id, nowMs(), KP[id].privateKey))));
+    }).not.toThrow();
+    await flush();
+    expect(fx.dag.getCertificateByAuthorRound(SELF, 6)).toBeFalsy();
+    expect(fx.dag.getCertificateByAuthorRound(SELF, 5)).toBeFalsy();
+    fx.narwhal.stop();
+  });
+
   test("after a restart in the same round it sends the same batch again (peers that hold it refuse any other)", async () => {
     const fx = build({ seedRounds: 4 });
     fx.narwhal.start(); fx.narwhal.exitSyncMode(0);
