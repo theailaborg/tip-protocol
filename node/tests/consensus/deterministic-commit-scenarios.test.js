@@ -49,6 +49,12 @@ const out = process.env.DET_SWEEP_OUT || null;
 
 const cases = [];
 for (const name of names) for (const n of sizes) for (let s = from; s <= to; s++) cases.push([name, n, s]);
+// A far node in a 3-node committee: these seeds lost its records when its
+// unreachable certificates waited for the 30-round requeue (not in a sweep
+// that names its scenarios or node counts).
+if (!process.env.DET_SCENARIOS && !process.env.DET_NODES) {
+  for (const s of [1, 15, 17, 44]) cases.push(["far", 3, s]);
+}
 
 describe("deterministic commit under faults", () => {
   test.each(cases)("%s, %i nodes, seed %i", async (name, nodeCount, seed) => {

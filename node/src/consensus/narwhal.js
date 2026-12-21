@@ -78,6 +78,25 @@ function _requeueAfterRounds() { return Math.max(30, 6 * (CONSENSUS.VOTES_RETENT
 // Requeues per tx. After that the tx is left alone; if it never commits, the
 // cert GC sweep (bullshark) records it as sealed_never_committed.
 const SEALED_REQUEUE_MAX_ATTEMPTS = 3;
+// From the binding round a batch fixes its parents when it is made. A slow
+// node's certificate that lands after the others made their next batches is
+// named by none of them, and once the slow node skips a round its own next
+// certificate cannot name it either (parents are always round - 1), so no
+// anchor reaches it. Waiting 30 rounds and resending it in the slow node's
+// next certificate, which tends to land late in the same way, lost records
+// after three tries (far node, 3 nodes). So, from the binding round, an own
+// certificate is checked once, UNREACHABLE_CHECK_ROUNDS rounds after its
+// round: when no certificate of another committee member at the newest full
+// round reaches it through parent links, its open txs go back to the front
+// of the mempool at once, into this node's next batch. Every certificate
+// that carries them again is checked the same way, up to
+// UNREACHABLE_REQUEUE_MAX_ATTEMPTS requeues per tx. If a late certificate
+// still names the old one, the second copy is skipped at commit, as for the
+// 30-round requeue. A certificate found reached is left to the 30-round
+// requeue.
+const UNREACHABLE_CHECK_ROUNDS = 3;
+const UNREACHABLE_CHECK_MAX_SPAN = 64;
+const UNREACHABLE_REQUEUE_MAX_ATTEMPTS = 64;
 
 /**
  * Create the Narwhal data availability layer.
@@ -135,8 +154,9 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   // every round advance; txs still uncommitted after _requeueAfterRounds() go
   // back to the front of the mempool (see the constants above). Rebuilt from
   // the stored certificates at start, so a restart does not forget them.
-  const _sealedAwaiting = new Map();                // certHash → { round, txs }
+  const _sealedAwaiting = new Map();                // certHash → { round, txs, reachChecked? }
   const _requeueAttempts = new Map();               // txId → requeues so far
+  const _unreachableRequeues = new Map();           // txId → requeues after an unreachable certificate
 
   // CertificateWaiter: peer certs whose parent hashes aren't in our DAG yet.
   // Parked on receive, reprocessed when the missing parent lands. Guarantees
@@ -252,6 +272,13 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // certificates often land too late for peers to link them.
     sealed_txs_requeued: 0,
     sealed_requeue_budget_spent: 0,
+    // From the binding round: own certificates no other member's recent
+    // certificate reaches (no anchor orders them unless a late certificate
+    // still names them), their txs put back at once, and txs left alone after
+    // UNREACHABLE_REQUEUE_MAX_ATTEMPTS such requeues.
+    sealed_certs_unreachable: 0,
+    sealed_unreachable_txs_requeued: 0,
+    sealed_unreachable_budget_spent: 0,
     sealed_requeue_before_activation: 0,
   };
 
@@ -1531,6 +1558,18 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     const after = _requeueAfterRounds();
     let allowed = null;
     for (const [hash, entry] of _sealedAwaiting) {
+      if (!entry.reachChecked && parentsBoundAt(entry.round) && _currentRound - 1 >= entry.round + UNREACHABLE_CHECK_ROUNDS) {
+        const reached = _reachedByOthers(hash, entry.round);
+        if (reached === true) entry.reachChecked = true;
+        if (reached === false) {
+          if (allowed === null) allowed = requeueActive(nowMs());
+          if (allowed) {
+            _sealedAwaiting.delete(hash);
+            _requeueUnreachable(entry);
+            continue;
+          }
+        }
+      }
       if (_currentRound - entry.round < after) continue;
       _sealedAwaiting.delete(hash);
 
@@ -1568,15 +1607,77 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       _metrics.sealed_requeue_budget_spent += spent;
       log.warn(`Round ${_currentRound}: own certificate from round ${entry.round} still uncommitted after ${_currentRound - entry.round} rounds, requeued ${requeued}/${open.length} txs${spent ? `, ${spent} past the requeue budget` : ""}`);
     }
-    // Bound the attempt map: an entry whose tx settled, or that left the
+    // Bound the attempt maps: an entry whose tx settled, or that left the
     // mempool without being sealed again, would otherwise stay forever.
-    if (_requeueAttempts.size > 10000) {
+    for (const attemptsMap of [_requeueAttempts, _unreachableRequeues]) {
+      if (attemptsMap.size <= 10000) continue;
       const tracked = new Set();
       for (const e of _sealedAwaiting.values()) for (const t of e.txs) if (t && t.tx_id) tracked.add(t.tx_id);
-      for (const id of [..._requeueAttempts.keys()]) {
-        if (_txSettled(id) || (!mempool.has(id) && !tracked.has(id))) _requeueAttempts.delete(id);
+      for (const id of [...attemptsMap.keys()]) {
+        if (_txSettled(id) || (!mempool.has(id) && !tracked.has(id))) attemptsMap.delete(id);
       }
     }
+  }
+
+  /**
+   * Does any certificate of another committee member at the newest full round
+   * (current - 1) reach this node's certificate `hash` of round `round`
+   * through parent links? true / false, or null when it cannot be told yet
+   * (no other member's certificate stored at that round, or a certificate on
+   * the way is not stored) or the span is past UNREACHABLE_CHECK_MAX_SPAN.
+   * Every certificate from the binding round names only round - 1 parents,
+   * so the walk is one round per step, at most one certificate per author
+   * per round, read from the local store only.
+   */
+  function _reachedByOthers(hash, round) {
+    const top = _currentRound - 1;
+    if (top - round > UNREACHABLE_CHECK_MAX_SPAN) return null;
+    const committee = new Set(_getCommittee(top));
+    let level = new Set();
+    for (const c of dag.getCertificatesByRound(top)) {
+      if (c.author_node_id !== nodeId && committee.has(c.author_node_id)) level.add(c.hash);
+    }
+    if (level.size === 0) return null;
+    let unknown = false;
+    for (let r = top; r > round && level.size > 0; r--) {
+      const next = new Set();
+      for (const h of level) {
+        const m = _certMeta(h);
+        if (!m) { unknown = true; continue; }
+        for (const p of m.parent_hashes) {
+          if (p === hash) return true;
+          next.add(p);
+        }
+      }
+      level = next;
+    }
+    return unknown ? null : false;
+  }
+
+  /** Put the open txs of an own certificate nobody can reach back at the front of the mempool. */
+  function _requeueUnreachable(entry) {
+    const open = entry.txs.filter(t => t && t.tx_id && !_txSettled(t.tx_id));
+    _metrics.sealed_certs_unreachable++;
+    let requeued = 0;
+    let spent = 0;
+    for (const tx of open) {
+      const attempts = (_unreachableRequeues.get(tx.tx_id) || 0) + 1;
+      if (attempts > UNREACHABLE_REQUEUE_MAX_ATTEMPTS) {
+        _unreachableRequeues.delete(tx.tx_id);
+        spent++;
+        continue;
+      }
+      const r = mempool.addFront(tx, nowMs());
+      if (r && r.added) {
+        _unreachableRequeues.set(tx.tx_id, attempts);
+        requeued++;
+      } else if (!(r && r.reason === "duplicate")) {
+        _unreachableRequeues.delete(tx.tx_id);
+      }
+    }
+    _metrics.sealed_unreachable_txs_requeued += requeued;
+    _metrics.sealed_unreachable_budget_spent += spent;
+    log.warn(`Round ${_currentRound}: own certificate from round ${entry.round} is reached by no other member's certificate, requeued ${requeued}/${open.length} txs${spent ? `, ${spent} past the requeue budget` : ""}`);
   }
 
   // ── Certificate reception ────────────────────────────────────────────────

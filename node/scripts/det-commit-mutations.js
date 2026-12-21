@@ -38,6 +38,7 @@ const UNIT = [
   "tests/consensus/shadow-decide",
   "tests/consensus/certificate-parents-bound",
   "tests/consensus/cert-gate",
+  "tests/consensus/sealed-unreachable-requeue",
 ];
 const SCEN = "tests/consensus/deterministic-commit-scenarios";
 const MIXED = "tests/consensus/deterministic-commit-versions";
@@ -111,6 +112,20 @@ const MUTATIONS = [
   ["restart-new-batch", "after a restart a node signs a new batch for the same round", N, "      if (kept) return _sendOwnBatch(kept, true);", "      if (false) return _sendOwnBatch(kept, true);"],
   ["stale-seal", "a late ack seals the previous round's batch under the new round", N, "    if (parentsBoundAt(_currentRound) && _myBatch.round !== _currentRound) return;\n", "\n"],
   ["parent-wait-off", "no wait for a member still producing", N, "      if (_parentWaitRound !== _currentRound && _lateParentAuthors(_currentRound, parents).length > 0) {", "      if (false) {"],
+  // Own certificates no other member reaches (slow node).
+  ["unreachable-off", "an own certificate nobody reaches waits for the 30-round requeue", N,
+    "      if (!entry.reachChecked && parentsBoundAt(entry.round) && _currentRound - 1 >= entry.round + UNREACHABLE_CHECK_ROUNDS) {",
+    "      if (false) {"],
+  ["unreachable-ungated", "the unreachable check runs before the binding round", N,
+    "      if (!entry.reachChecked && parentsBoundAt(entry.round) && _currentRound - 1 >= entry.round + UNREACHABLE_CHECK_ROUNDS) {",
+    "      if (!entry.reachChecked && _currentRound - 1 >= entry.round + UNREACHABLE_CHECK_ROUNDS) {", ["mixed"]],
+  ["unreachable-early", "checked one round after its round, not three", N, "const UNREACHABLE_CHECK_ROUNDS = 3;", "const UNREACHABLE_CHECK_ROUNDS = 1;"],
+  ["unreachable-own-chain", "its own later certificates count as reaching it", N,
+    "      if (c.author_node_id !== nodeId && committee.has(c.author_node_id)) level.add(c.hash);", "      if (committee.has(c.author_node_id)) level.add(c.hash);"],
+  ["unreachable-never-reached", "a certificate the others reach is requeued too", N, "          if (p === hash) return true;\n", "\n"],
+  ["unreachable-budget-3", "3 requeues per tx after unreachable certificates", N, "const UNREACHABLE_REQUEUE_MAX_ATTEMPTS = 64;", "const UNREACHABLE_REQUEUE_MAX_ATTEMPTS = 3;"],
+  ["unreachable-settled", "settled txs are requeued too", N,
+    "    const open = entry.txs.filter(t => t && t.tx_id && !_txSettled(t.tx_id));\n    _metrics.sealed_certs_unreachable++;", "    const open = entry.txs.filter(t => t && t.tx_id);\n    _metrics.sealed_certs_unreachable++;"],
 ];
 
 function jest(suites, env = {}) {

@@ -16,7 +16,7 @@
  * names, by each tree and by this one, one JSON line per run.
  *
  * Both are skipped without their variables. Seeds: VERSIONS_SEED_FROM / _TO
- * (default 1 to 3).
+ * (default 1 to 3); node counts: VERSIONS_NODES (default "6,7").
  *
  * © 2026 The AI Lab Intelligence Unobscured, Inc.
  * License: TIPCL-1.0
@@ -48,6 +48,7 @@ const from = Number(process.env.VERSIONS_SEED_FROM || 1);
 const to = Number(process.env.VERSIONS_SEED_TO || 3);
 const seeds = [];
 for (let s = from; s <= to; s++) seeds.push(s);
+const sizes = (process.env.VERSIONS_NODES || "6,7").split(",").map(Number);
 
 /** Another checkout's module set, on the same fast signatures. */
 async function loadFastTree(root) {
@@ -94,7 +95,7 @@ const maybeMixed = OLD_REPO ? describe : describe.skip;
 maybeMixed("mixed versions before the activation (OLD_REPO)", () => {
   const NOT_YET = 100001;   // set, never reached in these runs
   const cases = [];
-  for (const name of ["far", "oneway", "normal"]) for (const n of [6, 7]) for (const s of seeds) cases.push([name, n, s]);
+  for (const name of ["far", "oneway", "normal"]) for (const n of sizes) for (const s of seeds) cases.push([name, n, s]);
 
   test.each(cases)("%s, %i nodes, seed %i: all old, half old half new, all new commit the same groups node for node", async (name, n, seed) => {
     const allOld = await fleet(name, seed, n, () => trees.old, null);
@@ -123,7 +124,7 @@ maybeMixed("mixed versions before the activation (OLD_REPO)", () => {
 const maybeLive = TREES.length > 0 ? describe : describe.skip;
 maybeLive("liveness: anchors committed per 100 waves (LIVENESS_TREES)", () => {
   const cases = [];
-  for (const name of ["far", "crash", "normal"]) for (const n of [6, 7]) for (const s of seeds) cases.push([name, n, s]);
+  for (const name of ["far", "crash", "normal"]) for (const n of sizes) for (const s of seeds) cases.push([name, n, s]);
 
   test.each(cases)("%s, %i nodes, seed %i", async (name, n, seed) => {
     const R = 21;
