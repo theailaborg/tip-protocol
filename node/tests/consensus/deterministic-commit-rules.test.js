@@ -17,7 +17,7 @@
 const path = require("path");
 const SHARED = path.resolve(__dirname, "../../../shared");
 const SRC = path.resolve(__dirname, "../../src");
-const { shake256 } = require(path.join(SHARED, "crypto"));
+const { shake256, canonicalJson, initCrypto, generateMLDSAKeypair, mldsaSign } = require(path.join(SHARED, "crypto"));
 const { CONSENSUS } = require(path.join(SHARED, "protocol-constants"));
 const { initDAG } = require(path.join(SRC, "dag"));
 const { createBullshark } = require(path.join(SRC, "consensus", "bullshark"));
@@ -326,10 +326,28 @@ describe("committee-change window", () => {
   });
 });
 
+// A rotation record over NODES' committee (stored as rotation 1 by withCommittee), signed by `signers`
+// with `keys` (default their own); opts override any field after signing.
+const KEYS = {};
+beforeAll(async () => { await initCrypto(); for (const id of NODES) KEYS[id] = generateMLDSAKeypair(); });
+function withCommittee(dag) {
+  dag.saveCommitteeRotation({
+    rotation_number: 1, effective_round: 2, committee: NODES.map(id => ({ node_id: id, public_key: KEYS[id].publicKey })),
+    prev_rotation: 0, signer_node_ids: [], signatures: [], payload_hash: "rules-test", committed_at: T,
+  });
+  return dag;
+}
+function rotationRecord(effective_round, { rotation_number = 2, signers = NODES.slice(0, 3), keys = KEYS, ...over } = {}) {
+  const new_committee = NODES.map(id => ({ node_id: id, public_key: KEYS[id].publicKey }));
+  const payload_hash = shake256(canonicalJson({ rotation_number, effective_round, committee: new_committee }));
+  const cosignatures = signers.map(id => ({ signer_kind: "node", signer_ref: id, signature: mldsaSign(`rotation:${payload_hash}:${id}`, keys[id].privateKey) }));
+  return { rotation_number, effective_round, new_committee, payload_hash, cosignatures, ...over };
+}
+
 describe("past the committee-change window", () => {
   // Waves 0 to 5: the vote-round certificates of waves 0 to 3 leave the anchor out (no votes);
   // waves 4 and 5 vote normally. The window allows deciding waves 0 to 2 only.
-  function build(rotationAt = null, effective = 60) {
+  function build(rotationAt = null, effective = 60, data = null) {
     const certs = new Map();
     const byRound = [[]];
     for (let r = 1; r <= 12; r++) {
@@ -339,7 +357,7 @@ describe("past the committee-change window", () => {
       const prev = byRound[r - 1];
       const row = NODES.map(a => {
         const parents = suppressed && a !== leaderPrev ? prev.filter(c => c.author_node_id !== leaderPrev) : prev;
-        const txs = rotationAt === r && a === NODES[1] ? [{ tx_id: "rot", tx_type: "COMMITTEE_ROTATION", data: { effective_round: effective } }] : [];
+        const txs = rotationAt === r && a === NODES[1] ? [{ tx_id: "rot", tx_type: "COMMITTEE_ROTATION", data: data || { effective_round: effective } }] : [];
         const c = cert(r, a, parents, undefined, txs);
         certs.set(c.hash, c);
         return c;
@@ -394,12 +412,12 @@ describe("past the committee-change window", () => {
     expect(s1.deterministic.last_applied_wave).toBeGreaterThan(lastSuppressed);
   });
 
-  test("bullshark's gate: a COMMITTEE_ROTATION record in the chain keeps it waiting", () => {
+  test("bullshark's gate: a signed COMMITTEE_ROTATION record in the chain keeps it waiting", () => {
     jest.useFakeTimers();
     process.env[ENV] = "1";
-    const dag = initDAG({ dbPath: ":memory:" });
+    const dag = withCommittee(initDAG({ dbPath: ":memory:" }));
     const { b } = makeBullshark(dag);                // before the certificates: none of them ordered
-    const certs = build(7);
+    const certs = build(7, 60, rotationRecord(60));
     for (const c of certs.values()) dag.saveCertificate(c);
     const withRotation = b._chainIsRotationFree([...certs.values()].find(c => c.round === 11 && c.author_node_id === NODES[1]).hash);
     expect(withRotation).toBe(false);
@@ -412,13 +430,66 @@ describe("past the committee-change window", () => {
     // commit it), or one taking effect after every round the decision reads, changes nothing.
     const LEAD = CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS;
     for (const [eff, w, expected] of [[LEAD - 5, 5, true], [LEAD + 40, 5, true], [LEAD + 5, 40, false]]) {
-      const dag3 = initDAG({ dbPath: ":memory:" });
+      const dag3 = withCommittee(initDAG({ dbPath: ":memory:" }));
       const b3 = makeBullshark(dag3).b;
-      const certs3 = build(7, eff);
+      const certs3 = build(7, eff, rotationRecord(eff));
       for (const c of certs3.values()) dag3.saveCertificate(c);
       const top = [...certs3.values()].find(c => c.round === 11 && c.author_node_id === NODES[1]).hash;
       expect({ eff, w, free: b3._chainIsRotationFree(top, w) }).toEqual({ eff, w, free: expected });
     }
+  });
+});
+
+describe("bullshark's gate ignores a rotation record that can never take effect", () => {
+  const free = (data) => {
+    process.env[ENV] = "1";
+    const dag = withCommittee(initDAG({ dbPath: ":memory:" }));
+    const { b } = makeBullshark(dag);
+    const certs = [];
+    // Same chain as the window tests: rounds 1 to 11, the record in NODES[1]'s round-7 certificate.
+    const byRound = fullDag(11, { txs: (r, a) => (r === 7 && a === NODES[1] ? [{ tx_id: `rot-${Math.random()}`, tx_type: "COMMITTEE_ROTATION", data }] : []) });
+    for (const row of byRound) for (const c of row) { dag.saveCertificate(c); certs.push(c); }
+    return b._chainIsRotationFree(certs.find(c => c.round === 11 && c.author_node_id === NODES[1]).hash, 40);
+  };
+  const EFF = CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS + 5;
+
+  test("control: the next rotation, signed by a quorum of the previous committee, holds it", () => {
+    expect(free(rotationRecord(EFF))).toBe(false);
+  });
+
+  test("signatures by other keys, too few signers, or a payload that is not the signed one do not", () => {
+    const strangers = Object.fromEntries(NODES.map(id => [id, generateMLDSAKeypair()]));
+    expect(free(rotationRecord(EFF, { keys: strangers }))).toBe(true);
+    expect(free(rotationRecord(EFF, { signers: NODES.slice(0, 2) }))).toBe(true);
+    expect(free(rotationRecord(EFF, { effective_round: EFF + 1 }))).toBe(true);
+    expect(free({ effective_round: EFF })).toBe(true);
+  });
+
+  test("a record that is not the next rotation does not", () => {
+    expect(free(rotationRecord(EFF, { rotation_number: 3 }))).toBe(true);
+    expect(free(rotationRecord(EFF, { rotation_number: 1 }))).toBe(true);
+  });
+
+  test("leaders' votes withheld past the window and a forged rotation planted: the rule resumes", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "5";                          // W* = 2
+    const LEAD = CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS;
+    const lastSuppressed = 2 + LEAD / 2 + 3;
+    const dag = withCommittee(initDAG({ dbPath: ":memory:" }));
+    const { b } = makeBullshark(dag);
+    const forged = rotationRecord(LEAD + 10, { keys: Object.fromEntries(NODES.map(id => [id, generateMLDSAKeypair()])) });
+    const byRound = [[]];
+    for (let r = 1; r <= 2 * lastSuppressed + 12; r++) {
+      const w = Math.floor((r - 1) / 2);
+      const leaderPrev = NODES[Math.floor((r - 2) / 2) % 4];
+      const suppressed = r % 2 === 0 && w >= 2 && w <= lastSuppressed;
+      const prev = byRound[r - 1];
+      // Planted in the history the first anchor past the window would commit.
+      const txs = (a) => (r === 2 * lastSuppressed && a === NODES[2] ? [{ tx_id: "forged-rot", tx_type: "COMMITTEE_ROTATION", data: forged }] : []);
+      byRound.push(NODES.map(a => cert(r, a, suppressed && a !== leaderPrev ? prev.filter(c => c.author_node_id !== leaderPrev) : prev, undefined, txs(a))));
+    }
+    feed(dag, b, byRound);
+    expect(b.stats().deterministic.last_applied_wave).toBeGreaterThan(lastSuppressed);
   });
 });
 

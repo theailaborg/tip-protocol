@@ -894,9 +894,19 @@ function canCommitteeRotation(dag, { rotation_number, effective_round, new_commi
     return ok();
   }
 
+  return _rotationSignatures(dag, { rotation_number, effective_round, new_committee, payload_hash, cosignatures },
+    { shake256, canonicalJson, mldsaVerify }).result;
+}
+
+/**
+ * The signature part of canCommitteeRotation, on its own: state "signed" (a correct payload hash and
+ * a quorum of valid signatures from the stored previous committee), "unknown" (the previous rotation
+ * is not stored here) or "unsigned" (it can never take effect). Independent of the commit round.
+ */
+function _rotationSignatures(dag, { rotation_number, effective_round, new_committee, payload_hash, cosignatures }, { shake256, canonicalJson, mldsaVerify }) {
   const prev = dag.getCommitteeRotation(rotation_number - 1);
   if (!prev || !Array.isArray(prev.committee) || prev.committee.length === 0) {
-    return fail(409, `previous rotation ${rotation_number - 1} not found or empty`);
+    return { state: "unknown", result: fail(409, `previous rotation ${rotation_number - 1} not found or empty`) };
   }
 
   // Recompute payload_hash from the canonical claim — catches tampering
@@ -905,11 +915,11 @@ function canCommitteeRotation(dag, { rotation_number, effective_round, new_commi
     rotation_number, effective_round, committee: new_committee,
   }));
   if (payload_hash !== expectedHash) {
-    return fail(400, "payload_hash does not match canonical(rotation_number, effective_round, new_committee)");
+    return { state: "unsigned", result: fail(400, "payload_hash does not match canonical(rotation_number, effective_round, new_committee)") };
   }
 
   if (!Array.isArray(cosignatures) || cosignatures.length === 0) {
-    return fail(400, "cosignatures must be a non-empty array");
+    return { state: "unsigned", result: fail(400, "cosignatures must be a non-empty array") };
   }
 
   // Pubkey lookup from previous rotation's committee — NOT from peer-
@@ -944,9 +954,20 @@ function canCommitteeRotation(dag, { rotation_number, effective_round, new_commi
   const prevSize = prev.committee.length;
   const quorum = computeQuorum(prevSize);
   if (validSigs < quorum) {
-    return fail(403, `insufficient sigs: ${validSigs}/${prevSize} from previous committee, need ${quorum}`);
+    return { state: "unsigned", result: fail(403, `insufficient sigs: ${validSigs}/${prevSize} from previous committee, need ${quorum}`) };
   }
-  return ok();
+  return { state: "signed", result: ok() };
+}
+
+/** Whether a COMMITTEE_ROTATION record can ever take effect: "signed", "unsigned" or "unknown". */
+function rotationSignatureState(dag, data, crypto) {
+  const d = data || {};
+  if (!Number.isInteger(d.rotation_number) || d.rotation_number < 1 || !Array.isArray(d.new_committee)) return "unsigned";
+  try {
+    return _rotationSignatures(dag, d, crypto).state;
+  } catch {
+    return "unknown";
+  }
 }
 
 module.exports = {
@@ -976,4 +997,5 @@ module.exports = {
   canRevoke,
   canBindDomain,
   canCommitteeRotation,
+  rotationSignatureState,
 };

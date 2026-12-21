@@ -29,7 +29,7 @@ const { computeQuorum, parentsBoundAt } = require("./certificate");
 const { buildRotationTx } = require("./rotation-coordinator");
 const { computeStateMerkleRoot, computeTxsMerkleRoot } = require("./state-root");
 const { CONSENSUS } = require("../../../shared/protocol-constants");
-const { shake256, canonicalJson, mldsaSign } = require("../../../shared/crypto");
+const { shake256, canonicalJson, mldsaSign, mldsaVerify } = require("../../../shared/crypto");
 const { nowMs } = require("../../../shared/time");
 const { computeNextRotationCommittee, epochIndexOfTime } = require("./participants");
 const { getLogger } = require("../logger");
@@ -195,11 +195,30 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
    * fewer than LEAD rounds after the earliest round the chain can commit it
    * is refused by the lead rule (business-rules). Anything else: false (wait).
    */
+  // Settled answers only ("unknown" is asked again once the previous rotation is stored). Lazy: the
+  // validators load after consensus in some entry points.
+  const _rotationSigCache = new Map();
+  function _rotationSignatureState(tx) {
+    const hit = tx.tx_id ? _rotationSigCache.get(tx.tx_id) : undefined;
+    if (hit) return hit;
+    const state = require("../validators/business-rules").rotationSignatureState(dag, tx.data, { shake256, canonicalJson, mldsaVerify });
+    if (tx.tx_id && state !== "unknown") {
+      if (_rotationSigCache.size >= 256) _rotationSigCache.delete(_rotationSigCache.keys().next().value);
+      _rotationSigCache.set(tx.tx_id, state);
+    }
+    return state;
+  }
+
   function _chainIsRotationFree(anchorHash, w) {
     const start = dag.getCertificate(anchorHash);
     if (!start) return false;
     const readsUpTo = Number.isFinite(w) ? 2 * w + 2 : Infinity;
     const earliestCommit = _lastCommittedRound + 1;
+    let latestRotation = null;
+    try {
+      const lr = dag.getLatestRotation ? dag.getLatestRotation() : null;
+      if (lr && Number.isInteger(lr.rotation_number)) latestRotation = lr.rotation_number;
+    } catch { latestRotation = null; }
     const seen = new Set();
     const stack = [start];
     while (stack.length > 0) {
@@ -212,6 +231,11 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
         if (!Number.isFinite(eff)) return false;
         if (eff > readsUpTo) continue;
         if (eff < earliestCommit + CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS) continue;
+        // Only the next rotation can commit through this chain (a later one needs it first, and this
+        // walk meets it), and only if a quorum of the previous committee signed it: any other record
+        // is refused at commit on every node, so it cannot hold the decision.
+        if (latestRotation != null && Number(tx.data && tx.data.rotation_number) !== latestRotation + 1) continue;
+        if (_rotationSignatureState(tx) === "unsigned") continue;
         return false;
       }
       for (const h of c.parent_hashes || []) {
