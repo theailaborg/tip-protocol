@@ -73,7 +73,8 @@ describe(OLD_REPO ? "switch from the older release (OLD_REPO)" : "a later bindin
   test.each(cases)("%s, %i nodes, seed %i", async (name, nodeCount, seed) => {
     const t0 = process.hrtime.bigint();
     const noBinding = process.env.SWITCH_NO_BINDING === "1";
-    const r = await runSwitch(name, { seed, nodeCount, oldMods, noBinding });
+    // This tree on both sides crosses R* itself: the index rule is checked from R_b.
+    const r = await runSwitch(name, { seed, nodeCount, oldMods, noBinding, indexCheckFromWave: OLD_REPO ? null : "binding" });
     if (out) fs.appendFileSync(out, JSON.stringify({ ...r, old: OLD_REPO ? path.basename(OLD_REPO) : "this", ms: Number(process.hrtime.bigint() - t0) / 1e6 }) + "\n");
     expect({ name, nodeCount, seed, failures: r.failures }).toEqual({ name, nodeCount, seed, failures: [] });
   }, 1800000);
