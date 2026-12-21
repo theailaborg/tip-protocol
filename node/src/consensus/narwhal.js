@@ -1399,9 +1399,26 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // named (and the acks signed), fixed when the batch was made with a parent
     // quorum (#370). Before it: every certificate of the previous round held
     // at seal time, as before.
-    const parentHashes = Array.isArray(_myBatch.parent_hashes)
-      ? _myBatch.parent_hashes
-      : (_currentRound > 1 ? dag.getCertificatesByRound(_currentRound - 1) : []).map(c => c.hash);
+    let parentHashes;
+    if (Array.isArray(_myBatch.parent_hashes)) {
+      parentHashes = _myBatch.parent_hashes;
+    } else {
+      const parentCerts = _currentRound > 1 ? dag.getCertificatesByRound(_currentRound - 1) : [];
+      // Between the activation and a later binding round (a network that ran
+      // the rule before parents were bound): the batch names no parents, so
+      // the seal waits for a quorum of distinct previous-round committee
+      // parents, as it did there. No timeout fallback; retried as acks and
+      // parent certificates arrive.
+      if (_currentRound > 1 && activeAtRound(_currentRound) && !parentsBoundAt(_currentRound)) {
+        const parentCommittee = new Set(_getCommittee(_currentRound - 1));
+        const backers = new Set(parentCerts.filter(c => parentCommittee.has(c.author_node_id)).map(c => c.author_node_id));
+        if (backers.size < quorumSize(parentCommittee.size)) {
+          _metrics.seals_waiting_parents++;
+          return;
+        }
+      }
+      parentHashes = parentCerts.map(c => c.hash);
+    }
 
     const cert = createCertificate(
       _currentRound, nodeId, _myBatch, acks, parentHashes, privateKey
@@ -1695,6 +1712,10 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // A parent arrived: a batch held for a parent quorum may now go out.
     if (cert.round === _currentRound - 1 && parentsBoundAt(_currentRound) && !_myBatch) {
       _produceBatch();
+    } else if (cert.round === _currentRound - 1 && activeAtRound(_currentRound) && !parentsBoundAt(_currentRound)
+      && _myBatch && !_myCertificateCreated) {
+      // Before a later binding round: a seal held for a parent quorum may now go ahead.
+      _tryCreateCertificate();
     }
     if (cert.round === _currentRound) {
       _roundCertificates.set(cert.author_node_id, cert);

@@ -61,6 +61,7 @@ function createShadowDecider({
   // takes effect on a vote round, so the propose round's committee can
   // differ there; the safety argument (any V-set meets any Q-set of parents
   // of a later certificate) needs both sets drawn from the same committee.
+  // Or (wave) => boolean, per wave.
   votesAtVoteRound = false,
   maxWalkWaves = null,           // null: the shadow's stall bound; live use passes Infinity
   // (anchorHash, wave) => true when committing this anchor's chain changes no
@@ -209,7 +210,8 @@ function createShadowDecider({
           if (gate && w <= topWave) return "none";
           const { leader, anchor, committee } = _anchorOf(w);
           if (!anchor) continue;
-          const voters = votesAtVoteRound ? (committeeAt(proposeRoundOf(w) + 1) || []) : committee;
+          const atVote = typeof votesAtVoteRound === "function" ? votesAtVoteRound(w) === true : votesAtVoteRound;
+          const voters = atVote ? (committeeAt(proposeRoundOf(w) + 1) || []) : committee;
           const { V } = thresholds(voters.length);
           if (V === 0 || _votes(anchor, w, voters) < V) continue;
           const st = _anchorStatus(anchor);
