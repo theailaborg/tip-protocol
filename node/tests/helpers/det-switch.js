@@ -60,7 +60,7 @@ const { TX_TYPES } = require(path.join(SHARED, "constants"));
 const { nowMs } = require(path.join(SHARED, "time"));
 const { CONSENSUS } = require(path.join(SHARED, "protocol-constants"));
 const { historyDigest } = require(path.join(SRC, "consensus", "history-digest"));
-const { batchHashOf } = require(path.join(SRC, "consensus", "certificate"));
+const { batchHashOf, certHashOf } = require(path.join(SRC, "consensus", "certificate"));
 const { parentQuorumRefusal } = require(path.join(SRC, "consensus", "parent-quorum"));
 const { createInProcessCluster, THIS_TREE } = require(path.join(__dirname, "cluster"));
 const { fastKeypair } = require(path.join(__dirname, "fast-crypto"));
@@ -434,12 +434,13 @@ async function runSwitch(name, o = {}) {
       // Unbound: main's hash over the batch's own round and author (a late ack
       // could seal the previous round's batch under the next round before R_b).
       const h = bound
-        ? batchHashOf(c.round, c.author_node_id, c.batch.txs, c.parent_hashes, true)
+        ? batchHashOf(c.round, c.author_node_id, c.batch.txs, c.parent_hashes, true, c.timestamp)
         : batchHashOf(c.batch.round, c.batch.author_node_id, c.batch.txs, null, false);
       if (c.batch.round !== c.round) { if (bound) staleSealsBound++; else staleSeals++; }
       if (h !== c.batch.hash) { wrongHash++; if (process.env.SWITCH_DEBUG) console.log(`WRONG ${c.round} ${c.author_node_id.slice(-3)} RB=${RB} bound=${bound}`); }
       else if (bound) boundOk++; else unboundOk++;
-      if (c.batch && "parent_hashes" in c.batch) wrongHash++;
+      if (c.batch && ("parent_hashes" in c.batch || "created_at" in c.batch)) wrongHash++;
+      if (bound && c.hash !== certHashOf(c.round, c.author_node_id, c.batch.hash)) wrongHash++;
     }
     info.stale_seals_before_binding = staleSeals;
     if (staleSealsBound > 0) fail("certs", `${staleSealsBound} certificates from R_b seal another round's batch`);
