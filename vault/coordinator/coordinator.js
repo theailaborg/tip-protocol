@@ -599,7 +599,7 @@ export async function createCoordinator(cfg) {
   async function markWaiting(u, mt) {
     Object.assign(u, { state: "waiting", at: now(), waiting_at: now(), expires_at: mt.expires_at });
     repo.drops.putUpload(u);
-    await addNotice(u.owner, { id: `vault-drop:${u.object_id}`, kind: "upload_waiting", object_id: u.object_id, by: u.owner, about: null, at: u.at });
+    await addNotice(u.owner, { id: `vault-drop:${u.object_id}`, kind: "upload_waiting", object_id: u.object_id, by: u.owner, about: null, at: u.at }, { expires_at: Number.isSafeInteger(mt.expires_at) ? mt.expires_at : null });
   }
   const DROP_STATE_TEXT = { revoked: "The person who asked for files took this link back.", ended: "This request link has ended.", disabled: "This request link was switched off by The AI Lab." };
   async function dropStartReq(id, body) {
@@ -1552,7 +1552,7 @@ export async function createCoordinator(cfg) {
   // One notice per (file, sender, kind of share) is kept and moved to the top when repeated; a
   // sender keeps at most 20 notices with one person; files are written only for TIP-IDs that exist
   // (security review round 3, finding 6).
-  async function addNotice(tip, n) {
+  async function addNotice(tip, n, mail = null) {
     try { await cfg.identity(tip); } catch { return; }
     let list = getNotices(tip).filter((x) => x.id !== n.id);
     // Comment notices go first in both trims, so they never push out a deletion or restore request.
@@ -1570,22 +1570,26 @@ export async function createCoordinator(cfg) {
       if (i < 1) i = list.length - 1; list.splice(i, 1);
     }
     putNotices(tip, list);
-    notifyVp(tip, n);
+    notifyVp(tip, n, mail);
   }
   // Share emails (SPEC section 21): for a file or folder shared with someone, or someone made an
   // owner, VP is told who and by whom (never a file or folder name, which this service does not
   // have), and emails the person if they have an address on their TIP-ID and have not turned
   // these emails off. Best effort, a few tries; the Inbox notice is the record.
-  const NOTIFY_KINDS = new Set(["shared_with_you", "folder_shared", "owner_added"]);
+  // A file someone sent through the owner's request link (SPEC section 22) is told too, with no
+  // sender (the sender has no TIP-ID) and only when it stops waiting unopened.
+  const NOTIFY_KINDS = new Set(["shared_with_you", "folder_shared", "owner_added", "upload_waiting"]);
   // The token travels only over https, or to this machine.
   const notifyOk = !!cfg.notifyUrl && /^(https:\/\/|http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/)/.test(cfg.notifyUrl);
   if (cfg.notifyUrl && !notifyOk && !cfg.quiet) console.error("share emails off: VAULT_NOTIFY_URL must be https");
-  function notifyVp(tip, n) {
+  function notifyVp(tip, n, mail = null) {
     if (!notifyOk || !cfg.notifyToken || !NOTIFY_KINDS.has(n.kind)) return;
     if (n.kind === "owner_added" && n.about !== tip) return;
-    if (!n.by || n.by === tip) return;
-    // Only what VP needs to write the email: who, what kind, by whom.
-    const body = JSON.stringify({ tip_id: tip, kind: n.kind, by: n.by });
+    const upload = n.kind === "upload_waiting";
+    if (!upload && (!n.by || n.by === tip)) return;
+    // Only what VP needs to write the email: who, what kind, by whom (for an upload, when it stops
+    // waiting). Never a file name, a request's title or what the sender typed.
+    const body = JSON.stringify(upload ? { tip_id: tip, kind: n.kind, expires_at: mail?.expires_at ?? null } : { tip_id: tip, kind: n.kind, by: n.by });
     const send = async (tries) => {
       try {
         const r = await fetch(cfg.notifyUrl, { method: "POST", headers: { "content-type": "application/json", "x-tip-vault-notify": cfg.notifyToken }, body, signal: AbortSignal.timeout(5000) });
