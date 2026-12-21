@@ -137,6 +137,33 @@ async function advanceToNextRound(fx) {
   return r;
 }
 
+describe("narwhal: the votes floor is stored before votes_seen rows are pruned", () => {
+  const watch = (fx) => {
+    const seen = [];
+    const prune = fx.dag.pruneVotesSeenBefore.bind(fx.dag);
+    fx.dag.pruneVotesSeenBefore = (cutoff) => { seen.push({ cutoff, floor: Number(fx.dag.getConsensusMeta("narwhal_votes_floor") || 0) }); return prune(cutoff); };
+    return seen;
+  };
+
+  test("from the activation each prune finds the floor already at its cutoff", async () => {
+    const fx = build();
+    const seen = watch(fx);
+    await advanceToNextRound(fx);
+    expect(seen.length).toBeGreaterThan(0);
+    for (const p of seen) expect(p.floor).toBeGreaterThanOrEqual(p.cutoff);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("before the activation no floor is stored (old rule unchanged)", async () => {
+    const fx = build({ activationMs: LEGACY });
+    const seen = watch(fx);
+    await advanceToNextRound(fx);
+    expect(seen.length).toBeGreaterThan(0);
+    expect(fx.dag.getConsensusMeta("narwhal_votes_floor")).toBeFalsy();
+    fx.narwhal.stop();
+  }, 10000);
+});
+
 describe("narwhal: round quorum counts only certs of the current round", () => {
   test("one peer cert for the new round does not advance it on the previous round's certs", async () => {
     const fx = build();

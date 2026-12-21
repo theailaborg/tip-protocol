@@ -119,6 +119,14 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   let _currentRound;
   try { _currentRound = dag.getLatestRound() + 1; } catch { _currentRound = 1; }
   let _running = false;
+  // From the activation: rounds below this lost their votes_seen rows. A restart can rejoin a lower
+  // round (_joinRound), so the floor is stored and nothing below it is signed again.
+  const VOTES_FLOOR_META_KEY = "narwhal_votes_floor";
+  let _votesFloor = 0;
+  try {
+    const f = Number(typeof dag.getConsensusMeta === "function" ? dag.getConsensusMeta(VOTES_FLOOR_META_KEY) : 0);
+    if (Number.isSafeInteger(f) && f > 0) _votesFloor = f;
+  } catch { _votesFloor = 0; }
 
   // Tri-state join FSM.
   //   syncing      — installing snapshot; no reception, no production.
@@ -962,7 +970,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // both peers, never formed a cert, tx orphaned. User got 200 +
     // tip_id from API but GET 404'd forever.
     const horizon = CONSENSUS.VOTES_RETENTION_ROUNDS;
-    if (batch.round < _currentRound - horizon) {
+    if (batch.round < _currentRound - horizon || batch.round < _votesFloor) {
       log.debug(`Round ${_currentRound}: rejected batch from round ${batch.round} (beyond stale horizon ${horizon} rounds) author=${batch.author_node_id}`);
       _metrics.batches_rejected_too_old++;
       return;
@@ -2015,6 +2023,11 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // rows forever, with no separate timer or GC job.
     try {
       const cutoff = _currentRound - CONSENSUS.VOTES_RETENTION_ROUNDS;
+      // The floor is stored before the rows go, so a crash between the two leaves it high, never low.
+      if (cutoff > _votesFloor && activeAtRound(_currentRound) && typeof dag.setConsensusMeta === "function") {
+        dag.setConsensusMeta(VOTES_FLOOR_META_KEY, cutoff);
+        _votesFloor = cutoff;
+      }
       if (cutoff > 0 && dag.pruneVotesSeenBefore) dag.pruneVotesSeenBefore(cutoff);
       // Batches held for parents: the same horizon (they could not be signed).
       if (cutoff > 0 && _batchesAwaitingParents.size > 0) _pruneParkedBatchesBefore(cutoff);

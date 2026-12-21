@@ -548,3 +548,24 @@ describe("an acker signs a batch only if its time is not too far ahead of its ow
     expect(onB).toEqual(onC);
   });
 });
+
+describe("a restart never signs a batch whose earlier vote was pruned", () => {
+  const lateBatchAcked = async (floor) => {
+    const fx = build({ seedRounds: 4, seed: ({ dag }) => { if (floor) dag.setConsensusMeta("narwhal_votes_floor", floor); } });
+    fx.narwhal.start(); fx.narwhal.exitSyncMode(0);
+    expect(fx.narwhal.currentRound()).toBe(5);
+    fx.narwhal.handleIncomingBatch(batchBuf(4, B, fx.byRound.get(3).map((c) => c.hash)));   // late, within the horizon
+    await flush();
+    const acked = fx.sent.acks.filter((a) => a.acker_node_id === SELF).length;
+    fx.narwhal.stop();
+    return acked;
+  };
+
+  test("a batch below the stored votes floor is refused, even within the late-batch horizon", async () => {
+    expect(await lateBatchAcked(5)).toBe(0);
+  });
+
+  test("control: with no stored floor the same late batch is signed", async () => {
+    expect(await lateBatchAcked(0)).toBe(1);
+  });
+});

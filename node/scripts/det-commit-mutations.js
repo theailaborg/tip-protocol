@@ -131,6 +131,8 @@ const MUTATIONS = [
     "        if (_rotationSignatureState(tx) === \"unsigned\") continue;\n", "\n"],
   ["rotation-gate-any-number", "a rotation record that is not the next one holds the decision past the window", B,
     "        if (latestRotation != null && Number(tx.data && tx.data.rotation_number) !== latestRotation + 1) continue;\n", "\n"],
+  ["votes-floor-off", "after a restart a batch whose earlier vote was pruned is signed again", N,
+    "    if (batch.round < _currentRound - horizon || batch.round < _votesFloor) {", "    if (batch.round < _currentRound - horizon) {"],
   ["window-scan-stop", "the window scan stops at the newest direct anchor whose chain fails", "node/src/consensus/shadow-decide.js",
     "if (!gate(anchor.hash, w)) { _metrics.shadow_undecided_waits++; continue; }", "if (!gate(anchor.hash, w)) { _metrics.shadow_undecided_waits++; return \"wait\"; }"],
   ["acker-no-hold", "an acker signs a batch whose parents it does not hold", N, "      if (pc.missing) {\n        _parkBatchForParents(batch, data, pc.missing);\n        return;\n      }", "      if (false) {\n        _parkBatchForParents(batch, data, pc.missing);\n        return;\n      }"],
