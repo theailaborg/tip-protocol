@@ -91,7 +91,7 @@ const MUTATIONS = [
   ["bootstrap-replay", "bootstrap sync replays by round under the rule", "node/src/consensus/peer-sync.js",
     "} else if (activeAtRound(result.toRound) && typeof bullshark.driveCommit === \"function\") {", "} else if (false) {"],
   ["seal-filter-off", "proposer references certificates that fail the parent rule", N,
-    "      if (parentQuorumRefusal(p, { getCertificate: (h) => dag.getCertificate(h), committeeAt: _getCommittee }) !== null) continue;", "      if (false) continue;"],
+    "      if (!_passesParentRule(p)) continue;", "      if (false) continue;"],
   ["anchor-parents-off", "decider accepts an anchor short of a parent quorum", B, "      requireParentQuorum: true,\n", "      requireParentQuorum: false,\n"],
   ["window-extension-off", "no decision past the window when nothing inside it commits", B, "      extendWindow: (anchorHash, w) => _chainIsRotationFree(anchorHash, w),\n", "\n"],
   ["window-extension-ungated", "past the window even when the chain commits a rotation", B, "        if (eff < earliestCommit + CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS) continue;\n        return false;", "        continue;"],
