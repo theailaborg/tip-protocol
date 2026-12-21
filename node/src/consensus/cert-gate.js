@@ -18,7 +18,7 @@
 
 "use strict";
 
-const { verifyCertificate, computeQuorum } = require("./certificate");
+const { verifyCertificate, computeQuorum, parentsBoundAt } = require("./certificate");
 
 // Enough for many rounds of batches at the committee sizes the network runs;
 // an entry holds one signature string (about 6.6 KB of hex).
@@ -68,6 +68,8 @@ function createCertGate({ getCommittee, getNodeKey, cryptoPool = null }) {
     const quorum = computeQuorum(committee.length);
     const batchVerified = _batchAlreadyVerified(cert);
     if (batchVerified) _metrics.batch_reuse++;
+    // Judged here, on the certificate's round, and handed to the worker.
+    const parentsBound = parentsBoundAt(cert.round);
 
     let result = null;
     if (cryptoPool && typeof cryptoPool.verifyCert === "function") {
@@ -75,9 +77,9 @@ function createCertGate({ getCommittee, getNodeKey, cryptoPool = null }) {
       const add = (id) => { if (id && !(id in pubkeyMap)) pubkeyMap[id] = getNodeKey(id); };
       add(cert.author_node_id);
       for (const ack of (cert.acknowledgments || [])) add(ack && ack.acker_node_id);
-      result = await cryptoPool.verifyCert(cert, pubkeyMap, quorum, { batchVerified });
+      result = await cryptoPool.verifyCert(cert, pubkeyMap, quorum, { batchVerified, parentsBound });
     } else {
-      result = verifyCertificate(cert, getNodeKey, quorum, { batchVerified });
+      result = verifyCertificate(cert, getNodeKey, quorum, { batchVerified, parentsBound });
     }
     if (!result || !result.valid) {
       _metrics.rejected++;

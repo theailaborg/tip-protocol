@@ -37,6 +37,11 @@ message Batch {
   repeated Transaction txs = 3;
   bytes signature = 4;          // author's ML-DSA-65 signature over (round + txs)
   bytes hash = 5;               // SHAKE-256 hash of this batch
+  // From the deterministic-commit activation round: the parent certificates
+  // (round - 1) the batch's certificate will name. The hash covers them, so an
+  // ack binds one parent set. Empty (not sent) before it, and inside a
+  // Certificate, which carries parent_hashes itself.
+  repeated bytes parent_hashes = 6;
 }
 
 /**
