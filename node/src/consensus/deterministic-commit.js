@@ -53,4 +53,75 @@ function canDecideWave(w, lastCommittedRound) {
   return 2 * w + 2 <= Math.max(Number(lastCommittedRound) || 0, activationRound() - 1) + lead;
 }
 
-module.exports = { activationRound, activeAtRound, activationWave, canDecideWave, NEVER };
+// ─── Binding round R_b (parent-bound batches) ─────────────────────────────────
+//
+// From R_b a batch names its parents and its hash covers them (acks bind one
+// parent set), and an anchor's consensus index is its wave + 1. By default
+// R_b = R*: one activation, as released. A network that already ran the rule
+// from R* without these two changes (its stored certificates past R* carry
+// batches whose hash does not cover the parents, and its commit rows past R*
+// use index = wave) sets TIP_DETERMINISTIC_COMMIT_BINDING_ROUND to a later
+// round, the same on every node, so every node can move to this release
+// before R_b and every stored certificate and commit row stays valid.
+// Between R* and R_b the node keeps that earlier behaviour: an unbound batch
+// hash, the seal on a parent quorum, index = wave, votes counted on the
+// propose round's committee.
+const BINDING_ENV = "TIP_DETERMINISTIC_COMMIT_BINDING_ROUND";
+
+/** The env value as an odd safe integer, null when unset, NaN when unusable. */
+function _bindingEnv() {
+  const raw = process.env[BINDING_ENV];
+  if (raw == null || String(raw).trim() === "") return null;
+  const s = String(raw).trim();
+  if (!/^[0-9]+$/.test(s)) return NaN;
+  let r = Number(s);
+  if (!Number.isSafeInteger(r) || r < 1 || r >= NEVER) return NaN;
+  if (r % 2 === 0) r += 1;
+  return r;
+}
+
+/**
+ * Binding round R_b (odd), NEVER when the rule is off. R* unless the env sets
+ * a later round; a value below R* or unusable is refused at startup
+ * (checkBindingConfig) and reads as R* here.
+ */
+function bindingRound() {
+  const a = activationRound();
+  if (a === NEVER) return NEVER;
+  const b = _bindingEnv();
+  if (b === null || !Number.isSafeInteger(b) || b < a) return a;
+  return b;
+}
+
+/** True when batches of round `r` name their parents (and anchors index wave + 1). */
+function bindingActiveAtRound(r) {
+  const b = bindingRound();
+  return b !== NEVER && Number(r) >= b;
+}
+
+/** First wave whose anchor is indexed wave + 1 and counts votes on the vote round's committee. */
+function bindingWave() {
+  const b = bindingRound();
+  return b === NEVER ? Infinity : (b - 1) / 2;
+}
+
+/**
+ * Startup check: null when the binding setting is usable, else the reason.
+ * A typo must stop the node, not fall back to R* (which would judge every
+ * stored certificate past R* by the bound hash).
+ */
+function checkBindingConfig() {
+  const b = _bindingEnv();
+  if (b === null) return null;
+  if (!Number.isSafeInteger(b)) return `${BINDING_ENV}="${process.env[BINDING_ENV]}" is not a round number`;
+  const a = activationRound();
+  if (a === NEVER) return `${BINDING_ENV} is set but no deterministic-commit activation round is`;
+  if (b < a) return `${BINDING_ENV} ${b} is below the activation round ${a}`;
+  return null;
+}
+
+module.exports = {
+  activationRound, activeAtRound, activationWave, canDecideWave,
+  bindingRound, bindingActiveAtRound, bindingWave, checkBindingConfig, BINDING_ENV,
+  NEVER,
+};

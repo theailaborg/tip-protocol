@@ -36,7 +36,7 @@ const { getLogger } = require("../logger");
 const { TX_REJECTION_REASON, TX_TYPES } = require("../../../shared/constants");
 const { createRejectionSink } = require("./tx-rejection-sink");
 const { createShadowDecider, waveOfRound } = require("./shadow-decide");
-const { activeAtRound, activationWave, canDecideWave } = require("./deterministic-commit");
+const { activeAtRound, activationWave, canDecideWave, bindingWave, bindingRound } = require("./deterministic-commit");
 
 const log = getLogger("tip.bullshark");
 
@@ -173,7 +173,10 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       floorWave: W,
       lastCommittedWave: _detLastAppliedWave,
       requireParentQuorum: true,
-      votesAtVoteRound: true,
+      // From the binding wave (the activation wave unless a later binding
+      // round is set): before it, on the propose round's committee, as a
+      // network that ran the rule before that round counted them.
+      votesAtVoteRound: (w) => w >= bindingWave(),
       maxWalkWaves: Infinity,
       // Never past a wave whose committee could still change (deterministic-commit.js),
       // unless nothing inside that window can commit and the chain past it
@@ -389,7 +392,12 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     _rebuildOrdered(anchor);
     _lastCommittedRound = resumeRound;
     if (underRule) {
-      const ts = Number(meta("det_last_anchor_ts"));
+      const saved = meta("det_last_anchor_ts");
+      let ts = saved == null || saved === "" ? NaN : Number(saved);
+      // A store written before det_last_anchor_ts existed (the rule run
+      // without it): the last applied anchor's own time, never below the
+      // last commit row's (an anchor lifted past its own time is not known).
+      if (!Number.isSafeInteger(ts) && Number.isInteger(anchor.timestamp)) ts = anchor.timestamp;
       if (Number.isSafeInteger(ts) && ts > _lastAnchorTimestamp) _lastAnchorTimestamp = ts;
     }
     log.info(`Deterministic commit: resumed after round ${_lastCommittedRound} (${underRule ? "rule" : "before the rule"}), ${_orderedCertHashes.size} certificates ordered`);
@@ -587,7 +595,9 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     // and above every earlier index, because the old counter counts at most
     // one anchor a wave, so it is at most the activation wave.
     _detPrevIndex = _consensusIndex;
-    const detIndex = det ? det.wave + 1 : 0;
+    // Before a later binding round the index is the wave, as the commit rows
+    // that network already stored past the activation have it.
+    const detIndex = det ? det.wave + (det.wave >= bindingWave() ? 1 : 0) : 0;
     if (det && detIndex <= _consensusIndex) {
       // Only a corrupted counter gets here; kept unique and logged.
       _metrics.det_index_floor_lifts++;
@@ -1689,6 +1699,8 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       shadow: _shadow ? { ..._shadow.stats(), compare: { ..._shadowCmp }, reconciled_wave: _shadowReconciledWave } : null,
       deterministic: Number.isFinite(activationWave()) ? {
         activation_wave: activationWave(),
+        binding_round: bindingRound(),
+        binding_wave: bindingWave(),
         last_applied_wave: _detLastAppliedWave,
         queued: _detQueue.length,
         decider: _detDecider ? _detDecider.stats() : null,

@@ -63,6 +63,18 @@ async function main() {
   verifyGenesisVPSignature();
   const config = loadConfig();
 
+  // A later binding round for the deterministic commit must be usable: read
+  // as the activation round instead, it would judge every stored certificate
+  // past the activation by the bound batch hash.
+  {
+    const dc = require("./consensus/deterministic-commit");
+    const bindingProblem = dc.checkBindingConfig();
+    if (bindingProblem) throw new Error(`Deterministic commit: ${bindingProblem}`);
+    if (dc.bindingRound() !== dc.activationRound()) {
+      log.notice(`Deterministic commit: activation round ${dc.activationRound()}, parents bound from round ${dc.bindingRound()}`);
+    }
+  }
+
   // Load or generate node signing keypair
   if (config.nodePrivateKey && config.nodePublicKey) {
     log.info("Node signing keys loaded from environment");
