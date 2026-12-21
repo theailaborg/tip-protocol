@@ -687,6 +687,8 @@ export async function createCoordinator(cfg) {
       // and a withdrawn one is never given again.
       if (cur && (cur.kept_until ?? cur.expires_at) >= t && ((cur.payer ?? null) !== payer || (cur.root ?? null) !== payerRoot)) throw HTTPError(409, "This file already has an upload ticket for another folder.");
       if (cur?.revoked && (cur.kept_until ?? cur.expires_at) >= t) throw HTTPError(403, "This upload ticket was withdrawn.");
+      // Still an editor now that this payer's tickets are ours alone (a removal revokes under the same lock).
+      if (payer && !folderEditor(owner, payerRoot)) throw HTTPError(403, "You cannot add files to this folder.");
       if (payer) {
         // Reserved against the owner's room until the file is registered or its upload window
         // closes; waiting uploads of one editor in one folder are capped; the owner's limit for
@@ -706,7 +708,8 @@ export async function createCoordinator(cfg) {
       }
       // max_stored: the most a place lets this file charge its payer.
       const body = { t: "tip-vault-upload-ticket", v: 1, object_id, place_id, owner, ...(payer ? { payer, max_stored: F_plan(bytes).storedLen } : {}), issued_at: t, expires_at: t + TICKET_MS };
-      repo.tickets.set(object_id, { owner, place_id, expires_at: body.expires_at, kept_until: t + TICKET_KEEP_MS, ...(payer ? { payer, root: payerRoot, bytes: reserve } : {}) }); repo.tickets.prune(t);
+      repo.tickets.prune(t);
+      repo.tickets.set(object_id, { owner, place_id, expires_at: body.expires_at, kept_until: t + TICKET_KEEP_MS, revoked: false, ...(payer ? { payer, root: payerRoot, bytes: reserve } : {}) });
       return TICKET.sign(body, signer.sk);
     } finally { release?.(); }
   }
@@ -759,7 +762,7 @@ export async function createCoordinator(cfg) {
     // The place must bill it to the same account the ticket names (or nobody but its creator).
     if ((mt.payer ?? null) !== (pdoc?.payer ?? null)) throw HTTPError(403, "This file was not uploaded with the ticket the vault gave for it.");
     const payer = pdoc?.payer ?? null;
-    const o = { object_id, owner, ...(payer ? { payer_pending: payer, payer_root: pdoc.root, charge: placeCharge(rc.body.plain_len ?? 0), bill: { rb: { created_at: rc.body.created_at, stored_len: rc.body.stored_len, n: rc.body.n, plain_len: rc.body.plain_len }, stored_at: mt.stored_at } } : {}), residency: residency ?? null, want: w, want_asked: Number.isSafeInteger(want) ? want : maxWant, sealKeys, unsealed_root: rc.body.unsealed_root, stored_at: rc.body.created_at, copies: [], tombstoned: false, created_at: now(), events: [], first_header: hist.first_header, header: r.header, state: r.state, log: hist.log ?? [] };
+    const o = { object_id, owner, ...(payer ? { payer_pending: payer, payer_root: pdoc.root, charge: rc.body.stored_len + OBJECT_OVERHEAD, bill: { rb: { created_at: rc.body.created_at, stored_len: rc.body.stored_len, n: rc.body.n, plain_len: rc.body.plain_len }, stored_at: mt.stored_at } } : {}), residency: residency ?? null, want: w, want_asked: Number.isSafeInteger(want) ? want : maxWant, sealKeys, unsealed_root: rc.body.unsealed_root, stored_at: rc.body.created_at, copies: [], tombstoned: false, created_at: now(), events: [], first_header: hist.first_header, header: r.header, state: r.state, log: hist.log ?? [] };
     const first = { place_id: primary.place_id, slot: primary.slot, state: "healthy", misses: 0, seq: r.state.seq };
     Object.assign(first, await measure(o, first)); first.signed = signRoot(o, first); first.last_ok = now();
     o.copies.push(first);
@@ -869,7 +872,7 @@ export async function createCoordinator(cfg) {
   // The id a file is billed under in the ledger: its object id (one add and one remove).
   function billId(o) { return o.object_id; }
   const GROWING_OPS = ["share", "add-owner", "team-lock", "ctid"];
-  const billing = await createBilling({ dir, now, signer: () => signer, log, cfg: { usage: cfg.usage, billingPubs: cfg.billingPubs ?? (cfg.billingPub ? [cfg.billingPub] : []), closedTestBytes: cfg.closedTestBytes, paidSafetyCapBytes: cfg.paidSafetyCapBytes, fetch: cfg.fetch } });
+  const billing = await createBilling({ dir, now, signer: () => signer, log, cfg: { beforeSend: (t) => expireDueBefore(t), usage: cfg.usage, billingPubs: cfg.billingPubs ?? (cfg.billingPub ? [cfg.billingPub] : []), closedTestBytes: cfg.closedTestBytes, paidSafetyCapBytes: cfg.paidSafetyCapBytes, fetch: cfg.fetch } });
   // A file counts once, at its plaintext size, from the earliest time a place saw it complete.
   async function noteAdd(o, rb, storedAt, source) {
     if (!rb || !Number.isSafeInteger(rb.stored_len) || !Number.isSafeInteger(rb.n)) return;
@@ -893,12 +896,15 @@ export async function createCoordinator(cfg) {
   // Bytes an editor added to a shared folder that its owner still pays for (from the files).
   const editorBilled = (root, tip) => repo.objects.billedFor(tip, root);
   // Nobody but its creator has or ever had the file (places check the same before they delete).
+  // Waiting payer uploads that were shared all the same (health shows how many).
+  function unremovableCount() { let n = 0; for (const ids of repo.objects.pendingIds()) for (const id of ids) if (repo.objects.get(id)?.events?.some((e) => e.what === UNREMOVABLE)) n++; return n; }
   const UNREMOVABLE = "uploaded for a shared folder, never added, and shared all the same: not removed";
   const neverShared = (st) => !!st && !st.shared_ever && Object.keys(st.owners ?? {}).length === 1 && !Object.keys(st.readers ?? {}).length && !Object.keys(st.editors ?? {}).length;
   // A file uploaded for a shared folder's owner that never went into the folder: removed here and
   // at every place keeping it, billed to nobody. A file in the folder goes through Trash instead.
-  async function payerDelete(o, why) {
-    const pd = PAYDEL.sign({ t: "tip-vault-payer-delete", v: 1, object_id: o.object_id, payer: o.payer ?? o.payer_pending, at: now() }, signer.sk);
+  // grace: the file was shared all the same; places keep its bytes 30 days, serving nobody.
+  async function payerDelete(o, why, { grace = false } = {}) {
+    const pd = PAYDEL.sign({ t: "tip-vault-payer-delete", v: 1, object_id: o.object_id, payer: o.payer ?? o.payer_pending, at: now(), ...(grace ? { grace: true } : {}) }, signer.sk);
     o.tombstoned = true; o.tombstone = { payer_delete: pd }; o.events.push({ at: now(), what: why });
     await save(o);
     await billing.record({ at_ms: now(), tip_id: o.payer ?? o.owner, object_id: billId(o), kind: "remove", source: "payer-delete" });
@@ -1103,7 +1109,13 @@ export async function createCoordinator(cfg) {
           if (o?.payer_pending && !o.tombstoned) {
             if (repo.resources.objectItem(id)) await attachPayerLocked(id);
             else if (neverShared(o.state)) await payerDelete(o, "uploaded for a shared folder and never added to it");
-            else if (!o.events.some((e) => e.what === UNREMOVABLE)) { o.events.push({ at: now(), what: UNREMOVABLE }); await save(o); log("payer upload shared before it was added", id); }
+            else {
+              // Shared all the same (only an altered store allows it): logged and counted in
+              // health; two days later removed with 30 days' grace at its places, billed to nobody.
+              const seen = o.events.find((e) => e.what === UNREMOVABLE);
+              if (!seen) { o.events.push({ at: now(), what: UNREMOVABLE }); await save(o); log("payer upload shared before it was added", id); }
+              else if (now() - seen.at > 2 * DAY_MS) await payerDelete(o, "uploaded for a shared folder, never added, shared all the same: removed after 30 days' grace", { grace: true });
+            }
           }
         } finally { release(); }
         return;
@@ -1162,6 +1174,20 @@ export async function createCoordinator(cfg) {
   const auditSample = (opts = {}) => pass({ ...opts, kind: "sample", select: dueToday });
 
   const TRASH_WARN_MS = 3 * 86400e3;
+  // Every file whose Trash date passed before t (and before now), deleted now, so its removal is
+  // dated in its real month before that month goes to VP.
+  async function expireDueBefore(t) {
+    const until = Math.min(t, now());
+    for (let round = 0; round < 1000; round++) {
+      const ids = repo.objects.trashDue(until, 500); if (!ids.length) return;
+      let done = 0;
+      for (const id of ids) {
+        const release = await lockFile(id);
+        try { const o = await load(id); if (o?.state?.trash && !o.tombstoned && trashDue(o.state, now())) { await expireTrash(o); done++; } } finally { release(); }
+      }
+      if (!done) return;
+    }
+  }
   async function expireTrash(o) {
     if (o.tombstoned) return;
     const tr = o.state.trash;
@@ -1448,7 +1474,7 @@ export async function createCoordinator(cfg) {
       // Someone who stops being an editor of the folder loses their open payer tickets for it.
       if (kind === "folder") for (const op of b.ops) {
         const gone = op?.op === "member-remove" ? [op.to] : op?.op === "member-leave" ? [tipId] : op?.op === "member-role" && op.role !== "editor" ? [op.to] : op?.op === "scope-rotate" ? (op.drop ?? []) : op?.op === "share-close" ? Object.keys(cur.scope?.members ?? {}) : [];
-        for (const t of gone) repo.tickets.revoke(t, id);
+        if (gone.length) { const rel = await lockFile("ticket:" + ownerOf(next)); try { for (const t of gone) repo.tickets.revoke(t, id); } finally { rel(); } }
       }
       if (editorAdds) repo.docs.put("editor-items", `${root}|${tipId}`, repo.docs.get("editor-items", `${root}|${tipId}`, 0) + 1);
       // Who belongs to a shared folder changed: a device's next settle looks at every file again.
@@ -1656,7 +1682,7 @@ export async function createCoordinator(cfg) {
         if (req.method === "POST" && seg.length === 4 && seg[3] === "renew") return send(200, await linkRenewReq(seg[2], parseBody(await readBody(req))));
         throw HTTPError(404, "Not found.");
       }
-      if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, features: { consent: true, sharing: allow.share, owners: allow.owners, trash: await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "trash"), links: allow.links && allow.share && (await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "link-pass")), drops: allow.links && allow.share && (await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "drop-pass")), comments: allow.comments, folder_editors: allow.editors, upload_ticket: !!cfg.requireTicket, max_copies: maxWant }, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label, backup_ok: backupQualifies(p, now()).ok, standby: standby(p) })), copies: { target: maxWant, second_copy: ops.second_copy, second_copy_off_for: ops.second_copy_off_for }, audits: { cycle_days: cycleDays, sample_rate: sampleRate, concurrency, requests_per_place_per_day: requestsPerDay, last_pass: lastPass }, kem_pub: b64(cfg.kemPub), sig_pub: b64(signer.pub), sig_keys: ring.toJSON().keys, rotations: ring.rotations });
+      if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, payer_pending: repo.objects.pendingCount(), payer_unremovable: unremovableCount(), features: { consent: true, sharing: allow.share, owners: allow.owners, trash: await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "trash"), links: allow.links && allow.share && (await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "link-pass")), drops: allow.links && allow.share && (await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "drop-pass")), comments: allow.comments, folder_editors: allow.editors, upload_ticket: !!cfg.requireTicket, max_copies: maxWant }, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label, backup_ok: backupQualifies(p, now()).ok, standby: standby(p) })), copies: { target: maxWant, second_copy: ops.second_copy, second_copy_off_for: ops.second_copy_off_for }, audits: { cycle_days: cycleDays, sample_rate: sampleRate, concurrency, requests_per_place_per_day: requestsPerDay, last_pass: lastPass }, kem_pub: b64(cfg.kemPub), sig_pub: b64(signer.pub), sig_keys: ring.toJSON().keys, rotations: ring.rotations });
       // The VP server reads a person's notices for their Inbox with its own token (hash
       // configured here, never the token), only after its own sign-in check for that person.
       if (req.method === "GET" && seg[2] === "notices" && seg[3] && req.headers["x-tip-vault-relay"] != null) {

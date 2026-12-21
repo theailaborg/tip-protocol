@@ -26,7 +26,8 @@ export { sha256hex, signStd, verifyStd };
 
 // VP's intake rules for one ledger entry (VP server/vault_billing.py _check_entry), so no entry
 // this service writes can ever be refused there and stall the usage push. Returns the name of
-// the first field VP would refuse, or null. ENTRY_SOURCES must match VP's list.
+// the first field VP would refuse, or null. ENTRY_SOURCES is the sources this service writes, a
+// subset of those VP accepts (VP's list may hold more, unused here).
 export const OBJ_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 export const ENTRY_SOURCES = new Set(["register", "census", "history-delete", "tombstone", "billing-delete", "trash", "payer-delete"]);
 const intOk = (x, lo = 0, hi = 2 ** 53 - 1) => Number.isSafeInteger(x) && x >= lo && x <= hi;
@@ -97,11 +98,17 @@ export async function createBilling({ dir, now = () => Date.now(), signer, log =
       if (index.has(keyOf(object_id, kind))) return null;
       const add = index.get(keyOf(object_id, "add"));
       if (kind === "remove" && !add) return null;
-      // A date in a month already sent to VP moves to the start of the month after the last one
-      // sent, so a month VP holds a statement for never changes.
-      const sentEnd = Object.keys(push.months_sent).sort().map((m) => monthBounds(m)[1]).pop() ?? 0;
-      // (never past now: only months already over are sent, but a forced send may name this one).
-      const at = Math.max(kind === "remove" ? Math.max(at_ms, add.at_ms) : at_ms, Math.min(sentEnd, now()));
+      // A date in a month already sent to VP moves out of it (never past now: only months already
+      // over are sent, but a forced send may name this one), so a month VP holds a statement for
+      // never changes. An add moves to the start of the month after the last one sent. A remove
+      // moves to the last millisecond of that sent month: it changes no peak of that month (the
+      // file was counted to its end), and it is before the next month starts, so the next month
+      // never bills a file that was gone (VP's peak() counts a remove at exactly the month's
+      // start inside that month). Due removals are made before a month is sent (beforeSend),
+      // so this is a last resort.
+      const sentEnd = Math.min(Object.keys(push.months_sent).sort().map((m) => monthBounds(m)[1]).pop() ?? 0, now());
+      const real = kind === "remove" ? Math.max(at_ms, add.at_ms) : at_ms;
+      const at = real >= sentEnd ? real : kind === "remove" ? Math.max(sentEnd - 1, add.at_ms) : sentEnd;
       const row = { seq: entries.length + 1, at_ms: at, tip_id: kind === "remove" ? add.tip_id : tip_id, object_id, kind, bytes: kind === "remove" ? add.bytes : bytes, source, plain_len_declared: kind === "remove" ? add.plain_len_declared : !!plain_len_declared };
       const why = vpEntryProblem(row, now());
       if (why) { log("usage entry refused before writing", why, object_id); throw HTTPError(500, `A usage entry would be refused by VP (${why}).`); }
@@ -143,6 +150,9 @@ export async function createBilling({ dir, now = () => Date.now(), signer, log =
     if (!usage?.url || !usage?.token) return { ok: false, skipped: "usage push is not configured" };
     const retries = usage.retries ?? 3, retryMs = usage.retryMs ?? 2000;
     let months = forced ?? dueMonths(), sent = 0, attempts = 0;
+    // Removals that fell due before the end of a month about to be sent are made first, so they
+    // are dated in their real month (Trash expiry, for one).
+    if (months.length && cfg.beforeSend) { try { await cfg.beforeSend(Math.max(...months.map((m) => monthBounds(m)[1]))); } catch (e) { log("before month send", e?.message); } }
     for (let loop = 0; loop < 1000; loop++) {
       const batch = entries.slice(push.cursor, push.cursor + MAX_BATCH);
       if (!batch.length && (!months.length || push.cursor < 1)) return { ok: true, cursor: push.cursor, sent };

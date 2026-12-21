@@ -9,7 +9,10 @@ import { createCoordinator } from "../coordinator/coordinator.js";
 import { wrapSealKeysForAudit } from "../lib/client.js";
 import { kem, sig } from "../lib/pq.js";
 import { randomBytes } from "../lib/util.js";
-import { vpSigner, DAY } from "./vp-billing-stub.js";
+import { vpSigner, DAY, startUsageIntake } from "./vp-billing-stub.js";
+import { signRequest } from "../lib/request.js";
+import { receipt as RECEIPT } from "../lib/signed.js";
+import { billedBytes } from "../coordinator/billing.js";
 import { plan, OBJECT_OVERHEAD } from "../lib/format.js";
 
 const book = identityBook();
@@ -333,4 +336,99 @@ test("a creator gives up their own unfinished upload: slot and bytes freed at on
   // A finished upload is deleted, never aborted.
   await refused(() => vic.client.abortUpload({ place: P0, id: done.object_id }), /finished/);
   for (const id of ids3.slice(1)) await vic.client.abortUpload({ place: P0, id });
+});
+
+test("MEDIUM 1: an editor's own plain_len (0 or missing) neither shrinks what waits nor what the owner is billed", async () => {
+  const s = await startCoord(); const X = s.C;
+  const f = await sharedFolder(ana, [[ben, "editor"]], "Liar", X);
+  for (const lie of [0, undefined]) {
+    // Ben's device, changed to sign a receipt with another plain_len.
+    const { createClient } = await import("../lib/client.js");
+    const liar = createClient({ tipId: ben.tipId, deviceSk: ben.dev.secretKey, cert: ben.cert, keyOf: book.resolver.at, fetchImpl: async (u, o) => {
+      if (!String(u).endsWith("/complete")) return fetch(u, o);
+      const b = JSON.parse(new TextDecoder().decode(o.body)); const body = { ...b.receipt.body }; if (lie === undefined) delete body.plain_len; else body.plain_len = lie;
+      b.receipt = RECEIPT.sign(body, ben.dev.secretKey);
+      const bytes = new TextEncoder().encode(JSON.stringify(b)), url = new URL(u);
+      const h = await signRequest({ method: "POST", path: url.pathname, body: bytes, deviceSk: ben.dev.secretKey, cert: ben.cert, aud: "place-0" });
+      return fetch(u, { ...o, body: bytes, headers: { ...h, "content-type": "application/json" } });
+    } });
+    const data = randomBytes(200_000);
+    const up = await liar.upload({ place: net.places[0], slot: 0, length: data.length, readData: rd(data), recipients: [ben.session.owner], getTicket: (id) => liar.uploadTicket({ coord: X, id, placeId: "place-0", folderId: f.id, bytes: data.length }) });
+    await regObj(ben, up, "place-0", X);
+    const o = await s.c.load(up.object_id);
+    assert.equal(o.charge, o.bill.rb.stored_len + OBJECT_OVERHEAD);
+    assert.ok(s.c.repo.objects.pendingOf(ben.tipId, f.id) >= 200_000);
+    await addEntry(ben, f.id, up.object_id, "big.bin", X);
+    const row = ledger(s.c, up.object_id)[0];
+    assert.equal(row.tip_id, ana.tipId);
+    assert.equal(row.bytes, billedBytes({ stored_len: o.bill.rb.stored_len, n: o.bill.rb.n }).bytes);
+    assert.ok(row.bytes > 190_000, String(row.bytes));
+  }
+});
+
+test("MEDIUM 2: a remove is dated in its own month; one that must move never bills the next month", async () => {
+  const TOKEN = "usage-token";
+  const intake = await startUsageIntake({ auditPubs: () => [auditSig.publicKey], token: TOKEN });
+  try {
+    const s = await startCoord({ usage: { url: intake.url, token: TOKEN, retryMs: 10, everyMs: 0 } });
+    const nowD = new Date(), cur = Date.UTC(nowD.getUTCFullYear(), nowD.getUTCMonth(), 1);
+    const curMonth = new Date(cur).toISOString().slice(0, 7), prevMonth = new Date(cur - DAY).toISOString().slice(0, 7);
+    // Trash due before the month is sent: expired first, so its removal carries its real date.
+    const data = randomBytes(3000);
+    const mine = await ana.client.upload({ place: net.places[0], slot: 0, length: data.length, readData: rd(data), recipients: [ana.session.owner] });
+    await regObj(ana, mine, "place-0", s.C);
+    await ana.client.trash({ coord: s.C, id: mine.object_id });
+    const o = await s.c.load(mine.object_id); const until = s.c.billing.addOf(mine.object_id).at_ms + 5; o.state.trash.until = until; await s.c.save(o);
+    await new Promise((r) => setTimeout(r, 20));
+    const r = await s.c.billing.pushUsage({ months: [curMonth] });
+    assert.equal(r.ok, true, JSON.stringify(r));
+    const rm = [...intake.ledger.values()].find((e) => e.object_id === mine.object_id && e.kind === "remove");
+    assert.ok(rm, "the removal went with the batch"); assert.equal(rm.at_ms, until);
+    // Last resort: a removal dated in a month already sent is put at that month's last millisecond.
+    const intake2 = await startUsageIntake({ auditPubs: () => [auditSig.publicKey], token: TOKEN });
+    const s2 = await startCoord({ usage: { url: intake2.url, token: TOKEN, retryMs: 10, everyMs: 0 } });
+    await s2.c.billing.record({ at_ms: cur - 20 * DAY, tip_id: vic.tipId, object_id: "q".repeat(43), kind: "add", bytes: 1000, source: "census" });
+    assert.equal((await s2.c.billing.pushUsage({ months: [prevMonth] })).ok, true); await intake2.close();
+    const late = await s2.c.billing.record({ at_ms: cur - 5 * DAY, tip_id: vic.tipId, object_id: "q".repeat(43), kind: "remove", source: "tombstone" });
+    assert.equal(late.at_ms, cur - 1);
+    const jan = s2.c.billing.monthStatement(vic.tipId, curMonth);
+    assert.equal(jan.peak_bytes, 0); assert.equal(jan.start_bytes, 0);
+  } finally { await intake.close(); }
+});
+
+test("MEDIUM 3 and LOW 5: health counts waiting payer uploads; one shared all the same ends with 30 days' grace", async () => {
+  const s = await startCoord(); const X = s.C;
+  const f = await sharedFolder(ana, [[ben, "editor"]], "Health", X);
+  const w = await forFolder(ben, f.id, 2000, { Cx: X });
+  let h = await (await fetch(X.url + "/v1/coord/health")).json();
+  assert.equal(h.payer_pending, 1); assert.equal(h.payer_unremovable, 0);
+  let o = await s.c.load(w.id); o.state.shared_ever = true; o.created_at -= 4 * DAY; await s.c.save(o);
+  await s.c.auditAll();
+  h = await (await fetch(X.url + "/v1/coord/health")).json();
+  assert.equal(h.payer_unremovable, 1);
+  o = await s.c.load(w.id); o.events.find((e) => /shared all the same/.test(e.what)).at -= 3 * DAY; await s.c.save(o);
+  // The places hold the same altered history.
+  for (const c of o.copies) { const pl = net.places.find((x) => x.id === c.place_id); const pm = await pl.gw.store.getMeta(w.id); pm.file_state.shared_ever = true; await pl.gw.store.putMeta(w.id, pm); }
+  await s.c.auditAll();
+  o = await s.c.load(w.id);
+  assert.equal(o.tombstoned, true); assert.equal(o.tombstone.payer_delete.body.grace, true); assert.deepEqual(ledger(s.c, w.id), []);
+  const mt = await net.places[0].gw.store.getMeta(w.id);
+  assert.equal(mt.state, "deleted"); assert.ok(mt.purge_after - Date.now() > 29 * DAY);
+  h = await (await fetch(X.url + "/v1/coord/health")).json();
+  assert.equal(h.payer_pending, 0); assert.equal(h.payer_unremovable, 0);
+});
+
+test("LOW 6: a withdrawn ticket's row, once expired, is issued afresh (not withdrawn)", async () => {
+  const s = await startCoord(); const X = s.C;
+  const f = await sharedFolder(ana, [[ben, "editor"]], "Fresh", X);
+  const id = "r".repeat(43);
+  await ben.client.uploadTicket({ coord: X, id, placeId: "place-0", folderId: f.id, bytes: 100 });
+  await ana.client.setMemberRole({ coord: X, id: f.id, tipId: ben.tipId, role: "viewer" });
+  assert.equal(s.c.repo.tickets.get(id).revoked, true);
+  s.c.repo.db.prepare("UPDATE tickets SET expires_at = 1, kept_until = 1 WHERE object_id = ?").run(id);
+  s.c.repo.tickets.set("s".repeat(43), { owner: ben.tipId, place_id: "place-0", expires_at: 1, kept_until: 1 });
+  await ana.client.setMemberRole({ coord: X, id: f.id, tipId: ben.tipId, role: "editor" });
+  await ben.client.uploadTicket({ coord: X, id, placeId: "place-0", folderId: f.id, bytes: 100 });
+  assert.equal(s.c.repo.tickets.get(id).revoked, false);
+  assert.equal(s.c.repo.tickets.get("s".repeat(43)), null, "expired rows pruned before the new one is written");
 });

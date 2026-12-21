@@ -476,13 +476,15 @@ export async function createGateway(cfg) {
         });
       }
       if (m === "PUT" && seg[4] === "segments" && seg.length === 6) {
-        const mt = await loadMeta(id); const i = Number(seg[5]);
-        if (!(a.service || isCreator(a, mt)) || mt.state !== "uploading") throw HTTPError(403, "You cannot add to this file.");
-        if (a.service ? !brake.allowRepair(body.length) : brake.engaged) { res.setHeader("retry-after", "30"); throw HTTPError(503, "This place is busy. Retrying shortly."); }
-        if (!Number.isSafeInteger(i) || i < 0 || i >= mt.n) throw HTTPError(400, "Bad segment number.");
-        if (body.length !== expectedLen(mt, i)) throw HTTPError(400, "Segment has the wrong length.");
-        await store.putSegment(id, i, body);
-        return json(res, 200, { ok: true });
+        return await withFile(id, async () => {
+          const mt = await loadMeta(id); const i = Number(seg[5]);
+          if (!(a.service || isCreator(a, mt)) || mt.state !== "uploading") throw HTTPError(403, "You cannot add to this file.");
+          if (a.service ? !brake.allowRepair(body.length) : brake.engaged) { res.setHeader("retry-after", "30"); throw HTTPError(503, "This place is busy. Retrying shortly."); }
+          if (!Number.isSafeInteger(i) || i < 0 || i >= mt.n) throw HTTPError(400, "Bad segment number.");
+          if (body.length !== expectedLen(mt, i)) throw HTTPError(400, "Segment has the wrong length.");
+          await store.putSegment(id, i, body);
+          return json(res, 200, { ok: true });
+        });
       }
       // The segment table: one hash per unsealed segment, checked against the receipt at complete.
       if (m === "PUT" && seg[4] === "table" && seg.length === 5) {
@@ -499,31 +501,33 @@ export async function createGateway(cfg) {
         await store.putThumb(id, body); return json(res, 200, { ok: true });
       }
       if (m === "POST" && seg[4] === "complete") {
-        const mt = await loadMeta(id); const b = parseJson(body);
-        if (!(a.service || isCreator(a, mt))) throw HTTPError(403, "Not yours.");
-        if (mt.state === "stored") return json(res, 200, { ok: true, state: "stored" });
-        let rcpt = mt.receipt, ownerCert = mt.owner_cert;
-        if (!a.service) {
-          rcpt = b.receipt; ownerCert = a.cert;
-          const rv = await checkSigned("receipt", rcpt, ownerCert, now());
-          const rb = rcpt.body;
-          if (!Number.isSafeInteger(rb.created_at) || Math.abs(now() - rb.created_at) > MAX_SKEW_MS) throw HTTPError(400, "The receipt must be dated now.");
-          if (rb.v !== 2 || rb.object_id !== id || rb.owner !== mt.owner || rv.tipId !== mt.owner || rb.core_hash !== b64(await coreHash(mt.header)) || rb.stored_len !== mt.stored_len || rb.n !== mt.n || rb.record_hash !== b64(await sha256(canon(mt.record))) || rb.header_hash !== mt.header_hash) throw HTTPError(400, "The receipt does not match this file.");
-        }
-        if (!isStr(b.place_root, 64) || unb64(b.place_root).length !== 32) throw HTTPError(400, "Bad root.");
-        // The segment table and the thumbnail must be the ones the creator signed for.
-        const table = await store.getTable(id);
-        if (!table || table.length !== 32 * mt.n || (await segmentTableHash(mt.n, table)) !== rcpt?.body?.seg_table) throw HTTPError(422, "The segment table does not match the creator's receipt.");
-        const th = await store.getThumb(id);
-        if ((th ? b64(await sha256(th)) : null) !== (rcpt?.body?.thumb_hash ?? null)) throw HTTPError(422, "The thumbnail does not match the creator's receipt.");
-        const lb = createLeafBuilder();
-        for (let i = 0; i < mt.n; i++) { const s = await store.getSegment(id, i); if (!s) throw HTTPError(409, `Segment ${i} is missing.`); await lb.push(s); }
-        const leaves = await lb.finish();
-        if (b64(await rootOf(await levelsFromLeaves(leaves))) !== b.place_root) throw HTTPError(422, "The stored bytes do not match the expected root.");
-        await store.putLeaves(id, concat(...leaves));
-        Object.assign(mt, { receipt: rcpt, owner_cert: ownerCert, place_root: b.place_root, state: "stored", stored_at: now() }); delete mt.expires_at;
-        await store.putMeta(id, mt);
-        return json(res, 200, { ok: true, state: "stored" });
+        return await withFile(id, async () => {
+          const mt = await loadMeta(id); const b = parseJson(body);
+          if (!(a.service || isCreator(a, mt))) throw HTTPError(403, "Not yours.");
+          if (mt.state === "stored") return json(res, 200, { ok: true, state: "stored" });
+          let rcpt = mt.receipt, ownerCert = mt.owner_cert;
+          if (!a.service) {
+            rcpt = b.receipt; ownerCert = a.cert;
+            const rv = await checkSigned("receipt", rcpt, ownerCert, now());
+            const rb = rcpt.body;
+            if (!Number.isSafeInteger(rb.created_at) || Math.abs(now() - rb.created_at) > MAX_SKEW_MS) throw HTTPError(400, "The receipt must be dated now.");
+            if (rb.v !== 2 || rb.object_id !== id || rb.owner !== mt.owner || rv.tipId !== mt.owner || rb.core_hash !== b64(await coreHash(mt.header)) || rb.stored_len !== mt.stored_len || rb.n !== mt.n || rb.record_hash !== b64(await sha256(canon(mt.record))) || rb.header_hash !== mt.header_hash) throw HTTPError(400, "The receipt does not match this file.");
+          }
+          if (!isStr(b.place_root, 64) || unb64(b.place_root).length !== 32) throw HTTPError(400, "Bad root.");
+          // The segment table and the thumbnail must be the ones the creator signed for.
+          const table = await store.getTable(id);
+          if (!table || table.length !== 32 * mt.n || (await segmentTableHash(mt.n, table)) !== rcpt?.body?.seg_table) throw HTTPError(422, "The segment table does not match the creator's receipt.");
+          const th = await store.getThumb(id);
+          if ((th ? b64(await sha256(th)) : null) !== (rcpt?.body?.thumb_hash ?? null)) throw HTTPError(422, "The thumbnail does not match the creator's receipt.");
+          const lb = createLeafBuilder();
+          for (let i = 0; i < mt.n; i++) { const s = await store.getSegment(id, i); if (!s) throw HTTPError(409, `Segment ${i} is missing.`); await lb.push(s); }
+          const leaves = await lb.finish();
+          if (b64(await rootOf(await levelsFromLeaves(leaves))) !== b.place_root) throw HTTPError(422, "The stored bytes do not match the expected root.");
+          await store.putLeaves(id, concat(...leaves));
+          Object.assign(mt, { receipt: rcpt, owner_cert: ownerCert, place_root: b.place_root, state: "stored", stored_at: now() }); delete mt.expires_at;
+          await store.putMeta(id, mt);
+          return json(res, 200, { ok: true, state: "stored" });
+        });
       }
       if (m === "GET" && seg.length === 4) {
         const mt = await loadMeta(id); await mustRead(a, mt);
@@ -650,9 +654,11 @@ export async function createGateway(cfg) {
           if (!a.service) throw HTTPError(403, "Audit service only.");
           const pd = b.payer_delete, pb = pd?.body, fs = mt.file_state;
           if (pb?.t !== "tip-vault-payer-delete" || pb.v !== 1 || pb.object_id !== id || !mt.payer || pb.payer !== mt.payer || !Number.isSafeInteger(pb.at) || Math.abs(now() - pb.at) > MAX_SKEW_MS || !auditPub?.verifyAt([pb.at, now()], (pub) => PAYDEL.verify(pd, pub))) throw HTTPError(403, "The audit service did not sign this deletion for the file's payer.");
-          if (!fs || fs.shared_ever || Object.keys(fs.owners ?? {}).length !== 1 || Object.keys(fs.readers ?? {}).length || Object.keys(fs.editors ?? {}).length) throw HTTPError(403, "This file has been shared; it goes through Trash.");
+          // grace: shared all the same (an altered store only): its bytes stay 30 days, served to nobody.
+          const shared = !fs || fs.shared_ever || Object.keys(fs.owners ?? {}).length !== 1 || Object.keys(fs.readers ?? {}).length || Object.keys(fs.editors ?? {}).length;
+          if (shared && pb.grace !== true) throw HTTPError(403, "This file has been shared; it goes through Trash.");
           await store.putTombstone(id, { payer_delete: pd, at: now(), owner: mt.owner });
-          if (mt.state !== "deleted") { mt.state = "deleted"; mt.purge_after = now() + purgeDelayMs; await store.putMeta(id, mt); }
+          if (mt.state !== "deleted") { mt.state = "deleted"; mt.purge_after = now() + (shared ? Math.max(purgeDelayMs, 30 * 86400e3) : purgeDelayMs); await store.putMeta(id, mt); }
           return json(res, 200, { ok: true, purge_after: mt.purge_after });
         }
         const cert = a.service ? b.cert : a.cert;

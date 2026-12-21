@@ -155,6 +155,7 @@ export function openRepo(dir) {
     objPendPayer: q("SELECT COALESCE(SUM(charge), 0) AS n FROM objects WHERE pending_payer = ? AND tombstoned = 0"),
     objPendEditor: q("SELECT COALESCE(SUM(charge), 0) AS n FROM objects WHERE owner = ? AND payer_root = ? AND pending_payer IS NOT NULL AND tombstoned = 0"),
     objBilledEditor: q("SELECT COALESCE(SUM(charge), 0) AS n FROM objects WHERE owner = ? AND payer_root = ? AND payer IS NOT NULL AND tombstoned = 0"),
+    objPendCount: q("SELECT COUNT(*) AS n FROM objects WHERE pending_payer IS NOT NULL AND tombstoned = 0"),
     objPendIds: q("SELECT object_id FROM objects WHERE pending_payer IS NOT NULL AND tombstoned = 0 AND object_id > ? ORDER BY object_id LIMIT ?"),
     objByPayer: q("SELECT json FROM objects WHERE payer = ? AND tombstoned = 0 AND object_id > ? ORDER BY object_id LIMIT ?"),
     objPage: q("SELECT object_id FROM objects WHERE object_id > ? ORDER BY object_id LIMIT ?"),
@@ -165,7 +166,7 @@ export function openRepo(dir) {
     docPut: q("INSERT INTO person_docs (kind, tip, json) VALUES (?, ?, ?) ON CONFLICT (kind, tip) DO UPDATE SET json = excluded.json"),
     docDel: q("DELETE FROM person_docs WHERE kind = ? AND tip = ?"),
     tGet: q("SELECT owner, place_id, expires_at, kept_until, payer, root, bytes, revoked FROM tickets WHERE object_id = ?"),
-    tPut: q("INSERT INTO tickets (object_id, owner, place_id, expires_at, kept_until, payer, root, bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (object_id) DO UPDATE SET owner = excluded.owner, place_id = excluded.place_id, expires_at = excluded.expires_at, kept_until = excluded.kept_until, payer = excluded.payer, root = excluded.root, bytes = excluded.bytes"),
+    tPut: q("INSERT INTO tickets (object_id, owner, place_id, expires_at, kept_until, payer, root, bytes, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (object_id) DO UPDATE SET owner = excluded.owner, place_id = excluded.place_id, expires_at = excluded.expires_at, kept_until = excluded.kept_until, payer = excluded.payer, root = excluded.root, bytes = excluded.bytes, revoked = excluded.revoked"),
     tReserved: q("SELECT COALESCE(SUM(bytes), 0) AS n FROM tickets WHERE payer = ? AND expires_at >= ?"),
     tPending: q("SELECT COALESCE(SUM(bytes), 0) AS n FROM tickets WHERE payer IS NOT NULL AND owner = ? AND root = ? AND expires_at >= ?"),
     tRevoke: q("UPDATE tickets SET revoked = 1 WHERE payer IS NOT NULL AND owner = ? AND root = ? AND COALESCE(revoked, 0) = 0"),
@@ -241,6 +242,7 @@ export function openRepo(dir) {
       pendingFor(payer) { return Number(st.objPendPayer.get(payer).n); },
       pendingOf(owner, root) { return Number(st.objPendEditor.get(owner, root).n); },
       billedFor(owner, root) { return Number(st.objBilledEditor.get(owner, root).n); },
+      pendingCount() { return Number(st.objPendCount.get().n); },
       *pendingIds(limit = 500) { let after = ""; for (;;) { const ids = st.objPendIds.all(after, limit).map((r) => r.object_id); if (!ids.length) return; yield ids; after = ids[ids.length - 1]; } },
       // Live files billed to an account that another person created (SPEC section 19), in pages.
       *byPayer(payer, limit = 500) { let after = ""; for (;;) { const rows = st.objByPayer.all(payer, after, limit).map((r) => JSON.parse(r.json)); if (!rows.length) return; yield rows; after = rows[rows.length - 1].object_id; } },
@@ -254,7 +256,7 @@ export function openRepo(dir) {
     },
     tickets: {
       get(id) { const r = st.tGet.get(String(id)); return r ? { owner: r.owner, place_id: r.place_id, expires_at: r.expires_at, kept_until: r.kept_until, payer: r.payer ?? null, root: r.root ?? null, bytes: r.bytes ?? null, revoked: !!r.revoked } : null; },
-      set(id, t) { st.tPut.run(String(id), t.owner, t.place_id, t.expires_at, t.kept_until, t.payer ?? null, t.root ?? null, t.bytes ?? null); },
+      set(id, t) { st.tPut.run(String(id), t.owner, t.place_id, t.expires_at, t.kept_until, t.payer ?? null, t.root ?? null, t.bytes ?? null, t.revoked ? 1 : 0); },
       // Bytes reserved by payer tickets not yet registered, for a payer (since: tickets whose
       // upload window may still be open), or for one editor in one shared folder.
       reservedFor(payer, since) { return Number(st.tReserved.get(payer, since).n); },
