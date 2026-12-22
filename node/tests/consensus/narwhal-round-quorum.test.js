@@ -231,6 +231,65 @@ describe("narwhal: only committee certs count toward the round quorum", () => {
 });
 
 describe("narwhal: own cert needs a quorum of previous-round parents", () => {
+  test("a proposer omits a pulled certificate found short when its last parent arrives", async () => {
+    const { createSyncHandler } = require("../../src/sync/sync-handler");
+    const { createStreamPair } = require("../helpers/stream-pair");
+    const { createCertGate } = require("../../src/consensus/cert-gate");
+    const { parentQuorumRefusal } = require("../../src/consensus/parent-quorum");
+    const fx = build({ activationMs: 3 });
+    const { dag, narwhal } = fx;
+    const remote = initDAG({ inMemory: true });
+    const committeeAt = (round) => getActiveCommittee(dag, round);
+    const gate = createCertGate({ getCommittee: committeeAt, getNodeKey: (id) => fx.kp[id].publicKey });
+    const admitCert = (cert) => parentQuorumRefusal(cert, { getCertificate: (h) => dag.getCertificate(h), committeeAt });
+    try {
+      const quorum = [SELF, B];
+      const storedRound = (round, parents) => quorum.map((id) => {
+        const cert = makeCert(fx, round, id, quorum, parents);
+        dag.saveCertificate(cert);
+        return cert.hash;
+      });
+      const previous = storedRound(2, storedRound(1, []));
+      const valid = storedRound(3, previous);
+
+      // Two distinct hashes can pass admission before both rounds are known.
+      const late = makeCert(fx, 1, C, quorum, []);
+      const pulled = makeCert(fx, 3, C, quorum, [previous[0], late.hash]);
+      remote.saveCertificate(pulled);
+      const { client, server } = createStreamPair();
+      const peer = createSyncHandler({ dag: remote, network: { handle: () => {} }, verifyCert: gate.verify });
+      const local = createSyncHandler({
+        dag, network: { handle: () => {}, openStream: async () => client },
+        verifyCert: gate.verify, admitCert,
+      });
+      expect(dag.getCertificate(late.hash)).toBeFalsy();
+      const [result] = await Promise.all([
+        local.syncFromPeer("peer", { fromRound: 3 }), peer.handleIncomingSync(server, "peer"),
+      ]);
+      expect(result.imported).toBe(1);
+      const stored = dag.getCertificate(pulled.hash);
+      expect(stored).toBeTruthy();
+      expect(admitCert(stored)).toBeNull();
+
+      // The late parent is from round 1, leaving only one from round 2.
+      dag.saveCertificate(late);
+      expect(admitCert(stored)).toMatch(/fewer than a quorum/);
+      jest.useFakeTimers();
+      narwhal.start();
+      narwhal.exitSyncMode(3);
+      jest.advanceTimersByTime(0);
+      const batch = ownBatch(fx, 4);
+      expect(batch).toBeTruthy();
+      expect(batch.parent_hashes).not.toContain(pulled.hash);
+      expect([...batch.parent_hashes].sort()).toEqual([...valid].sort());
+    } finally {
+      narwhal.stop();
+      jest.useRealTimers();
+      remote.close();
+      dag.close();
+    }
+  });
+
   test("a fast-forwarded node holds its batch until the previous round's certs arrive, then seals on them", async () => {
     const fx = build();
     fx.narwhal.start();
