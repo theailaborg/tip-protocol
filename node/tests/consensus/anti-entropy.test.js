@@ -819,7 +819,8 @@ describe("start/stop", () => {
     // much longer than 400 that fast peers were queued behind the slow
     // one. 700ms bound is generous; observed ~405-430ms in practice.
     expect(elapsed).toBeLessThan(700);
-    expect(elapsed).toBeGreaterThanOrEqual(400);  // slow peer did fire
+    // A 400ms timer can read 399 on the millisecond clock; the fast peers answer at 5ms.
+    expect(elapsed).toBeGreaterThanOrEqual(390);  // slow peer did fire
 
     // Sanity: every fast peer is in_sync (matches self).
     expect(s.peers.filter(p => p.in_sync)).toHaveLength(4);
