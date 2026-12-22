@@ -708,4 +708,35 @@ describe("an applied anchor and its cursor", () => {
     expect(b.stats().deterministic.last_applied_wave).toBeGreaterThan(4);
     expect(outside).toEqual([]);
   });
+
+  test("an anchor whose transaction fails is applied on the retry as on a node where it did not fail", () => {
+    process.env[ENV] = "5";                          // W* = 2
+    const byRound = fullDag(24, { txs: (r, a) => (a === NODES[0] ? [{ tx_id: `t${r}` }] : []) });
+    const run = (failAt) => {
+      const dag = initDAG({ dbPath: ":memory:" });
+      const { b, groups } = makeBullshark(dag);
+      const tx = dag.runInTransaction.bind(dag);
+      let calls = 0;
+      dag.runInTransaction = (fn) => tx(() => {
+        const mark = groups.length;
+        const res = fn();
+        // The COMMIT fails after the whole anchor ran: the store rolls back what it wrote.
+        if (++calls === failAt) { groups.length = mark; throw new Error("disk I/O error"); }
+        return res;
+      });
+      feed(dag, b, byRound);
+      return {
+        groups,
+        applied: b.detAppliedAnchors().map((x) => `${x.wave}:${x.index}:${x.time}`),
+        index: b.stats().consensusIndex,
+        failures: b.stats().metrics.det_apply_failures,
+      };
+    };
+    const clean = run(0);
+    const failed = run(3);
+    expect(failed.failures).toBe(1);
+    expect(failed.groups).toEqual(clean.groups);
+    expect(failed.applied).toEqual(clean.applied);
+    expect(failed.index).toBe(clean.index);
+  });
 });
