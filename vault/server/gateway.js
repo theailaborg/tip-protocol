@@ -372,7 +372,9 @@ export async function createGateway(cfg) {
       if (store.billedObjects(rb.by).some((x) => !["deleted", "purged"].includes(x.state))) throw HTTPError(409, "This place still keeps files of this vault.");
       // The request names the vault it was made for, so it never deletes one set up later.
       const rec = await store.getAccount(rb.by);
-      if (typeof rb.acct_pub !== "string" || (rec && rec.acct_pub !== rb.acct_pub)) throw HTTPError(409, "This request was made for another vault.");
+      if (typeof rb.acct_pub !== "string") throw HTTPError(400, "The request must name the vault it is for.");
+      // Another vault is here, so the one it names is already gone. This one stays as it is.
+      if (rec && rec.acct_pub !== rb.acct_pub) return json(res, 200, { ok: true, other_vault: true });
       await store.deleteAccount(rb.by);
       if (allowances[rb.by]) { delete allowances[rb.by]; await saveAllowances(); }
       return json(res, 200, { ok: true });

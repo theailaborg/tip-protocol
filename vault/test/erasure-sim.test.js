@@ -47,9 +47,9 @@ test(`simulation, seed ${SEED}`, async () => {
     if (folder) await p.client.createFileEntry({ coord: C, ownerKey: okey(p), parent: folder.id, name: "f", objectId: up.object_id, ring: await p.client.scopeRing({ ownerKey: okey(p), shareIdentity: p.session.shareIdentity, root: await p.client.call(C, "GET", `/v2/coord/resources/folder/${folder.id}`), coord: C }) });
     files.set(up.object_id, { id: up.object_id, by: p, payer: folder ? folder.owner : p, trashed: false, asked: false });
   }
-  const trash = (f) => (f.by === f.payer ? f.by.client.trash({ coord: C, id: f.id }) : f.payer.client.payerTrash({ coord: C, id: f.id }));
+  const trash = (f, forErase = null) => (f.by === f.payer ? f.by.client.trash({ coord: C, id: f.id, forErase }) : f.payer.client.payerTrash({ coord: C, id: f.id, forErase }));
   const restore = (f) => (f.by === f.payer ? f.by.client.restore({ coord: C, id: f.id }) : f.payer.client.payerRestore({ coord: C, id: f.id }));
-  const bin = async (f) => { if (await may("trash", () => trash(f))) { f.trashed = true; f.asked = true; } };
+  const bin = async (f, forErase = null) => { if (await may("trash", () => trash(f, forErase))) { f.trashed = true; f.asked = true; f.forErase = !!forErase; } };
   const mine = (p) => [...files.values()].filter((f) => f.payer === p && !f.gone);
 
   try {
@@ -87,16 +87,24 @@ test(`simulation, seed ${SEED}`, async () => {
       if (r < 0.22) { if (waiting) { const n = files.size; await may("upload while deleting", () => upload(p)); assert.equal(files.size, n, "no new file while deleting"); } else if (p.erase?.state !== "done") await may("upload", () => upload(p)); }
       else if (r < 0.3) { const e = pick([people[1], people[2]]); if (![people[0], e].some((q) => q.erase && q.erase.state !== "kept")) await may("editor upload", () => upload(e, folder)); }
       else if (r < 0.42) { const f = pick(mine(p).filter((y) => !y.trashed)); if (f && (p !== people[5] || chance(0.3))) await bin(f); }
-      else if (r < 0.5) { const f = pick(mine(p).filter((y) => y.trashed)); if (f && !waiting && (await may("restore", () => restore(f)))) f.trashed = f.asked = false; }
+      else if (r < 0.5) { const f = pick(mine(p).filter((y) => y.trashed)); if (f && !waiting && (await may("restore", () => restore(f)))) f.trashed = f.asked = f.forErase = false; }
       else if (r < 0.57) {
         // The last person never asks: nothing of theirs may ever go.
         if (p !== people[5] && !waiting && p.erase?.state !== "done") {
           const cert = await K.certifyErase({ tipId: p.tipId, devicePub: p.dev.publicKey, identityPub: p.id.publicKey, identitySk: p.id.secretKey, now: Date.now() });
           const v = await createClient({ tipId: p.tipId, deviceSk: p.dev.secretKey, cert, keyOf: book.resolver.at }).eraseVault(C, p.record.acct_pub); count("erase asked");
           p.erase = { id: v.request_id, at: v.at, state: "waiting" };
-          for (const f of mine(p).filter((y) => !y.trashed)) if (chance(0.85)) await bin(f);
+          for (const f of mine(p).filter((y) => !y.trashed)) if (chance(0.85)) await bin(f, v.request_id);
         }
-      } else if (r < 0.7) { if (waiting && (await may("keep", () => p.client.keepVault(C, p.erase.id)))) p.erase.state = "kept"; }
+      } else if (r < 0.7) { if (waiting && (await may("keep", () => p.client.keepVault(C, p.erase.id)))) {
+        const old = p.erase.id; p.erase.state = "kept"; count("kept");
+        // Another tab that did not hear of it cannot move one more file.
+        const open = pick(mine(p).filter((y) => !y.trashed)); if (open) await assert.rejects(trash(open, old), /no longer set|not available|not reach|down/);
+        // Exactly what the deletion moved comes back, sometimes only on a later open.
+        const list = (await p.client.eraseStatus(C)).to_restore.map((y) => y.id).sort(), want = mine(p).filter((y) => y.trashed && y.forErase).map((y) => y.id).sort();
+        assert.deepEqual(list, want);
+        for (const f of want.map((id) => files.get(id))) if (chance(0.7) && (await may("restore", () => restore(f)))) f.trashed = f.asked = f.forErase = false;
+      } }
       else if (r < 0.8) { const pl = pick(net.places); down.has(pl.id) ? down.delete(pl.id) : down.size || down.add(pl.id); count("place up or down"); }
       else if (r < 0.86) vpUp = !vpUp;
       else if (r < 0.92) { const f = pick([...files.values()].filter((y) => !y.gone)), pl = pick(net.places), mt = f && (await pl.gw.store.getMeta(f.id)); if (mt) { mt.legal_hold = !mt.legal_hold; await pl.gw.store.putMeta(f.id, mt); count("legal hold"); } }
@@ -117,7 +125,7 @@ test(`simulation, seed ${SEED}`, async () => {
         // The service names exactly the files still to go, and the owner's device sends them.
         const st = await p.client.eraseStatus(C), left = mine(p).filter((y) => !y.trashed);
         assert.deepEqual((st.to_trash ?? []).map((y) => y.id).sort(), left.map((y) => y.id).sort());
-        for (const f of left) await bin(f);
+        for (const f of left) await bin(f, p.erase.id);
       }
       await day(6);
     }

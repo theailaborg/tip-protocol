@@ -1214,7 +1214,7 @@ export async function createCoordinator(cfg) {
 
   // ---------- file history: owners send changes here; this service puts them in order,
   // countersigns each one and sends it to every copy (lib/state.js has the rules).
-  async function change({ object_id, change: ch, header, cert, devicePub, tipId }) {
+  async function change({ object_id, change: ch, header, cert, devicePub, tipId, forErase = null }) {
     const release = await lockFile(object_id);
     try {
       const o = await load(object_id); if (!o) throw HTTPError(404, "Unknown file.");
@@ -1268,6 +1268,12 @@ export async function createCoordinator(cfg) {
       if (targets.length) shareRoom(b.by, targets);
       let r; try { r = await applyChange(o.state, { change: ch, header }, o.header, { isEditor, erase: hasErase(cert), eraseFrom }); } catch (e) { if (e instanceof StateError) throw HTTPError(403, "Change refused: " + e.message + "."); throw e; }
       const entry = { change: ch, cert, seq: await sequence(ch, signer.sk, now()), ...(header ? { header } : {}) };
+      // Trash for a request to delete the whole vault counts only while that request waits, so a
+      // second tab or device stops at once when the vault is kept. Nothing below this line waits
+      // before the file is saved, except the usage record of a file deleted for good.
+      if (forErase != null && erasure.waitingId(tipId) !== forErase) throw HTTPError(409, "This vault is no longer set to be deleted.");
+      if (b.ops.some((x) => ["trash", "restore"].includes(x?.op)) || r.state.trash == null) delete o.erase_for;
+      if (forErase != null && r.state.trash) o.erase_for = forErase;
       // History size is counted exactly as places count it (lib/state.js logBytes), so a place
       // never stalls on a change this service accepted (review B, CR-B-6).
       const bytes = (o.log_bytes ?? logBytes(o.log)) + entryBytes(entry);
@@ -1868,13 +1874,13 @@ export async function createCoordinator(cfg) {
       }
       if (req.method === "POST" && seg[2] === "objects" && seg[3] && seg[4] === "changes") {
         const b = parseBody(body);
-        const r = await change({ object_id: seg[3], change: b.change, header: b.header ?? undefined, cert: parseCertHeader(req.headers["x-tip-vault-cert"]), devicePub: v.devicePub, tipId: v.tipId });
+        const r = await change({ object_id: seg[3], change: b.change, header: b.header ?? undefined, cert: parseCertHeader(req.headers["x-tip-vault-cert"]), devicePub: v.devicePub, tipId: v.tipId, forErase: b.for_erase ?? null });
         return send(200, { seq: r.seq, head: r.head });
       }
       // Deleting the whole vault (SPEC section 24): its state and certificates, and the owner's
       // signed request or change of mind.
       if (url.pathname === "/v1/coord/erase") {
-        if (req.method === "GET") return send(200, erasure.view(v.tipId, { list: true }));
+        if (req.method === "GET") return send(200, erasure.view(v.tipId, { list: true, restore: true }));
         if (req.method === "POST") { rateLimit("erase|" + v.tipId, 10); return send(200, await erasure.request(v.tipId, v.devicePub, parseCertHeader(req.headers["x-tip-vault-cert"]), parseBody(body).statement)); }
       }
       if (req.method === "GET" && url.pathname === "/v1/coord/notices") return send(200, { notices: await notices(v.tipId) });

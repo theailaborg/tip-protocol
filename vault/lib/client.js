@@ -146,11 +146,11 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   // in order and sends it to every copy. Rules are in state.js.
   async function status(coord, id) { return call(coord, "GET", `/v1/coord/objects/${id}`); }
   // `as`: an organization that owns the file, when this person acts as an editor of its team.
-  async function propose({ coord, id, ops, header, retries = 1, as = null }) {
+  async function propose({ coord, id, ops, header, retries = 1, as = null, forErase = null }) {
     for (let attempt = 0; ; attempt++) {
       const st = await status(coord, id);
       const change = CHANGE.sign({ t: "tip-vault-change", v: 1, object_id: id, seq: st.seq + 1, prev: st.head, by: tipId, ...(as ? { as } : {}), at: Date.now(), ops: typeof ops === "function" ? await ops(st) : ops }, deviceSk);
-      try { return await call(coord, "POST", `/v1/coord/objects/${id}/changes`, { change, ...(header ? { header: typeof header === "function" ? await header(st) : header } : {}) }); }
+      try { return await call(coord, "POST", `/v1/coord/objects/${id}/changes`, { change, ...(header ? { header: typeof header === "function" ? await header(st) : header } : {}), ...(forErase ? { for_erase: forErase } : {}) }); }
       catch (e) { if (e.status !== 409 || attempt >= retries) throw e; }
     }
   }
@@ -243,7 +243,8 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   // second owner approves with approveDelete. Restore: the creator directly, or one owner asks
   // and a second approves. Deleting for good is requestDelete signed under an erase
   // certificate (a client made with the short certificate from a fresh check).
-  const trash = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "trash" }], retries: 0 });
+  // forErase: the waiting request to delete the whole vault this is part of (SPEC section 24).
+  const trash = ({ coord, id, as = null, forErase = null }) => propose({ coord, id, as, forErase, ops: [{ op: "trash" }], retries: 0 });
   const askTrash = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "delete-request", trash: true }], retries: 0 });
   const restore = ({ coord, id, requestSeq = null, as = null }) => propose({ coord, id, as, ops: [{ op: "restore", ...(requestSeq != null ? { request_seq: requestSeq } : {}) }], retries: 0 });
   const askRestore = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "restore-request" }], retries: 0 });
@@ -837,7 +838,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   // A shared folder's owner moves a file an editor added, billed to them, to Trash, without the
   // creator's approval; it is deleted for good 30 days later unless the payer or the creator
   // restores it (SPEC sections 13a and 19). Same changes as trash and restore.
-  const payerTrash = ({ coord, id }) => propose({ coord, id, ops: [{ op: "trash" }], retries: 0 });
+  const payerTrash = ({ coord, id, forErase = null }) => propose({ coord, id, forErase, ops: [{ op: "trash" }], retries: 0 });
   const payerRestore = ({ coord, id }) => propose({ coord, id, ops: [{ op: "restore" }], retries: 0 });
   // A file uploaded with a payer ticket names its payer in its history before it goes into the
   // folder (createFileEntry and addVersion do this by themselves).

@@ -63,7 +63,7 @@ test("the request needs a fresh check, stops new files, and can be taken back fo
   await new Promise((d) => setTimeout(d, 5));
   const r = await (await eraser(ana)).eraseVault(C, ana.record.acct_pub);
   assert.equal(r.state, "waiting"); assert.equal(r.until - r.at, 30 * DAY);
-  assert.deepEqual(told.shift(), { tip_id: ana.tipId, kind: "vault_erase_started", until: r.until, request_id: r.request_id });
+  assert.deepEqual(told.shift(), { tip_id: ana.tipId, kind: "vault_erase_started", until: r.until, keep_until: r.until - DAY, request_id: r.request_id });
   await refused(() => store(ana), /set to be deleted/);
   assert.equal((await opsList()).length, 1);
   // A file is only ever moved to Trash by its owner: the request alone deletes nothing.
@@ -73,11 +73,18 @@ test("the request needs a fresh check, stops new files, and can be taken back fo
   await refused(() => eve.client.keepVault(C, r.request_id), /No such request/);
   // Two files: one was in Trash before the request, one goes there because of it.
   assert.deepEqual((await ana.client.eraseStatus(C)).to_trash, [{ id, by_me: true }]);
-  await ana.client.trash({ coord: C, id }); assert.deepEqual((await ana.client.eraseStatus(C)).to_trash, []);
+  await refused(() => ana.client.trash({ coord: C, id, forErase: "x".repeat(22) }), /no longer set to be deleted/);
+  await ana.client.trash({ coord: C, id, forErase: r.request_id }); assert.deepEqual((await ana.client.eraseStatus(C)).to_trash, []);
   const kept = await ana.client.keepVault(C, r.request_id);
   assert.equal(kept.state, "kept"); assert.deepEqual(kept.to_restore, [{ id, by_me: true }]);
+  // A page that closed before the files were back finds them again on the next open.
+  assert.deepEqual((await ana.client.eraseStatus(C)).to_restore, [{ id, by_me: true }]);
   await ana.client.restore({ coord: C, id }); assert.deepEqual((await ana.client.keepVault(C, r.request_id)).to_restore, []);
-  assert.equal(told.shift().kind, "vault_erase_kept");
+  // Another tab still moving files stops, and a file put in Trash by hand later stays there.
+  await refused(() => ana.client.trash({ coord: C, id, forErase: r.request_id }), /no longer set to be deleted/);
+  assert.equal((await ana.client.status(C, id)).file.trash, null);
+  await ana.client.trash({ coord: C, id }); assert.equal((await ana.client.eraseStatus(C)).to_restore_total, 0);
+  assert.deepEqual(told.shift(), { tip_id: ana.tipId, kind: "vault_erase_kept", until: r.until - 3600e3, request_id: r.request_id });
   await store(ana); assert.equal((await opsList()).length, 0);
   assert.equal((await (await fetch(C.url + "/v1/coord/ops/erasures")).status), 401);
 });
@@ -96,7 +103,7 @@ test("a vault is deleted everywhere, one confirmed step at a time, and the certi
     await coord.auditAll(); assert.deepEqual(told.map((x) => x.kind), ["vault_erase_started"]); await coord.auditAll(); assert.equal(told.length, 1); told.length = 0;
 
     offset = 31 * DAY + 60e3; await later(ben);
-    await refused(() => ben.client.keepVault(C, r.request_id), /30 days are over/);
+    await refused(() => ben.client.keepVault(C, r.request_id), /too late to keep/);
     // One file never went to Trash: nothing finishes without the owner's signature on it.
     await coord.auditAll();
     assert.deepEqual((await ben.client.eraseStatus(C)).waiting_on, { in_trash: 0, not_in_trash: 1 });
@@ -162,8 +169,9 @@ test("a place deletes an account record only with the owner's request, 30 days o
     await refused(() => del(rq, fresh.cert, order(rq)), /still keeps files/);                 // files the owner kept
     await dan.client.trash({ coord: C, id }); offset += 32 * DAY; await sweep(); await sweep();
     // A request made for another vault of the same TIP-ID, as after setting up again.
-    await refused(() => del(old, fresh.cert, order(old)), /another vault/);
-    await refused(() => del(none, fresh.cert, order(none)), /another vault/);
+    assert.deepEqual(await del(old, fresh.cert, order(old)), { ok: true, other_vault: true });
+    assert.ok(await pl.gw.store.getAccount(dan.tipId), "the vault it does not name stays");
+    await refused(() => del(none, fresh.cert, order(none)), /must name the vault/);
     assert.deepEqual(await del(rq, fresh.cert, order(rq)), { ok: true });
     assert.equal(await pl.gw.store.getAccount(dan.tipId), null);
   } finally { offset = 0; }
@@ -193,13 +201,13 @@ test("a place counts files billed to the account that others made, and uploads s
 });
 
 // The finishing pass alone, over a real store and places that answer as told.
-async function rig(files, answer, ids = ["p1", "p2", "p3"]) {
+async function rig(files, answer, ids = ["p1", "p2", "p3"], call = async () => ({})) {
   const d = await mkdtemp(join(tmpdir(), "tip-vault-erase-rig-")), repo = openRepo(d), tip = "tip://id/US-aa00000000000000", asked = [], sent = []; let refuse = () => false;
   for (let i = 0; i < files; i++) repo.objects.put({ object_id: "f" + String(i).padStart(6, "0"), owner: tip, tombstoned: true, copies: [{ place_id: "p1" }], events: [] });
   repo.docs.put("erase", tip, { tip_id: tip, id: "r", at: 0, until: 0, state: "waiting", statement: { body: {} }, cert: {}, tell: [], certificates: [] });
   const inPool = async (a, n, fn) => { const q = [...a]; await Promise.all(Array.from({ length: n }, async () => { while (q.length) try { await fn(q.shift()); } catch {} })); };
   const e = createErasure({ repo, places: new Map(ids.map((id) => [id, { id }])), now: () => Date.now(), signer: () => ({ sk: auditSig.secretKey }), inPool, lockFile: async () => () => {}, allPlacesAccept: async () => true, hasErase: () => true, skewMs: 3e5,
-    tell: async (_t, n) => { if (refuse(n)) return false; sent.push(n.kind); return true; }, svc: () => ({ call: async () => ({}), meta: async (pl, id) => { asked.push(pl.id); return answer(pl.id, id); } }) });
+    tell: async (_t, n) => { if (refuse(n)) return false; sent.push(n.kind); return true; }, svc: () => ({ call, meta: async (pl, id) => { asked.push(pl.id); return answer(pl.id, id); } }) });
   return { repo, e, tip, asked, sent, state: () => repo.docs.get("erase", tip), refuse: (fn) => { refuse = fn; }, end: async () => { repo.close(); await rm(d, { recursive: true, force: true }); } };
 }
 const gone = () => { throw Object.assign(new Error("No such file."), { status: 404 }); };
@@ -228,4 +236,35 @@ test("one message VP refuses does not hold back the others", async () => {
     g.refuse((n) => n.kind === "bad"); await g.e.run(); assert.deepEqual(g.sent, ["good"]);
     g.refuse(() => false); await g.e.run(); await g.e.run(); assert.deepEqual(g.sent, ["good", "bad"]);
   } finally { await g.end(); }
+});
+
+test("keeping is refused in the last day, a request that names another vault is refused, and more than one list of files comes back", async () => {
+  const flo = await member("tip://id/US-ab00000000000000"), id = await store(flo);
+  await refused(() => eraser(flo).then((c) => c.eraseVault(C, "another")), /names another vault/);
+  const r = await (await eraser(flo)).eraseVault(C, flo.record.acct_pub);
+  await flo.client.trash({ coord: C, id, forErase: r.request_id });
+  try {
+    offset = 29 * DAY + 60e3; await later(flo); await refused(() => flo.client.keepVault(C, r.request_id), /too late to keep/);
+    offset = 29 * DAY - 60e3; await later(flo); await flo.client.keepVault(C, r.request_id); await flo.client.restore({ coord: C, id });
+  } finally { offset = 0; told.length = 0; }
+  // A list holds 2,000 files; files that were in Trash before the request never crowd it out.
+  const g = await rig(0, gone);
+  try {
+    const until = Date.now() + 20 * DAY, put = (i, over) => g.repo.objects.put({ object_id: "t" + String(i).padStart(6, "0"), owner: g.tip, tombstoned: false, state: { trash: { by: g.tip, at: 1, until } }, copies: [], events: [], ...over });
+    for (let i = 0; i < 2500; i++) put(i, {});
+    for (let i = 2500; i < 5000; i++) put(i, { erase_for: "r" });
+    put(9999, { erase_for: "r", state: { trash: { by: g.tip, at: 1, until: Date.now() + 60e3 } } });   // too late for this one
+    g.repo.docs.put("erase", g.tip, { ...g.state(), state: "kept" });
+    const v = g.e.view(g.tip, { restore: true }); assert.equal(v.to_restore.length, 2000); assert.equal(v.to_restore_total, 2500);
+    for (const x of v.to_restore) g.repo.objects.put({ ...g.repo.objects.get(x.id), state: { trash: null }, erase_for: undefined });
+    assert.equal(g.e.view(g.tip, { restore: true }).to_restore.length, 500);
+  } finally { await g.end(); }
+});
+
+test("a file no record names holds the deletion, and says so; the certificate dates the account record's recovery copies", async () => {
+  let keeps = true; const g = await rig(1, gone, ["p1", "p2"], async (pl, m) => { if (m === "DELETE" && pl.id === "p2" && keeps) throw Object.assign(new Error("This place still keeps files of this vault."), { status: 409 }); return {}; });
+  try {
+    await g.e.run(); offset = 8 * DAY; await g.e.run(); assert.deepEqual(g.state().waiting_on, { unlisted_files: ["p2"] });
+    keeps = false; await g.e.run(); const b = g.state().certificates[0].body; assert.equal(b.account_backups_until, b.issued_at + 7 * DAY);
+  } finally { offset = 0; await g.end(); }
 });
