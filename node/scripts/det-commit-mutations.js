@@ -137,6 +137,8 @@ const MUTATIONS = [
   ["window-scan-stop", "the window scan stops at the newest direct anchor whose chain fails", "node/src/consensus/shadow-decide.js",
     "if (!gate(anchor.hash, w)) { _metrics.shadow_undecided_waits++; continue; }", "if (!gate(anchor.hash, w)) { _metrics.shadow_undecided_waits++; return \"wait\"; }"],
   ["acker-no-hold", "an acker signs a batch whose parents it does not hold", N, "      if (pc.missing) {\n        _parkBatchForParents(batch, data, pc.missing);\n        return;\n      }", "      if (false) {\n        _parkBatchForParents(batch, data, pc.missing);\n        return;\n      }"],
+  ["own-cert-hold-off", "a node leaves its round while its own batch is still collecting acks", N,
+    "    if (_holdForOwnCertificate()) return;\n", "\n"],
   ["restart-new-batch", "after a restart a node signs a new batch for the same round", N, "      if (kept) return _sendOwnBatch(kept, true);", "      if (false) return _sendOwnBatch(kept, true);"],
   ["stale-seal", "a late ack seals the previous round's batch under the new round", N, "    if (parentsBoundAt(_currentRound) && _myBatch.round !== _currentRound) return;\n", "\n"],
   ["parent-wait-off", "no wait for a member still producing", N, "      if (_parentWaitRound !== _currentRound && _lateParentAuthors(_currentRound, parents).length > 0) {", "      if (false) {"],
