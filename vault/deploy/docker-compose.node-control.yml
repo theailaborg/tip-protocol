@@ -87,6 +87,7 @@ services:
       VAULT_USAGE_TOKEN: "${VAULT_USAGE_TOKEN:-}"
       VAULT_CLOSED_TEST_BYTES: "${VAULT_CLOSED_TEST_BYTES:-}"
       VAULT_PAID_SAFETY_CAP_BYTES: "${VAULT_PAID_SAFETY_CAP_BYTES:-}"
+      VAULT_SIGNED_CAP_MAX_BYTES: "${VAULT_SIGNED_CAP_MAX_BYTES:-}"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:7670/v1/coord/health').then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))"]
       interval: 30s

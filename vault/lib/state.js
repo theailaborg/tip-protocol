@@ -236,7 +236,9 @@ export async function apply(st, { change, header: newHeader }, prevHeader, { hea
       case "trash": {
         if (actor !== s.creator && !(s.payer && actor === s.payer)) bad("only the creator moves a file to Trash; another owner asks, and a second owner approves");
         if (s.trash) bad("this file is already in Trash");
-        if (s.deletion) bad("a deletion is already waiting");
+        // Trash does what a co-owner's waiting request asked for, and that request must not stop the
+        // person who pays from letting go of the file.
+        s.deletion = null;
         s.trash = { by: actor, ...via, at: b.at, seq: b.seq, until: b.at + TRASH_MS }; break;
       }
       case "restore-request": {
