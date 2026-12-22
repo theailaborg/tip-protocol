@@ -595,6 +595,28 @@ describe("narwhal: from the binding round a node waits for its own certificate b
     fx.narwhal.stop();
   }, 10000);
 
+  test("a fast-forward out of the wait leaves no timer behind: the next round gets its own full wait and no more", async () => {
+    jest.spyOn(CONSENSUS, "PARENT_WAIT_MS", "get").mockReturnValue(300);
+    const fx = build();
+    const r = await peersCertifyFirst(fx);
+    expect(fx.narwhal.stats().metrics.rounds_held_for_own_cert).toBe(1);
+    await sleep(150);
+    const parents = [B, C].map((id) => fx.dag.getCertificateByAuthorRound(id, r).hash);
+    await fx.narwhal.handleIncomingBatch(encode("Batch", serializeBatch(createBatch(r + 1, B, [], fx.kp[B].privateKey, parents))));
+    expect(fx.narwhal.currentRound()).toBe(r + 1);
+    await sleep(20);
+    expect(ownBatch(fx, r + 1)).toBeTruthy();
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r + 1, B, [B, C], parents));
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r + 1, C, [C, B], parents));
+    // The wait of round r would have ended by now; round r + 1 is still inside its own.
+    await sleep(200);
+    expect(fx.narwhal.currentRound()).toBe(r + 1);
+    // Its own wait ends after PARENT_WAIT_MS, well before ROUND_TIMEOUT_MS.
+    await sleep(400);
+    expect(fx.narwhal.currentRound()).toBe(r + 2);
+    fx.narwhal.stop();
+  }, 10000);
+
   test("before the activation the peers' quorum moves the round at once (old rule unchanged)", async () => {
     const fx = build({ activationMs: LEGACY });
     const r = await peersCertifyFirst(fx);

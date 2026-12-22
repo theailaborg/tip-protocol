@@ -819,6 +819,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     _roundCertificates.clear();
     _myCertificateCreated = false;
     if (_parentWaitTimer) { clearTimeout(_parentWaitTimer); _parentWaitTimer = null; }
+    if (_ownCertWaitTimer) { clearTimeout(_ownCertWaitTimer); _ownCertWaitTimer = null; }
     if (_retryTimer) { clearTimeout(_retryTimer); _retryTimer = null; }
     _retryCount = 0;
     _reloadRoundCertificates();
