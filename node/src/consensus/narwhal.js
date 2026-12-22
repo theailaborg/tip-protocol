@@ -185,6 +185,10 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   // certificates (or is too far behind) cannot slow every round.
   const PARENT_WAIT_BACKOFF_ROUNDS = 10;
   const _noParentWaitUntil = new Map();             // author → first round it is waited for again
+  // From R_b leaving a round drops this node's unsealed batch for good, so a member one round
+  // trip from the quorum would never certify; it waits for its own acks (PARENT_WAIT_MS at most).
+  let _ownCertWaitTimer = null;
+  let _noOwnCertWaitUntil = 0;                      // first round the wait applies again
   // Certificates are immutable by hash: their round and author, and a
   // parent-rule verdict reached with every parent stored, never change.
   // Bounded caches so the parent checks do not re-read whole certificates.
@@ -248,6 +252,9 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     own_batches_resent: 0,
     // Own batches that waited for a late previous-round certificate.
     batches_waiting_late_parent: 0,
+    // Rounds this node stayed in for its own batch's acks after the peers' quorum, and waits that ran out.
+    rounds_held_for_own_cert: 0,
+    own_cert_waits_expired: 0,
     // Own batches held because fewer than a quorum of previous-round
     // committee parents were stored (from the deterministic-commit activation
     // the batch names its parents, so it waits for them, not the seal).
@@ -371,6 +378,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     if (_retryTimer) { clearTimeout(_retryTimer); _retryTimer = null; }
     if (_nextRoundTimer) { clearTimeout(_nextRoundTimer); _nextRoundTimer = null; }
     if (_parentWaitTimer) { clearTimeout(_parentWaitTimer); _parentWaitTimer = null; }
+    if (_ownCertWaitTimer) { clearTimeout(_ownCertWaitTimer); _ownCertWaitTimer = null; }
     if (_watchdogTimer) { clearInterval(_watchdogTimer); _watchdogTimer = null; }
   }
 
@@ -589,6 +597,25 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       }
       _produceBatch();
     }, CONSENSUS.PARENT_WAIT_MS);
+  }
+
+  function _holdForOwnCertificate() {
+    if (!parentsBoundAt(_currentRound) || !(CONSENSUS.PARENT_WAIT_MS > 0)) return false;
+    if (_myCertificateCreated || !_myBatch || _myBatch.round !== _currentRound) return false;
+    if (_noOwnCertWaitUntil > _currentRound) return false;
+    if (!_getCommittee(_currentRound).includes(nodeId)) return false;
+    if (_ownCertWaitTimer) return true;
+    const round = _currentRound;
+    _metrics.rounds_held_for_own_cert++;
+    _ownCertWaitTimer = setTimeout(() => {
+      _ownCertWaitTimer = null;
+      if (!_running || _currentRound !== round || _myCertificateCreated) return;
+      // Acks that never came back (cut off, or refused): do not slow the next rounds too.
+      _metrics.own_cert_waits_expired++;
+      _noOwnCertWaitUntil = round + PARENT_WAIT_BACKOFF_ROUNDS;
+      _tryAdvanceRound();
+    }, CONSENSUS.PARENT_WAIT_MS);
+    return true;
   }
 
   const OWN_BATCH_META_KEY = "narwhal_own_batch";
@@ -1987,6 +2014,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
 
     const quorum = _getQuorum();
     if (_roundQuorumCount() < quorum) return;
+    if (_holdForOwnCertificate()) return;
+    if (_ownCertWaitTimer) { clearTimeout(_ownCertWaitTimer); _ownCertWaitTimer = null; }
 
     _metrics.rounds_advanced++;
     _lastRoundAdvanceAt = nowMs();

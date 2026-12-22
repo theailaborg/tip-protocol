@@ -181,6 +181,42 @@ describe("never a commit over a missing certificate", () => {
     expect(b.stats().metrics.anchors_committed).toBe(before);
     expect(b.lastCommittedRound()).toBe(lc);
   });
+
+  test("a late old-rule retry cannot rewind a frontier advanced across activation", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "7";
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b } = makeBullshark(dag);
+    const rows = fullDag(8);
+    const late = rows[4].pop();  // The round 5 leader still names this parent.
+    feed(dag, b, rows);
+    expect(b.parkedAnchorGap()?.round).toBe(4);
+
+    b.markOrderedUpTo(8);
+    const before = b.stats().metrics.anchors_committed;
+    dag.saveCertificate(late);
+    b.onCertSaved(late.hash);
+    expect(b.parkedAnchorGap()).toBeNull();
+    expect(b.lastCommittedRound()).toBe(8);
+    expect(b.stats().metrics.anchors_committed).toBe(before);
+  });
+
+  test("a parked deterministic anchor exposes its missing grandparent for backfill", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "5";
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b } = makeBullshark(dag);
+    const rows = fullDag(6);
+    const late = rows[3].pop();  // All four direct parents at round 4 are present.
+    feed(dag, b, rows);
+    expect(b.stats().deterministic.queued).toBe(1);
+    expect(b.parkedAnchorGap()?.round).toBe(3);
+
+    dag.saveCertificate(late);
+    expect(b.recheckParkedAnchor()).toBe(true);
+    expect(b.parkedAnchorGap()).toBeNull();
+    expect(b.lastCommittedRound()).toBe(6);
+  });
 });
 
 describe("an anchor needs a parent quorum", () => {
@@ -382,6 +418,21 @@ describe("past the committee-change window", () => {
     expect(d.advance(12)).toEqual([]);
   });
 
+  test("a rejected newer chain leaves the older eligible anchor decidable", () => {
+    const checked = [];
+    const d = decide(build(), (_hash, wave) => {
+      checked.push(wave);
+      return wave === 4;
+    });
+
+    // Both waves have votes. One advance must find wave 4 even if wave 5 is ineligible.
+    const direct = d.advance(12).find(row => row.direct);
+    expect(direct?.wave).toBe(4);
+    expect(d.decisionAt(4)).toMatchObject({ direct: true, anchor: direct.anchor });
+    expect(d.decisionAt(5)).toBeUndefined();
+    expect(checked).toEqual([5, 4]);
+  });
+
   test("with a rotation-free chain it decides past the window", () => {
     const d = decide(build(), () => true);
     const out = d.advance(12);
@@ -522,6 +573,30 @@ describe("past the committee-change window, after a restart", () => {
     feed(dagA, A.b, byRound, rounds, 71);
     expect(B.b.stats().deterministic.last_applied_wave).toBeGreaterThan(lastStalled);
     expect(A.b.stats().deterministic.last_applied_wave).toBe(B.b.stats().deterministic.last_applied_wave);
+  });
+});
+
+describe("ordered history after restart", () => {
+  test("the first eviction after restart keeps the most recent applied anchor ordered", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "5";
+    const dag = initDAG({ dbPath: ":memory:" });
+    const rows = fullDag(8);
+    const { b } = makeBullshark(dag);
+    feed(dag, b, rows, 6);
+    const anchor = dag.getCertificate(b.detAppliedAnchors()[0].anchor);
+    const restarted = makeBullshark(dag).b;
+    expect(restarted.stats().orderedCertificates).toBe(17);
+
+    // The next anchor brings the history to 25 certificates. Evict just one.
+    const limit = jest.spyOn(CONSENSUS, "ORDERED_HASH_CACHE_SIZE", "get").mockReturnValue(24);
+    try {
+      feed(dag, restarted, rows, 8, 7);
+      expect(restarted.stats().orderedCertificates).toBe(24);
+      expect(restarted._walkAnchoredCertChain(anchor).certs).toHaveLength(0);
+    } finally {
+      limit.mockRestore();
+    }
   });
 });
 

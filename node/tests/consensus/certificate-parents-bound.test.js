@@ -25,6 +25,7 @@ const {
   createBatch, verifyBatch, createBatchAck, createCertificate, verifyCertificate, batchHashOf, certHashOf, parentsBoundAt,
 } = require(path.join(SRC, "consensus", "certificate"));
 const { BATCH_TIME_MAX_AHEAD_MS } = require(path.join(SHARED, "constants"));
+const { CONSENSUS } = require(path.join(SHARED, "protocol-constants"));
 const {
   serializeBatch, deserializeBatch, serializeBatchAck, serializeCertificate, deserializeCertificate, deserializeBatchAck,
 } = require(path.join(SRC, "consensus", "certificate-codec"));
@@ -375,9 +376,13 @@ describe("the proposer from the activation", () => {
     await new Promise((r) => setTimeout(r, 30));
     const b = fx.sent.batches.find((x) => x.author_node_id === SELF);
     expect(b.round).toBe(5);
-    // The round completes on B, C and D without this node's certificate.
+    // The round completes on B, C and D without this node's certificate; it moves on once its own wait runs out.
+    const wait = jest.spyOn(CONSENSUS, "PARENT_WAIT_MS", "get").mockReturnValue(40);
     const p4 = fx.byRound.get(4).map((c) => c.hash);
     for (const id of [B, C, D]) await fx.narwhal.handleIncomingCertificate(certBuf(mkCert(5, id, p4)));
+    expect(fx.narwhal.currentRound()).toBe(5);
+    await new Promise((r) => setTimeout(r, 80));
+    wait.mockRestore();
     expect(fx.narwhal.currentRound()).toBe(6);
     expect(() => {
       for (const id of [B, C]) fx.narwhal.handleIncomingAck(encode("BatchAck", serializeBatchAck(createBatchAck(b.hash, id, nowMs(), KP[id].privateKey))));

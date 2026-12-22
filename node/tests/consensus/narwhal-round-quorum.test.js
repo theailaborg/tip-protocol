@@ -535,3 +535,72 @@ describe("narwhal: a node joins no later than one past the newest round with a p
     fx.narwhal.stop();
   }, 10000);
 });
+
+describe("narwhal: from the binding round a node waits for its own certificate before leaving the round", () => {
+  const { CONSENSUS } = require(path.join(SHARED, "protocol-constants"));
+  afterEach(() => jest.restoreAllMocks());
+
+  // Both peers certify round r before this node's acks come back (a member one round trip from the quorum).
+  async function peersCertifyFirst(fx) {
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(999);
+    await sleep(50);
+    const r = fx.narwhal.currentRound();
+    await deliverPreviousRound(fx, r);
+    await sleep(20);
+    expect(ownBatch(fx, r)).toBeTruthy();
+    const prev = fx.dag.getCertificatesByRound(r - 1).map((c) => c.hash);
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r, B, [B, C], prev));
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r, C, [C, B], prev));
+    return r;
+  }
+
+  test("acks that come back after the peers' quorum still seal its batch in its own round", async () => {
+    const fx = build();
+    const tx = testTx(31);
+    expect(fx.mempool.add(tx).added).toBe(true);
+    const r = await peersCertifyFirst(fx);
+    await sleep(50);
+    expect(fx.narwhal.currentRound()).toBe(r);
+    ackOwn(fx, r, B);
+    await sleep(20);
+    const own = fx.dag.getCertificateByAuthorRound(SELF, r);
+    expect(own).toBeTruthy();
+    expect(own.batch.txs.map((t) => t.tx_id)).toEqual([tx.tx_id]);
+    expect(fx.narwhal.currentRound()).toBe(r + 1);
+    expect(fx.narwhal.stats().metrics.my_batches_uncertified).toBe(0);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("the wait runs out after PARENT_WAIT_MS: the round moves on, its records go back, the next rounds do not wait", async () => {
+    jest.spyOn(CONSENSUS, "PARENT_WAIT_MS", "get").mockReturnValue(150);
+    const fx = build();
+    const tx = testTx(32);
+    expect(fx.mempool.add(tx).added).toBe(true);
+    const r = await peersCertifyFirst(fx);
+    await sleep(50);
+    expect(fx.narwhal.currentRound()).toBe(r);
+    await sleep(200);
+    expect(fx.narwhal.currentRound()).toBe(r + 1);
+    expect(fx.dag.getCertificateByAuthorRound(SELF, r)).toBeFalsy();
+    expect(fx.narwhal.stats().metrics.own_cert_waits_expired).toBe(1);
+
+    await sleep(CONSENSUS.BATCH_WAIT_MS + 100);
+    expect(ownBatch(fx, r + 1).txs.map((t) => t.tx_id)).toEqual([tx.tx_id]);
+    const prev = [B, C].map((id) => fx.dag.getCertificateByAuthorRound(id, r).hash);
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r + 1, B, [B, C], prev));
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r + 1, C, [C, B], prev));
+    await sleep(20);
+    expect(fx.narwhal.currentRound()).toBe(r + 2);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("before the activation the peers' quorum moves the round at once (old rule unchanged)", async () => {
+    const fx = build({ activationMs: LEGACY });
+    const r = await peersCertifyFirst(fx);
+    await sleep(20);
+    expect(fx.narwhal.currentRound()).toBe(r + 1);
+    expect(fx.dag.getCertificateByAuthorRound(SELF, r)).toBeFalsy();
+    fx.narwhal.stop();
+  }, 10000);
+});
