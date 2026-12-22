@@ -595,6 +595,21 @@ describe("narwhal: from the binding round a node waits for its own certificate b
     fx.narwhal.stop();
   }, 10000);
 
+  test("a peer batch of the next round does not move it while it waits for its own certificate", async () => {
+    const fx = build();
+    const r = await peersCertifyFirst(fx);
+    const parents = [B, C].map((id) => fx.dag.getCertificateByAuthorRound(id, r).hash);
+    fx.narwhal.handleIncomingBatch(encode("Batch", serializeBatch(createBatch(r + 1, B, [], fx.kp[B].privateKey, parents))));
+    await sleep(50);
+    expect(fx.narwhal.currentRound()).toBe(r);
+    expect(fx.narwhal.stats().metrics.fast_forwards).toBe(0);
+    ackOwn(fx, r, B);
+    await sleep(20);
+    expect(fx.dag.getCertificateByAuthorRound(SELF, r)).toBeTruthy();
+    expect(fx.narwhal.currentRound()).toBe(r + 1);
+    fx.narwhal.stop();
+  }, 10000);
+
   test("before the activation the peers' quorum moves the round at once (old rule unchanged)", async () => {
     const fx = build({ activationMs: LEGACY });
     const r = await peersCertifyFirst(fx);
