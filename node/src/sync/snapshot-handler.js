@@ -403,6 +403,9 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
     const peerConsensusIndex = (bullshark && typeof bullshark.stats === "function")
       ? Number((bullshark.stats() || {}).consensusIndex || 0)
       : Number(latest.consensus_index || 0);
+    const peerLastAnchorTs = (bullshark && typeof bullshark.detLastAnchorTime === "function")
+      ? Number(bullshark.detLastAnchorTime() || 0)
+      : 0;
 
     // History is cut at the header: txs and commits added while the stream is in flight would put
     // the joiner's history ahead of its state, and its catch-up then skips those anchors.
@@ -432,6 +435,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
       error: "",
       peerCommittedRound,
       peerConsensusIndex,
+      ...(peerLastAnchorTs > 0 ? { peerLastAnchorTs } : {}),
       // BFT-Time fields — joiner needs `ack_signed_ats` to reconstruct each
       // ack's signed payload (`ack:${batch_hash}:${signer}:${signed_at}`).
       // `cert_timestamp` is the canonical consensus wall-clock for this
@@ -1147,6 +1151,10 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
       if (peerConsensusIndex > 0 && peerConsensusIndex < snapshotConsensusIndex) {
         throw new Error(`peer_consensus_index (${peerConsensusIndex}) < snapshot consensus_index (${snapshotConsensusIndex}) — peer is lying about its anchor count`);
       }
+      const peerLastAnchorTs = Number(header.peerLastAnchorTs || 0);
+      if (peerLastAnchorTs > 0 && peerLastAnchorTs < Number(header.certTimestamp || 0)) {
+        throw new Error(`peer_last_anchor_ts (${peerLastAnchorTs}) is older than the snapshot's own anchor time (${header.certTimestamp})`);
+      }
 
       if (commitIndexes.has(snapshotConsensusIndex)) {
         throw new Error(`snapshot commit history repeats the header's consensus_index ${snapshotConsensusIndex}`);
@@ -1245,7 +1253,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
       resetRegisteredAgain(dag);
       if (typeof onSnapshotInstalled === "function") {
         try {
-          onSnapshotInstalled(Math.max(peerCommittedRound, snapshotRound), Math.max(peerConsensusIndex, snapshotConsensusIndex));
+          onSnapshotInstalled(Math.max(peerCommittedRound, snapshotRound), Math.max(peerConsensusIndex, snapshotConsensusIndex), peerLastAnchorTs);
         } catch (err) {
           log.error(`Snapshot: onSnapshotInstalled callback failed: ${err.message} — node may experience BFT-time violations or stale pending commits until restart`);
         }

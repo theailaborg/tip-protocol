@@ -127,7 +127,7 @@ describe("batches between R* and R_b", () => {
     expect(b.hash).not.toBe(unboundHash(41, A, b.txs));
     const cert = createCertificate(41, A, b, acks(b), parents, KP[A].privateKey);
     expect(verifyCertificate(cert, getKey, 2).valid).toBe(true);
-    expect(() => createCertificate(41, A, b, acks(b), [shake256("other")], KP[A].privateKey)).toThrow(/parents differ/);
+    expect(() => createCertificate(41, A, b, acks(b), [shake256("other")], KP[A].privateKey)).toThrow(/parents or time differ/);
   });
 });
 

@@ -17,7 +17,7 @@
 const path = require("path");
 const SHARED = path.resolve(__dirname, "../../../shared");
 const SRC = path.resolve(__dirname, "../../src");
-const { shake256 } = require(path.join(SHARED, "crypto"));
+const { shake256, canonicalJson, initCrypto, generateMLDSAKeypair, mldsaSign } = require(path.join(SHARED, "crypto"));
 const { CONSENSUS } = require(path.join(SHARED, "protocol-constants"));
 const { initDAG } = require(path.join(SRC, "dag"));
 const { createBullshark } = require(path.join(SRC, "consensus", "bullshark"));
@@ -125,7 +125,8 @@ describe("never a commit over a missing certificate", () => {
       if (r % 2 === 0) b.onRoundComplete(byRound[r], r);
     }
     expect(b.stats().metrics.det_anchors_applied).toBe(0);
-    expect(b.stats().deterministic.queued).toBeGreaterThan(0);
+    // The parked old-rule anchor commits first: the rule decides nothing past it.
+    expect(b.stats().deterministic.queued).toBe(0);
     // The gap is visible to the restart back-fill, which pulls it from a peer.
     const gap = b.parkedAnchorGap();
     expect(gap).not.toBeNull();
@@ -137,6 +138,30 @@ describe("never a commit over a missing certificate", () => {
     const s = b.stats();
     expect(s.metrics.det_anchors_applied).toBeGreaterThan(5);
     expect(s.deterministic.queued).toBe(0);
+  });
+
+  test("an old-rule anchor parked across the activation commits on its own, as on a node that had the certificate", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "7";                          // W* = 3
+    const tx = (r, a) => [{ tx_id: `t${r}${a.slice(-1)}` }];
+    const byRound = fullDag(20, { txs: tx });
+    // On A, round 4's certificate by d lands only after round 8 completed; B has it on time.
+    const late = byRound[4].find(c => c.author_node_id === NODES[3]);
+    const dagA = initDAG({ dbPath: ":memory:" });
+    const A = makeBullshark(dagA);
+    for (let r = 1; r <= 8; r++) {
+      for (const c of byRound[r]) if (c !== late) dagA.saveCertificate(c);
+      if (r % 2 === 0) A.b.onRoundComplete(byRound[r], r);
+    }
+    dagA.saveCertificate(late);
+    A.b.onCertSaved(late.hash);
+    feed(dagA, A.b, byRound, 20, 9);
+    const dagB = initDAG({ dbPath: ":memory:" });
+    const B = makeBullshark(dagB);
+    feed(dagB, B.b, byRound, 20);
+    const shape = (groups) => groups.map(g => ({ round: g.round, ids: g.ids }));
+    expect(shape(A.groups)).toEqual(shape(B.groups));
+    expect(A.b.stats().metrics.det_anchors_applied).toBe(B.b.stats().metrics.det_anchors_applied);
   });
 
   test("once the rule has applied an anchor, the old rule never commits again (a parked old anchor stays silent)", () => {
@@ -301,10 +326,28 @@ describe("committee-change window", () => {
   });
 });
 
+// A rotation record over NODES' committee (stored as rotation 1 by withCommittee), signed by `signers`
+// with `keys` (default their own); opts override any field after signing.
+const KEYS = {};
+beforeAll(async () => { await initCrypto(); for (const id of NODES) KEYS[id] = generateMLDSAKeypair(); });
+function withCommittee(dag) {
+  dag.saveCommitteeRotation({
+    rotation_number: 1, effective_round: 2, committee: NODES.map(id => ({ node_id: id, public_key: KEYS[id].publicKey })),
+    prev_rotation: 0, signer_node_ids: [], signatures: [], payload_hash: "rules-test", committed_at: T,
+  });
+  return dag;
+}
+function rotationRecord(effective_round, { rotation_number = 2, signers = NODES.slice(0, 3), keys = KEYS, ...over } = {}) {
+  const new_committee = NODES.map(id => ({ node_id: id, public_key: KEYS[id].publicKey }));
+  const payload_hash = shake256(canonicalJson({ rotation_number, effective_round, committee: new_committee }));
+  const cosignatures = signers.map(id => ({ signer_kind: "node", signer_ref: id, signature: mldsaSign(`rotation:${payload_hash}:${id}`, keys[id].privateKey) }));
+  return { rotation_number, effective_round, new_committee, payload_hash, cosignatures, ...over };
+}
+
 describe("past the committee-change window", () => {
   // Waves 0 to 5: the vote-round certificates of waves 0 to 3 leave the anchor out (no votes);
   // waves 4 and 5 vote normally. The window allows deciding waves 0 to 2 only.
-  function build(rotationAt = null, effective = 60) {
+  function build(rotationAt = null, effective = 60, data = null) {
     const certs = new Map();
     const byRound = [[]];
     for (let r = 1; r <= 12; r++) {
@@ -314,7 +357,7 @@ describe("past the committee-change window", () => {
       const prev = byRound[r - 1];
       const row = NODES.map(a => {
         const parents = suppressed && a !== leaderPrev ? prev.filter(c => c.author_node_id !== leaderPrev) : prev;
-        const txs = rotationAt === r && a === NODES[1] ? [{ tx_id: "rot", tx_type: "COMMITTEE_ROTATION", data: { effective_round: effective } }] : [];
+        const txs = rotationAt === r && a === NODES[1] ? [{ tx_id: "rot", tx_type: "COMMITTEE_ROTATION", data: data || { effective_round: effective } }] : [];
         const c = cert(r, a, parents, undefined, txs);
         certs.set(c.hash, c);
         return c;
@@ -369,12 +412,12 @@ describe("past the committee-change window", () => {
     expect(s1.deterministic.last_applied_wave).toBeGreaterThan(lastSuppressed);
   });
 
-  test("bullshark's gate: a COMMITTEE_ROTATION record in the chain keeps it waiting", () => {
+  test("bullshark's gate: a signed COMMITTEE_ROTATION record in the chain keeps it waiting", () => {
     jest.useFakeTimers();
     process.env[ENV] = "1";
-    const dag = initDAG({ dbPath: ":memory:" });
+    const dag = withCommittee(initDAG({ dbPath: ":memory:" }));
     const { b } = makeBullshark(dag);                // before the certificates: none of them ordered
-    const certs = build(7);
+    const certs = build(7, 60, rotationRecord(60));
     for (const c of certs.values()) dag.saveCertificate(c);
     const withRotation = b._chainIsRotationFree([...certs.values()].find(c => c.round === 11 && c.author_node_id === NODES[1]).hash);
     expect(withRotation).toBe(false);
@@ -387,13 +430,98 @@ describe("past the committee-change window", () => {
     // commit it), or one taking effect after every round the decision reads, changes nothing.
     const LEAD = CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS;
     for (const [eff, w, expected] of [[LEAD - 5, 5, true], [LEAD + 40, 5, true], [LEAD + 5, 40, false]]) {
-      const dag3 = initDAG({ dbPath: ":memory:" });
+      const dag3 = withCommittee(initDAG({ dbPath: ":memory:" }));
       const b3 = makeBullshark(dag3).b;
-      const certs3 = build(7, eff);
+      const certs3 = build(7, eff, rotationRecord(eff));
       for (const c of certs3.values()) dag3.saveCertificate(c);
       const top = [...certs3.values()].find(c => c.round === 11 && c.author_node_id === NODES[1]).hash;
       expect({ eff, w, free: b3._chainIsRotationFree(top, w) }).toEqual({ eff, w, free: expected });
     }
+  });
+});
+
+describe("bullshark's gate ignores a rotation record that can never take effect", () => {
+  const free = (data) => {
+    process.env[ENV] = "1";
+    const dag = withCommittee(initDAG({ dbPath: ":memory:" }));
+    const { b } = makeBullshark(dag);
+    const certs = [];
+    // Same chain as the window tests: rounds 1 to 11, the record in NODES[1]'s round-7 certificate.
+    const byRound = fullDag(11, { txs: (r, a) => (r === 7 && a === NODES[1] ? [{ tx_id: `rot-${Math.random()}`, tx_type: "COMMITTEE_ROTATION", data }] : []) });
+    for (const row of byRound) for (const c of row) { dag.saveCertificate(c); certs.push(c); }
+    return b._chainIsRotationFree(certs.find(c => c.round === 11 && c.author_node_id === NODES[1]).hash, 40);
+  };
+  const EFF = CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS + 5;
+
+  test("control: the next rotation, signed by a quorum of the previous committee, holds it", () => {
+    expect(free(rotationRecord(EFF))).toBe(false);
+  });
+
+  test("signatures by other keys, too few signers, or a payload that is not the signed one do not", () => {
+    const strangers = Object.fromEntries(NODES.map(id => [id, generateMLDSAKeypair()]));
+    expect(free(rotationRecord(EFF, { keys: strangers }))).toBe(true);
+    expect(free(rotationRecord(EFF, { signers: NODES.slice(0, 2) }))).toBe(true);
+    expect(free(rotationRecord(EFF, { effective_round: EFF + 1 }))).toBe(true);
+    expect(free({ effective_round: EFF })).toBe(true);
+  });
+
+  test("a record that is not the next rotation does not", () => {
+    expect(free(rotationRecord(EFF, { rotation_number: 3 }))).toBe(true);
+    expect(free(rotationRecord(EFF, { rotation_number: 1 }))).toBe(true);
+  });
+
+  test("leaders' votes withheld past the window and a forged rotation planted: the rule resumes", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "5";                          // W* = 2
+    const LEAD = CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS;
+    const lastSuppressed = 2 + LEAD / 2 + 3;
+    const dag = withCommittee(initDAG({ dbPath: ":memory:" }));
+    const { b } = makeBullshark(dag);
+    const forged = rotationRecord(LEAD + 10, { keys: Object.fromEntries(NODES.map(id => [id, generateMLDSAKeypair()])) });
+    const byRound = [[]];
+    for (let r = 1; r <= 2 * lastSuppressed + 12; r++) {
+      const w = Math.floor((r - 1) / 2);
+      const leaderPrev = NODES[Math.floor((r - 2) / 2) % 4];
+      const suppressed = r % 2 === 0 && w >= 2 && w <= lastSuppressed;
+      const prev = byRound[r - 1];
+      // Planted in the history the first anchor past the window would commit.
+      const txs = (a) => (r === 2 * lastSuppressed && a === NODES[2] ? [{ tx_id: "forged-rot", tx_type: "COMMITTEE_ROTATION", data: forged }] : []);
+      byRound.push(NODES.map(a => cert(r, a, suppressed && a !== leaderPrev ? prev.filter(c => c.author_node_id !== leaderPrev) : prev, undefined, txs(a))));
+    }
+    feed(dag, b, byRound);
+    expect(b.stats().deterministic.last_applied_wave).toBeGreaterThan(lastSuppressed);
+  });
+});
+
+describe("past the committee-change window, after a restart", () => {
+  test("a node that restarts once a long leader stall is over decides the same waves as one that saw every round", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "5";                                   // W* = 2
+    const LEAD = CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS;
+    const lastStalled = 2 + LEAD / 2 + 3;                     // leaders' votes withheld until past the window
+    const eff = 70;                                           // a committee change taking effect later
+    const rounds = 120;
+    const byRound = [[]];
+    for (let r = 1; r <= rounds; r++) {
+      const w = Math.floor((r - 1) / 2);
+      const leaderPrev = NODES[Math.floor((r - 2) / 2) % NODES.length];
+      const stalled = r % 2 === 0 && w >= 2 && w <= lastStalled;
+      const prev = byRound[r - 1];
+      byRound.push(NODES.map(a => cert(r, a, stalled && a !== leaderPrev ? prev.filter(c => c.author_node_id !== leaderPrev) : prev,
+        undefined, r === 7 && a === NODES[1] ? [{ tx_id: "rot", tx_type: "COMMITTEE_ROTATION", data: { effective_round: eff } }] : [])));
+    }
+    const dagB = initDAG({ dbPath: ":memory:" });
+    const B = makeBullshark(dagB);
+    feed(dagB, B.b, byRound, rounds);
+    // A has the same certificates but restarts after the stall, then sees only new rounds.
+    const dagA = initDAG({ dbPath: ":memory:" });
+    let A = makeBullshark(dagA);
+    feed(dagA, A.b, byRound, 62);
+    for (let r = 63; r <= 70; r++) for (const c of byRound[r]) dagA.saveCertificate(c);
+    A = makeBullshark(dagA);
+    feed(dagA, A.b, byRound, rounds, 71);
+    expect(B.b.stats().deterministic.last_applied_wave).toBeGreaterThan(lastStalled);
+    expect(A.b.stats().deterministic.last_applied_wave).toBe(B.b.stats().deterministic.last_applied_wave);
   });
 });
 
@@ -415,5 +543,94 @@ describe("committee from the round before the activation", () => {
     expect(at).toEqual([...NODES].sort());
     expect(after).toEqual([...NODES].sort());
     expect(before).not.toContain(NODES[3]);
+  });
+});
+
+describe("presence from the binding round", () => {
+  const X = "tip://node/x";   // acks, never authors
+
+  function credited(activation) {
+    if (activation == null) delete process.env[ENV]; else process.env[ENV] = String(activation);
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b } = makeBullshark(dag);
+    const byRound = fullDag(12);
+    for (const certs of byRound) for (const c of certs) c.acknowledgments = [{ acker_node_id: NODES[1] }, { acker_node_id: X }];
+    feed(dag, b, byRound);
+    return new Set(dag.getRotationParticipation(0).map((p) => p.node_id));
+  }
+
+  test("a node that only acked earns no presence (which acks a certificate carries is its author's choice)", () => {
+    const got = credited(1);
+    expect(got.has(X)).toBe(false);
+    for (const n of NODES) expect(got.has(n)).toBe(true);
+  });
+
+  test("before the activation an acker still earns presence (old rule unchanged)", () => {
+    expect(credited(null).has(X)).toBe(true);
+  });
+});
+
+describe("a snapshot whose boundary anchor was lifted", () => {
+  // Raw anchor times fall after round 9, so every later anchor is lifted past the previous one; only round 9
+  // carries a record, so the lifted anchors write no commit row a joiner could read the lift from.
+  const ts = (r) => (r <= 9 ? T + r * 1000 : T + 9000 - r);
+  const txs = (r, a) => (r === 9 && a === NODES[0] ? [{ tx_id: "t9" }] : []);
+
+  function joinAt(live, byRound, boundary, lastAnchorTs) {
+    const dag = initDAG({ dbPath: ":memory:" });
+    for (let r = 1; r <= boundary; r++) for (const c of byRound[r]) dag.saveCertificate(c);
+    for (const row of live.dag.getCommitsFromRound(0)) if (row.round <= boundary) dag.saveCommit(row);
+    const { b } = makeBullshark(dag);
+    b.alignToSnapshot(boundary, (boundary - 2) / 2 + 1, lastAnchorTs);
+    b.resetBftTimeFloor();
+    feed(dag, b, byRound, byRound.length - 1, boundary + 1);
+    return b;
+  }
+
+  test("the joiner's next anchors get the same times as on a node that applied every anchor", () => {
+    process.env[ENV] = "5";                          // W* = 2
+    const byRound = fullDag(26, { ts: (r) => ts(r), txs });
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b: live } = makeBullshark(dag);
+    feed(dag, live, byRound, 18);
+    const boundary = live.lastCommittedRound();
+    expect(boundary).toBe(18);
+    const served = live.detLastAnchorTime();
+    expect(served).toBeGreaterThan(ts(17));        // the boundary anchor was lifted
+    feed(dag, live, byRound, 26, 19);
+    const after = (b) => b.detAppliedAnchors().filter((a) => a.wave > 8).map((a) => `${a.wave}:${a.time}`);
+    const joiner = joinAt({ dag }, byRound, boundary, served);
+    expect(after(joiner).length).toBeGreaterThan(0);
+    expect(after(joiner)).toEqual(after(live));
+    // Control: a snapshot without the server's anchor time (the old header) gives other times.
+    expect(after(joinAt({ dag }, byRound, boundary, 0))).not.toEqual(after(live));
+  });
+
+  test("before the activation a node reports no anchor time for a snapshot", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b } = makeBullshark(dag);
+    feed(dag, b, fullDag(10));
+    expect(b.detLastAnchorTime()).toBe(0);
+  });
+});
+
+describe("an applied anchor and its cursor", () => {
+  test("its records, presence, commit row and cursor are written in one transaction", () => {
+    process.env[ENV] = "1";                          // every anchor under the rule
+    const dag = initDAG({ dbPath: ":memory:" });
+    let depth = 0;
+    const outside = [];
+    const run = dag.runInTransaction.bind(dag);
+    dag.runInTransaction = (fn) => { depth++; try { return run(fn); } finally { depth--; } };
+    for (const name of ["incrementRotationParticipation", "saveCommit"]) {
+      const orig = dag[name].bind(dag);
+      dag[name] = (...args) => { if (depth === 0) outside.push(name); return orig(...args); };
+    }
+    const meta = dag.setConsensusMeta.bind(dag);
+    dag.setConsensusMeta = (k, v) => { if (depth === 0 && String(k).startsWith("det_last_")) outside.push(k); return meta(k, v); };
+    const { b } = makeBullshark(dag);
+    feed(dag, b, fullDag(16, { txs: (r, a) => (a === NODES[0] ? [{ tx_id: `t${r}` }] : []) }));
+    expect(b.stats().deterministic.last_applied_wave).toBeGreaterThan(4);
+    expect(outside).toEqual([]);
   });
 });

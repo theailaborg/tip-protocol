@@ -2211,6 +2211,11 @@ class KnexAdapter {
   // deadlock can't happen: the transaction opens AFTER fn() returns and runs
   // every buffered write on its single connection (via this._k / this._activeTrx).
   runInTransaction(fn) {
+    // Nested: join the enclosing transaction; a throw drops only this call's writes (an SQLite savepoint).
+    if (this._txBuffer) {
+      const mark = this._txBuffer.length;
+      try { return fn(); } catch (err) { this._txBuffer.length = mark; throw err; }
+    }
     const buffer = [];
     const prevBuffer = this._txBuffer;
     this._txBuffer = buffer;

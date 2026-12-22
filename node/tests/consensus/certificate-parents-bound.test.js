@@ -22,8 +22,9 @@ const { initDAG } = require(path.join(SRC, "dag"));
 const { createMempool } = require(path.join(SRC, "consensus", "mempool"));
 const { createNarwhal } = require(path.join(SRC, "consensus", "narwhal"));
 const {
-  createBatch, verifyBatch, createBatchAck, createCertificate, verifyCertificate, batchHashOf, parentsBoundAt,
+  createBatch, verifyBatch, createBatchAck, createCertificate, verifyCertificate, batchHashOf, certHashOf, parentsBoundAt,
 } = require(path.join(SRC, "consensus", "certificate"));
+const { BATCH_TIME_MAX_AHEAD_MS } = require(path.join(SHARED, "constants"));
 const {
   serializeBatch, deserializeBatch, serializeBatchAck, serializeCertificate, deserializeCertificate, deserializeBatchAck,
 } = require(path.join(SRC, "consensus", "certificate-codec"));
@@ -105,10 +106,12 @@ describe("from the activation the acks bind one parent set", () => {
     const b = createBatch(R_STAR, A, [tx(4)], KP[A].privateKey, [...X].reverse());
     expect(b.parent_hashes).toEqual([...X].sort());
     expect(b.hash).not.toBe(mainBatchHash(R_STAR, A, [tx(4)]));
-    expect(b.hash).toBe(batchHashOf(R_STAR, A, [tx(4)], X, true));
-    expect(batchHashOf(R_STAR, A, [tx(4)], Y, true)).not.toBe(b.hash);
+    expect(b.hash).toBe(batchHashOf(R_STAR, A, [tx(4)], X, true, b.created_at));
+    expect(batchHashOf(R_STAR, A, [tx(4)], Y, true, b.created_at)).not.toBe(b.hash);
+    expect(batchHashOf(R_STAR, A, [tx(4)], X, true, b.created_at + 1)).not.toBe(b.hash);
     expect(verifyBatch(b, KP[A].publicKey).valid).toBe(true);
     expect(verifyBatch({ ...b, parent_hashes: Y }, KP[A].publicKey).valid).toBe(false);
+    expect(verifyBatch({ ...b, created_at: b.created_at + 1 }, KP[A].publicKey).valid).toBe(false);
     expect(() => createBatch(R_STAR, A, [], KP[A].privateKey)).toThrow(/must carry its parents/);
   });
 
@@ -135,10 +138,10 @@ describe("from the activation the acks bind one parent set", () => {
     const good = createCertificate(R_STAR + 2, A, b, acks, X, KP[A].privateKey);
     expect(verifyCertificate(good, getKey, 3).valid).toBe(true);
     // The author cannot seal the same acks under another parent set...
-    expect(() => createCertificate(R_STAR + 2, A, b, acks, Y, KP[A].privateKey)).toThrow(/parents differ/);
+    expect(() => createCertificate(R_STAR + 2, A, b, acks, Y, KP[A].privateKey)).toThrow(/parents or time differ/);
     // ...and a certificate forged by hand (hash and signature redone) fails the batch hash.
     const forged = { ...good, parent_hashes: [...Y] };
-    forged.hash = mainCertHash(forged);
+    forged.hash = certHashOf(forged.round, forged.author_node_id, forged.batch.hash);
     forged.signature = mldsaSign(forged.hash, KP[A].privateKey);
     expect(verifyCertificate(forged, getKey, 3)).toEqual({ valid: false, error: "Batch invalid: Batch hash mismatch" });
     // Through the cert gate (the path gossip, catch-up sync and the snapshot tail share) as well.
@@ -152,8 +155,7 @@ describe("from the activation the acks bind one parent set", () => {
     const acksX = acksFor(bx, [A, B, C]);
     const cert = { ...createCertificate(R_STAR, A, by, acksFor(by, [A, B, C]), Y, KP[A].privateKey) };
     cert.acknowledgments = acksX;
-    cert.timestamp = acksX.map(a => a.signed_at).sort((p, q) => p - q)[1];
-    cert.hash = mainCertHash(cert);
+    cert.hash = certHashOf(cert.round, cert.author_node_id, cert.batch.hash);
     cert.signature = mldsaSign(cert.hash, KP[A].privateKey);
     expect(verifyCertificate(cert, getKey, 3).valid).toBe(false);
     expect(verifyCertificate(cert, getKey, 3).error).toMatch(/Ack batch_hash mismatch/);
@@ -167,7 +169,7 @@ describe("from the activation the acks bind one parent set", () => {
 
     const b2 = createBatch(R_STAR + 2, A, [], KP[A].privateKey, X);
     const c2 = { ...createCertificate(R_STAR + 2, A, b2, acksFor(b2, [A, B, C]), X, KP[A].privateKey), round: R_STAR + 4 };
-    c2.hash = mainCertHash(c2);
+    c2.hash = certHashOf(c2.round, c2.author_node_id, c2.batch.hash);
     c2.signature = mldsaSign(c2.hash, KP[A].privateKey);
     expect(verifyCertificate(c2, getKey, 3).error).toMatch(/round or author/);
   });
@@ -179,13 +181,13 @@ describe("from the activation the acks bind one parent set", () => {
     const c1 = createCertificate(R_STAR - 1, A, early, acksFor(early, [A, B, C]), Y, KP[A].privateKey);
     expect(verifyCertificate(c1, getKey, 3).valid).toBe(true);            // main's: parents not covered yet
     const onTime = createBatch(R_STAR, A, [], KP[A].privateKey, X);
-    expect(onTime.hash).toBe(batchHashOf(R_STAR, A, [], X, true));
+    expect(onTime.hash).toBe(batchHashOf(R_STAR, A, [], X, true, onTime.created_at));
     // An unbound batch at R* is refused, inside a certificate too.
     const unbound = { round: R_STAR, author_node_id: A, txs: [], hash: mainBatchHash(R_STAR, A, []), signature: null };
     unbound.signature = mldsaSign(unbound.hash, KP[A].privateKey);
     expect(verifyBatch(unbound, KP[A].publicKey).valid).toBe(false);
     const forgedCert = { round: R_STAR, author_node_id: A, batch: unbound, acknowledgments: acksFor(unbound, [A, B, C]), parent_hashes: X, timestamp: T + 1 };
-    forgedCert.hash = mainCertHash(forgedCert);
+    forgedCert.hash = certHashOf(forgedCert.round, forgedCert.author_node_id, forgedCert.batch.hash);
     forgedCert.signature = mldsaSign(forgedCert.hash, KP[A].privateKey);
     expect(verifyCertificate(forgedCert, getKey, 3).valid).toBe(false);
   });
@@ -234,10 +236,12 @@ function build({ activation = 1, seedRounds = 0, nodeCount = 4, seed = null } = 
   return { dag, narwhal, sent, byRound };
 }
 function mkCert(round, author, parents, ackers = [B, C, D]) {
-  const b = createBatch(round, author, [], KP[author].privateKey, parents);
+  const b = createBatch(round, author, [], KP[author].privateKey, parents, BATCH_T);
   return createCertificate(round, author, b, acksFor(b, ackers), parents, KP[author].privateKey);
 }
-const batchBuf = (round, author, parents, txs = []) => encode("Batch", serializeBatch(createBatch(round, author, txs, KP[author].privateKey, parents)));
+// One time for every helper-made batch, so a batch made twice is the same batch.
+const BATCH_T = nowMs();
+const batchBuf = (round, author, parents, txs = [], t = BATCH_T) => encode("Batch", serializeBatch(createBatch(round, author, txs, KP[author].privateKey, parents, t)));
 const certBuf = (c) => encode("Certificate", serializeCertificate(c));
 const flush = () => new Promise((r) => setImmediate(r));
 
@@ -251,7 +255,7 @@ describe("an honest acker signs at most one parent set per (round, author)", () 
     fx.narwhal.handleIncomingBatch(batchBuf(r, B, [pb, pc]));        // another parent set, still a quorum
     fx.narwhal.handleIncomingBatch(batchBuf(r, B, [pb, pc, pd], [tx(9)]));   // other records
     await flush();
-    const first = createBatch(r, B, [], KP[B].privateKey, [pb, pc, pd]).hash;
+    const first = createBatch(r, B, [], KP[B].privateKey, [pb, pc, pd], BATCH_T).hash;
     const signed = fx.sent.acks.filter((a) => a.acker_node_id === SELF);
     expect(signed.map((a) => a.batch_hash)).toEqual([first]);
     expect(fx.dag.getSeenVote(r, B).batch_hash).toBe(first);
@@ -308,7 +312,7 @@ describe("an honest acker signs at most one parent set per (round, author)", () 
 
     await fx.narwhal.handleIncomingCertificate(certBuf(late));
     await flush();
-    const want = createBatch(5, B, [], KP[B].privateKey, parents).hash;
+    const want = createBatch(5, B, [], KP[B].privateKey, parents, BATCH_T).hash;
     expect(fx.sent.acks.filter((a) => a.acker_node_id === SELF).map((a) => a.batch_hash)).toEqual([want]);
     expect(fx.dag.getSeenVote(5, B).batch_hash).toBe(want);
     expect(fx.narwhal.stats().metrics.batches_unparked).toBe(1);
@@ -458,5 +462,110 @@ describe("the proposer waits a little for a member still producing", () => {
     expect(mine[0].parent_hashes).toHaveLength(3);
     expect(fx.narwhal.stats().metrics.batches_waiting_late_parent).toBe(1);
     fx.narwhal.stop();
+  });
+});
+
+describe("from the activation one batch makes one certificate, whichever acks it carries", () => {
+  beforeEach(() => { process.env[ENV] = String(R_STAR); });
+  const X = [fakeHash("x1"), fakeHash("x2"), fakeHash("x3")];
+
+  test("certificates sealed on different ack quorums of one batch share one hash and the batch's time", () => {
+    const b = createBatch(R_STAR + 2, A, [tx(7)], KP[A].privateKey, X, T + 5000);
+    const acks = acksFor(b, [A, B, C, D]);
+    const one = createCertificate(R_STAR + 2, A, b, [acks[0], acks[1], acks[2]], X, KP[A].privateKey);
+    const two = createCertificate(R_STAR + 2, A, b, [acks[1], acks[2], acks[3]], X, KP[A].privateKey);
+    expect(one.hash).toBe(two.hash);
+    expect(one.hash).toBe(certHashOf(R_STAR + 2, A, b.hash));
+    expect([one.timestamp, two.timestamp]).toEqual([T + 5000, T + 5000]);
+    expect(verifyCertificate(one, getKey, 3).valid).toBe(true);
+    expect(verifyCertificate(two, getKey, 3).valid).toBe(true);
+  });
+
+  test("a certificate whose time is not the one its acks signed is refused", () => {
+    const b = createBatch(R_STAR + 2, A, [], KP[A].privateKey, X, T + 5000);
+    const cert = createCertificate(R_STAR + 2, A, b, acksFor(b, [A, B, C]), X, KP[A].privateKey);
+    const moved = { ...cert, timestamp: cert.timestamp + 60000 };
+    expect(verifyCertificate(moved, getKey, 3)).toEqual({ valid: false, error: "Batch invalid: Batch hash mismatch" });
+  });
+
+  test("the time travels on the batch and once on the certificate", () => {
+    const b = createBatch(R_STAR, A, [tx(8)], KP[A].privateKey, X, T + 7000);
+    const back = deserializeBatch(decode("Batch", encode("Batch", serializeBatch(b))));
+    expect(back.created_at).toBe(T + 7000);
+    expect(verifyBatch(back, KP[A].publicKey).valid).toBe(true);
+    const cert = createCertificate(R_STAR, A, b, acksFor(b, [A, B, C]), X, KP[A].privateKey);
+    expect("created_at" in cert.batch).toBe(false);
+    const wire = decode("Certificate", encode("Certificate", serializeCertificate(cert)));
+    expect(Number(wire.batch.createdAt || 0)).toBe(0);
+    const got = deserializeCertificate(wire);
+    expect(got.timestamp).toBe(T + 7000);
+    expect("created_at" in got.batch).toBe(false);
+    expect(verifyCertificate(got, getKey, 3).valid).toBe(true);
+  });
+
+  test("a bound batch without a valid time is not made", () => {
+    expect(() => createBatch(R_STAR, A, [], KP[A].privateKey, X, 0)).toThrow(/positive integer ms/);
+    expect(() => createBatch(R_STAR, A, [], KP[A].privateKey, X, 1.5)).toThrow(/positive integer ms/);
+  });
+});
+
+describe("an acker signs a batch only if its time is not too far ahead of its own clock", () => {
+  test("a batch timed beyond the limit is not signed and leaves no vote; one within it is signed", async () => {
+    const fx = build({ seedRounds: 4 });
+    fx.narwhal.start(); fx.narwhal.exitSyncMode(0);
+    const parents = fx.byRound.get(4).map((c) => c.hash);
+    fx.narwhal.handleIncomingBatch(batchBuf(5, B, parents, [], nowMs() + BATCH_TIME_MAX_AHEAD_MS + 60000));
+    await flush();
+    expect(fx.sent.acks.filter((a) => a.acker_node_id === SELF)).toHaveLength(0);
+    expect(fx.narwhal.stats().metrics.batches_rejected_time).toBe(1);
+    expect(fx.dag.getSeenVote(5, B)).toBeFalsy();
+
+    const ok = createBatch(5, B, [], KP[B].privateKey, parents, nowMs() - 600000);   // old is fine
+    fx.narwhal.handleIncomingBatch(encode("Batch", serializeBatch(ok)));
+    await flush();
+    expect(fx.sent.acks.filter((a) => a.acker_node_id === SELF).map((a) => a.batch_hash)).toEqual([ok.hash]);
+    fx.narwhal.stop();
+  });
+
+  test("two nodes given the two certificates of one batch in opposite orders hold the same certificate", async () => {
+    const run = async (first, second) => {
+      const fx = build({ seedRounds: 4 });
+      fx.narwhal.start(); fx.narwhal.exitSyncMode(0);
+      await fx.narwhal.handleIncomingCertificate(certBuf(first));
+      await fx.narwhal.handleIncomingCertificate(certBuf(second));
+      const held = fx.dag.getCertificatesByRound(5).filter((c) => c.author_node_id === B);
+      fx.narwhal.stop();
+      return held.map((c) => `${c.hash}:${c.timestamp}`);
+    };
+    const parents = build({ seedRounds: 4 }).byRound.get(4).map((c) => c.hash);
+    const b = createBatch(5, B, [], KP[B].privateKey, parents, BATCH_T);
+    const acks = acksFor(b, [A, B, C, D]);
+    const v1 = createCertificate(5, B, b, [acks[0], acks[1], acks[2]], parents, KP[B].privateKey);
+    const v2 = createCertificate(5, B, b, [acks[1], acks[2], acks[3]], parents, KP[B].privateKey);
+    const onB = await run(v1, v2);
+    const onC = await run(v2, v1);
+    expect(onB).toHaveLength(1);
+    expect(onB).toEqual(onC);
+  });
+});
+
+describe("a restart never signs a batch whose earlier vote was pruned", () => {
+  const lateBatchAcked = async (floor) => {
+    const fx = build({ seedRounds: 4, seed: ({ dag }) => { if (floor) dag.setConsensusMeta("narwhal_votes_floor", floor); } });
+    fx.narwhal.start(); fx.narwhal.exitSyncMode(0);
+    expect(fx.narwhal.currentRound()).toBe(5);
+    fx.narwhal.handleIncomingBatch(batchBuf(4, B, fx.byRound.get(3).map((c) => c.hash)));   // late, within the horizon
+    await flush();
+    const acked = fx.sent.acks.filter((a) => a.acker_node_id === SELF).length;
+    fx.narwhal.stop();
+    return acked;
+  };
+
+  test("a batch below the stored votes floor is refused, even within the late-batch horizon", async () => {
+    expect(await lateBatchAcked(5)).toBe(0);
+  });
+
+  test("control: with no stored floor the same late batch is signed", async () => {
+    expect(await lateBatchAcked(0)).toBe(1);
   });
 });

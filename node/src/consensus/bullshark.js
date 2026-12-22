@@ -25,11 +25,11 @@
 
 "use strict";
 
-const { computeQuorum } = require("./certificate");
+const { computeQuorum, parentsBoundAt } = require("./certificate");
 const { buildRotationTx } = require("./rotation-coordinator");
 const { computeStateMerkleRoot, computeTxsMerkleRoot } = require("./state-root");
 const { CONSENSUS } = require("../../../shared/protocol-constants");
-const { shake256, canonicalJson, mldsaSign } = require("../../../shared/crypto");
+const { shake256, canonicalJson, mldsaSign, mldsaVerify } = require("../../../shared/crypto");
 const { nowMs } = require("../../../shared/time");
 const { computeNextRotationCommittee, epochIndexOfTime } = require("./participants");
 const { getLogger } = require("../logger");
@@ -195,11 +195,30 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
    * fewer than LEAD rounds after the earliest round the chain can commit it
    * is refused by the lead rule (business-rules). Anything else: false (wait).
    */
+  // Settled answers only ("unknown" is asked again once the previous rotation is stored). Lazy: the
+  // validators load after consensus in some entry points.
+  const _rotationSigCache = new Map();
+  function _rotationSignatureState(tx) {
+    const hit = tx.tx_id ? _rotationSigCache.get(tx.tx_id) : undefined;
+    if (hit) return hit;
+    const state = require("../validators/business-rules").rotationSignatureState(dag, tx.data, { shake256, canonicalJson, mldsaVerify });
+    if (tx.tx_id && state !== "unknown") {
+      if (_rotationSigCache.size >= 256) _rotationSigCache.delete(_rotationSigCache.keys().next().value);
+      _rotationSigCache.set(tx.tx_id, state);
+    }
+    return state;
+  }
+
   function _chainIsRotationFree(anchorHash, w) {
     const start = dag.getCertificate(anchorHash);
     if (!start) return false;
     const readsUpTo = Number.isFinite(w) ? 2 * w + 2 : Infinity;
     const earliestCommit = _lastCommittedRound + 1;
+    let latestRotation = null;
+    try {
+      const lr = dag.getLatestRotation ? dag.getLatestRotation() : null;
+      if (lr && Number.isInteger(lr.rotation_number)) latestRotation = lr.rotation_number;
+    } catch { latestRotation = null; }
     const seen = new Set();
     const stack = [start];
     while (stack.length > 0) {
@@ -212,6 +231,11 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
         if (!Number.isFinite(eff)) return false;
         if (eff > readsUpTo) continue;
         if (eff < earliestCommit + CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS) continue;
+        // Only the next rotation can commit through this chain (a later one needs it first, and this
+        // walk meets it), and only if a quorum of the previous committee signed it: any other record
+        // is refused at commit on every node, so it cannot hold the decision.
+        if (latestRotation != null && Number(tx.data && tx.data.rotation_number) !== latestRotation + 1) continue;
+        if (_rotationSignatureState(tx) === "unsigned") continue;
         return false;
       }
       for (const h of c.parent_hashes || []) {
@@ -226,6 +250,9 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
 
   function _detStep(voteRound) {
     if (_orderingPaused) { _metrics.anchor_checks_paused++; return; }
+    // An old-rule anchor parked for a missing certificate commits on its own first, as on a node
+    // that had the certificate; deciding past it would fold its records into the rule's first anchor.
+    if (_pendingAnchorCommit && !_pendingAnchorCommit.det) return;
     if (!_detDecider) _detDecider = _newDetDecider();
     if (!_detDecider) return;
     try {
@@ -240,11 +267,23 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
   function _detDrain() {
     while (_detQueue.length > 0) {
       if (_orderingPaused) return;
-      if (_pendingAnchorCommit && _pendingAnchorCommit.det) return;   // parked: wait
+      if (_pendingAnchorCommit) return;   // parked (either rule): wait
       const a = _detQueue[0];
       const anchorCert = dag.getCertificate(a.anchor);
       if (!anchorCert) { log.warn(`Deterministic commit: decided anchor ${a.anchor.slice(0, 12)} not stored, waiting`); return; }
-      const r = _checkAnchorCommit(a.round + 1, { det: { anchorCert, leader: a.leader, wave: a.wave, direct: a.direct } });
+      // One transaction: the anchor's records, presence, commit row and the cursor. A crash between
+      // them would leave the anchor applied with the old cursor, and a restart would apply it twice.
+      let r;
+      try {
+        r = _inTransaction(() => {
+          const res = _checkAnchorCommit(a.round + 1, { det: { anchorCert, leader: a.leader, wave: a.wave, direct: a.direct } });
+          if (res === "applied") _saveDetCursor(a.wave, a.anchor);
+          return res;
+        });
+      } catch (err) {
+        log.error(`Deterministic commit: applying wave ${a.wave} failed: ${err.message}`);
+        return;
+      }
       if (r !== "applied") return;
       _detQueue.shift();
       _detLastAppliedWave = a.wave;
@@ -252,14 +291,20 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       if (_detApplied.length > DET_APPLIED_KEPT) _detApplied.shift();
       _metrics.det_anchors_applied++;
       if (!a.direct) _metrics.anchors_committed_linked++;
-      if (dag.setConsensusMeta) {
-        try {
-          dag.setConsensusMeta("det_last_applied_wave", a.wave);
-          dag.setConsensusMeta("det_last_applied_anchor", a.anchor);
-          dag.setConsensusMeta("det_last_anchor_ts", _lastAnchorTimestamp);
-        } catch (err) { log.warn(`Deterministic commit: cursor write failed: ${err.message}`); }
-      }
     }
+  }
+
+  function _inTransaction(fn) {
+    return typeof dag.runInTransaction === "function" ? dag.runInTransaction(fn) : fn();
+  }
+
+  function _saveDetCursor(wave, anchorHash) {
+    if (!dag.setConsensusMeta) return;
+    try {
+      dag.setConsensusMeta("det_last_applied_wave", wave);
+      dag.setConsensusMeta("det_last_applied_anchor", anchorHash);
+      dag.setConsensusMeta("det_last_anchor_ts", _lastAnchorTimestamp);
+    } catch (err) { log.warn(`Deterministic commit: cursor write failed: ${err.message}`); }
   }
 
   function _resetDet() {
@@ -736,6 +781,9 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
           let seen = seenByRotation.get(certRotation);
           if (!seen) { seen = new Set(); seenByRotation.set(certRotation, seen); }
           if (cert.author_node_id) seen.add(cert.author_node_id);
+          // From the binding round acks are proof only: which quorum a certificate carries is
+          // its author's choice, so presence counts authors (every node's tally stays the same).
+          if (parentsBoundAt(cert.round)) continue;
           for (const ack of (cert.acknowledgments || [])) {
             if (ack && ack.acker_node_id) seen.add(ack.acker_node_id);
           }
@@ -947,6 +995,14 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     // aggregator submits when ANY node hits quorum, and commit-handler
     // dedupes on rotation_number.
     if (!forceLeader && proposer.nodeId !== leader) return;
+
+    // None in the 2 x LEAD rounds before the deterministic-commit activation: committed on either side
+    // of it, a rotation would meet two lead rules (business-rules refuses one taking effect there too).
+    const holdLead = CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS;
+    if (!activeAtRound(boundaryRound) && activeAtRound(boundaryRound + 2 * holdLead)) {
+      log.info(`Rotation not proposed at round ${boundaryRound}: within ${2 * holdLead} rounds before the deterministic-commit activation`);
+      return;
+    }
 
     const latest = dag.getLatestRotation();
     if (!latest) return;  // initDAG bootstrap should've written rotation 0; defensive
@@ -1529,6 +1585,8 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
 
     /** Get the last committed round */
     lastCommittedRound: () => _lastCommittedRound,
+    // The last applied anchor's time under the deterministic rule, for a snapshot header; 0 before it.
+    detLastAnchorTime: () => (_lastCommittedRound >= 2 * activationWave() + 2 ? _lastAnchorTimestamp : 0),
 
     pauseOrdering() { _orderingPaused = true; },
 
@@ -1637,7 +1695,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
      * committed past it (during the install, or on the state it replaces) commit again, or their
      * txs, pruned with the stale history, never apply.
      */
-    alignToSnapshot(boundaryRound, consensusIndex) {
+    alignToSnapshot(boundaryRound, consensusIndex, lastAnchorTs = 0) {
       _resetShadow();
       if (Number.isFinite(activationWave())) {
         const w = waveOfRound(Math.max(1, Number(boundaryRound) || 0) - 1);
@@ -1648,12 +1706,13 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
             const leader = _getLeader(2 * w + 1);
             const anchor = leader ? dag.getCertificateByAuthorRound(leader, 2 * w + 1) : null;
             const latest = dag.getLatestCommit ? dag.getLatestCommit() : null;
-            // The boundary anchor's time: its own (lifted only if it was not
-            // past the previous anchor's, which the snapshot does not carry),
-            // never below the last commit row's.
+            // The boundary anchor's time as the serving node applied it (lifted past the previous
+            // anchor's); a snapshot without it falls back to the anchor's own, never below the last
+            // commit row's. An empty anchor writes no commit row, so only the server knows its lift.
             const ts = Math.max(
               latest && latest.cert_timestamp ? Number(latest.cert_timestamp) : 0,
               anchor && Number.isInteger(anchor.timestamp) ? anchor.timestamp : 0,
+              Number.isSafeInteger(lastAnchorTs) ? lastAnchorTs : 0,
             );
             dag.setConsensusMeta("det_last_applied_wave", w);
             dag.setConsensusMeta("det_last_applied_anchor", anchor ? anchor.hash : "");

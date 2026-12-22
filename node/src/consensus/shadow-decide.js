@@ -241,7 +241,8 @@ function createShadowDecider({
           if (undecided) { _metrics.shadow_undecided_waits++; return "wait"; }
           // Past the window only when the chain commits no committee change.
           if (gate) {
-            if (!gate(anchor.hash, w)) { _metrics.shadow_undecided_waits++; return "wait"; }
+            // An older direct anchor whose chain passes is what a node deciding earlier committed.
+            if (!gate(anchor.hash, w)) { _metrics.shadow_undecided_waits++; continue; }
             _metrics.shadow_window_extensions++;
           }
           for (const sk of skipped) _record(sk.w, { anchor: null, leader: sk.leader, direct: false });

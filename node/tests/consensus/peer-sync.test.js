@@ -517,6 +517,36 @@ describe("§14 Part 3 — onPeerAuthorized join-flow orchestration", () => {
     expect(narwhal.events.some(e => Array.isArray(e) && e[0] === "exit")).toBe(true);
   });
 
+  describe("leaving sync under the deterministic commit rule", () => {
+    const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
+    afterEach(() => { delete process.env[ENV]; });
+
+    // A peer that served rounds 41-44 but reports a far later latest round.
+    async function exitRound() {
+      const destDag = initDAG({ dbPath: ":memory:" });
+      const narwhal = stubNarwhal();
+      const syncHandler = { calls: [], syncFromPeer: async () => ({ imported: 4, fromRound: 41, toRound: 44, peerLatestRound: 1000000 }) };
+      await onPeerAuthorized("peer-ahead", "TIP_NODE_A", {
+        syncHandler, snapshotHandler: { requestSnapshotFromPeer: async () => null },
+        commitHandler: { commitOrderedTxs: () => ({ committed: 0, dropped: 0 }) },
+        dag: destDag, narwhal, nodeId: "OUR_NODE",
+        bullshark: { markOrderedUpTo: () => {}, orderingPaused: () => false, driveCommit: () => {} },
+        queryPeerStatus: async () => ({ committed_round: 1000000, state_merkle_root: destDag.getLatestCommit?.()?.state_merkle_root || "" }),
+      });
+      const exit = narwhal.events.find(e => Array.isArray(e) && e[0] === "exit");
+      return exit ? exit[1] : null;
+    }
+
+    test("it rejoins at the round it imported and checked, not the round the peer reports", async () => {
+      process.env[ENV] = "1";
+      expect(await exitRound()).toBe(44);
+    });
+
+    test("before the activation it takes the peer's reported round (old rule unchanged)", async () => {
+      expect(await exitRound()).toBe(1000000);
+    });
+  });
+
   test("cert-synced the round counter but STATE diverges from peer → stays syncing, does NOT go ready", async () => {
     // node3's live prod scenario: a fresh/empty node cert-syncs recent certs so
     // its round counter reaches the frontier, but it never installed the snapshot

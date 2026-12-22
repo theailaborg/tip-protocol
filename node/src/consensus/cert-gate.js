@@ -70,6 +70,7 @@ function createCertGate({ getCommittee, getNodeKey, cryptoPool = null }) {
     if (batchVerified) _metrics.batch_reuse++;
     // Judged here, on the certificate's round, and handed to the worker.
     const parentsBound = parentsBoundAt(cert.round);
+    const ackCommittee = parentsBound ? committee : undefined;
 
     let result = null;
     if (cryptoPool && typeof cryptoPool.verifyCert === "function") {
@@ -77,9 +78,9 @@ function createCertGate({ getCommittee, getNodeKey, cryptoPool = null }) {
       const add = (id) => { if (id && !(id in pubkeyMap)) pubkeyMap[id] = getNodeKey(id); };
       add(cert.author_node_id);
       for (const ack of (cert.acknowledgments || [])) add(ack && ack.acker_node_id);
-      result = await cryptoPool.verifyCert(cert, pubkeyMap, quorum, { batchVerified, parentsBound });
+      result = await cryptoPool.verifyCert(cert, pubkeyMap, quorum, { batchVerified, parentsBound, committee: ackCommittee });
     } else {
-      result = verifyCertificate(cert, getNodeKey, quorum, { batchVerified, parentsBound });
+      result = verifyCertificate(cert, getNodeKey, quorum, { batchVerified, parentsBound, committee: ackCommittee });
     }
     if (!result || !result.valid) {
       _metrics.rejected++;

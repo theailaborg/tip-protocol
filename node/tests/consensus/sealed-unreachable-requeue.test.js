@@ -1,0 +1,211 @@
+/**
+ * @file tests/consensus/sealed-unreachable-requeue.test.js
+ * @description From the binding round an own certificate that no other
+ * committee member's certificate reaches is requeued at once, not after 30
+ * rounds. A slow node's certificate lands after the others fixed their next
+ * parents, and once the slow node skips a round its own next certificate
+ * cannot name it, so nothing ever orders it. Waiting 30 rounds and resending
+ * it in the slow node's next certificate lost records after three tries
+ * (far node, 3 nodes).
+ *
+ * The DAG is built by hand: A and B certify every round, C (this node)
+ * certifies round 3, which nobody names, and round 4, which A names in round 5.
+ *
+ * © 2026 The AI Lab Intelligence Unobscured, Inc.
+ * License: TIPCL-1.0
+ */
+
+"use strict";
+
+const path = require("path");
+const SRC = path.resolve(__dirname, "../../src");
+const SHARED = path.resolve(__dirname, "../../../shared");
+const { initCrypto, generateMLDSAKeypair, shake256, computeTxId } = require(path.join(SHARED, "crypto"));
+const { nowMs } = require(path.join(SHARED, "time"));
+const { initDAG } = require(path.join(SRC, "dag"));
+const { createMempool } = require(path.join(SRC, "consensus", "mempool"));
+const { createNarwhal } = require(path.join(SRC, "consensus", "narwhal"));
+const { createBatch, createBatchAck, createCertificate } = require(path.join(SRC, "consensus", "certificate"));
+const { loadTypes } = require(path.join(SRC, "network", "proto"));
+const { getActiveCommittee } = require(path.join(SRC, "consensus", "participants"));
+
+const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
+const GATE = "TIP_SEALED_REQUEUE_ACTIVATION_MS";
+const saved = {};
+beforeAll(async () => {
+  await initCrypto(); await loadTypes();
+  for (const k of [ENV, GATE]) saved[k] = process.env[k];
+});
+afterAll(() => { for (const k of [ENV, GATE]) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; } });
+beforeEach(() => { process.env[GATE] = "0"; });
+afterEach(() => { delete process.env[ENV]; });
+
+const A = "tip://node/a", B = "tip://node/b", C = "tip://node/c";
+
+function makeTx(tag) {
+  const body = {
+    tx_type: "REGISTER_CONTENT", timestamp: nowMs(), prev: [],
+    data: { ctid: `tip://content/unreach-${tag}`, content_hash: shake256(`unreach-${tag}`) },
+  };
+  body.tx_id = computeTxId(body);
+  return body;
+}
+
+/**
+ * Rounds 1..top by A and B; C at round 3 (named by nobody) and round 4 (named
+ * by A at 5). ownChain: C also certifies rounds 7 to 10, each naming its own
+ * previous certificate, and neither A nor B names any of them.
+ */
+function setup(top = 8, { ownChain = false } = {}) {
+  const kp = { [A]: generateMLDSAKeypair(), [B]: generateMLDSAKeypair(), [C]: generateMLDSAKeypair() };
+  const dag = initDAG({ inMemory: true });
+  for (const id of [A, B, C]) dag.saveNode({ node_id: id, name: id, public_key: kp[id].publicKey, status: "active", registered_at: 1767225600000 });
+  dag.saveCommitteeRotation({
+    rotation_number: 1, effective_round: 1,
+    committee: [A, B, C].map((id) => ({ node_id: id, public_key: kp[id].publicKey })),
+    prev_rotation: 0, signer_node_ids: [], signatures: [], payload_hash: "test-unreachable", committed_at: 1767225600000,
+  });
+  const cert = (round, author, parents) => {
+    const hashes = parents.map(c => c.hash);
+    const b = createBatch(round, author, [], kp[author].privateKey, hashes);
+    const acks = [author, author === A ? B : A].map((id) => createBatchAck(b.hash, id, nowMs(), kp[id].privateKey));
+    const c = createCertificate(round, author, b, acks, hashes, kp[author].privateKey);
+    dag.saveCertificate(c);
+    return c;
+  };
+  const byRound = {};
+  let prev = [];
+  for (let r = 1; r <= top; r++) {
+    const row = {};
+    if (r === 5) {
+      row[A] = cert(r, A, [byRound[4][A], byRound[4][B], byRound[4][C]]);
+      row[B] = cert(r, B, [byRound[4][A], byRound[4][B]]);
+    } else {
+      for (const a of [A, B]) row[a] = cert(r, a, prev);
+    }
+    if (r === 3) row[C] = cert(r, C, prev);
+    if (r === 4) row[C] = cert(r, C, [byRound[3][A], byRound[3][B]]);   // skipped its own round 3
+    if (ownChain && r >= 7 && r <= 10) row[C] = cert(r, C, r === 7 ? prev : [...prev, byRound[r - 1][C]]);
+    byRound[r] = row;
+    prev = [row[A], row[B]];
+  }
+  const mempool = createMempool({ dag });
+  const narwhal = createNarwhal({
+    dag, mempool,
+    network: { TOPICS: { MEMPOOL: "m", CERTIFICATES: "c", CONSENSUS: "x" }, publish: () => { }, authorizedPeers: () => ({}) },
+    config: { nodeId: C, nodeRegisteredId: C, nodePrivateKey: kp[C].privateKey, nodePublicKey: kp[C].publicKey },
+    getNodeKey: (id) => dag.getNode(id)?.public_key || null,
+    getNodeCount: () => 3,
+    getCommittee: (r) => getActiveCommittee(dag, r != null ? r : 1),
+    onCommit: () => { }, onCertSaved: () => { },
+  });
+  narwhal.start();
+  narwhal.exitSyncMode(0);
+  return { dag, mempool, narwhal, byRound };
+}
+
+const track = (narwhal, cert, tx) => narwhal._noteOwnCertSealed({ hash: cert.hash, round: cert.round, batch: { txs: [tx] } });
+
+describe("own certificate no other member reaches (from the binding round)", () => {
+  test("is requeued at once; one the others reach waits for the 30-round requeue", () => {
+    process.env[ENV] = "1";
+    const { mempool, narwhal, byRound } = setup();
+    expect(narwhal.currentRound()).toBe(9);
+    const lost = makeTx("c3"), reached = makeTx("c4");
+    track(narwhal, byRound[3][C], lost);
+    track(narwhal, byRound[4][C], reached);
+    narwhal._checkSealedAwaiting();
+
+    expect(mempool.has(lost.tx_id)).toBe(true);
+    expect(mempool.has(reached.tx_id)).toBe(false);
+    const st = narwhal.stats();
+    expect(st.metrics.sealed_certs_unreachable).toBe(1);
+    expect(st.metrics.sealed_unreachable_txs_requeued).toBe(1);
+    expect(st.metrics.sealed_txs_requeued).toBe(0);
+    expect(st.sealedAwaitingCommit).toBe(1);     // round 4 stays tracked
+
+    // Checked once: a second pass changes nothing.
+    mempool.remove([lost.tx_id]);
+    narwhal._checkSealedAwaiting();
+    expect(mempool.has(reached.tx_id)).toBe(false);
+    expect(narwhal.stats().metrics.sealed_certs_unreachable).toBe(1);
+    narwhal.stop();
+  });
+
+  test("its own later certificates do not count: only other members' reach it", () => {
+    process.env[ENV] = "1";
+    const { mempool, narwhal, byRound } = setup(10, { ownChain: true });
+    expect(narwhal.currentRound()).toBe(11);
+    const tx = makeTx("own-chain");
+    track(narwhal, byRound[7][C], tx);           // reached by C's 8, 9 and 10 only
+    narwhal._checkSealedAwaiting();
+    expect(mempool.has(tx.tx_id)).toBe(true);
+    expect(narwhal.stats().metrics.sealed_certs_unreachable).toBe(1);
+    narwhal.stop();
+  });
+
+  test("not before UNREACHABLE_CHECK_ROUNDS rounds have passed", () => {
+    process.env[ENV] = "1";
+    const { mempool, narwhal, byRound } = setup(6);
+    expect(narwhal.currentRound()).toBe(7);      // newest full round 6 = 3 + 3: due
+    const t3 = makeTx("due"), t4 = makeTx("early");
+    track(narwhal, byRound[3][C], t3);
+    // A certificate of round 4 nobody reaches yet is not due at round 7.
+    narwhal._noteOwnCertSealed({ hash: "f".repeat(64), round: 4, batch: { txs: [t4] } });
+    narwhal._checkSealedAwaiting();
+    expect(mempool.has(t3.tx_id)).toBe(true);
+    expect(mempool.has(t4.tx_id)).toBe(false);
+    expect(narwhal.stats().sealedAwaitingCommit).toBe(1);
+    narwhal.stop();
+  });
+
+  test("before the binding round nothing is requeued early (as on main)", () => {
+    const { mempool, narwhal, byRound } = setup();
+    const tx = makeTx("off");
+    track(narwhal, byRound[3][C], tx);
+    narwhal._checkSealedAwaiting();
+    expect(mempool.has(tx.tx_id)).toBe(false);
+    expect(narwhal.stats().metrics.sealed_certs_unreachable).toBe(0);
+    expect(narwhal.stats().sealedAwaitingCommit).toBe(1);
+    narwhal.stop();
+  });
+
+  test("before the sealed-requeue activation time nothing is requeued", () => {
+    process.env[ENV] = "1";
+    process.env[GATE] = String(nowMs() + 24 * 60 * 60 * 1000);
+    const { mempool, narwhal, byRound } = setup();
+    const tx = makeTx("gate");
+    track(narwhal, byRound[3][C], tx);
+    narwhal._checkSealedAwaiting();
+    expect(mempool.has(tx.tx_id)).toBe(false);
+    expect(narwhal.stats().metrics.sealed_certs_unreachable).toBe(0);
+    narwhal.stop();
+  });
+
+  test("settled txs are not requeued", () => {
+    process.env[ENV] = "1";
+    const { dag, mempool, narwhal, byRound } = setup();
+    const done = makeTx("done");
+    dag.addTx(done);
+    track(narwhal, byRound[3][C], done);
+    narwhal._checkSealedAwaiting();
+    expect(mempool.has(done.tx_id)).toBe(false);
+    expect(narwhal.stats().metrics.sealed_unreachable_txs_requeued).toBe(0);
+    narwhal.stop();
+  });
+
+  test("budget: 64 requeues per tx, then the tx is left alone", () => {
+    process.env[ENV] = "1";
+    const { mempool, narwhal } = setup();
+    const tx = makeTx("budget");
+    for (let i = 0; i < 65; i++) {
+      narwhal._noteOwnCertSealed({ hash: shake256(`budget-${i}`), round: 3, batch: { txs: [tx] } });
+      narwhal._checkSealedAwaiting();
+      mempool.remove([tx.tx_id]);
+    }
+    const m = narwhal.stats().metrics;
+    expect(m.sealed_unreachable_txs_requeued).toBe(64);
+    expect(m.sealed_unreachable_budget_spent).toBe(1);
+    narwhal.stop();
+  });
+});
