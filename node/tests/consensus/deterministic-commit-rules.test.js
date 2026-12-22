@@ -88,6 +88,15 @@ describe("which rule decides which wave", () => {
     expect(s.metrics.anchors_committed - s.metrics.det_anchors_applied).toBe(4);
     expect(applied.map(a => a.wave)).toEqual(Array.from({ length: applied.length }, (_, i) => 4 + i));
   });
+
+  test("with the rule from round 1 its first anchor is wave 0's (no stored cursor is not a cursor at wave 0)", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "1";                          // W* = 0
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b } = makeBullshark(dag);
+    feed(dag, b, fullDag(12));
+    expect(b.detAppliedAnchors()[0].wave).toBe(0);
+  });
 });
 
 describe("anchor time", () => {

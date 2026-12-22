@@ -163,7 +163,8 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
   function _newDetDecider() {
     const W = activationWave();
     if (!Number.isFinite(W)) return null;
-    const saved = Number(_detMeta("det_last_applied_wave"));
+    const raw = _detMeta("det_last_applied_wave");
+    const saved = raw == null || raw === "" ? NaN : Number(raw);
     _detLastAppliedWave = Number.isSafeInteger(saved) && saved >= W ? saved : W - 1;
     return createShadowDecider({
       getCertificate: (h) => dag.getCertificate(h),
