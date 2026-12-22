@@ -563,8 +563,9 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
 
   /**
    * Other committee members of r - 1 with no stored r - 1 certificate that
-   * are still producing: their r - 2 certificate is stored. A member that crashed
-   * or was cut off has none after a round, so it is never waited for again.
+   * are still producing: their r - 2 certificate is stored, or this node signed
+   * their r - 1 batch (a member that rejoined behind the quorum has no recent
+   * certificate yet). A member that crashed or was cut off has neither.
    */
   function _lateParentAuthors(r, parents) {
     if (r <= 2 || !(CONSENSUS.PARENT_WAIT_MS > 0)) return [];
@@ -575,7 +576,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       if (have.has(m) || m === nodeId) continue;
       if ((_noParentWaitUntil.get(m) || 0) > r) continue;
       let live = null;
-      try { live = dag.getCertificateByAuthorRound(m, r - 2); } catch { live = null; }
+      try { live = dag.getCertificateByAuthorRound(m, r - 2) || dag.getSeenVote(r - 1, m); } catch { live = null; }
       if (live) late.push(m);
     }
     return late;
