@@ -86,6 +86,8 @@ esac
 grep -q '^VAULT_BRAKE_RSS_BYTES=' "$ENV_FILE" && warn "VAULT_BRAKE_RSS_BYTES in $ENV_FILE is not used: the brake follows the container's memory cap"
 load_env
 
+case ",${COMPOSE_PROFILES:-}," in *,backup,*) { [ -n "$(env_get VAULT_BACKUP_PUB)" ] && [ -n "$(env_get VAULT_BACKUP_URL)" ]; } || die "the backup profile needs VAULT_BACKUP_PUB and VAULT_BACKUP_URL in $ENV_FILE" ;; esac
+
 # 3. The vault never touches the node's folders
 DOCKER_ROOT="$($DOCKER info -f '{{.DockerRootDir}}' 2>/dev/null || true)"
 NODE_CT="${TIP_NODE_CONTAINER:-tip-node}"
@@ -116,7 +118,7 @@ check_disk_budget "$BUDGET_B" "${roots[@]}" || die "refusing: the disk rule woul
 make_vault_dir "$VAULT_DATA_ROOT"
 svc_dirs=""
 case ":$COMPOSE_FILE:" in *node-place*) svc_dirs="$svc_dirs place" ;; esac
-case ":$COMPOSE_FILE:" in *node-control*) svc_dirs="$svc_dirs audit keylog" ;; esac
+case ":$COMPOSE_FILE:" in *node-control*) svc_dirs="$svc_dirs audit keylog backup" ;; esac
 case ",${COMPOSE_PROFILES:-}," in *,witness,*) svc_dirs="$svc_dirs witness" ;; esac
 for d in $svc_dirs; do make_vault_dir "$VAULT_DATA_ROOT/$d"; done
 case ",${COMPOSE_PROFILES:-}," in *,copy2,*) make_vault_dir "$VAULT_COPY2_DATA_ROOT" ;; esac

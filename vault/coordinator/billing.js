@@ -171,6 +171,9 @@ export async function createBilling({ dir, now = () => Date.now(), signer, log =
         months = []; sent += batch.length; attempts = 0; await writeJson(pushFile, push); continue;
       }
       if (r.status === 409 && Number.isSafeInteger(out.cursor) && out.cursor >= 0 && attempts++ < retries) {
+        // VP holds entries this ledger does not: these records are older than what was sent (a
+        // restore without VP's list, RUNBOOK). Skipping ahead would lose entries, so nothing is sent.
+        if (out.cursor > entries.length) { log("usage push stopped: VP holds entries this ledger does not", out.cursor, entries.length); return { ok: false, status: 409, error: "ledger behind VP", cursor: push.cursor, sent }; }
         // VP's cursor: resend from there (a gap) or sign again (issued too long ago).
         push.cursor = Math.min(out.cursor, entries.length); await writeJson(pushFile, push); continue;
       }

@@ -562,6 +562,24 @@ Size. Files are read in pages. The last write, which removes the records of one 
 
 Cost. Each request costs The AI Lab one lookup at each place for each file, one account deletion at each place, up to three emails and one kept certificate.
 
+## 25. Backups of the audit service's records
+
+The files are kept by the places. The records about them (which file is where, folders, share links, comments, the billing ledger) are kept by the audit service alone, so it makes an encrypted backup of them, once a day by default. Off unless `VAULT_BACKUP_PUB` is set.
+
+What is in one. A consistent copy of the database taken with SQLite's online copy, the files the service keeps beside it (`standing.json`, `usage.jsonl`, `usage-push.json`, `keys.json`) and its own key files, so one backup is enough to start again. File contents and file keys the service cannot read are not in it, because the service does not have them.
+
+Format (`tvb`). `"TIPVAB1\n"`, the header length (u32, big endian), a `tipv1` header with one lock, then the encrypted segments. Inside is the statement length (u32), the statement and the database. The lock is X-Wing (ML-KEM-768 with X25519) to the restore key, whose private half is kept on no server. The statement is `{t: "tip-vault-audit-backup", v: 1, made_at, size, sha256, rows, usage_seq}`, signed with the audit service's ML-DSA-65 key under the context `tip-vault-audit-backup-v1`. A restore checks the encryption, the signature, the size, the digest, the database and the row counts, and keeps nothing when one of them fails.
+
+Two processes. The audit service writes the encrypted file to a folder and holds no storage credential. `coordinator/backup-send.js` runs in its own container, sees that folder only, and holds a container SAS that allows `create` and nothing else. It refuses to start with any wider pass. It sends each file with one Put Blob that fails if the name is taken, compares the storage's MD5 with its own, and only then removes the file. At most three unsent backups are kept, for three days at most.
+
+Expiry. The storage deletes backups on a fixed schedule, and a copy must be gone within the five weeks a deletion certificate names (section 24).
+
+Health. `GET /v1/coord/health` shows `backup`: `off`, `ok`, or `late` when no backup has reached storage for one and a half periods and two hours.
+
+After a restore the service first asks every place for the history of each file it keeps. A longer history that continues the restored one, with every signature checked, is taken over, before the service answers anyone. So a file moved to Trash, shared, unshared or deleted after the backup is in that state again. A place that does not answer is asked again on the next pass. Billing entries made after the backup come from VP's list (`scripts/audit-restore.js --vp-ledger`). Without them the service stops sending usage and says so in its log, because it would otherwise give used numbers to new entries.
+
+Limits. What only the audit service held and that changed after the backup is lost: new folders, renames and moves, share and request links, comments, and requests to delete a vault. A file stored after the backup is still at its place and opens there, but the service does not know it, so it is in no list and is not audited. A history with a change the service cannot check, for example one by an editor who joined a shared folder after the backup, is not taken over. The log names the file, which stays stored and opens, but it cannot be changed until its records are put right. Backups of the key log's records are not part of this.
+
 ## 15. Known limits (alpha)
 
 - The browser vault page receives the TIP-ID identity secret key from the existing key helper to sign the device certificate, as a hex string that cannot be wiped. The spec's target is that the identity side (plugin or app) signs the certificate from the fixed template and the vault page never sees the identity key.

@@ -215,7 +215,7 @@ service_containers() {
     case "$s" in
       vault-place) echo tip-vault-place ;; vault-place-2) echo tip-vault-place-2 ;;
       vault-audit) echo tip-vault-audit ;; vault-keylog) echo tip-vault-keylog ;;
-      vault-witness) echo tip-vault-witness ;;
+      vault-witness) echo tip-vault-witness ;; vault-backup) echo tip-vault-backup ;;
     esac
   done
 }
