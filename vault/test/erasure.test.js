@@ -16,6 +16,10 @@ import { kem, sig } from "../lib/pq.js";
 import { vaultErase as VERASE, accountErase as ACCERASE, erasureCertificate as ECERT } from "../lib/signed.js";
 import { sha256hex } from "../lib/vpsig.js";
 import { canon, b64, randomBytes } from "../lib/util.js";
+import { ERASURE_KEPT } from "../lib/erase.js";
+import { openRepo } from "../coordinator/repo.js";
+import { createErasure } from "../coordinator/erasure.js";
+import { createIndex } from "../server/store-fs.js";
 
 const DAY = 86400e3, realNow = Date.now; let offset = 0;
 Date.now = () => realNow() + offset;
@@ -54,10 +58,12 @@ const opsList = async () => (await (await fetch(C.url + "/v1/coord/ops/erasures"
 
 test("the request needs a fresh check, stops new files, and can be taken back for 30 days", async () => {
   const ana = await member("tip://id/US-a900000000000001"), id = await store(ana);
-  await refused(() => ana.client.eraseVault(C), /fresh fingerprint/);
-  const r = await (await eraser(ana)).eraseVault(C);
+  await refused(() => ana.client.eraseVault(C, ana.record.acct_pub), /fresh fingerprint/);
+  const before = await store(ana); await ana.client.trash({ coord: C, id: before });
+  await new Promise((d) => setTimeout(d, 5));
+  const r = await (await eraser(ana)).eraseVault(C, ana.record.acct_pub);
   assert.equal(r.state, "waiting"); assert.equal(r.until - r.at, 30 * DAY);
-  assert.deepEqual(told.shift(), { tip_id: ana.tipId, kind: "vault_erase_started", until: r.until });
+  assert.deepEqual(told.shift(), { tip_id: ana.tipId, kind: "vault_erase_started", until: r.until, request_id: r.request_id });
   await refused(() => store(ana), /set to be deleted/);
   assert.equal((await opsList()).length, 1);
   // A file is only ever moved to Trash by its owner: the request alone deletes nothing.
@@ -65,7 +71,12 @@ test("the request needs a fresh check, stops new files, and can be taken back fo
   // Nobody else can take it back.
   const eve = await member("tip://id/US-e900000000000009");
   await refused(() => eve.client.keepVault(C, r.request_id), /No such request/);
-  assert.equal((await ana.client.keepVault(C, r.request_id)).state, "kept");
+  // Two files: one was in Trash before the request, one goes there because of it.
+  assert.deepEqual((await ana.client.eraseStatus(C)).to_trash, [{ id, by_me: true }]);
+  await ana.client.trash({ coord: C, id }); assert.deepEqual((await ana.client.eraseStatus(C)).to_trash, []);
+  const kept = await ana.client.keepVault(C, r.request_id);
+  assert.equal(kept.state, "kept"); assert.deepEqual(kept.to_restore, [{ id, by_me: true }]);
+  await ana.client.restore({ coord: C, id }); assert.deepEqual((await ana.client.keepVault(C, r.request_id)).to_restore, []);
   assert.equal(told.shift().kind, "vault_erase_kept");
   await store(ana); assert.equal((await opsList()).length, 0);
   assert.equal((await (await fetch(C.url + "/v1/coord/ops/erasures")).status), 401);
@@ -78,7 +89,7 @@ test("a vault is deleted everywhere, one confirmed step at a time, and the certi
     const folder = await ben.client.createFolder({ coord: C, ownerKey: ben.session.owner.key, name: "Work" });
     assert.ok(folder.id);
     vpUp = false;
-    const r = await (await eraser(ben)).eraseVault(C);
+    const r = await (await eraser(ben)).eraseVault(C, ben.record.acct_pub);
     assert.equal(told.length, 0); vpUp = true;
     for (const id of ids.slice(0, 2)) await ben.client.trash({ coord: C, id });
     // VP was away: it is told on the next pass, once.
@@ -109,6 +120,7 @@ test("a vault is deleted everywhere, one confirmed step at a time, and the certi
     assert.equal(done.state, "done"); assert.ok(ECERT.verify(cert, auditSig.publicKey));
     assert.equal(b.tip_id, ben.tipId); assert.equal(b.files, 3); assert.equal(b.files_sha256, sha256hex(canon([...ids].sort())));
     assert.deepEqual(b.places, [{ place_id: "place-0", files: 3 }, { place_id: "place-1", files: 3 }]);
+    assert.deepEqual(b.places_asked, ["place-0", "place-1"]); assert.deepEqual(b.kept, Object.keys(ERASURE_KEPT));
     assert.deepEqual(b.account_records, ["place-0", "place-1"]);
     assert.deepEqual(told.map((x) => x.kind), ["vault_erased"]); assert.deepEqual(told.shift().certificate, cert);
     for (const p of net.places) { assert.equal(await p.gw.store.getAccount(ben.tipId), null); for (const id of ids) { assert.equal(await p.gw.store.getMeta(id), null); assert.ok(await p.gw.store.getTombstone(id)); } }
@@ -132,10 +144,11 @@ test("a place deletes an account record only with the owner's request, 30 days o
   const dan = await member("tip://id/US-d900000000000004"), eve = book.keys.get("tip://id/US-e900000000000009"), pl = net.places[0];
   const svc = createClient({ tipId: "service", deviceSk: auditSig.secretKey, cert: null, service: true });
   const fresh = await eraser(dan), at = Date.now();
-  const make = (over = {}, sk = dan.dev.secretKey) => VERASE.sign({ t: "tip-vault-erase", v: 1, op: "erase", request_id: b64(randomBytes(16)), by: dan.tipId, at, ...over }, sk);
+  const make = (over = {}, sk = dan.dev.secretKey) => VERASE.sign({ t: "tip-vault-erase", v: 1, op: "erase", request_id: b64(randomBytes(16)), acct_pub: dan.record.acct_pub, by: dan.tipId, at, ...over }, sk);
   const order = (rq, sk = auditSig.secretKey) => ACCERASE.sign({ t: "tip-vault-account-erase", v: 1, tip_id: rq.body.by, request_id: rq.body.request_id, request_sha256: sha256hex(canon(rq.body)), at: Date.now() }, sk);
   const del = (rq, cert, ord, by = svc) => by.call(pl, "DELETE", "/v1/vault/account", { request: rq, cert, order: ord });
   const rq = make();
+  const old = make({ acct_pub: "another" }), none = make({ acct_pub: null });
   await refused(() => del(rq, fresh.cert, order(rq)), /cannot delete a vault/);
   const id = await store(dan);
   try {
@@ -148,7 +161,71 @@ test("a place deletes an account record only with the owner's request, 30 days o
     await later(dan); await refused(() => del(rq, fresh.cert, order(rq), dan.client), /Audit service only/);
     await refused(() => del(rq, fresh.cert, order(rq)), /still keeps files/);                 // files the owner kept
     await dan.client.trash({ coord: C, id }); offset += 32 * DAY; await sweep(); await sweep();
+    // A request made for another vault of the same TIP-ID, as after setting up again.
+    await refused(() => del(old, fresh.cert, order(old)), /another vault/);
+    await refused(() => del(none, fresh.cert, order(none)), /another vault/);
     assert.deepEqual(await del(rq, fresh.cert, order(rq)), { ok: true });
     assert.equal(await pl.gw.store.getAccount(dan.tipId), null);
   } finally { offset = 0; }
+});
+
+test("a co-owner's waiting request, or two co-owners restoring, never hold up the owner", async () => {
+  const [ana, ben, cy, dee] = await Promise.all(["f1", "f2", "f3", "f4"].map((x) => member(`tip://id/US-${x}00000000000000`)));
+  const id = await store(ana), at = (t, who = ana) => who.client.status(C, id).then((x) => x.file[t]);
+  const add = (by, who) => by.client.addOwner({ coord: C, places: net.places, id, identity: [by.session.owner, by.session.shareIdentity], ownerTipId: who.tipId, kind: "person", ownerKemPub: who.session.shareIdentity.pub });
+  await add(ana, ben); await add(ana, cy);
+  await ben.client.requestDelete({ coord: C, id }); assert.ok(await at("deletion"));
+  await ana.client.trash({ coord: C, id }); assert.ok(await at("trash")); assert.equal(await at("deletion"), null);
+  const r = await (await eraser(ana)).eraseVault(C, ana.record.acct_pub);
+  await refused(() => ben.client.askRestore({ coord: C, id }), /being deleted/);
+  // The owner still may, and once the vault is kept everybody may again.
+  await ana.client.keepVault(C, r.request_id);
+  await ben.client.askRestore({ coord: C, id });
+  const d = coord.repo.docs.get("erase", ana.tipId); assert.equal(d.statement, undefined); assert.equal(d.cert, undefined);
+  assert.ok(dee); told.length = 0;
+});
+
+test("a place counts files billed to the account that others made, and uploads still waiting", () => {
+  const ix = createIndex(), me = "tip://id/US-1100000000000000", you = "tip://id/US-2200000000000000", m = (o) => ({ state: "stored", stored_len: 1, ...o });
+  ix.index("mine", m({ owner: me })); ix.index("theirs-billed-to-me", m({ owner: you, payer: me })); ix.index("mine-billed-to-them", m({ owner: me, payer: you })); ix.index("drop", m({ owner: me, state: "quarantined", drop: { request_id: "r" } }));
+  assert.deepEqual(ix.billedObjects(me).map((e) => [e.owner, e.state]), [[me, "stored"], [you, "stored"], [me, "quarantined"]]);
+  assert.equal(ix.billedObjects(you).length, 1);
+});
+
+// The finishing pass alone, over a real store and places that answer as told.
+async function rig(files, answer, ids = ["p1", "p2", "p3"]) {
+  const d = await mkdtemp(join(tmpdir(), "tip-vault-erase-rig-")), repo = openRepo(d), tip = "tip://id/US-aa00000000000000", asked = [], sent = []; let refuse = () => false;
+  for (let i = 0; i < files; i++) repo.objects.put({ object_id: "f" + String(i).padStart(6, "0"), owner: tip, tombstoned: true, copies: [{ place_id: "p1" }], events: [] });
+  repo.docs.put("erase", tip, { tip_id: tip, id: "r", at: 0, until: 0, state: "waiting", statement: { body: {} }, cert: {}, tell: [], certificates: [] });
+  const inPool = async (a, n, fn) => { const q = [...a]; await Promise.all(Array.from({ length: n }, async () => { while (q.length) try { await fn(q.shift()); } catch {} })); };
+  const e = createErasure({ repo, places: new Map(ids.map((id) => [id, { id }])), now: () => Date.now(), signer: () => ({ sk: auditSig.secretKey }), inPool, lockFile: async () => () => {}, allPlacesAccept: async () => true, hasErase: () => true, skewMs: 3e5,
+    tell: async (_t, n) => { if (refuse(n)) return false; sent.push(n.kind); return true; }, svc: () => ({ call: async () => ({}), meta: async (pl, id) => { asked.push(pl.id); return answer(pl.id, id); } }) });
+  return { repo, e, tip, asked, sent, state: () => repo.docs.get("erase", tip), refuse: (fn) => { refuse = fn; }, end: async () => { repo.close(); await rm(d, { recursive: true, force: true }); } };
+}
+const gone = () => { throw Object.assign(new Error("No such file."), { status: 404 }); };
+
+test("a place that does not answer is left alone after a few tries, and the certificate names only places that had files", async () => {
+  let p2 = "down", p3Has = true; const g = await rig(250, (pl, id) => { if (pl === "p2" && p2 === "down") throw new Error("timed out"); if (pl === "p3" && p3Has && id === "f000007") return {}; return gone(); });
+  try {
+    await g.e.run();
+    assert.ok(g.asked.filter((x) => x === "p2").length <= 7, "not once per file");
+    assert.deepEqual(g.state().waiting_on, { places_deleting: 250 });
+    p2 = "up"; p3Has = false; await g.e.run(); assert.ok(g.state().waiting_on.storage_backups_until > Date.now());
+    const n = g.asked.length; offset = 8 * DAY; await Promise.all([g.e.run(), g.e.run()]);
+    assert.equal(g.asked.length, n, "no place is asked again about a file it confirmed");
+    const b = g.state().certificates[0].body; assert.equal(g.state().certificates.length, 1); assert.equal(b.files, 250);
+    assert.deepEqual(b.places, [{ place_id: "p1", files: 250 }, { place_id: "p3", files: 1 }]); assert.deepEqual(b.places_asked, ["p1", "p2", "p3"]);
+    // A finished row is final: a late write of the old record does not bring it back.
+    g.repo.objects.put({ object_id: "f000001", owner: g.tip, tombstoned: false, copies: [], events: [] });
+    assert.equal(g.repo.objects.get("f000001").owner, "erased");
+  } finally { offset = 0; await g.end(); }
+});
+
+test("one message VP refuses does not hold back the others", async () => {
+  const g = await rig(0, gone);
+  try {
+    g.repo.docs.put("erase", g.tip, { ...g.state(), until: Date.now() + DAY, tell: [{ kind: "bad" }, { kind: "good" }] });
+    g.refuse((n) => n.kind === "bad"); await g.e.run(); assert.deepEqual(g.sent, ["good"]);
+    g.refuse(() => false); await g.e.run(); await g.e.run(); assert.deepEqual(g.sent, ["good", "bad"]);
+  } finally { await g.end(); }
 });

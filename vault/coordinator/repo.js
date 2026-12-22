@@ -9,7 +9,7 @@
 // It writes every record back to the JSON files that version reads and marks the database; the
 // next start of this version imports those files again, so changes made in either direction stay.
 import { DatabaseSync } from "node:sqlite";
-import { readFileSync, readdirSync, existsSync, writeFileSync, renameSync, mkdirSync, fsyncSync, openSync, closeSync } from "node:fs";
+import { readFileSync, readdirSync, existsSync, writeFileSync, renameSync, mkdirSync, fsyncSync, openSync, closeSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 
@@ -120,6 +120,7 @@ CREATE TABLE IF NOT EXISTS kv (
 );
 `;
 
+const BILLED = "COALESCE(payer, pending_payer, owner)";
 const safeName = (id) => String(id).replace(/[^A-Za-z0-9_-]/g, "");
 const clamp = (n, max) => { n = Math.trunc(Number(n)); return Number.isFinite(n) && n >= 1 ? Math.min(n, max) : max; };
 const readJson = (f, dflt) => { try { return JSON.parse(readFileSync(f, "utf8")); } catch { return dflt; } };
@@ -142,6 +143,8 @@ export function openRepo(dir) {
   for (const [c, ty] of [["pending_payer", "TEXT"], ["payer_root", "TEXT"], ["charge", "INTEGER"]]) if (!db.prepare("PRAGMA table_info(objects)").all().some((x) => x.name === c)) db.exec(`ALTER TABLE objects ADD COLUMN ${c} ${ty}`);
   db.exec("CREATE INDEX IF NOT EXISTS objects_pending ON objects (pending_payer, tombstoned) WHERE pending_payer IS NOT NULL");
   db.exec("CREATE INDEX IF NOT EXISTS objects_payer_root ON objects (owner, payer_root, tombstoned) WHERE payer_root IS NOT NULL");
+  db.exec(`CREATE INDEX IF NOT EXISTS objects_billed ON objects (${BILLED}, tombstoned, trash_until)`);
+  db.exec("CREATE INDEX IF NOT EXISTS resource_objects_item ON resource_objects (kind, id)");
   // A ticket for an editor's upload into a shared folder names its payer, the folder and the
   // bytes reserved against the payer's room until the file is registered (SPEC section 19).
   for (const [c, ty] of [["payer", "TEXT"], ["root", "TEXT"], ["bytes", "INTEGER"], ["revoked", "INTEGER"]]) if (!db.prepare("PRAGMA table_info(tickets)").all().some((x) => x.name === c)) db.exec(`ALTER TABLE tickets ADD COLUMN ${c} ${ty}`);
@@ -152,14 +155,18 @@ export function openRepo(dir) {
   const q = (sql) => db.prepare(sql);
   const st = {
     objGet: q("SELECT json FROM objects WHERE object_id = ?"),
-    objPut: q("INSERT INTO objects (object_id, owner, tombstoned, trash_until, json, payer, pending_payer, payer_root, charge) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (object_id) DO UPDATE SET owner = excluded.owner, tombstoned = excluded.tombstoned, trash_until = excluded.trash_until, json = excluded.json, payer = excluded.payer, pending_payer = excluded.pending_payer, payer_root = excluded.payer_root, charge = excluded.charge"),
+    objPut: q("INSERT INTO objects (object_id, owner, tombstoned, trash_until, json, payer, pending_payer, payer_root, charge) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (object_id) DO UPDATE SET owner = excluded.owner, tombstoned = excluded.tombstoned, trash_until = excluded.trash_until, json = excluded.json, payer = excluded.payer, pending_payer = excluded.pending_payer, payer_root = excluded.payer_root, charge = excluded.charge WHERE objects.owner <> 'erased'"),
     objPendPayer: q("SELECT COALESCE(SUM(charge), 0) AS n FROM objects WHERE pending_payer = ? AND tombstoned = 0"),
     objPendEditor: q("SELECT COALESCE(SUM(charge), 0) AS n FROM objects WHERE owner = ? AND payer_root = ? AND pending_payer IS NOT NULL AND tombstoned = 0"),
     objBilledEditor: q("SELECT COALESCE(SUM(charge), 0) AS n FROM objects WHERE owner = ? AND payer_root = ? AND payer IS NOT NULL AND tombstoned = 0"),
     objPendCount: q("SELECT COUNT(*) AS n FROM objects WHERE pending_payer IS NOT NULL AND tombstoned = 0"),
     objPendIds: q("SELECT object_id FROM objects WHERE pending_payer IS NOT NULL AND tombstoned = 0 AND object_id > ? ORDER BY object_id LIMIT ?"),
     objByPayer: q("SELECT json FROM objects WHERE payer = ? AND tombstoned = 0 AND object_id > ? ORDER BY object_id LIMIT ?"),
-    objOfAccount: q("SELECT json FROM objects WHERE owner = ? OR payer = ? OR pending_payer = ? ORDER BY object_id"),
+// What an account is billed for (SPEC section 24): its payer, else who it waits for, else its creator.
+    objBilled: q(`SELECT rowid AS r, json FROM objects WHERE ${BILLED} = ? AND tombstoned = ? AND rowid > ? ORDER BY rowid LIMIT ?`),
+    objBilledCount: q(`SELECT COUNT(*) AS n, COUNT(trash_until) AS trash FROM objects WHERE ${BILLED} = ? AND tombstoned = 0`),
+    objBilledOpen: q(`SELECT object_id, owner FROM objects WHERE ${BILLED} = ? AND tombstoned = 0 AND trash_until IS NULL LIMIT ?`),
+    objBilledTrash: q(`SELECT json FROM objects WHERE ${BILLED} = ? AND tombstoned = 0 AND trash_until >= ? LIMIT ?`),
     objPage: q("SELECT object_id FROM objects WHERE object_id > ? ORDER BY object_id LIMIT ?"),
     objByOwner: q("SELECT json FROM objects WHERE owner = ? AND tombstoned = 0 AND object_id > ? ORDER BY object_id LIMIT ?"),
     objTrashDue: q("SELECT object_id FROM objects WHERE trash_until IS NOT NULL AND trash_until <= ? AND tombstoned = 0 ORDER BY trash_until LIMIT ?"),
@@ -249,8 +256,11 @@ export function openRepo(dir) {
       *pendingIds(limit = 500) { let after = ""; for (;;) { const ids = st.objPendIds.all(after, limit).map((r) => r.object_id); if (!ids.length) return; yield ids; after = ids[ids.length - 1]; } },
       // Live files billed to an account that another person created (SPEC section 19), in pages.
       *byPayer(payer, limit = 500) { let after = ""; for (;;) { const rows = st.objByPayer.all(payer, after, limit).map((r) => JSON.parse(r.json)); if (!rows.length) return; yield rows; after = rows[rows.length - 1].object_id; } },
-      // Every file an account created or pays for, deleted ones included (SPEC section 24).
-      ofAccount(tip) { return st.objOfAccount.all(tip, tip, tip).map((r) => JSON.parse(r.json)); },
+      // Files billed to an account (SPEC section 24), read in pages because one record can be 30 KB.
+      *billed(tip, tombstoned, limit = 100) { let after = 0; for (;;) { const rows = st.objBilled.all(tip, tombstoned ? 1 : 0, after, limit); if (!rows.length) return; yield rows.map((r) => JSON.parse(r.json)); after = rows[rows.length - 1].r; } },
+      billedCount(tip) { const r = st.objBilledCount.get(tip); return { live: Number(r.n), trash: Number(r.trash) }; },
+      billedOpen(tip, limit) { return st.objBilledOpen.all(tip, limit).map((r) => ({ object_id: r.object_id, owner: r.owner })); },
+      billedTrash(tip, until, limit) { return st.objBilledTrash.all(tip, until, limit).map((r) => JSON.parse(r.json)); },
       trashDue(t, limit = 500) { return st.objTrashDue.all(t, limit).map((r) => r.object_id); },
       count() { return st.objCount.get().n; },
     },
@@ -385,23 +395,42 @@ export function openRepo(dir) {
     // registered again. Files and folders other people own keep their own records.
     eraseAccount(tip, objectIds, t) {
       const run = (sql, ...a) => db.prepare(sql).run(...a);
+      const perFile = ["comments", "links", "resource_objects"].map((x) => db.prepare(`DELETE FROM ${x} WHERE object_id = ?`));
       for (const id of objectIds) {
-        run("DELETE FROM comments WHERE object_id = ?", id); run("DELETE FROM links WHERE object_id = ?", id); run("DELETE FROM resource_objects WHERE object_id = ?", id);
+        for (const x of perFile) x.run(id);
         repo.objects.put({ object_id: id, owner: "erased", tombstoned: true, erased_at: t, copies: [], events: [] });
       }
-      // Comments they wrote on other people's files keep their place, without words or name.
-      for (const r of db.prepare("SELECT json FROM comments WHERE by_tip = ?").all(tip)) { const c = JSON.parse(r.json); repo.comments.put({ ...c, by: "erased", statement: null, device_cert: null, removed_at: c.removed_at ?? t, removed_by: null }); }
+      // Comments they wrote on other people's files keep their place, without words or name, and
+      // comments they removed there no longer say who removed them.
+      const blank = (c) => ({ ...c, removal: undefined, removed_by: null });
+      for (const r of db.prepare("SELECT json FROM comments WHERE by_tip = ?").all(tip)) { const c = JSON.parse(r.json); repo.comments.put({ ...blank(c), by: "erased", statement: null, device_cert: null, removed_at: c.removed_at ?? t }); }
       run("UPDATE comments SET by_tip = 'erased' WHERE by_tip = ?", tip);
+      for (const r of db.prepare("SELECT json FROM comments WHERE removed = 1 AND instr(json, ?) > 0").all(tip)) { const c = JSON.parse(r.json); if (c.removed_by === tip) repo.comments.put(blank(c)); }
       run("DELETE FROM tickets WHERE owner = ? OR payer = ?", tip, tip);
       run("DELETE FROM links WHERE owner = ?", tip);
       run("DELETE FROM drop_uploads WHERE owner = ?", tip); run("DELETE FROM drop_requests WHERE owner = ?", tip);
+      const perItem = ["resource_events", "resource_objects"].map((x) => db.prepare(`DELETE FROM ${x} WHERE kind = ? AND id = ?`));
       for (const { kind, id } of db.prepare("SELECT kind, id FROM resources WHERE creator = ?").all(tip)) {
-        run("DELETE FROM resource_events WHERE kind = ? AND id = ?", kind, id); run("DELETE FROM resource_objects WHERE kind = ? AND id = ?", kind, id);
-        if (kind === "folder") { run("DELETE FROM scope_members WHERE root = ?", id); run("DELETE FROM person_docs WHERE kind = 'scope-mseq' AND tip = ?", id); run("DELETE FROM person_docs WHERE kind = 'editor-items' AND substr(tip, 1, length(?)) = ?", id + "|", id + "|"); }
+        for (const x of perItem) x.run(kind, id);
+        // "}" is the character after "|", so this is every "<folder>|<person>" key.
+        if (kind === "folder") { run("DELETE FROM scope_members WHERE root = ?", id); run("DELETE FROM person_docs WHERE kind = 'scope-mseq' AND tip = ?", id); run("DELETE FROM person_docs WHERE kind = 'editor-items' AND tip >= ? AND tip < ?", id + "|", id + "}"); }
       }
       run("DELETE FROM resources WHERE creator = ?", tip);
+      run("DELETE FROM person_docs WHERE kind = 'editor-items' AND substr(tip, -length(?)) = ?", "|" + tip, "|" + tip);
       for (const kind of ["prefs", "shares-sent", "shares-received", "comment-adds", "invites-received", "res-day", "space"]) st.docDel.run(kind, tip);
       st.docDel.run("notices-h", noticeHash(tip));
+    },
+    // The same for the files an earlier version kept its records in, which stay on disk after the
+    // import. Safe to repeat.
+    eraseLegacy(tip, objectIds) {
+      if (existsSync(join(dir, "objects"))) for (const id of objectIds) rmSync(join(dir, "objects", safeName(id) + ".json"), { force: true });
+      rmSync(join(dir, "notices", noticeHash(tip) + ".json"), { force: true });
+      const edit = (name, fn) => { const f = join(dir, name); if (!existsSync(f)) return; const v = JSON.parse(readFileSync(f, "utf8")); if (fn(v)) { const tmp = f + ".tmp"; writeFileSync(tmp, JSON.stringify(v)); renameSync(tmp, f); } };
+      const drop = (o, k) => !!o && Object.hasOwn(o, k) && delete o[k];
+      edit("tickets.json", (v) => { let n = 0; for (const [k, x] of Object.entries(v)) if (x?.owner === tip) { delete v[k]; n++; } return n; });
+      edit("sharing-prefs.json", (v) => drop(v, tip));
+      edit("shares.json", (v) => [drop(v.sent, tip), drop(v.received, tip)].some(Boolean));
+      edit("hold-notices.json", (v) => { let n = 0; for (const k of Object.keys(v)) if (k.startsWith(tip + "|")) { delete v[k]; n++; } return n; });
     },
     // Deleted rows leave the write-ahead file too (secure_delete already blanks their pages).
     compact() { try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch {} },

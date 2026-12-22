@@ -47,20 +47,22 @@ export function createIndex() {
     // Bytes charged to a TIP-ID at this place: their own files not billed to another, and files billed to them.
     chargedBytes(tip) { let n = 0; for (const e of (byOwner.get(tip) ?? new Map()).values()) if (!e.payer) n += e.bytes; for (const e of (byPayer.get(tip) ?? new Map()).values()) n += e.bytes; return n; },
     ownerObjects(owner) { return [...(byOwner.get(owner) ?? new Map()).entries()].map(([id, e]) => ({ id, ...e })); },
+    // Files billed to a TIP-ID here: their own not billed to another, those billed to them, and uploads still waiting for them.
+    billedObjects(tip) { return [...[...(byOwner.get(tip) ?? new Map()).values()].filter((e) => !e.payer), ...(byPayer.get(tip) ?? new Map()).values(), ...(byOwner.get("drop|" + tip) ?? new Map()).values()]; },
     personObjects(tipId) { return [...(byGrantee.get(tipId) ?? [])]; },
   };
 }
 
 export function createFsStore(dataDir) {
   const p = (...a) => join(dataDir, ...a);
-  const { index, unindex, ownerObjects, personObjects, chargedBytes } = createIndex();
+  const { index, unindex, ownerObjects, personObjects, billedObjects, chargedBytes } = createIndex();
   async function atomicWrite(file, data) { const tmp = file + ".tmp" + process.pid + Math.random().toString(36).slice(2); await writeFile(tmp, data); await rename(tmp, file); }
   return {
     async init() {
       for (const d of ["objects", "accounts", "tombstones"]) await mkdir(p(d), { recursive: true });
       for (const id of await this.listObjects()) { try { index(id, JSON.parse(await readFile(p("objects", id, "meta.json"), "utf8"))); } catch {} }
     },
-    ownerObjects, personObjects,
+    ownerObjects, personObjects, billedObjects,
     async getMeta(id) { try { return JSON.parse(await readFile(p("objects", safeId(id), "meta.json"), "utf8")); } catch (e) { if (e.code === "ENOENT") return null; throw e; } },
     async putMeta(id, meta) { await mkdir(p("objects", safeId(id), "seg"), { recursive: true }); await atomicWrite(p("objects", id, "meta.json"), JSON.stringify(meta)); index(id, meta); },
     async putSegment(id, i, bytes) { await atomicWrite(p("objects", safeId(id), "seg", String(i)), bytes); },

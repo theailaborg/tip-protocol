@@ -28,7 +28,7 @@ import { AUDIT_BLOCK, createLeafBuilder, levelsFromLeaves, rootOf, prove, segmen
 
 // What this place's history rules accept, so the audit service never sends a change an older
 // place would refuse and stall on (review 2026-12-17, finding 4).
-export const PLACE_FEATURES = ["self-leave", "trash", "upload-ticket", "link-pass", "drop-pass", "payer-ticket", "upload-abort", "account-erase"];
+export const PLACE_FEATURES = ["self-leave", "trash", "upload-ticket", "link-pass", "drop-pass", "payer-ticket", "upload-abort", "account-erase", "trash-over-request"];
 
 export const VERSION = "0.10.0";
 const HTTPError = (status, message) => Object.assign(new Error(message), { status });
@@ -369,7 +369,10 @@ export async function createGateway(cfg) {
       const v = await certAt(cert, rb.at);
       if (v.tipId !== rb.by || !eraseScope(v) || !VERASE.verify(rq, v.devicePub)) throw HTTPError(403, "The owner did not sign this.");
       if (ob?.t !== "tip-vault-account-erase" || ob.v !== 1 || ob.tip_id !== rb.by || ob.request_id !== rb.request_id || ob.request_sha256 !== sha256hex(canon(rb)) || !Number.isSafeInteger(ob.at) || Math.abs(now() - ob.at) > MAX_SKEW_MS || !auditPub?.verifyAt([ob.at, now()], (pub) => ACCERASE.verify(order, pub))) throw HTTPError(403, "The audit service did not sign this.");
-      for (const x of store.ownerObjects(rb.by)) { const mt = await store.getMeta(x.id); if (mt && !["deleted", "purged"].includes(mt.state) && (mt.payer ?? mt.owner) === rb.by) throw HTTPError(409, "This place still keeps files of this vault."); }
+      if (store.billedObjects(rb.by).some((x) => !["deleted", "purged"].includes(x.state))) throw HTTPError(409, "This place still keeps files of this vault.");
+      // The request names the vault it was made for, so it never deletes one set up later.
+      const rec = await store.getAccount(rb.by);
+      if (typeof rb.acct_pub !== "string" || (rec && rec.acct_pub !== rb.acct_pub)) throw HTTPError(409, "This request was made for another vault.");
       await store.deleteAccount(rb.by);
       if (allowances[rb.by]) { delete allowances[rb.by]; await saveAllowances(); }
       return json(res, 200, { ok: true });

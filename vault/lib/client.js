@@ -235,8 +235,9 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   // Deleting the whole vault, or keeping it after all (SPEC section 24). `erase` is signed under an
   // erase certificate, so it is called on the client that holds one.
   const eraseStatus = (coord) => call(coord, "GET", "/v1/coord/erase");
-  const eraseStatement = (coord, op, request_id) => call(coord, "POST", "/v1/coord/erase", { statement: VERASE.sign({ t: "tip-vault-erase", v: 1, op, request_id, by: tipId, at: Date.now() }, deviceSk) });
-  const eraseVault = (coord) => eraseStatement(coord, "erase", b64(randomBytes(16)));
+  const eraseStatement = (coord, op, request_id, acct = {}) => call(coord, "POST", "/v1/coord/erase", { statement: VERASE.sign({ t: "tip-vault-erase", v: 1, op, request_id, ...acct, by: tipId, at: Date.now() }, deviceSk) });
+  // acctPub: acct_pub of the account record, so the request is good for this vault and no later one.
+  const eraseVault = (coord, acctPub) => eraseStatement(coord, "erase", b64(randomBytes(16)), { acct_pub: acctPub });
   const keepVault = (coord, requestId) => eraseStatement(coord, "keep", requestId);
   // Trash (SPEC section 13a). The creator moves a file to Trash; any other owner asks, and a
   // second owner approves with approveDelete. Restore: the creator directly, or one owner asks

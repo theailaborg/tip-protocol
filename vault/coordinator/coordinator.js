@@ -957,6 +957,7 @@ export async function createCoordinator(cfg) {
       holdSent[key] = now(); repo.kv.put("hold-notices", holdSent);
     }
   }
+  function forgetHoldNotices(tip) { for (const k of Object.keys(holdSent)) if (k.startsWith(tip + "|")) delete holdSent[k]; repo.kv.put("hold-notices", holdSent); }
   // VP's deletion order after the 90-day hold. Dry run by default: nothing is deleted, the plan
   // and the receipts are returned. Live: each file of the account gets this service's
   // countersignature, every place holding it is told to delete (places check both signatures),
@@ -1217,6 +1218,7 @@ export async function createCoordinator(cfg) {
     const release = await lockFile(object_id);
     try {
       const o = await load(object_id); if (!o) throw HTTPError(404, "Unknown file.");
+      if (!o.state) throw HTTPError(404, "Unknown file.");
       const b = ch?.body;
       if (!b || b.by !== tipId || !CHANGE.verify(ch, devicePub)) throw HTTPError(403, "A change must be signed by the owner who sends it.");
       // Owners and editors manage a file; a person it was shared with may only take themselves off.
@@ -1233,6 +1235,10 @@ export async function createCoordinator(cfg) {
       // a deletion for good, or stall on a restore (review 2026-12-19, finding 3).
       const trashOp = b.ops?.some((x) => ["trash", "restore", "restore-request", "restore-cancel"].includes(x?.op) || (x?.op === "delete-request" && x.trash) || (x?.op === "delete-approve" && o.state?.deletion?.trash));
       if (trashOp && !(await placesAccept(o, "trash"))) throw HTTPError(503, "Trash is not available on every storage place that keeps this file yet. Nothing changed. Try again later.");
+      // Trash while a co-owner's request waits is a newer rule: an older place would refuse it.
+      if (o.state.deletion && b.ops?.some((x) => x?.op === "trash") && !(await placesAccept(o, "trash-over-request"))) throw HTTPError(503, "A deletion is already waiting for this file, and not every storage place can move it to Trash yet. Cancel that request first.");
+      // While the vault this file is billed to is being deleted, nobody else brings the file back.
+      if (b.ops?.some((x) => ["restore", "restore-request"].includes(x?.op)) && ![b.by, b.as].includes(o.payer ?? o.payer_pending ?? o.owner) && erasure.waiting(o.payer ?? o.payer_pending ?? o.owner)) throw HTTPError(403, "The vault that pays for this file is being deleted, so it cannot be restored.");
       // The creator always stays an owner (it is billed for the file, and it is the owner every
       // other owner can leave to): letting go of a file is a deletion. Otherwise a stranger could
       // make someone an owner, step out, and leave them as the last owner of a file they never
@@ -1320,7 +1326,7 @@ export async function createCoordinator(cfg) {
   const rootIdOf = (r) => (r.kind === "folder" && r.scope ? r.id : repo.resources.scopeOf(r.kind, r.id));
   // An item as a list shows it, with the shared folder it sits in (scope_root), if any.
   // A file shows who pays for its current version (payer), so a page can say whose storage it uses.
-  const itemView = (r, tip) => { const v = { ...resourceSummary(r, tip), scope_root: rootIdOf(r) ?? null }; if (r.kind === "file" && r.current) { const o = repo.objects.get(r.current); v.payer = o ? (o.payer ?? o.payer_pending ?? o.owner) : null; } return v; };
+  const itemView = (r, tip) => { const v = { ...resourceSummary(r, tip), scope_root: rootIdOf(r) ?? null }; if (r.kind === "file" && r.current) { const o = repo.objects.get(r.current); v.payer = o && !o.erased_at ? (o.payer ?? o.payer_pending ?? o.owner) : null; } return v; };
   // An editor of a shared folder: an accepted member with the editor role, while editors are on.
   function folderEditor(tip, root) {
     if (!allow.editors || !tip || !root) return false;
@@ -1609,11 +1615,11 @@ export async function createCoordinator(cfg) {
   // Deleting a whole vault (SPEC section 24). VP is told apart from the share emails: true only
   // when it answered, so the caller keeps the message until then.
   async function tellVp(tip, n) {
-    if (!notifyOk || !cfg.notifyToken) return true;
+    if (!notifyOk || !cfg.notifyToken) return false;
     try { return (await fetch(cfg.notifyUrl, { method: "POST", headers: { "content-type": "application/json", "x-tip-vault-notify": cfg.notifyToken }, body: JSON.stringify({ tip_id: tip, ...n }), signal: AbortSignal.timeout(10000) })).ok; } catch { return false; }
   }
   const allPlacesAccept = (feature) => placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, feature);
-  const erasure = createErasure({ repo, places, now, signer: () => signer, svc: () => svc, inPool, lockFile, allPlacesAccept, hasErase, tell: tellVp, skewMs: MAX_SKEW_MS, log });
+  const erasure = createErasure({ repo, places, now, signer: () => signer, svc: () => svc, inPool, lockFile, allPlacesAccept, hasErase, tell: tellVp, forget: forgetHoldNotices, skewMs: MAX_SKEW_MS, log });
   function notErasing(tip) { if (erasure.waiting(tip)) throw HTTPError(403, "This vault is set to be deleted. Keep the vault first."); }
   // Whether a file sits in a shared folder that `tip` owns, was invited to or belongs to, and
   // (with actor) whether the one acting is that folder's owner or one of its editors.
@@ -1856,7 +1862,7 @@ export async function createCoordinator(cfg) {
         return send(200, summary(o));
       }
       if (req.method === "GET" && seg[1] === "coord" && seg[2] === "objects" && seg[3]) {
-        const o = await load(seg[3]); if (!o || !(o.owner === v.tipId || (await canManage(o, v.tipId)))) throw HTTPError(404, "Unknown file.");
+        const o = await load(seg[3]); if (!o || !(o.owner === v.tipId || o.payer === v.tipId || (await canManage(o, v.tipId)))) throw HTTPError(404, "Unknown file.");
         // Live comments, for people who take part in them, so the page can skip asking for none.
         return send(200, { ...summary(o), ...((await inComments(o, v.tipId, false)) ? { comments: repo.comments.liveForObject(o.object_id) } : {}) });
       }
@@ -1868,7 +1874,7 @@ export async function createCoordinator(cfg) {
       // Deleting the whole vault (SPEC section 24): its state and certificates, and the owner's
       // signed request or change of mind.
       if (url.pathname === "/v1/coord/erase") {
-        if (req.method === "GET") return send(200, erasure.view(v.tipId));
+        if (req.method === "GET") return send(200, erasure.view(v.tipId, { list: true }));
         if (req.method === "POST") { rateLimit("erase|" + v.tipId, 10); return send(200, await erasure.request(v.tipId, v.devicePub, parseCertHeader(req.headers["x-tip-vault-cert"]), parseBody(body).statement)); }
       }
       if (req.method === "GET" && url.pathname === "/v1/coord/notices") return send(200, { notices: await notices(v.tipId) });

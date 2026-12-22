@@ -167,7 +167,7 @@ export function createObjectStore(backend, { stagingDir, hotBelowBytes = 128 * 1
         await Promise.all(ids.slice(k, k + 16).map(async (id) => { try { const m = await this.getMeta(id); if (m) track(id, m); } catch (e) { log("could not read", id, e.message); } }));
       }
     },
-    ownerObjects: ix.ownerObjects, personObjects: ix.personObjects,
+    ownerObjects: ix.ownerObjects, personObjects: ix.personObjects, billedObjects: ix.billedObjects,
     async getMeta(id) {
       safeId(id);
       let s = metaCache.get(id);

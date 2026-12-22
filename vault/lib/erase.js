@@ -9,6 +9,8 @@ export const STORAGE_BACKUP_DAYS = 7;
 export const ERASURE_KEPT = {
   "deletion-markers": "At each place, a marker with each file's random number and your TIP-ID, so a deleted file can never come back.",
   "key-log-entries": "Your vault's public sharing keys in the public key log, which nobody can take entries out of.",
-  "usage-ledger": "How much you stored and when, without file names, for bills and tax records.",
+  "billing-records": "How much you stored and when, and whether it was paid, without file names, for bills and tax records.",
+  "link-blocks": "A block on public links, if one was set for abuse.",
+  "others-records": "Records of files and folders other people own that name you, such as who a file was shared with.",
   "erasure-record": "Your deletion request and this certificate.",
 };

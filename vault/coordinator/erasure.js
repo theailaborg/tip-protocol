@@ -11,25 +11,30 @@
 // Anything not confirmed keeps the request open and is named in its status, so the certificate
 // never says more than the places answered.
 import { vaultErase as VERASE, accountErase as ACCERASE, erasureCertificate as ECERT } from "../lib/signed.js";
-import { ERASE_WAIT_MS, ERASE_ID_RE, STORAGE_BACKUP_DAYS } from "../lib/erase.js";
+import { ERASE_WAIT_MS, ERASE_ID_RE, STORAGE_BACKUP_DAYS, ERASURE_KEPT } from "../lib/erase.js";
 import { sha256hex } from "../lib/vpsig.js";
 import { canon, b64, randomBytes } from "../lib/util.js";
 
 const DAY = 86400e3;
 const HTTPError = (status, message) => Object.assign(new Error(message), { status });
 
-export function createErasure({ repo, places, now, signer, svc, inPool, lockFile, allPlacesAccept, hasErase, tell, skewMs, log = () => {} }) {
+export function createErasure({ repo, places, now, signer, svc, inPool, lockFile, allPlacesAccept, hasErase, tell, forget = () => {}, skewMs, log = () => {} }) {
   const doc = (tip) => repo.docs.get("erase", tip, null);
   const save = (d) => repo.docs.put("erase", d.tip_id, d);
   const waiting = (tip) => doc(tip)?.state === "waiting";
-  // The account a file is billed to is the one it belongs to here: files this person added to
-  // someone else's shared folder stay with that folder.
-  const payerOf = (o) => o.payer ?? o.payer_pending ?? o.owner;
-  const filesOf = (tip) => repo.objects.ofAccount(tip).filter((o) => payerOf(o) === tip && !o.erased_at);
+  // A file belongs to the account it is billed to: files this person added to someone else's
+  // shared folder stay with that folder (repo.objects.billed).
 
-  function view(tip) {
+  // Files the owner's device still has to move to Trash: also those this page may not list, like
+  // one an editor just added to their shared folder.
+  const LIST_MAX = 2000;
+  const toTrash = (tip) => repo.objects.billedOpen(tip, LIST_MAX).map((o) => ({ id: o.object_id, by_me: o.owner === tip }));
+  // Right after "keep": what this request moved to Trash, so the page brings back that and no more.
+  const toRestore = (d) => repo.objects.billedTrash(d.tip_id, d.at + ERASE_WAIT_MS, LIST_MAX).filter((o) => o.state?.trash?.by === d.tip_id && o.state.trash.at >= d.at).map((o) => ({ id: o.object_id, by_me: o.owner === d.tip_id }));
+
+  function view(tip, { list = false, restore = false } = {}) {
     const d = doc(tip); if (!d) return { state: "none", certificates: [] };
-    return { state: d.state, request_id: d.id, at: d.at, until: d.until, ...(d.kept_at ? { kept_at: d.kept_at } : {}), ...(d.waiting_on ? { waiting_on: d.waiting_on } : {}), certificates: d.certificates ?? [] };
+    return { state: d.state, request_id: d.id, at: d.at, until: d.until, ...(d.kept_at ? { kept_at: d.kept_at } : {}), ...(d.waiting_on ? { waiting_on: d.waiting_on } : {}), ...(list && d.state === "waiting" ? { to_trash: toTrash(tip) } : {}), ...(restore && d.state === "kept" ? { to_restore: toRestore(d) } : {}), certificates: d.certificates ?? [] };
   }
 
   async function request(tipId, devicePub, cert, s) {
@@ -42,14 +47,17 @@ export function createErasure({ repo, places, now, signer, svc, inPool, lockFile
       const cur = doc(tipId);
       if (b.op === "keep") {
         if (cur?.id !== b.request_id || cur.state === "done") throw HTTPError(404, "No such request.");
-        if (cur.state === "kept") return view(tipId);
+        if (cur.state === "kept") return view(tipId, { restore: true });
         // From the last day on, files are already being deleted: keeping the rest would mislead.
         if (now() >= cur.until) throw HTTPError(409, "The 30 days are over. This vault is being deleted.");
         cur.state = "kept"; cur.kept_at = b.at; cur.keep = s; delete cur.waiting_on;
+        // The request can no longer be used for anything.
+        delete cur.statement; delete cur.cert;
         queue(cur, { kind: "vault_erase_kept" }); save(cur); await flush(cur);
-        return view(tipId);
+        return view(tipId, { restore: true });
       }
       if (b.op !== "erase") throw HTTPError(400, "Bad request.");
+      if (typeof b.acct_pub !== "string" || !b.acct_pub || b.acct_pub.length > 4096) throw HTTPError(400, "The request must name the vault it is for.");
       if (!hasErase(cert)) throw HTTPError(403, "Deleting a vault needs a fresh fingerprint or face check.");
       if (cur?.state === "waiting") return view(tipId);
       const t = now();
@@ -63,42 +71,57 @@ export function createErasure({ repo, places, now, signer, svc, inPool, lockFile
 
   // What VP is told (it emails the owner, and removes its own copy of a recovery code once the
   // vault is gone). Kept until VP answers, and tried again on every pass.
-  function queue(d, n) { d.tell = [...(d.tell ?? []), n].slice(-10); }
+  function queue(d, n) { d.tell = [...(d.tell ?? []), { ...n, request_id: d.id }].slice(-10); }
   async function flush(d) {
-    while (d.tell?.length) { if (!(await tell(d.tip_id, d.tell[0]))) return; d.tell.shift(); save(d); }
+    // One message VP refuses never holds back the others.
+    for (const n of [...(d.tell ?? [])]) if (await tell(d.tip_id, n)) { d.tell = d.tell.filter((x) => x !== n); save(d); }
   }
 
-  // A place no longer has a file only when it says so itself in its own words.
+  // A place no longer has a file only when it says so itself in its own words. Every configured
+  // place is asked, not only those listed for the file, so a copy left behind by a move is found.
+  // A place that fails three times in a row is left alone until the next pass, and counts as still
+  // having the rest, so one that hangs does not hold up everybody's deletion.
   const goneAnswer = (e) => e.status === 404 && /^No such file\.?$/.test(e.message);
-  async function confirmFile(o) {
-    let held = false, open = false;
-    for (const id of new Set(o.copies.map((c) => c.place_id))) {
-      if (o.purged?.[id]) continue;
-      const pl = places.get(id); if (!pl) { open = true; continue; }
-      try { const mt = await svc().meta(pl, o.object_id); if (mt.legal_hold) held = true; else open = true; }
-      catch (e) { if (goneAnswer(e)) o.purged = { ...(o.purged ?? {}), [id]: now() }; else open = true; }
+  const DOWN_AFTER = 3;
+  async function confirmFile(o, fails) {
+    let hold = false, open = false; const purged = { ...(o.purged ?? {}) }, had = new Set(o.had ?? []);
+    for (const id of new Set([...places.keys(), ...o.copies.map((c) => c.place_id)])) {
+      if (purged[id]) continue;
+      const pl = places.get(id); if (!pl || (fails.get(id) ?? 0) >= DOWN_AFTER) { open = true; continue; }
+      try { const mt = await svc().meta(pl, o.object_id); fails.set(id, 0); had.add(id); if (mt.legal_hold) hold = true; else open = true; }
+      catch (e) {
+        if (goneAnswer(e)) { purged[id] = now(); fails.set(id, 0); continue; }
+        open = true; if (!(e.status >= 400 && e.status < 500 && e.status !== 429)) fails.set(id, (fails.get(id) ?? 0) + 1);
+      }
     }
-    repo.objects.put(o);
-    return held ? "held" : open ? "open" : "gone";
+    // Only these two fields, on the record as it is now: it may have changed while places answered.
+    if (Object.keys(purged).length !== Object.keys(o.purged ?? {}).length || had.size !== (o.had ?? []).length) { const cur = repo.objects.get(o.object_id); if (cur) repo.objects.put({ ...cur, purged, had: [...had] }); }
+    return { id: o.object_id, purged, kept_at: new Set([...o.copies.map((c) => c.place_id), ...had]), state: hold ? "held" : open ? "open" : "gone" };
   }
   // The longest any place's storage keeps recovery copies of what it deleted.
   const backupMs = (ids) => Math.max(STORAGE_BACKUP_DAYS, ...ids.map((id) => Number(places.get(id)?.backup?.lock_days) || 0)) * DAY;
 
-  async function finish(tip) {
+  async function finish(tip, fails) {
     const release = await lockFile("erase:" + tip);
     try {
       const d = doc(tip); if (!d) return;
       await flush(d);
       if (d.state !== "waiting" || now() < d.until) return;
-      const files = filesOf(tip), stop = (w) => { d.waiting_on = w; d.checked_at = now(); save(d); };
-      const live = files.filter((o) => !o.tombstoned);
-      if (live.length) return stop({ in_trash: live.filter((o) => o.state?.trash).length, not_in_trash: live.filter((o) => !o.state?.trash).length });
-      let open = 0, held = 0;
-      await inPool(files, 4, async (o) => { const r = await confirmFile(o); if (r === "open") open++; if (r === "held") held++; });
+      const stop = (w) => { d.waiting_on = w; d.checked_at = now(); save(d); };
+      const n = repo.objects.billedCount(tip);
+      if (n.live) return stop({ in_trash: n.trash, not_in_trash: n.live - n.trash });
+      // Only what the certificate needs stays in memory; a file nobody could check counts as open.
+      const files = []; let asked = 0, open = 0, held = 0;
+      for (const page of repo.objects.billed(tip, true)) {
+        asked += page.length;
+        await inPool(page, 4, async (o) => { const f = await confirmFile(o, fails); files.push(f); if (f.state === "open") open++; if (f.state === "held") held++; });
+        await new Promise((r) => setImmediate(r));
+      }
+      open += asked - files.length;
       if (open || held) return stop({ ...(open ? { places_deleting: open } : {}), ...(held ? { legal_hold: held } : {}) });
-      const perPlace = {}; let last = 0;
-      for (const o of files) for (const [id, at] of Object.entries(o.purged ?? {})) { perPlace[id] = (perPlace[id] ?? 0) + 1; last = Math.max(last, at); }
-      const clear = last ? last + backupMs(Object.keys(perPlace)) : 0;
+      const perPlace = {}, keptAt = new Set(); let last = 0;
+      for (const f of files) { for (const id of f.kept_at) { perPlace[id] = (perPlace[id] ?? 0) + 1; keptAt.add(id); } for (const at of Object.values(f.purged)) last = Math.max(last, at); }
+      const clear = last ? last + backupMs([...keptAt]) : 0;
       if (now() < clear) return stop({ storage_backups_until: clear });
       // The account record (the vault's keys, locked) at every place.
       if (!(await allPlacesAccept("account-erase"))) return stop({ places_not_ready: true });
@@ -106,23 +129,30 @@ export function createErasure({ repo, places, now, signer, svc, inPool, lockFile
       const failed = [];
       for (const pl of places.values()) { try { await svc().call(pl, "DELETE", "/v1/vault/account", { request: d.statement, cert: d.cert, order }); } catch (e) { failed.push(pl.id); log("account erase", pl.id, e?.message); } }
       if (failed.length) return stop({ account_records: failed });
-      const ids = files.map((o) => o.object_id).sort(), t = now();
+      const ids = files.map((f) => f.id).sort(), t = now();
+      // A file that arrived while places answered is not on the list: start over on the next pass.
+      if (repo.objects.billedCount(tip).live) return stop({ in_trash: 0, not_in_trash: repo.objects.billedCount(tip).live });
+      repo.eraseLegacy(tip, ids);
       const certificate = ECERT.sign({
         t: "tip-vault-erasure-certificate", v: 1, certificate_id: b64(randomBytes(16)), request_id: d.id, tip_id: tip,
         requested_at: d.at, issued_at: t, files: ids.length, files_sha256: sha256hex(canon(ids)),
-        places: Object.entries(perPlace).sort(([a], [b]) => (a < b ? -1 : 1)).map(([place_id, n]) => ({ place_id, files: n })),
+        places: Object.entries(perPlace).sort(([a], [b]) => (a < b ? -1 : 1)).map(([place_id, k]) => ({ place_id, files: k })),
+        places_asked: ids.length ? [...places.keys()].sort() : [],
         last_confirmed_at: last || null, storage_backups_ended_at: clear || null, account_records: [...places.keys()].sort(),
-        removed: ["files", "account-records", "service-records"], kept: ["deletion-markers", "key-log-entries", "usage-ledger", "erasure-record"],
+        removed: ["files", "account-records", "service-records"], kept: Object.keys(ERASURE_KEPT),
       }, signer().sk);
       // The removal and the certificate are one write: never one without the other.
       const done = { tip_id: tip, id: d.id, at: d.at, until: d.until, state: "done", certificates: [...(d.certificates ?? []), certificate].slice(-20), tell: d.tell ?? [] };
       queue(done, { kind: "vault_erased", certificate });
-      repo.tx(() => { repo.eraseAccount(tip, ids, t); save(done); });
+      repo.tx(() => { repo.eraseAccount(tip, ids, t); forget(tip); save(done); });
       repo.compact();
       await flush(done);
     } finally { release(); }
   }
-  async function run() { for (const tip of repo.docs.keys("erase")) await finish(tip).catch((e) => log("vault erasure", e?.message)); }
+  let running = null;
+  async function pass() { const fails = new Map(); for (const tip of repo.docs.keys("erase")) await finish(tip, fails).catch((e) => log("vault erasure", e?.message)); }
+  // One pass at a time: a long one is joined, never doubled.
+  const run = () => (running ??= pass().finally(() => { running = null; }));
 
   // For operations: every request not finished yet, and what it waits for.
   const open = () => repo.docs.keys("erase").map((tip) => ({ tip_id: tip, ...view(tip) })).filter((x) => x.state === "waiting").map(({ certificates: _c, ...x }) => x);
