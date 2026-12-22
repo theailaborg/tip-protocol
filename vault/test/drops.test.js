@@ -136,3 +136,27 @@ test("review fixes: a lapsed reservation counts until its place says; finished o
   assert.equal(states[done.object_id], "waiting"); assert.equal(states["Z".repeat(24)], "lapsed");
   await refused(() => send(r, randomBytes(1000)), /as many files/);
 });
+
+test("request link emails: VP is told a file waits, with its end date, never a name, title or sender", async () => {
+  const http = await import("node:http");
+  const got = [];
+  const srv = http.createServer((req, res) => { let b = ""; req.on("data", (c) => (b += c)); req.on("end", () => { got.push({ token: req.headers["x-tip-vault-notify"], body: JSON.parse(b) }); res.end("{}"); }); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const dir3 = await mkdtemp(join(tmpdir(), "tip-vault-drop-notify-"));
+  const c3 = await createCoordinator({ dataDir: dir3, copies: 2, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, notifyUrl: `http://127.0.0.1:${srv.address().port}/api/vault/notify`, notifyToken: "tok-drop" });
+  try {
+    const C3 = { url: `http://127.0.0.1:${c3.port}`, aud: "audit" };
+    const r = await ana.client.createDropRequest({ coord: C3, sharePub: ana.session.shareIdentity.pub, title: "Secret title of the request" });
+    const data = randomBytes(40_000);
+    const info = await dropInfo({ coordUrl: C3.url, id: r.request_id });
+    const { object_id } = await sendDrop({ coordUrl: C3.url, id: r.request_id, info, placeUrls, length: data.length, readData: (a, z) => data.subarray(a, z), meta: { name: "secret-file-name.pdf", mime: "application/pdf", from: "Secret Sender" } });
+    for (let i = 0; i < 60 && !got.length; i++) await new Promise((res) => setTimeout(res, 50));
+    assert.equal(got.length, 1);
+    assert.equal(got[0].token, "tok-drop");
+    assert.deepEqual(Object.keys(got[0].body).sort(), ["expires_at", "kind", "tip_id"]);
+    assert.equal(got[0].body.tip_id, ana.tipId); assert.equal(got[0].body.kind, "upload_waiting");
+    assert.ok(Number.isSafeInteger(got[0].body.expires_at) && got[0].body.expires_at > Date.now());
+    const s = JSON.stringify(got);
+    for (const x of ["secret-file-name", "Secret title", "Secret Sender", object_id]) assert.ok(!s.includes(x), x);
+  } finally { await c3.close(); await rm(dir3, { recursive: true, force: true }); srv.close(); }
+});

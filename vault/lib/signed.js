@@ -29,6 +29,7 @@ export const dropRequest = make("tip-vault-drop-request", CTX.dropRequest); // a
 export const dropPass = make("tip-vault-drop-pass", CTX.dropPass);       // audit service: one place takes one upload from a request link, briefly
 export const comment = make("tip-vault-comment", CTX.comment);            // a person who can open a file: adds or removes a comment on it (SPEC section 23)
 export const serviceDelete = make("tip-vault-service-delete", CTX.serviceDelete); // audit service: countersigns a billing deletion per file
+export const payerDelete = make("tip-vault-payer-delete", CTX.payerDelete); // audit service: a file's payer deletes a file billed to them (SPEC section 19)
 export const deletionReceipt = make("tip-vault-deletion-receipt", CTX.deletionReceipt); // audit service: tells an owner what was deleted
 
 export async function headerHash(h) { return b64(await sha256("tip-vault header v1|" + canon(h))); }

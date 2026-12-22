@@ -16,31 +16,36 @@ const acctFile = (tipId) => createHash("sha256").update(tipId).digest("hex") + "
 
 // Space a file takes beyond its sealed bytes (record, header, thumbnail, leaves, meta), so a
 // flood of tiny files still counts against the allowance (security review round 2, M4).
-export const OBJECT_OVERHEAD = 96 * 1024;
+import { OBJECT_OVERHEAD } from "../lib/format.js";
+export { OBJECT_OVERHEAD };
 // The file's history counts too (security review round 3, finding 3).
 export const chargeOf = (m) => (m.stored_len || 0) + (m.record?.ct?.length || 0) + (m.log?.length ? JSON.stringify(m.log).length : 0) + OBJECT_OVERHEAD;
 
 // In-memory indexes, rebuilt at start: owner -> files, recipient -> files. Shared by every store.
 export function createIndex() {
-  const byOwner = new Map(), byGrantee = new Map(), entry = new Map();
+  const byOwner = new Map(), byGrantee = new Map(), byPayer = new Map(), entry = new Map();
   function unindex(id) {
     const e = entry.get(id); if (!e) return;
-    byOwner.get(e.owner)?.delete(id); for (const t of e.grantees) byGrantee.get(t)?.delete(id); entry.delete(id);
+    byOwner.get(e.owner)?.delete(id); if (e.payer) byPayer.get(e.payer)?.delete(id); for (const t of e.grantees) byGrantee.get(t)?.delete(id); entry.delete(id);
   }
   function index(id, m) {
     unindex(id); if (!m) return;
     // Everyone who can open the file or manage it: co-owners and the people it is shared with.
     const fs = m.file_state; const grantees = fs ? [...new Set([...Object.keys(fs.owners ?? {}), ...Object.keys(fs.readers ?? {}), ...Object.keys(fs.editors ?? {})])].filter((x) => x !== m.owner) : [];
-    const e = { owner: m.owner, bytes: chargeOf(m), state: m.state, expires_at: m.expires_at ?? 0, grantees };
+    const e = { owner: m.owner, ...(m.payer && !m.drop ? { payer: m.payer } : {}), bytes: chargeOf(m), state: m.state, expires_at: m.expires_at ?? 0, grantees };
     entry.set(id, e);
     // An upload from a request link is not the owner's yet: it never counts toward their uploads
     // at a time, their file count or their allowance at this place (SPEC section 22).
     const ok = m.drop ? "drop|" + m.owner : m.owner;
     if (!byOwner.has(ok)) byOwner.set(ok, new Map()); byOwner.get(ok).set(id, e);
     for (const t of grantees) { if (!byGrantee.has(t)) byGrantee.set(t, new Set()); byGrantee.get(t).add(id); }
+    // A file billed to someone other than its creator (SPEC section 19) counts toward that payer.
+    if (e.payer) { if (!byPayer.has(e.payer)) byPayer.set(e.payer, new Map()); byPayer.get(e.payer).set(id, e); }
   }
   return {
     entry, index, unindex,
+    // Bytes charged to a TIP-ID at this place: their own files not billed to another, and files billed to them.
+    chargedBytes(tip) { let n = 0; for (const e of (byOwner.get(tip) ?? new Map()).values()) if (!e.payer) n += e.bytes; for (const e of (byPayer.get(tip) ?? new Map()).values()) n += e.bytes; return n; },
     ownerObjects(owner) { return [...(byOwner.get(owner) ?? new Map()).entries()].map(([id, e]) => ({ id, ...e })); },
     personObjects(tipId) { return [...(byGrantee.get(tipId) ?? [])]; },
   };
@@ -48,7 +53,7 @@ export function createIndex() {
 
 export function createFsStore(dataDir) {
   const p = (...a) => join(dataDir, ...a);
-  const { index, unindex, ownerObjects, personObjects } = createIndex();
+  const { index, unindex, ownerObjects, personObjects, chargedBytes } = createIndex();
   async function atomicWrite(file, data) { const tmp = file + ".tmp" + process.pid + Math.random().toString(36).slice(2); await writeFile(tmp, data); await rename(tmp, file); }
   return {
     async init() {
@@ -74,7 +79,7 @@ export function createFsStore(dataDir) {
     async getTombstone(id) { try { return JSON.parse(await readFile(p("tombstones", safeId(id) + ".json"), "utf8")); } catch { return null; } },
     async putTombstone(id, t) { await atomicWrite(p("tombstones", safeId(id) + ".json"), JSON.stringify(t)); },
     async deleteTombstone(id) { await rm(p("tombstones", safeId(id) + ".json"), { force: true }); },
-    async usedBytes(tipId) { return this.ownerObjects(tipId).reduce((a, e) => a + e.bytes, 0); },
+    async usedBytes(tipId) { return chargedBytes(tipId); },
     async exists(id) { try { await stat(p("objects", safeId(id), "meta.json")); return true; } catch { return false; } },
   };
 }
