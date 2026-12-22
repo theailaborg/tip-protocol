@@ -20,6 +20,7 @@ import { allowance as ALLOW, serviceDelete as SDEL, deletionReceipt as DRECEIPT,
 import { sha256hex, keyBytes } from "../lib/vpsig.js";
 import { canon } from "../lib/util.js";
 import { openRepo, noticeHash } from "./repo.js";
+import { createErasure } from "./erasure.js";
 import { LINK_ID_RE, LINK_MAX_MS, LINK_MAX_DOWNLOADS, LINKS_PER_FILE, LINKS_PER_PERSON, LINK_PASS_MS, LINK_SESSION_MS, MAX_BLOB } from "../lib/links.js";
 import { linkStatement as LINKST, linkPass as LINKPASS, dropRequest as DROPREQ, dropPass as DROPPASS } from "../lib/signed.js";
 import { DROP_ID_RE, DROP_MAX_MS, DROP_MAX_BUDGET, DROP_MAX_FILES, DROPS_PER_PERSON, DROP_PASS_MS, QUARANTINE_MS, DROP_TITLE_MAX, DROP_MAX_FILE } from "../lib/drops.js";
@@ -330,6 +331,7 @@ export async function createCoordinator(cfg) {
       }
       // A creator can always take a link back, even with links switched off.
       if (b.op !== "create") throw HTTPError(400, "Bad link.");
+      notErasing(tipId);
       if (!linksOn()) throw HTTPError(403, OFF);
       if (linkBlocked(tipId)) throw HTTPError(403, "Share links are not available for this vault. Write to tip@theailab.org.");
       if (cur) throw HTTPError(409, "That link id is taken.");
@@ -556,6 +558,7 @@ export async function createCoordinator(cfg) {
         return dropView(cur);
       }
       if (b.op !== "create") throw HTTPError(400, "Bad request link.");
+      notErasing(tipId);
       if (!dropsOn()) throw HTTPError(403, "Request links are switched off right now.");
       if (linkBlocked(tipId)) throw HTTPError(403, "Request links are not available for this vault. Write to tip@theailab.org.");
       if (billing.isHeld(tipId)) throw HTTPError(403, "This vault is read-only while its storage bill is unpaid.");
@@ -663,6 +666,7 @@ export async function createCoordinator(cfg) {
   async function issueTicket(owner, object_id, place_id, { folderId = null, bytes = null } = {}) {
     if (typeof object_id !== "string" || !OBJ_ID_RE_STRICT.test(object_id)) throw HTTPError(400, "Bad object id.");
     if (!places.get(place_id)) throw HTTPError(400, "Unknown place.");
+    notErasing(owner);
     let payer = null, payerRoot = null, reserve = null;
     if (folderId != null) {
       const f = typeof folderId === "string" && RES_ID_RE.test(folderId) ? repo.resources.get("folder", folderId) : null;
@@ -676,6 +680,7 @@ export async function createCoordinator(cfg) {
       }
     }
     if (!payer && billing.isHeld(owner)) throw HTTPError(403, "This vault is read-only while its storage bill is unpaid. Files still open, download and delete.");
+    if (payer && erasure.waiting(payer)) throw HTTPError(403, NO_ROOM);
     // One payer's tickets are checked and reserved one at a time, so parallel requests cannot
     // each find room that only one of them has.
     const release = payer ? await lockFile("ticket:" + payer) : null;
@@ -1165,6 +1170,8 @@ export async function createCoordinator(cfg) {
       if (!o.tombstoned) { const w = wantNow(o); if (w !== o.want) { o.events.push({ at: now(), what: `copies wanted now ${w}` }); o.want = w; await save(o); } }
       if (!o.tombstoned && o.copies.filter((c) => c.state !== "lost").length < o.want) await fill(o, budget);
     });
+    // After the files, so today's deletions count today (SPEC section 24).
+    await erasure.run().catch((e) => log("vault erasures", e?.message));
     stats.finished = now(); lastPass = stats;
     return report;
   }
@@ -1599,6 +1606,15 @@ export async function createCoordinator(cfg) {
     };
     send(0);
   }
+  // Deleting a whole vault (SPEC section 24). VP is told apart from the share emails: true only
+  // when it answered, so the caller keeps the message until then.
+  async function tellVp(tip, n) {
+    if (!notifyOk || !cfg.notifyToken) return true;
+    try { return (await fetch(cfg.notifyUrl, { method: "POST", headers: { "content-type": "application/json", "x-tip-vault-notify": cfg.notifyToken }, body: JSON.stringify({ tip_id: tip, ...n }), signal: AbortSignal.timeout(10000) })).ok; } catch { return false; }
+  }
+  const allPlacesAccept = (feature) => placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, feature);
+  const erasure = createErasure({ repo, places, now, signer: () => signer, svc: () => svc, inPool, lockFile, allPlacesAccept, hasErase, tell: tellVp, skewMs: MAX_SKEW_MS, log });
+  function notErasing(tip) { if (erasure.waiting(tip)) throw HTTPError(403, "This vault is set to be deleted. Keep the vault first."); }
   // Whether a file sits in a shared folder that `tip` owns, was invited to or belongs to, and
   // (with actor) whether the one acting is that folder's owner or one of its editors.
   function folderOf(objectId) {
@@ -1699,7 +1715,7 @@ export async function createCoordinator(cfg) {
       }
       // Operations switch, with its own token (hash configured here, never the token). The AI
       // Lab can also switch off one share link (abuse reports): POST /v1/coord/ops/links/{id}.
-      if (seg[1] === "coord" && seg[2] === "ops" && (seg.length === 3 || (seg.length === 5 && (seg[3] === "links" || seg[3] === "links-owner")))) {
+      if (seg[1] === "coord" && seg[2] === "ops" && (seg.length === 3 || (seg.length === 4 && seg[3] === "erasures") || (seg.length === 5 && (seg[3] === "links" || seg[3] === "links-owner")))) {
         const want = cfg.opsTokenSha256 ? Buffer.from(cfg.opsTokenSha256, "hex") : null;
         const got = createHash("sha256").update(String(req.headers["x-tip-vault-ops"] ?? "")).digest();
         if (!want || want.length !== got.length || !timingSafeEqual(want, got)) throw HTTPError(401, "Not authorized.");
@@ -1721,6 +1737,7 @@ export async function createCoordinator(cfg) {
           repo.kv.put("links-blocked", list.slice(-10000));
           return send(200, { tip_id: tip, blocked: on });
         }
+        if (seg.length === 4) { if (req.method !== "GET") throw HTTPError(405, "Read only."); return send(200, { erasures: erasure.open() }); }
         if (req.method === "GET") return send(200, { ...ops });
         if (req.method === "POST") return send(200, await setOps(parseBody(await readBody(req))));
       }
@@ -1848,6 +1865,12 @@ export async function createCoordinator(cfg) {
         const r = await change({ object_id: seg[3], change: b.change, header: b.header ?? undefined, cert: parseCertHeader(req.headers["x-tip-vault-cert"]), devicePub: v.devicePub, tipId: v.tipId });
         return send(200, { seq: r.seq, head: r.head });
       }
+      // Deleting the whole vault (SPEC section 24): its state and certificates, and the owner's
+      // signed request or change of mind.
+      if (url.pathname === "/v1/coord/erase") {
+        if (req.method === "GET") return send(200, erasure.view(v.tipId));
+        if (req.method === "POST") { rateLimit("erase|" + v.tipId, 10); return send(200, await erasure.request(v.tipId, v.devicePub, parseCertHeader(req.headers["x-tip-vault-cert"]), parseBody(body).statement)); }
+      }
       if (req.method === "GET" && url.pathname === "/v1/coord/notices") return send(200, { notices: await notices(v.tipId) });
       // Who may put files in this person's vault (signed in as that person).
       if (url.pathname === "/v1/coord/sharing" && req.method === "GET") return send(200, prefsOf(v.tipId));
@@ -1886,7 +1909,7 @@ export async function createCoordinator(cfg) {
     try {
       for (const id of [...laggingIds]) {
         const release = await lockFile(id);
-        try { const o = await load(id); if (o) await pushChanges(o); else laggingIds.delete(id); }
+        try { const o = await load(id); if (o && !o.erased_at) await pushChanges(o); else laggingIds.delete(id); }
         catch (e) { log("lag retry", id, e?.message); }
         finally { release(); }
       }

@@ -76,6 +76,7 @@ export function createFsStore(dataDir) {
     async listObjects() { try { return (await readdir(p("objects"))).filter((f) => /^[A-Za-z0-9_-]{8,64}$/.test(f)); } catch { return []; } },
     async getAccount(tipId) { try { return JSON.parse(await readFile(p("accounts", acctFile(tipId)), "utf8")); } catch { return null; } },
     async putAccount(tipId, rec) { await atomicWrite(p("accounts", acctFile(tipId)), JSON.stringify(rec)); },
+    async deleteAccount(tipId) { await rm(p("accounts", acctFile(tipId)), { force: true }); },
     async getTombstone(id) { try { return JSON.parse(await readFile(p("tombstones", safeId(id) + ".json"), "utf8")); } catch { return null; } },
     async putTombstone(id, t) { await atomicWrite(p("tombstones", safeId(id) + ".json"), JSON.stringify(t)); },
     async deleteTombstone(id) { await rm(p("tombstones", safeId(id) + ".json"), { force: true }); },

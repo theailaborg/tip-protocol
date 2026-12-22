@@ -19,7 +19,8 @@ import { join as joinPath } from "node:path";
 import { makeEntryVerifier } from "../lib/history.js";
 import { asRing } from "../lib/rotation.js";
 import { chargeOf } from "./store-fs.js";
-import { allowance as ALLOW, serviceDelete as SDEL, linkPass as LINKPASS, dropPass as DROPPASS, payerDelete as PAYDEL } from "../lib/signed.js";
+import { allowance as ALLOW, serviceDelete as SDEL, linkPass as LINKPASS, dropPass as DROPPASS, payerDelete as PAYDEL, vaultErase as VERASE, accountErase as ACCERASE } from "../lib/signed.js";
+import { ERASE_WAIT_MS } from "../lib/erase.js";
 import { headerCore } from "../lib/format.js";
 import { verifyStd, sha256hex, keyBytes } from "../lib/vpsig.js";
 import { CTX } from "../lib/pq.js";
@@ -27,9 +28,9 @@ import { AUDIT_BLOCK, createLeafBuilder, levelsFromLeaves, rootOf, prove, segmen
 
 // What this place's history rules accept, so the audit service never sends a change an older
 // place would refuse and stall on (review 2026-12-17, finding 4).
-export const PLACE_FEATURES = ["self-leave", "trash", "upload-ticket", "link-pass", "drop-pass", "payer-ticket", "upload-abort"];
+export const PLACE_FEATURES = ["self-leave", "trash", "upload-ticket", "link-pass", "drop-pass", "payer-ticket", "upload-abort", "account-erase"];
 
-export const VERSION = "0.9.0";
+export const VERSION = "0.10.0";
 const HTTPError = (status, message) => Object.assign(new Error(message), { status });
 const isStr = (x, max = 4096) => typeof x === "string" && x.length <= max;
 export const TIP_ID_RE = /^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/;
@@ -354,6 +355,23 @@ export async function createGateway(cfg) {
       }
       const { library_state: _drop, ...clean } = record;
       await store.putAccount(record.tip_id, { ...clean, library_state: prev?.library_state ?? null });
+      return json(res, 200, { ok: true });
+    }
+
+    // The account record of a vault its owner deleted (SPEC section 24). It takes the owner's own
+    // signed request, made after a fresh fingerprint or face check and at least 30 days old, and
+    // the audit service's order for it. Never while this place keeps a file the account pays for.
+    if (m === "DELETE" && seg[2] === "account" && seg.length === 3) {
+      if (!a.service) throw HTTPError(403, "Audit service only.");
+      const { request: rq, cert, order } = parseJson(body);
+      const rb = rq?.body, ob = order?.body;
+      if (rb?.t !== "tip-vault-erase" || rb.v !== 1 || rb.op !== "erase" || !Number.isSafeInteger(rb.at) || rb.at > now() - ERASE_WAIT_MS) throw HTTPError(403, "This request cannot delete a vault.");
+      const v = await certAt(cert, rb.at);
+      if (v.tipId !== rb.by || !eraseScope(v) || !VERASE.verify(rq, v.devicePub)) throw HTTPError(403, "The owner did not sign this.");
+      if (ob?.t !== "tip-vault-account-erase" || ob.v !== 1 || ob.tip_id !== rb.by || ob.request_id !== rb.request_id || ob.request_sha256 !== sha256hex(canon(rb)) || !Number.isSafeInteger(ob.at) || Math.abs(now() - ob.at) > MAX_SKEW_MS || !auditPub?.verifyAt([ob.at, now()], (pub) => ACCERASE.verify(order, pub))) throw HTTPError(403, "The audit service did not sign this.");
+      for (const x of store.ownerObjects(rb.by)) { const mt = await store.getMeta(x.id); if (mt && !["deleted", "purged"].includes(mt.state) && (mt.payer ?? mt.owner) === rb.by) throw HTTPError(409, "This place still keeps files of this vault."); }
+      await store.deleteAccount(rb.by);
+      if (allowances[rb.by]) { delete allowances[rb.by]; await saveAllowances(); }
       return json(res, 200, { ok: true });
     }
 

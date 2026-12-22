@@ -532,6 +532,32 @@ Trust. The audit service sees who commented on which file and when, whether it i
 
 Switch: `VAULT_COMMENTS=on` at the audit service; off by default (also when the service is built in code, `allowComments`); health lists `comments`. Each comment costs The AI Lab an audit service request, a signature check, a stored row, a roster check for editors and a notice for each of the file's people; each reading costs a request and, on the reader's device, one TIP-ID key lookup per author certificate.
 
+## 24. Deleting a whole vault
+
+The owner deletes their vault with one signed request, may take it back for 30 days, and gets a signed certificate when it is done. Nobody else can start it: neither the audit service nor The AI Lab can delete a vault its owner did not sign for (section 16's unpaid bill rule is separate).
+
+Statement (`tip-vault-erase`, ML-DSA context `tip-vault-erase-v1`), signed by the owner's device: `{t, v: 1, op: "erase" | "keep", request_id, by, at}`, with 16 random bytes as request id (22 base64url characters). `erase` needs a device certificate with the `erase` scope, a fresh fingerprint or face check (section 13a); `keep` does not. Both are dated within 5 minutes of now.
+
+`POST /v1/coord/erase {statement}` and `GET /v1/coord/erase` (signed in as that person) answer `{state: "none" | "waiting" | "kept" | "done", request_id, at, until, waiting_on, certificates}`. `until` is 30 days after `at`. While a request waits, the audit service gives the account no upload tickets, takes no new share links or request links, and has ended the open ones (they stay ended if the owner keeps the vault). `keep` is refused from `until` on.
+
+Files. The request deletes no file by itself. The owner's own device moves every file the account pays for to Trash (section 13a), and moves any it missed the next time the vault opens. Files the account added to someone else's shared folder belong to that folder's owner and stay. A file left out of Trash keeps the request open.
+
+Finishing. On each daily pass from `until` on, the audit service works through these steps, and stops at the first that is not done, naming it in `waiting_on`:
+
+1. `in_trash`, `not_in_trash`: files of the account not deleted yet.
+2. `places_deleting`, `legal_hold`: files a place still has. Each place is asked for each file until it answers that it has no such file. An unreachable place, or one no longer configured, counts as still having it.
+3. `storage_backups_until`: 7 days after the last such answer (`STORAGE_BACKUP_DAYS`), or a place's own backup lock if longer, for the recovery copies its storage keeps. This is a wait on the storage's configured expiry, which the operator must check; it is not an answer from the storage.
+4. `places_not_ready`, `account_records`: each place deletes the account record, `DELETE /v1/vault/account {request, cert, order}` (place 0.10.0, health feature `account-erase`; every configured place must have it). The place checks the owner's `erase` statement and its certificate at the statement's date, that it is at least 30 days old, the audit service's `tip-vault-account-erase` order for exactly that statement, and that it keeps no file the account pays for.
+5. In one transaction, the audit service removes its records of the account (files, tickets, folders, links, request links, notices, settings, counters, and the words and name on comments it wrote elsewhere) and signs the certificate. Each file leaves its random id, marked deleted.
+
+Certificate (`tip-vault-erasure-certificate`, context `tip-vault-erasure-certificate-v1`): `{t, v: 1, certificate_id, request_id, tip_id, requested_at, issued_at, files, files_sha256, places: [{place_id, files}], last_confirmed_at, storage_backups_ended_at, account_records, removed, kept}`. `files_sha256` is the SHA-256 of the canonical list of file ids in order. `kept` lists what stays: the places' deletion markers (section 12), key log entries (section 11, append-only), the usage ledger (section 16), and the request with its certificate. Not covered: copies other people saved or were given, and other people's own records that name this TIP-ID.
+
+VP is told through the notice address of section 21, `{tip_id, kind}` with `vault_erase_started` (and `until`), `vault_erase_kept` or `vault_erased` (and the certificate). It is told again on each pass until it answers. VP emails the owner, and at the end removes its copy of the recovery code and stops the storage subscription.
+
+`GET /v1/coord/ops/erasures` (operations token) lists the open requests and what each waits for. A deletion marker also stops an old copy from coming back. After a certificate the person may set up a new vault under the same TIP-ID.
+
+Cost. Each request costs The AI Lab one lookup at each place for each file, one account deletion at each place, up to three emails and one kept certificate.
+
 ## 15. Known limits (alpha)
 
 - The browser vault page receives the TIP-ID identity secret key from the existing key helper to sign the device certificate, as a hex string that cannot be wiped. The spec's target is that the identity side (plugin or app) signs the certificate from the fixed template and the vault page never sees the identity key.

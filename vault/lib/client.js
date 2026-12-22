@@ -13,7 +13,7 @@ import { resourceChange as RCHANGE, resourceSeq as RSEQ } from "./signed.js";
 import { resStartHash, resourceAt, resChangeHash, initialResource, applyResource } from "./resources.js";
 import { newItemKey, sealName, openName, wrapItemKey, unwrapItemKey } from "./resource-crypto.js";
 import { readObject, linkKeys, newLinkId, newLinkSecret, sealLinkPackage, LINK_MAX_MS } from "./links.js";
-import { linkStatement as LINKST, dropRequest as DROPREQ, comment as COMMENT } from "./signed.js";
+import { linkStatement as LINKST, dropRequest as DROPREQ, comment as COMMENT, vaultErase as VERASE } from "./signed.js";
 import { commentKey, sealComment, openComment, newCommentId, COMMENT_ID_RE } from "./comments.js";
 
 // keyOf(tipId, at) returns the TIP-ID's identity public key that was valid at time `at` (from a
@@ -232,6 +232,12 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   const requestDelete = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "delete-request" }] });
   const approveDelete = ({ coord, id, requestSeq, as = null }) => propose({ coord, id, as, ops: [{ op: "delete-approve", request_seq: requestSeq }], retries: 0 });
   const cancelDelete = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "delete-cancel" }], retries: 0 });
+  // Deleting the whole vault, or keeping it after all (SPEC section 24). `erase` is signed under an
+  // erase certificate, so it is called on the client that holds one.
+  const eraseStatus = (coord) => call(coord, "GET", "/v1/coord/erase");
+  const eraseStatement = (coord, op, request_id) => call(coord, "POST", "/v1/coord/erase", { statement: VERASE.sign({ t: "tip-vault-erase", v: 1, op, request_id, by: tipId, at: Date.now() }, deviceSk) });
+  const eraseVault = (coord) => eraseStatement(coord, "erase", b64(randomBytes(16)));
+  const keepVault = (coord, requestId) => eraseStatement(coord, "keep", requestId);
   // Trash (SPEC section 13a). The creator moves a file to Trash; any other owner asks, and a
   // second owner approves with approveDelete. Restore: the creator directly, or one owner asks
   // and a second approves. Deleting for good is requestDelete signed under an erase
@@ -904,7 +910,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   const sharing = (coord) => call(coord, "GET", "/v1/coord/sharing");
   const setSharing = (coord, change) => call(coord, "POST", "/v1/coord/sharing", change);
 
-  return { uploadTicket, payerTrash, payerRestore, abortUpload, call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, trash, askTrash, restore, askRestore, cancelRestore, ticket, createFolder, createFileEntry, itemName, renameItem, moveItem, addVersion, selectVersion, trashItem, restoreItem, children, spaceChanges, itemHistory, restorePlan, applyRestorePlan, shareFolder, inviteMember, setMemberRole, removeMember, rotateScopeKey, stopSharing, acceptFolder, leaveFolder, scopeWrap, scopes, allScopes, scopeItems, scopeKeyOf, memberScopeKey, scopeRing, itemKeyOf, scopedName, settleScope, settleAll, settleFile, createLink, revokeLink, links, addComment, removeComment, comments, commentCounts, createDropRequest, revokeDropRequest, dropRequests, waitingDrops, settleDrop, openDrop, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
+  return { eraseStatus, eraseVault, keepVault, uploadTicket, payerTrash, payerRestore, abortUpload, call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, trash, askTrash, restore, askRestore, cancelRestore, ticket, createFolder, createFileEntry, itemName, renameItem, moveItem, addVersion, selectVersion, trashItem, restoreItem, children, spaceChanges, itemHistory, restorePlan, applyRestorePlan, shareFolder, inviteMember, setMemberRole, removeMember, rotateScopeKey, stopSharing, acceptFolder, leaveFolder, scopeWrap, scopes, allScopes, scopeItems, scopeKeyOf, memberScopeKey, scopeRing, itemKeyOf, scopedName, settleScope, settleAll, settleFile, createLink, revokeLink, links, addComment, removeComment, comments, commentCounts, createDropRequest, revokeDropRequest, dropRequests, waitingDrops, settleDrop, openDrop, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
 }
 
 // A settle watermark store kept in a Storage (localStorage), one entry per person and shared

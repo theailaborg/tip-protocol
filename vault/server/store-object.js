@@ -232,6 +232,7 @@ export function createObjectStore(backend, { stagingDir, hotBelowBytes = 128 * 1
     },
     async getAccount(tipId) { return getJson(K.acct(tipId)); },
     async putAccount(tipId, rec) { await putJson(K.acct(tipId), rec); },
+    async deleteAccount(tipId) { await backend.del(K.acct(tipId)); },
     async getTombstone(id) { return getJson(K.tomb(safeId(id))); },
     async putTombstone(id, t) { await putJson(K.tomb(safeId(id)), t); },
     async deleteTombstone(id) { await backend.del(K.tomb(safeId(id))); },
