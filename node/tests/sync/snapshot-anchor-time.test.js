@@ -17,6 +17,7 @@ const SRC = path.resolve(__dirname, "../../src");
 
 const { initCrypto } = require(path.join(SHARED, "crypto"));
 const { BATCH_TIME_MAX_AHEAD_MS } = require(path.join(SHARED, "constants"));
+const { nowMs } = require(path.join(SHARED, "time"));
 const { initDAG } = require(path.join(SRC, "dag"));
 const { loadTypes } = require(path.join(SRC, "network", "proto"));
 
@@ -48,7 +49,7 @@ describe("the serving node's last anchor time", () => {
 
   test("a time past this node's clock plus the batch-time bound is refused", async () => {
     const fx = buildCommittedDag({ committeeSize: 2, seedTxs: 3 });
-    const { run, installed } = install(fx, Date.now() + BATCH_TIME_MAX_AHEAD_MS + 60_000);
+    const { run, installed } = install(fx, nowMs() + BATCH_TIME_MAX_AHEAD_MS + 60_000);
     await expect(run).rejects.toThrow(/ahead of this node's clock/);
     expect(installed).toEqual([]);
   });
