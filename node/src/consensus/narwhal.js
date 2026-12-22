@@ -255,6 +255,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // Rounds this node stayed in for its own batch's acks after the peers' quorum, and waits that ran out.
     rounds_held_for_own_cert: 0,
     own_cert_waits_expired: 0,
+    fast_forwards_held_for_own_cert: 0,
     // Own batches held because fewer than a quorum of previous-round
     // committee parents were stored (from the deterministic-commit activation
     // the batch names its parents, so it waits for them, not the seal).
@@ -959,7 +960,10 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // A peer's batch names a round, nothing more: from the activation it moves this node only to a
     // round it can seal in, never to one a batch claims (a far-future one would strand it there).
     const ffTarget = batch.round > _currentRound ? _joinRound(batch.round, { fallback: _currentRound }) : 0;
-    if (ffTarget > _currentRound) {
+    // Waiting for its own certificate it stays in its round (the wait ends it): a far member would
+    // otherwise follow the quorum's next batch every round and never certify.
+    if (ffTarget > _currentRound && _ownCertWaitTimer) _metrics.fast_forwards_held_for_own_cert++;
+    if (ffTarget > _currentRound && !_ownCertWaitTimer) {
       _metrics.fast_forwards++;
       log.info(`Round ${_currentRound}: peer ${batch.author_node_id} is at round ${batch.round} — fast-forwarding to ${ffTarget}`);
       _currentRound = ffTarget;
