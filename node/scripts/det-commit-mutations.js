@@ -40,6 +40,7 @@ const UNIT = [
   "tests/consensus/cert-gate",
   "tests/consensus/sealed-unreachable-requeue",
   "tests/consensus/bullshark-rotation-proposer",
+  "tests/consensus/commit-round-boundary",
 ];
 const SCEN = "tests/consensus/deterministic-commit-scenarios";
 const MIXED = "tests/consensus/deterministic-commit-versions";

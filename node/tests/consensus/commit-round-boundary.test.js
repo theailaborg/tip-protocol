@@ -98,6 +98,8 @@ function receiver(nodeId) {
 }
 
 test.each([
+  { offset: 0, anchorFirst: false, aligned: false, splitVote: false },
+  { offset: 1, anchorFirst: true, aligned: false, splitVote: false },
   { offset: 0, anchorFirst: false, aligned: true, splitVote: false },
   { offset: 1, anchorFirst: true, aligned: true, splitVote: false },
   { offset: 0, anchorFirst: false, aligned: true, splitVote: true },
@@ -185,11 +187,16 @@ test.each([
       sameStateRoot: !!left && !!right && left.state_merkle_root === right.state_merkle_root,
       indices: [left?.consensus_index, right?.consensus_index],
     };
-    if (process.env.TIP_REPLAY_TRACE) {
-      require("fs").appendFileSync(process.env.TIP_REPLAY_TRACE, JSON.stringify(event) + "\n");
-    }
     // Compare after every certificate has been delivered to both receivers.
     expect(x.groups.map(g => g.round)).toEqual([2, 4]);
+    expect(event).toMatchObject({ sameOrder: true, sameAnchor: true, sameStateRoot: true, indices: [2, 2] });
+    if (!aligned) {
+      // Known limit: the rule cannot undo what the old rule committed differently before R*. Y never
+      // committed A1 alone, so A1's record rides in Y's round-4 group: same order and state, other history.
+      expect(y.groups.map(g => [g.round, g.ids.length])).toEqual([[4, 10]]);
+      expect(event.sameHistory).toBe(false);
+      return;
+    }
     expect(y.groups.map(g => g.round)).toEqual([2, 4]);
     for (const n of [x, y]) {
       expect(n.bullshark.stats().consensusIndex).toBe(2);
