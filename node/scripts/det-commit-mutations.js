@@ -141,6 +141,8 @@ const MUTATIONS = [
     "    if (_holdForOwnCertificate()) return;\n", "\n"],
   ["own-cert-hold-ff-off", "a peer batch ahead moves a node out of its own-certificate wait", N,
     "    if (ffTarget > _currentRound && !_ownCertWaitTimer) {", "    if (ffTarget > _currentRound) {"],
+  ["parent-wait-acked-off", "no parent wait for a member whose previous-round batch this node signed", N,
+    "dag.getCertificateByAuthorRound(m, r - 2) || dag.getSeenVote(r - 1, m)", "dag.getCertificateByAuthorRound(m, r - 2)"],
   ["restart-new-batch", "after a restart a node signs a new batch for the same round", N, "      if (kept) return _sendOwnBatch(kept, true);", "      if (false) return _sendOwnBatch(kept, true);"],
   ["stale-seal", "a late ack seals the previous round's batch under the new round", N, "    if (parentsBoundAt(_currentRound) && _myBatch.round !== _currentRound) return;\n", "\n"],
   ["parent-wait-off", "no wait for a member still producing", N, "      if (_parentWaitRound !== _currentRound && _lateParentAuthors(_currentRound, parents).length > 0) {", "      if (false) {"],
