@@ -6,9 +6,10 @@ export const ERASE_WAIT_MS = TRASH_MS;
 // large vault back from Trash.
 export const KEEP_CUTOFF_MS = 86400e3;
 export const ERASE_ID_RE = /^[A-Za-z0-9_-]{22}$/;
-// Days to wait for object storage to drop deleted versions. The places' storage is set to 7 or 8
-// days and sweeps once a day, so the wait is longer than the setting.
-export const STORAGE_BACKUP_DAYS = 10;
+// Days to wait for object storage to drop deleted versions. S3 drops them after 8 days. Azure
+// deletes them after 1 day, keeps them 7 more (soft delete), and does not promise when its rule
+// runs, so the wait leaves several days over the settings.
+export const STORAGE_BACKUP_DAYS = 14;
 // What an erasure certificate says was kept, in words.
 export const ERASURE_KEPT = {
   "deletion-markers": "At each place, a marker with each file's random number and your TIP-ID, so a deleted file can never come back.",
