@@ -112,12 +112,17 @@ services:
     volumes:
       - "${VAULT_DATA_ROOT}/keylog:/data"
       - "${VAULT_SECRETS_DIR}/vault-log-key.json:/secrets/vault-log-key.json:ro"
+      - "${VAULT_DATA_ROOT}/keylog-backup:/backup"
     environment:
       NODE_OPTIONS: "--max-old-space-size=${VAULT_SMALL_HEAP_MB:-160}"
       VAULT_PORT: "7680"
       VAULT_HOST: "0.0.0.0"
       VAULT_DATA_DIR: /data
       VAULT_LOG_KEY_FILE: /secrets/vault-log-key.json
+      # Encrypted backups of the log (SPEC section 25a): off while the restore key is empty. While on,
+      # the log takes a new entry only once the vault-backup container has stored it.
+      VAULT_BACKUP_PUB: "${VAULT_BACKUP_PUB:-}"
+      VAULT_BACKUP_EVERY_HOURS: "${VAULT_BACKUP_EVERY_HOURS:-24}"
       VAULT_IDENTITY_URL: "${VAULT_IDENTITY_URL}"
       VAULT_WITNESS_URLS: "${VAULT_WITNESS_URLS:?at least one witness, outside The AI Lab in production}"
       VAULT_CORS_ORIGIN: "${VAULT_CORS_ORIGIN:-https://vault.theailab.org}"
@@ -128,8 +133,8 @@ services:
       retries: 3
       start_period: 20s
 
-  # Sends the audit service's encrypted backups to storage. It mounts only the folder of encrypted
-  # files: no records, no keys. Its storage pass may add a file and nothing else.
+  # Sends the encrypted backups of the audit service and the key log to storage. It mounts only the
+  # two folders of encrypted files: no records, no keys. Its storage pass may add a file and nothing else.
   vault-backup:
     <<: *vault-control
     profiles: ["backup"]
@@ -142,8 +147,10 @@ services:
     memswap_limit: ${VAULT_SMALL_MEM:-256m}
     volumes:
       - "${VAULT_DATA_ROOT}/backup:/backup"
+      - "${VAULT_DATA_ROOT}/keylog-backup:/backup-keylog"
     environment:
       NODE_OPTIONS: "--max-old-space-size=${VAULT_SMALL_HEAP_MB:-160}"
+      VAULT_BACKUP_DIR: "/backup,/backup-keylog"
       VAULT_BACKUP_URL: "${VAULT_BACKUP_URL:-}"
     healthcheck:
       test: ["CMD", "node", "coordinator/backup-send.js", "--health"]
