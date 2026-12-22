@@ -6,8 +6,9 @@ export const ERASE_WAIT_MS = TRASH_MS;
 // large vault back from Trash.
 export const KEEP_CUTOFF_MS = 86400e3;
 export const ERASE_ID_RE = /^[A-Za-z0-9_-]{22}$/;
-// Object storage at the places drops deleted versions after this many days.
-export const STORAGE_BACKUP_DAYS = 7;
+// Days to wait for object storage to drop deleted versions. The places' storage is set to 7 or 8
+// days and sweeps once a day, so the wait is longer than the setting.
+export const STORAGE_BACKUP_DAYS = 10;
 // What an erasure certificate says was kept, in words.
 export const ERASURE_KEPT = {
   "deletion-markers": "At each place, a marker with each file's random number and your TIP-ID, so a deleted file can never come back.",
@@ -15,5 +16,6 @@ export const ERASURE_KEPT = {
   "billing-records": "How much you stored and when, and whether it was paid, without file names, for bills and tax records.",
   "link-blocks": "A block on public links, if one was set for abuse.",
   "others-records": "Records of files and folders other people own that name you, such as who a file was shared with.",
+  "server-backups": "Backup copies of our servers' disks, for up to five weeks. They can hold records about your vault, never your files.",
   "erasure-record": "Your deletion request and this certificate.",
 };

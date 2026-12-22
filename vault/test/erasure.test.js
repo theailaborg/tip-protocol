@@ -16,7 +16,7 @@ import { kem, sig } from "../lib/pq.js";
 import { vaultErase as VERASE, accountErase as ACCERASE, erasureCertificate as ECERT } from "../lib/signed.js";
 import { sha256hex } from "../lib/vpsig.js";
 import { canon, b64, randomBytes } from "../lib/util.js";
-import { ERASURE_KEPT } from "../lib/erase.js";
+import { ERASURE_KEPT, STORAGE_BACKUP_DAYS } from "../lib/erase.js";
 import { openRepo } from "../coordinator/repo.js";
 import { createErasure } from "../coordinator/erasure.js";
 import { createIndex } from "../server/store-fs.js";
@@ -120,7 +120,7 @@ test("a vault is deleted everywhere, one confirmed step at a time, and the certi
     assert.ok((await opsList())[0].waiting_on.storage_backups_until > Date.now());
     assert.ok(await P.gw.store.getAccount(ben.tipId));
     assert.equal(told.length, 0);
-    offset += 7 * DAY + 60e3; await coord.auditAll();
+    offset += STORAGE_BACKUP_DAYS * DAY + 60e3; await coord.auditAll();
 
     await later(ben);
     const done = await ben.client.eraseStatus(C), cert = done.certificates[0], b = cert.body;
@@ -219,7 +219,7 @@ test("a place that does not answer is left alone after a few tries, and the cert
     assert.ok(g.asked.filter((x) => x === "p2").length <= 7, "not once per file");
     assert.deepEqual(g.state().waiting_on, { places_deleting: 250 });
     p2 = "up"; p3Has = false; await g.e.run(); assert.ok(g.state().waiting_on.storage_backups_until > Date.now());
-    const n = g.asked.length; offset = 8 * DAY; await Promise.all([g.e.run(), g.e.run()]);
+    const n = g.asked.length; offset = (STORAGE_BACKUP_DAYS + 1) * DAY; await Promise.all([g.e.run(), g.e.run()]);
     assert.equal(g.asked.length, n, "no place is asked again about a file it confirmed");
     const b = g.state().certificates[0].body; assert.equal(g.state().certificates.length, 1); assert.equal(b.files, 250);
     assert.deepEqual(b.places, [{ place_id: "p1", files: 250 }, { place_id: "p3", files: 1 }]); assert.deepEqual(b.places_asked, ["p1", "p2", "p3"]);
@@ -264,7 +264,7 @@ test("keeping is refused in the last day, a request that names another vault is 
 test("a file no record names holds the deletion, and says so; the certificate dates the account record's recovery copies", async () => {
   let keeps = true; const g = await rig(1, gone, ["p1", "p2"], async (pl, m) => { if (m === "DELETE" && pl.id === "p2" && keeps) throw Object.assign(new Error("This place still keeps files of this vault."), { status: 409 }); return {}; });
   try {
-    await g.e.run(); offset = 8 * DAY; await g.e.run(); assert.deepEqual(g.state().waiting_on, { unlisted_files: ["p2"] });
-    keeps = false; await g.e.run(); const b = g.state().certificates[0].body; assert.equal(b.account_backups_until, b.issued_at + 7 * DAY);
+    await g.e.run(); offset = (STORAGE_BACKUP_DAYS + 1) * DAY; await g.e.run(); assert.deepEqual(g.state().waiting_on, { unlisted_files: ["p2"] });
+    keeps = false; await g.e.run(); const b = g.state().certificates[0].body; assert.equal(b.account_backups_until, b.issued_at + STORAGE_BACKUP_DAYS * DAY);
   } finally { offset = 0; await g.end(); }
 });

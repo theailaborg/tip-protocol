@@ -210,11 +210,13 @@ export async function createBilling({ dir, now = () => Date.now(), signer, log =
   // ---------- allowance (SPEC section 16): what a place lets an account store.
   const closedTestBytes = cfg.closedTestBytes ?? 10 * 2 ** 30;
   const paidCapBytes = cfg.paidSafetyCapBytes ?? 2 ** 40;
+  // A cap VP signed may go above the safety cap (a managed node includes up to 4 TB), never above this.
+  const signedCapMax = Math.max(paidCapBytes, cfg.signedCapMaxBytes ?? 16 * 2 ** 40);
   const allowanceTtl = cfg.allowanceTtlMs ?? 7 * DAY;
   function allowanceOf(tip) {
     const s = standingOf(tip);
     if (s && READ_ONLY.has(s.state)) return { plan: "hold", read_only: true, max_bytes: paidCapBytes, standing_seq: s.seq, hold_ends: s.hold_ends ?? null };
-    if (s && FULL_ACCESS.has(s.state)) return { plan: "paid", read_only: false, max_bytes: Math.min(s.cap_bytes ?? paidCapBytes, paidCapBytes), standing_seq: s.seq, hold_ends: null };
+    if (s && FULL_ACCESS.has(s.state)) return { plan: "paid", read_only: false, max_bytes: Math.min(s.cap_bytes ?? paidCapBytes, signedCapMax), standing_seq: s.seq, hold_ends: null };
     return { plan: "closed-test", read_only: false, max_bytes: closedTestBytes, standing_seq: s?.seq ?? null, hold_ends: null };
   }
   function allowanceStatement(tip) {

@@ -71,7 +71,7 @@ test(`simulation, seed ${SEED}`, async () => {
           assert.ok(ECERT.verify(c, auditSig.publicKey)); assert.equal(c.body.tip_id, p.tipId); assert.equal(c.body.request_id, p.erase.id);
           const theirs = mine(p);
           assert.equal(c.body.files, theirs.length); assert.equal(c.body.files_sha256, sha256hex(canon(theirs.map((f) => f.id).sort())));
-          if (theirs.length) assert.ok(c.body.issued_at - p.erase.at >= 37 * DAY, "30 days, then the storage's 7");
+          if (theirs.length) assert.ok(c.body.issued_at - p.erase.at >= 40 * DAY, "30 days, then the storage's 10");
           for (const pl of net.places) { assert.equal(await pl.gw.store.getAccount(p.tipId), null); for (const f of theirs) assert.equal(await pl.gw.store.getMeta(f.id), null, "no place keeps a byte"); }
           for (const f of theirs) { f.gone = true; assert.ok(f.asked, "nothing its owner did not put in Trash"); }
           p.erase = { ...p.erase, state: "done" };

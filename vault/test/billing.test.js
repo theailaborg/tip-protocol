@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { identityBook, startPlaces, person } from "./helpers.js";
 import { createCoordinator } from "../coordinator/coordinator.js";
-import { billedBytes, peak } from "../coordinator/billing.js";
+import { billedBytes, createBilling, peak } from "../coordinator/billing.js";
 import { wrapSealKeysForAudit, createClient } from "../lib/client.js";
 import { kem, sig } from "../lib/pq.js";
 import * as F from "../lib/format.js";
@@ -107,6 +107,16 @@ test("standing: only VP's key, newest seq wins, replays change nothing, out-of-o
   const older = await post("/v1/coord/standing", vp.standing({ tip_id: ana.tipId, state: "hold_unpaid", since: now, hold_ends: now + 90 * DAY, seq: 1 }));
   assert.equal(older.status, 409); assert.equal(older.body.seq, 2);
   assert.equal((await post("/v1/coord/standing", vp.standing({ tip_id: ana.tipId, state: "grace", since: now, seq: 2 }))).status, 409, "same seq, other body");
+});
+
+test("allowance: the storage a managed node includes may pass the safety cap, up to a hard limit", async () => {
+  const dir2 = await mkdtemp(join(tmpdir(), "vault-cap-")), now = Date.now(), TB = 10 ** 12;
+  const b = await createBilling({ dir: dir2, now: () => now, signer: () => auditSig, log: () => {}, cfg: { billingPubs: [vp.pub] } });
+  const max = async (seq, cap_bytes, state = "included") => { await b.acceptStanding(vp.standing({ tip_id: ana.tipId, state, since: now, cap_bytes, seq })); return b.allowanceOf(ana.tipId).max_bytes; };
+  assert.equal(await max(1, 4.2 * TB), 4.2 * TB);
+  assert.equal(await max(2, null, "active"), 2 ** 40, "no signed cap: the safety cap");
+  assert.equal(await max(3, 900 * TB), 16 * 2 ** 40, "never above the hard limit");
+  await assert.rejects(b.acceptStanding(stranger.standing({ tip_id: ana.tipId, state: "included", since: now, cap_bytes: 4 * TB, seq: 4 })), /not signed by VP/);
 });
 
 test("allowance: signed per account, closed-test default, paid up to the cap, checked by places", async () => {
