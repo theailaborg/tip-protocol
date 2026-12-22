@@ -41,15 +41,18 @@ for t in ${targets[@]+"${targets[@]}"}; do
   prom_lvl="${prom_lvl}tip_vault_disk_alert_level{target=\"$name\",path=\"$esc_path\"} $lvl"$'\n'
 done
 
-# Backups of the audit service's records (SPEC section 25), only where they are switched on.
+# Backups of the audit service and the key log (SPEC sections 25 and 25a), only where they are on.
 prom_backup=""
 if [ -n "${VAULT_BACKUP_PUB:-}" ] && case ":${COMPOSE_FILE:-}:" in *node-control*) true ;; *) false ;; esac; then
-  b="$(curl -fsS -m 10 http://127.0.0.1:7670/v1/coord/health 2>/dev/null | sed -n 's/.*"backup":"\([a-z]*\)".*/\1/p')"
-  if [ "$b" = ok ]; then prom_backup=0; [ "$QUIET" = 1 ] || echo "ok audit backup"
-  else
-    prom_backup=1; [ "$worst" -ge 1 ] || worst=1; msg="WARNING audit backup is ${b:-unknown, the audit service did not answer}"; echo "$msg"
-    if command -v logger >/dev/null 2>&1; then logger -t tip-vault-disk -p user.warning "$msg" 2>/dev/null || true; fi
-  fi
+  for t in "audit 7670/v1/coord/health" "keylog 7680/v1/dir/health"; do
+    n="${t%% *}"; b="$(curl -fsS -m 10 "http://127.0.0.1:${t#* }" 2>/dev/null | sed -n 's/.*"backup":"\([a-z]*\)".*/\1/p')"
+    if [ "$b" = ok ]; then late=0; [ "$QUIET" = 1 ] || echo "ok $n backup"
+    else
+      late=1; [ "$worst" -ge 1 ] || worst=1; msg="WARNING $n backup is ${b:-unknown, the service did not answer}"; echo "$msg"
+      if command -v logger >/dev/null 2>&1; then logger -t tip-vault-disk -p user.warning "$msg" 2>/dev/null || true; fi
+    fi
+    prom_backup="${prom_backup}tip_vault_backup_late{service=\"$n\"} $late"$'\n'
+  done
 fi
 
 if [ -n "${VAULT_TEXTFILE_DIR:-}" ] && [ -d "$VAULT_TEXTFILE_DIR" ]; then
@@ -62,9 +65,9 @@ if [ -n "${VAULT_TEXTFILE_DIR:-}" ] && [ -d "$VAULT_TEXTFILE_DIR" ]; then
     echo "# TYPE tip_vault_disk_alert_level gauge"
     printf '%s' "$prom_lvl"
     if [ -n "$prom_backup" ]; then
-      echo "# HELP tip_vault_audit_backup_late 1 when no backup of the audit service reached storage in time."
-      echo "# TYPE tip_vault_audit_backup_late gauge"
-      echo "tip_vault_audit_backup_late $prom_backup"
+      echo "# HELP tip_vault_backup_late 1 when no backup of the service reached storage in time."
+      echo "# TYPE tip_vault_backup_late gauge"
+      printf '%s' "$prom_backup"
     fi
   } > "$f.$$" && mv "$f.$$" "$f"
 fi

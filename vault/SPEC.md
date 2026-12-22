@@ -578,7 +578,27 @@ Health. `GET /v1/coord/health` shows `backup`: `off`, `ok`, or `late` when no ba
 
 After a restore the service first asks every place for the history of each file it keeps. A longer history that continues the restored one, with every signature checked, is taken over, before the service answers anyone. So a file moved to Trash, shared, unshared or deleted after the backup is in that state again. A place that does not answer is asked again on the next pass. Billing entries made after the backup come from VP's list (`scripts/audit-restore.js --vp-ledger`). Without them the service stops sending usage and says so in its log, because it would otherwise give used numbers to new entries.
 
-Limits. What only the audit service held and that changed after the backup is lost: new folders, renames and moves, share and request links, comments, and requests to delete a vault. A file stored after the backup is still at its place and opens there, but the service does not know it, so it is in no list and is not audited. A history with a change the service cannot check, for example one by an editor who joined a shared folder after the backup, is not taken over. The log names the file, which stays stored and opens, but it cannot be changed until its records are put right. Backups of the key log's records are not part of this.
+Limits. What only the audit service held and that changed after the backup is lost: new folders, renames and moves, share and request links, comments, and requests to delete a vault. A file stored after the backup is still at its place and opens there, but the service does not know it, so it is in no list and is not audited. A history with a change the service cannot check, for example one by an editor who joined a shared folder after the backup, is not taken over. The log names the file, which stays stored and opens, but it cannot be changed until its records are put right. The key log has its own backups (section 25a).
+
+## 25a. Backups of the key log
+
+Witnesses and people remember the size and root of the newest checkpoint they saw (section 11). A restored log that lacks one published entry, or holds another entry in its place, is refused by all of them for good. So a daily copy is not enough here.
+
+Rule. While backups are on, an entry is in the storage before any checkpoint covers it. The log signs and encrypts the entry, waits up to 10 seconds for the sender to confirm that storage holds the same bytes, and only then adds the entry, saves it on its own disk and asks the witnesses to cosign. When storage does not confirm, the log refuses the entry with 503 and changes nothing. It refuses further entries at once for 15 seconds and then tries again. Reading goes on. The vault page already retries a busy key log (`publishVaultKey`). Entries are added one at a time.
+
+Files. The format, the restore key, the sender and the storage are those of section 25. The statement is `{t: "tip-vault-keylog-backup", v: 1, made_at, size, sha256, kind, entries, root}`, signed with the log's key under the context `tip-vault-keylog-backup-v1`. `entries` and `root` describe the tree with this backup applied. A full backup (`kind: "full"`, once a day, name `keylog-...`) holds every entry, the newest 20 checkpoints, the key rings and the log's key files. An entry backup (`kind: "entry"`, name `keylogadd-<number>-...`) holds one entry and the key rings.
+
+An entry that was refused can still reach the storage. It was never published, and the entry that takes its number later carries a later `made_at`, which only goes up. A restore takes the latest one for each number.
+
+Restore. `scripts/keylog-restore.js` takes the newest full backup and every entry after it, checks each signature and the root after each entry, and refuses a gap. It learns a rotated key from a backup signed by a key it already trusts. It skips files that do not check out and names them, because whoever holds the storage pass can add files. It marks the log as restored. A restored log answers 503 to everything but consistency proofs until every configured witness has cosigned its tree. A witness that saw more, or something else, refuses, and the log stays closed, also after a restart. So a restored log never signs a history that conflicts with the published one.
+
+Start. The log does not start when its file cannot be read, or when it is missing although backups were made here before.
+
+Rotation. The log makes a full backup with the new key and waits for the storage to confirm it before the new key signs anything. Without the confirmation the old key goes on and the rotation is tried at the next start.
+
+Health. `GET /v1/dir/health` gives `ok` (false while it waits for its witnesses), `restoring` and `backup` (`off`, `ok`, or `late`, also after a refused entry).
+
+Limits. The storage must be reachable to publish a new sharing key. An entry published before backups were switched on is covered from the first full backup. If a published entry is in no backup, this log cannot be continued, and people and witnesses would have to be moved to a new one by hand. The witnesses' own keys and state are not part of this.
 
 ## 15. Known limits (alpha)
 
