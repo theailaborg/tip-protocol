@@ -28,6 +28,14 @@ function activationRound() {
   return r;
 }
 
+/** Startup check: null when the activation setting is usable, else the reason (a typo must not read as off). */
+function checkActivationConfig() {
+  const raw = process.env.TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND;
+  if (raw == null || String(raw).trim() === "") return null;
+  if (!/^[0-9]+$/.test(String(raw).trim())) return `TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND="${raw}" is not a round number`;
+  return null;
+}
+
 /** True when certificates of round `r` fall under the new rules. */
 function activeAtRound(r) {
   const a = activationRound();
@@ -124,6 +132,6 @@ function checkBindingConfig() {
 
 module.exports = {
   activationRound, activeAtRound, activationWave, canDecideWave,
-  bindingRound, bindingActiveAtRound, bindingWave, checkBindingConfig, BINDING_ENV,
+  checkActivationConfig, bindingRound, bindingActiveAtRound, bindingWave, checkBindingConfig, BINDING_ENV,
   NEVER,
 };
