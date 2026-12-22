@@ -739,4 +739,24 @@ describe("an applied anchor and its cursor", () => {
     expect(failed.applied).toEqual(clean.applied);
     expect(failed.index).toBe(clean.index);
   });
+
+  test("a restart after a snapshot whose boundary anchor is not stored does not resume from the old rule's last anchor", () => {
+    process.env[ENV] = "9";                          // W* = 4: the old rule applies waves 0 to 3
+    const leader19 = NODES[Math.floor((19 - 1) / 2) % NODES.length];
+    const byRound = fullDag(26, {
+      txs: (r, a) => (a === NODES[0] ? [{ tx_id: `t${r}` }] : []),
+      skip: (r, a) => r === 19 && a === leader19,
+    });
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b } = makeBullshark(dag);
+    feed(dag, b, byRound, 8);
+    expect(dag.getConsensusMeta("det_prev_anchor")).toBeTruthy();
+    for (let r = 9; r <= 20; r++) for (const c of byRound[r]) dag.saveCertificate(c);   // the snapshot's certificates
+    b.alignToSnapshot(20, 10);
+    const { b: restarted, groups } = makeBullshark(dag);
+    expect(restarted.lastCommittedRound()).toBe(20);
+    feed(dag, restarted, byRound, 26, 21);
+    expect(groups.length).toBeGreaterThan(0);
+    expect(groups.flatMap((g) => g.ids).filter((id) => Number(id.slice(1)) <= 20)).toEqual([]);
+  });
 });

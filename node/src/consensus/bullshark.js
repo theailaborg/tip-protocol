@@ -1734,6 +1734,9 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
             dag.setConsensusMeta("det_last_applied_wave", w);
             dag.setConsensusMeta("det_last_applied_anchor", anchor ? anchor.hash : "");
             if (ts > 0) dag.setConsensusMeta("det_last_anchor_ts", ts);
+            // The old rule's last anchor predates the snapshot: a restart must never resume from it.
+            dag.setConsensusMeta("det_prev_anchor", "");
+            dag.setConsensusMeta("det_prev_anchor_round", "");
           } catch { /* best effort */ }
         }
         _resetDet();
