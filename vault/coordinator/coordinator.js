@@ -21,6 +21,7 @@ import { sha256hex, keyBytes } from "../lib/vpsig.js";
 import { canon } from "../lib/util.js";
 import { openRepo, noticeHash } from "./repo.js";
 import { createErasure } from "./erasure.js";
+import { createBackups } from "./backup.js";
 import { LINK_ID_RE, LINK_MAX_MS, LINK_MAX_DOWNLOADS, LINKS_PER_FILE, LINKS_PER_PERSON, LINK_PASS_MS, LINK_SESSION_MS, MAX_BLOB } from "../lib/links.js";
 import { linkStatement as LINKST, linkPass as LINKPASS, dropRequest as DROPREQ, dropPass as DROPPASS } from "../lib/signed.js";
 import { DROP_ID_RE, DROP_MAX_MS, DROP_MAX_BUDGET, DROP_MAX_FILES, DROPS_PER_PERSON, DROP_PASS_MS, QUARANTINE_MS, DROP_TITLE_MAX, DROP_MAX_FILE } from "../lib/drops.js";
@@ -45,6 +46,7 @@ export async function createCoordinator(cfg) {
   // comments) go at every start (SPEC section 23).
   { const n = repo.comments.sweepOrphans(); if (n && !cfg.quiet) console.log(`[vault audit] removed ${n} comments of deleted files`); }
   const places = new Map(cfg.places.map((p) => [p.id, p]));
+  let backups = null; // set at the end of start-up; health may be asked before that
   // Signing keys (lib/rotation.js, SPEC section 8a): the key ring is kept on disk; the key that
   // signs is the configured one until rotateKey() moves to a new one. During the overlap the old
   // key is kept in memory to send the rotation to places that missed it.
@@ -1323,6 +1325,38 @@ export async function createCoordinator(cfg) {
     for (const { c, m } of metas) for (const [tip, sl] of locks) if (!m.self_locks?.[tip]) await svc.call(places.get(c.place_id), "POST", `/v1/vault/objects/${id}/self-lock`, { lock: sl.lock, cert: sl.cert }).catch(() => {});
   }
 
+  // ---------- after a restore from a backup (SPEC section 25). The places kept what changed since:
+  // each file's history, signed by the people and by this service. The longest one that continues
+  // the history restored here, and checks out, is taken over, so a file moved to Trash, unshared or
+  // deleted after the backup is so here too. True when every place that keeps the file answered.
+  async function catchUp(id, down) {
+    const release = await lockFile(id);
+    try {
+      const o = await load(id); if (!o?.state || o.tombstoned || o.erased_at) return true;
+      let best = o.log, all = true;
+      for (const c of o.copies.filter((x) => x.state !== "lost")) {
+        if (down.has(c.place_id)) { all = false; continue; }
+        try { const h = (await svc.call(places.get(c.place_id), "GET", `/v1/vault/objects/${id}/history`)).log ?? []; c.seq = Math.max(c.seq ?? 0, h.length); if (h.length > best.length) best = h; }
+        catch (e) { if (!e.status) down.add(c.place_id); if (e.status !== 404 && e.status !== 410) all = false; }
+      }
+      if (best === o.log) return all;
+      if (canon(best.slice(0, o.log.length)) !== canon(o.log)) { log("after a restore, a place has another history", id); return all; }
+      const r = await replay({ objectId: id, creator: o.owner, firstHeader: o.first_header, log: best, verifyEntry, notBefore: o.stored_at, isEditor, eraseFrom }).catch((e) => { log("after a restore, a history does not check out", id, e.message); return null; });
+      if (!r) return all;
+      o.events.push({ at: now(), what: `caught up with the places after a restore, from change ${o.state.seq} to ${r.state.seq}` });
+      o.log = best; o.state = r.state; o.header = r.header; o.log_bytes = logBytes(best);
+      if (o.state.deleted) { o.tombstoned = true; o.tombstone = { history_seq: o.state.seq }; await billing.record({ at_ms: best.at(-1).seq.body.at, tip_id: o.owner, object_id: billId(o), kind: "remove", source: "history-delete" }); }
+      await save(o); await pushChanges(o); return all;
+    } finally { release(); }
+  }
+  // Runs before this service answers anyone, and again while a place that was away has not answered.
+  async function catchUpAll() {
+    if (!repo.kv.get("restored", null)) return;
+    let open = 0, n = 0; const down = new Set(); // a place that does not answer is asked once a pass
+    for (const ids of repo.objects.pages(1000)) await inPool(ids, 8, async (id) => { n++; if (!(await catchUp(id, down).catch((e) => { log("after a restore", id, e?.message); return false; }))) open++; });
+    log("after a restore:", n, "files compared with their places,", open, "to try again"); if (!open) repo.kv.put("restored", null);
+  }
+
   // ---------- folders and logical files (SPEC section 18). Each item belongs to the folders of one
   // person (its creator, or a shared folder's owner for what an editor added, SPEC section 19).
   // Each change is signed by a device of the person who sends it, checked here against the folder
@@ -1714,7 +1748,7 @@ export async function createCoordinator(cfg) {
         if (req.method === "POST" && seg.length === 4 && seg[3] === "renew") return send(200, await linkRenewReq(seg[2], parseBody(await readBody(req))));
         throw HTTPError(404, "Not found.");
       }
-      if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, payer_pending: repo.objects.pendingCount(), payer_unremovable: unremovableCount(), features: { consent: true, sharing: allow.share, owners: allow.owners, trash: await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "trash"), links: allow.links && allow.share && (await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "link-pass")), drops: allow.links && allow.share && (await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "drop-pass")), comments: allow.comments, folder_editors: allow.editors, upload_ticket: !!cfg.requireTicket, max_copies: maxWant }, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label, backup_ok: backupQualifies(p, now()).ok, standby: standby(p) })), copies: { target: maxWant, second_copy: ops.second_copy, second_copy_off_for: ops.second_copy_off_for }, audits: { cycle_days: cycleDays, sample_rate: sampleRate, concurrency, requests_per_place_per_day: requestsPerDay, last_pass: lastPass }, kem_pub: b64(cfg.kemPub), sig_pub: b64(signer.pub), sig_keys: ring.toJSON().keys, rotations: ring.rotations });
+      if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, backup: backups?.status() ?? "off", payer_pending: repo.objects.pendingCount(), payer_unremovable: unremovableCount(), features: { consent: true, sharing: allow.share, owners: allow.owners, trash: await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "trash"), links: allow.links && allow.share && (await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "link-pass")), drops: allow.links && allow.share && (await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "drop-pass")), comments: allow.comments, folder_editors: allow.editors, upload_ticket: !!cfg.requireTicket, max_copies: maxWant }, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label, backup_ok: backupQualifies(p, now()).ok, standby: standby(p) })), copies: { target: maxWant, second_copy: ops.second_copy, second_copy_off_for: ops.second_copy_off_for }, audits: { cycle_days: cycleDays, sample_rate: sampleRate, concurrency, requests_per_place_per_day: requestsPerDay, last_pass: lastPass }, kem_pub: b64(cfg.kemPub), sig_pub: b64(signer.pub), sig_keys: ring.toJSON().keys, rotations: ring.rotations });
       // The VP server reads a person's notices for their Inbox with its own token (hash
       // configured here, never the token), only after its own sign-in check for that person.
       if (req.method === "GET" && seg[2] === "notices" && seg[3] && req.headers["x-tip-vault-relay"] != null) {
@@ -1912,13 +1946,17 @@ export async function createCoordinator(cfg) {
     return "at-risk";
   }
   server.headersTimeout = cfg.headersTimeoutMs ?? 15000; server.requestTimeout = cfg.requestTimeoutMs ?? 60000;
+  await catchUpAll();
   await new Promise((r) => server.listen(cfg.port ?? 0, cfg.host ?? "127.0.0.1", r));
   if (cfg.nextSig && !equal(signer.pub, cfg.nextSig.pub)) await rotateKey({ newSk: cfg.nextSig.sk, newPub: cfg.nextSig.pub }).catch((e) => log("key rotation failed", e?.message));
   let timer = null, usageTimer = null;
+  // Encrypted backups of these records (SPEC section 25), off unless a restore key is set.
+  if (cfg.backup?.pub) backups = createBackups({ db: repo.db, dataDir: dir, outDir: cfg.backup.dir, keyFiles: cfg.backup.keyFiles, signer: () => signer, backupPub: cfg.backup.pub, everyMs: cfg.backup.everyMs, now, log, ...(cfg.backup.timers ?? {}) });
   let lagRunning = false;
   async function retryLagging() {
     if (lagRunning) return; lagRunning = true;
     try {
+      await catchUpAll();
       for (const id of [...laggingIds]) {
         const release = await lockFile(id);
         try { const o = await load(id); if (o && !o.erased_at) await pushChanges(o); else laggingIds.delete(id); }
@@ -1933,7 +1971,7 @@ export async function createCoordinator(cfg) {
   // A folder change and its billing are two writes: a file a folder item already points at but
   // still waiting for its payer (a crash between them) is billed now.
   for (const ids of repo.objects.pendingIds()) for (const oid of ids) if (repo.resources.objectItem(oid)) await attachPayer(oid).catch((e) => log("attach payer", e?.message));
-  return { server, port: server.address().port, repo, issueTicket, register, fill, auditAll, auditSample, rotateKey, keyRing: ring, get signingPub() { return signer.pub; }, dueToday, get lastPass() { return lastPass; }, auditOne, deleteObject, setOps, get ops() { return { ...ops }; }, copyState, applyTombstone, learnDeletion, reconcile, change, pushChanges, notices, load, save, summary, choosePlaces, billing, takeStanding, billingDelete, allowanceFor, holdNotices, async close() { clearInterval(timer); clearInterval(usageTimer); clearInterval(lagTimer); await new Promise((r) => server.close(r)); if (!cfg.repo) repo.close(); } };
+  return { server, port: server.address().port, repo, issueTicket, register, fill, auditAll, auditSample, rotateKey, keyRing: ring, get signingPub() { return signer.pub; }, dueToday, get lastPass() { return lastPass; }, auditOne, deleteObject, setOps, get ops() { return { ...ops }; }, copyState, applyTombstone, learnDeletion, reconcile, change, pushChanges, notices, load, save, summary, choosePlaces, billing, takeStanding, billingDelete, allowanceFor, holdNotices, get backups() { return backups; }, catchUpAll, async close() { await backups?.close(); clearInterval(timer); clearInterval(usageTimer); clearInterval(lagTimer); await new Promise((r) => server.close(r)); if (!cfg.repo) repo.close(); } };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -1943,6 +1981,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const nk = env.VAULT_AUDIT_NEXT_KEY_FILE ? JSON.parse(readFileSync(env.VAULT_AUDIT_NEXT_KEY_FILE, "utf8")) : null;
   const places = JSON.parse(readFileSync(env.VAULT_PLACES_FILE, "utf8"));
   const c = await createCoordinator({ dataDir: env.VAULT_DATA_DIR ?? "./audit", places, sigSk: unb64(k.sig_sk), sigPub: unb64(k.sig_pub), nextSig: nk ? { sk: unb64(nk.sig_sk), pub: unb64(nk.sig_pub) } : undefined, keylogUrl: env.VAULT_KEYLOG_URL, kemSk: unb64(k.kem_sk), kemPub: unb64(k.kem_pub), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), relayTokenSha256: env.VAULT_RELAY_TOKEN_SHA256, identityUrl: env.VAULT_IDENTITY_URL, port: Number(env.VAULT_PORT ?? 7670), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN, auditEveryMs: Number(env.VAULT_AUDIT_EVERY_MS ?? 24 * 3600 * 1000), copies: env.VAULT_COPIES ? Number(env.VAULT_COPIES) : undefined, opsTokenSha256: env.VAULT_OPS_TOKEN_SHA256, ops: env.VAULT_SECOND_COPY === "off" ? { second_copy: false } : undefined, auditBlocks: Number(env.VAULT_AUDIT_BLOCKS ?? 32), auditCycleDays: env.VAULT_AUDIT_CYCLE_DAYS ? Number(env.VAULT_AUDIT_CYCLE_DAYS) : undefined, auditSampleRate: env.VAULT_AUDIT_SAMPLE_RATE ? Number(env.VAULT_AUDIT_SAMPLE_RATE) : undefined, auditConcurrency: env.VAULT_AUDIT_CONCURRENCY ? Number(env.VAULT_AUDIT_CONCURRENCY) : undefined, placeAuditRequestsPerDay: env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY ? Number(env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY) : undefined,
+    backup: env.VAULT_BACKUP_PUB ? { pub: unb64(env.VAULT_BACKUP_PUB), dir: env.VAULT_BACKUP_DIR ?? "/backup", everyMs: Number(env.VAULT_BACKUP_EVERY_HOURS || 24) * 3600e3, keyFiles: { "vault-audit-key.json": env.VAULT_AUDIT_KEY_FILE, "vault-audit-next-key.json": env.VAULT_AUDIT_NEXT_KEY_FILE } } : undefined,
     billingPub: env.VAULT_BILLING_PUB ? keyBytes(env.VAULT_BILLING_PUB) : undefined, billingDeletions: { dryRun: env.VAULT_BILLING_DELETE_LIVE !== "1" },
     usage: env.VAULT_USAGE_URL ? { url: env.VAULT_USAGE_URL, token: env.VAULT_USAGE_TOKEN, source: env.VAULT_USAGE_SOURCE ?? "audit" } : undefined,
     allowShare: env.VAULT_SHARING === "on", allowOwners: env.VAULT_OWNERS === "on", allowLinks: env.VAULT_LINKS === "on", allowComments: env.VAULT_COMMENTS === "on", allowEditors: env.VAULT_FOLDER_EDITORS === "on", notifyUrl: env.VAULT_NOTIFY_URL || null, notifyToken: env.VAULT_NOTIFY_TOKEN || null, trustCfIp: env.VAULT_TRUST_CF_IP === "on", requireTicket: env.VAULT_REQUIRE_TICKET === "1", ...(env.VAULT_ERASE_CHECK_FROM ? { eraseFrom: eraseFromEnv(env.VAULT_ERASE_CHECK_FROM) } : {}),

@@ -9,7 +9,7 @@ The node always comes first. Every rule below exists so the vault can be turned 
 | File | What it does |
 |---|---|
 | `docker-compose.node-place.yml` | The place (copy 1) and copy 2 (profile `copy2`), with hard limits and hardening |
-| `docker-compose.node-control.yml` | The audit service, the key log, and a witness for test networks (profile `witness`) |
+| `docker-compose.node-control.yml` | The audit service, the key log, a witness for test networks (profile `witness`), and the sender of encrypted backups (profile `backup`) |
 | `docker-compose.node-tunnel.yml` | Example cloudflared sidecar, so Cloudflare reaches the services with no open port |
 | `cloudflared/` | Placeholder token file and a locally managed tunnel example. No real ids or secrets |
 | `env.example` | Every setting, with placeholders. `install.sh` copies it to `.env` (mode 600, never committed) |
@@ -18,7 +18,7 @@ The node always comes first. Every rule below exists so the vault can be turned 
 | `switch-copy2.sh` | `on`, `off` or `status` for copy 2, on this machine and in the audit service's operations switch. Off keeps the data |
 | `pause.sh` | The lever for a slow node. Stops, throttles or resumes the vault only |
 | `uninstall.sh` | Removes the vault containers only. `--purge` deletes vault data after a typed phrase |
-| `disk-alert.sh` | Disk warnings at 70% and critical at 85%, for the vault disk and the node's disks |
+| `disk-alert.sh` | Disk warnings at 70% and critical at 85%, for the vault disk and the node's disks, and a warning when a backup of the audit service or the key log is late |
 | `monitoring/vault-disk-alerts.rules.yml` | Prometheus rules for the same lines, plus the node's own disk metric |
 | `test/local-test.sh` | The full test on a developer machine with Docker. Never on a node machine |
 
@@ -138,6 +138,8 @@ The vault comes off first, and the node is never restarted to make room for the 
 | CRITICAL vault disk, 85% | Close to the vault's own brake at 90% | Add space now. Uploads pause by themselves at 90% |
 | WARNING node disk, 70% | The node's disk is filling, whoever filled it | Find what grew (`du`). If the vault shares this disk, stop new uploads to this place |
 | CRITICAL node disk, 85% | The node is at risk | Run `./pause.sh` now, then free space. The node's needs come before the vault's |
+| WARNING audit backup is late | No backup of the audit service reached storage for about 38 hours | Read `docker logs tip-vault-backup` and `docker logs tip-vault-audit`. The storage pass may have ended |
+| WARNING keylog backup is late | No full backup of the key log for about 38 hours, or the last new entry was refused | Act now, new vaults cannot finish setup. Read `docker logs tip-vault-keylog` and `docker logs tip-vault-backup` |
 | Report stale | `disk-alert.sh` has not reported for 30 minutes | Check the cron entry in `/etc/cron.d/tip-vault-disk` |
 
 ## Restore drill
@@ -162,6 +164,68 @@ Step 4. Switch off the audit service and the key log for the drill. Open the tes
 Step 5. Write the date in `restore_tested` in `places.json`, then restart the audit service (`docker restart tip-vault-audit`).
 
 Step 6. Remove the test machine's copy with `./uninstall.sh --purge` there.
+
+## Backups of the audit service
+
+SPEC section 25 says what a backup holds. These steps set it up.
+
+Step 1. On your own computer, never on a server, run `node scripts/keygen.js --out <private folder> backup`. It prints the public key. Keep the private file in two safe places that are not servers. Without it no backup can ever be opened.
+
+Step 2. Create an Azure container for backups only, in another cloud account from the audit service. Set a rule that deletes blobs 21 days after creation, and a time-based retention of 14 days so nobody can delete one earlier. Versions and soft delete, where on, must end within 35 days in total.
+
+Step 3. Make a container SAS with the permission Create only, HTTPS only, for one year. Put a reminder in the calendar a month before it ends. The sender also says so in its log for the last 30 days.
+
+Step 4. In `.env` set `VAULT_BACKUP_PUB` and `VAULT_BACKUP_URL`, and add `backup` to `COMPOSE_PROFILES`. Run `./install.sh`, which makes the folder `backup` in `VAULT_DATA_ROOT`.
+
+Step 5. After two minutes `docker logs tip-vault-audit` says `backup made`, and after five more `docker logs tip-vault-backup` says `backup sent`. Download that backup to your own computer and run the check below. A backup that was never opened is not a backup.
+
+Check one, every quarter and after every change to this service. It writes nothing but a temporary copy, which it removes.
+
+```
+node scripts/audit-restore.js --check --key <restore key> --audit-pub <VAULT_AUDIT_PUB> --in <backup>
+```
+
+After an audit key rotation, wait for the next backup before you retire the old key.
+
+These steps restore it when the audit service's data is lost.
+
+Step 1. Make sure the old audit service is stopped and stays stopped. Two running at once would sign two different histories.
+
+Step 2. Export VP's billing entries as one JSON object a line, with `seq`, `at_ms`, `tip_id`, `object_id`, `kind`, `bytes` and `plain_len_declared`. Export every entry of this audit service, not only the newest.
+
+Step 3. On a computer you trust, run `node scripts/audit-restore.js --out <new folder> --vp-ledger <export> --key <restore key> --audit-pub <VAULT_AUDIT_PUB> --in <newest backup>`. It refuses a folder that holds anything.
+
+Step 4. Copy `data` to `VAULT_DATA_ROOT/audit`, owned by user 10100. Copy the key files in `secrets` to the secrets folder only if they were lost too. Then remove the readable copy from your computer.
+
+Step 5. Start the service. It asks the places about every file before it answers, so the first start takes longer with many files. The log ends with `after a restore`, the number of files compared, and how many are still to try. It also names every file whose history does not check out. Look at each of those by hand.
+
+Step 6. Tell people what is missing. Folders, renames, links and comments made after the backup are gone, files stored after it are not in anyone's list, and anyone who asked to delete their vault after it must ask again.
+
+## Backups of the key log
+
+SPEC section 25a says how they work. They use the same restore key, storage and sender as the audit service, and the same two settings switch both on. Three things differ.
+
+1. While they are on, people can publish a sharing key only while the sender reaches the storage. A stopped `tip-vault-backup` container means new vaults cannot finish setup. Reading keys goes on. The storage pass ending has the same effect, so renew it a month early.
+2. The storage must keep every file for at least two full backups. The 21 days of the audit service are plenty.
+3. Check it with the whole folder, not one file. Download every file whose name starts with `keylog`.
+
+```
+node scripts/keylog-restore.js --check --key <restore key> --log-pub <VAULT_LOG_PUB> --in <folder>
+```
+
+These steps restore it when the key log's data is lost.
+
+Step 1. Make sure the old key log is stopped and stays stopped. Never start one with an empty folder in its place, because it would begin a second history. It refuses when it can tell.
+
+Step 2. Download every file whose name starts with `keylog` into one folder on a computer you trust. The newest ones matter most. If a key log ran with an empty folder after the loss, leave out the files made since then.
+
+Step 3. Run `node scripts/keylog-restore.js --out <new folder> --key <restore key> --log-pub <VAULT_LOG_PUB> --in <folder>`. When it says an entry is missing, look for that file in the storage again.
+
+Step 4. Copy `data/log.json` to `VAULT_DATA_ROOT/keylog`, owned by user 10100, and the key files in `secrets` to the secrets folder only if they were lost too. Then remove the readable copy from your computer.
+
+Step 5. Start it. The log says `restored key log cosigned by every witness` and opens. If it says `stays closed`, read the reason. `log went backwards` means an entry is still missing, so go back to step 2. When a witness does not answer, start the witness. The key log tries again every minute.
+
+Never delete the `restored` mark in `log.json`, and never reset a witness, to make it open. Every person who saw the newer log would refuse it from then on.
 
 ## Remove the vault
 
