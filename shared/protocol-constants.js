@@ -480,7 +480,8 @@ const CONSENSUS = {
   // due when a committed anchor's timestamp lands in a later boundary index
   // than the latest rotation's committed_at. Wall-clock epochs hold regardless
   // of round cadence (dev 4 min, prod 24h).
-  get EPOCH_DURATION_MS() { return _c().epoch_duration_ms ?? 240000; },
+  // Test branch only (never on main): a test network can shorten the epoch, the same value on every node.
+  get EPOCH_DURATION_MS() { const t = Number(process.env.TIP_TEST_EPOCH_DURATION_MS); return t > 0 ? t : (_c().epoch_duration_ms ?? 240000); },
   // Rounds between a rotation tx's commit and its activation. The record is
   // on-chain LEAD rounds before effective_round, so every node applies it to
   // committee_history ahead of activation; commit-handler rejects a rotation
