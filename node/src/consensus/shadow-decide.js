@@ -182,16 +182,18 @@ function createShadowDecider({
 
   /**
    * True when no wave after the last committed one whose vote round is below
-   * `round` can ever be committed directly, whatever certificates arrive
-   * later: its anchor is invalid, or it stays under V votes even if every
-   * member with no stored certificate at the vote round, and every stored one
-   * naming a parent this node lacks, voted for it (one certificate per author
-   * and round makes the stored ones final).
+   * `round` can ever be committed directly with an anchor `holds(hash)`
+   * accepts, whatever certificates arrive later: that anchor is invalid, or
+   * stays under V votes even if every member with no stored certificate at
+   * the vote round voted for it (one certificate per author and round makes
+   * the stored ones final). The caller passes a complete stored history: a
+   * direct anchor is in every later certificate's history, so one outside it
+   * (or not stored here) never commits directly.
    */
-  function noDirectCommitBefore(round) {
+  function noDirectCommitBefore(round, holds) {
     for (let w = Math.max(_lastCommittedWave + 1, _floorWave ?? 0); proposeRoundOf(w) + 1 < round; w++) {
-      const { leader, anchor, committee } = _anchorOf(w);
-      if (!leader || (anchor && _anchorStatus(anchor) === "invalid")) continue;
+      const { anchor, committee } = _anchorOf(w);
+      if (!anchor || !holds(anchor.hash) || _anchorStatus(anchor) === "invalid") continue;
       const voteRound = proposeRoundOf(w) + 1;
       const atVote = typeof votesAtVoteRound === "function" ? votesAtVoteRound(w) === true : votesAtVoteRound;
       const voters = atVote ? (committeeAt(voteRound) || []) : committee;
@@ -202,8 +204,7 @@ function createShadowDecider({
       let possible = 0;
       for (const m of voters) {
         const c = byAuthor.get(m);
-        const ph = c ? (c.parent_hashes || []) : null;
-        if (!c || (anchor ? ph.includes(anchor.hash) : ph.some(h => !getCertificate(h)))) possible++;
+        if (!c || (c.parent_hashes || []).includes(anchor.hash)) possible++;
       }
       if (possible >= V) return false;
     }
