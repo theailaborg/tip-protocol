@@ -59,6 +59,14 @@ consensus, schema or node change)
 - The call names when the upload began (`started_at_ms`), so a newer upload of the same file keeps its own hold. It runs only after the upload's signature or upload pass is verified, is never awaited, never throws into the caller, and an older billing service (404) or an unreachable one just lets the hold lapse after 25 hours.
 - `402 media_quota_exceeded` details also carry `pending_bytes`, the room held by uploads in progress.
 
+### Fixed
+
+**A stalled cert-tail sync no longer freezes the link to that peer** (network path only, no consensus change, no activation date)
+
+- A sync serve whose reader stops reading now ends after `SYNC_TOTAL_TIMEOUT_MS` (30 s) without a frame taken, aborts its stream and stops counting the peer as served. Before, `sink()` could wait for ever, and while it did the transport rebuild ("failing while a sync is in flight, not rebuilding") and the heartbeat eviction both stood down for that peer, so a weak link stayed dead until a restart. Seen on mainnet between two partner nodes for 2.5 hours.
+- A serve that ends without delivering (stalled or reset by the reader) leaves no drain grace; a delivered one keeps it. Two serves to the same peer are counted separately, so one ending does not clear the other.
+- A requester that gives up (stall or oversized reply) now resets the stream instead of closing it: yamux's close never tells the sender to stop, the reset does.
+
 ### Changed
 
 **Node 2.9.28: identity search is indexed and shows organizations** (read path only, no consensus change, no activation date)
