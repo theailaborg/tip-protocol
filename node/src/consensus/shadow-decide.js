@@ -67,7 +67,7 @@ function createShadowDecider({
   // (anchorHash, wave) => true when committing this anchor's chain changes no
   // committee the decision reads (live use): lets the rule decide past
   // canDecide's window when nothing inside it can commit, instead of waiting
-  // for ever.
+  // for ever. { voidRotations: [txId] }: it does once those records are refused.
   extendWindow = null,
 }) {
   // wave -> { anchor: hash | null, leader, direct: boolean }
@@ -181,6 +181,36 @@ function createShadowDecider({
   }
 
   /**
+   * True when no wave after the last committed one whose vote round is below
+   * `round` can ever be committed directly, whatever certificates arrive
+   * later: its anchor is invalid, or it stays under V votes even if every
+   * member with no stored certificate at the vote round, and every stored one
+   * naming a parent this node lacks, voted for it (one certificate per author
+   * and round makes the stored ones final).
+   */
+  function noDirectCommitBefore(round) {
+    for (let w = Math.max(_lastCommittedWave + 1, _floorWave ?? 0); proposeRoundOf(w) + 1 < round; w++) {
+      const { leader, anchor, committee } = _anchorOf(w);
+      if (!leader || (anchor && _anchorStatus(anchor) === "invalid")) continue;
+      const voteRound = proposeRoundOf(w) + 1;
+      const atVote = typeof votesAtVoteRound === "function" ? votesAtVoteRound(w) === true : votesAtVoteRound;
+      const voters = atVote ? (committeeAt(voteRound) || []) : committee;
+      const { V } = thresholds(voters.length);
+      if (V === 0) continue;
+      const byAuthor = new Map();
+      for (const c of getCertificatesByRound(voteRound) || []) byAuthor.set(c.author_node_id, c);
+      let possible = 0;
+      for (const m of voters) {
+        const c = byAuthor.get(m);
+        const ph = c ? (c.parent_hashes || []) : null;
+        if (!c || (anchor ? ph.includes(anchor.hash) : ph.some(h => !getCertificate(h)))) possible++;
+      }
+      if (possible >= V) return false;
+    }
+    return true;
+  }
+
+  /**
    * Evaluate every wave whose vote round is at most `uptoVoteRound`.
    * Returns the anchors newly committed, oldest first.
    */
@@ -240,16 +270,21 @@ function createShadowDecider({
           }
           if (undecided) { _metrics.shadow_undecided_waits++; return "wait"; }
           // Past the window only when the chain commits no committee change.
+          let voidRotations = null;
           if (gate) {
             // An older direct anchor whose chain passes is what a node deciding earlier committed.
-            if (!gate(anchor.hash, w)) { _metrics.shadow_undecided_waits++; continue; }
+            const g = gate(anchor.hash, w);
+            if (!g) { _metrics.shadow_undecided_waits++; continue; }
+            if (g !== true && Array.isArray(g.voidRotations) && g.voidRotations.length > 0) voidRotations = g.voidRotations;
             _metrics.shadow_window_extensions++;
           }
           for (const sk of skipped) _record(sk.w, { anchor: null, leader: sk.leader, direct: false });
           for (const c of chain.reverse()) {
             _record(c.w, { anchor: c.anchor.hash, leader: c.leader, direct: c.direct });
             if (c.direct) _metrics.shadow_direct_commits++; else _metrics.shadow_linked_commits++;
-            out.push({ wave: c.w, round: proposeRoundOf(c.w), anchor: c.anchor.hash, leader: c.leader, direct: c.direct });
+            const row = { wave: c.w, round: proposeRoundOf(c.w), anchor: c.anchor.hash, leader: c.leader, direct: c.direct };
+            if (voidRotations) row.voidRotations = voidRotations;
+            out.push(row);
           }
           _metrics.shadow_skipped_waves += skipped.length;
           _lastCommittedWave = w;
@@ -302,7 +337,7 @@ function createShadowDecider({
     };
   }
 
-  return { advance, decisionAt, digest, stats };
+  return { advance, decisionAt, digest, stats, noDirectCommitBefore };
 }
 
 module.exports = { createShadowDecider, thresholds, waveOfRound, proposeRoundOf, SHADOW_DECISIONS_KEPT };

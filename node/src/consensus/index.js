@@ -259,8 +259,8 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
     // use it as the canonical wall-clock for derived state, audit logs,
     // and post-round verdict triggers (Commit 3). Threaded through `opts`
     // so additional flags can be added without breaking call sites.
-    onOrderedTxs: (orderedTxs, round, certTimestamp) => {
-      const result = commitHandler.commitOrderedTxs(orderedTxs, round, { certTimestamp });
+    onOrderedTxs: (orderedTxs, round, certTimestamp, opts = {}) => {
+      const result = commitHandler.commitOrderedTxs(orderedTxs, round, { certTimestamp, voidRotations: opts.voidRotations });
       log.info(`Bullshark round ${round}: ${result.committed} committed, ${result.dropped} dropped`);
       // #73: surface accept/drop counts so bullshark can gate `saveCommit`
       // on actual state-change presence — a rotation-only round where the

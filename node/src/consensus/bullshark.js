@@ -151,8 +151,9 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
   // through _checkAnchorCommit({ det }); a missing certificate parks the
   // queue. The cursor (last applied wave and its anchor) is persisted in
   // consensus_meta so a restart resumes from it.
-  const _detQueue = [];                      // [{ wave, round, anchor, leader, direct }]
+  const _detQueue = [];                      // [{ wave, round, anchor, leader, direct, voidRotations? }]
   const _detApplied = [];                    // recent applied anchors, for audit and tests
+  const _voidedCounted = new Set();          // rotation tx ids already counted in det_rotations_voided
   const DET_APPLIED_KEPT = 4096;
   let _detPrevIndex = 0;
   let _detDecider = null;
@@ -194,7 +195,8 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
    * COMMITTEE_ROTATION record in them could take effect by then. A rotation
    * whose effective round is past 2w + 2 cannot matter, and one taking effect
    * fewer than LEAD rounds after the earliest round the chain can commit it
-   * is refused by the lead rule (business-rules). Anything else: false (wait).
+   * is refused by the lead rule (business-rules). Anything else: false (wait),
+   * or { voidRotations } once no wave before its effective round can commit.
    */
   // Settled answers only ("unknown" is asked again once the previous rotation is stored). Lazy: the
   // validators load after consensus in some entry points.
@@ -221,6 +223,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       if (lr && Number.isInteger(lr.rotation_number)) latestRotation = lr.rotation_number;
     } catch { latestRotation = null; }
     const seen = new Set();
+    const voided = new Set();
     const stack = [start];
     while (stack.length > 0) {
       const c = stack.pop();
@@ -237,6 +240,9 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
         // is refused at commit on every node, so it cannot hold the decision.
         if (latestRotation != null && Number(tx.data && tx.data.rotation_number) !== latestRotation + 1) continue;
         if (_rotationSignatureState(tx) === "unsigned") continue;
+        // No node can commit a wave before it takes effect, so none decides it in time: every node decides
+        // this chain on the committee in force and refuses the record (else the rule would wait for ever).
+        if (tx.tx_id && _detDecider && _detDecider.noDirectCommitBefore(eff)) { voided.add(tx.tx_id); continue; }
         return false;
       }
       for (const h of c.parent_hashes || []) {
@@ -246,7 +252,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
         stack.push(p);
       }
     }
-    return true;
+    return voided.size > 0 ? { voidRotations: [...voided] } : true;
   }
 
   function _detStep(voteRound) {
@@ -281,7 +287,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       let r;
       try {
         r = _inTransaction(() => {
-          const res = _checkAnchorCommit(a.round + 1, { det: { anchorCert, leader: a.leader, wave: a.wave, direct: a.direct } });
+          const res = _checkAnchorCommit(a.round + 1, { det: { anchorCert, leader: a.leader, wave: a.wave, direct: a.direct, voidRotations: a.voidRotations } });
           if (res === "applied") _saveDetCursor(a.wave, a.anchor);
           return res;
         });
@@ -335,6 +341,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     anchors_committed_linked: 0, // of those, anchors reached by a later direct commit
     det_index_floor_lifts: 0,   // a wave index at or below the old counter (must stay 0)
     det_apply_failures: 0,      // anchor transactions that threw (the anchor is then applied without its records)
+    det_rotations_voided: 0,    // committee changes refused: no wave before their effective round could commit
     anchors_no_support: 0,
     txs_committed: 0,
     certs_pruned: 0,
@@ -878,13 +885,21 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       // Pass cert.timestamp so commit-handler / downstream derived-state
       // logic uses the BFT consensus clock, not local nowMs().
       // Return value: { committed, dropped } — see #73 below.
+      const voids = det && det.voidRotations ? orderedTxs.filter(t => det.voidRotations.includes(t.tx_id)) : [];
       const applyResult = onOrderedTxs
-        ? onOrderedTxs(orderedTxs, voteRound, certTs)
+        ? onOrderedTxs(orderedTxs, voteRound, certTs, { voidRotations: voids.map(t => t.tx_id) })
         : { committed: orderedTxs.length, dropped: 0 };
       const acceptedCount = (applyResult && Number.isFinite(applyResult.committed))
         ? applyResult.committed
         : orderedTxs.length;
       _metrics.txs_committed += acceptedCount;
+      for (const t of voids) {
+        if (_voidedCounted.has(t.tx_id)) continue;   // its copies in later anchors are refused too
+        _voidedCounted.add(t.tx_id);
+        if (_voidedCounted.size > 64) _voidedCounted.delete(_voidedCounted.values().next().value);
+        _metrics.det_rotations_voided++;
+        log.warn(`Deterministic commit: committee rotation ${t.data && t.data.rotation_number} (effective round ${t.data && t.data.effective_round}) refused: no wave before its effective round could commit`);
+      }
 
       // §15 + §14 commit checkpoint — gated on ACCEPTED-tx count, not
       // ordered-tx count (#73). A rotation cycle that emits N tx
