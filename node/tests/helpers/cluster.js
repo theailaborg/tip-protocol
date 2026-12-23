@@ -287,9 +287,9 @@ function makeNode(nodeId, kp, registered, committeeIds, bus, rejections, mods = 
     getNodeIds: getCommittee,
     deterministicCommitActivationMs: opts.activationMs,
     onMissingCertsTimeout: () => { },
-    onOrderedTxs: (orderedTxs, round, certTimestamp) => {
+    onOrderedTxs: (orderedTxs, round, certTimestamp, opts = {}) => {
       committedGroups.push({ round, certTimestamp, txIds: orderedTxs.map((t) => t.tx_id) });
-      const res = commitHandler.commitOrderedTxs(orderedTxs, round, { certTimestamp });
+      const res = commitHandler.commitOrderedTxs(orderedTxs, round, { certTimestamp, voidRotations: opts.voidRotations });
       // No-loss bookkeeping: an ordered tx that did NOT persist was explicitly
       // rejected by commit-handler (recorded, not silently lost).
       for (const t of orderedTxs) if (!dag.getTx(t.tx_id)) rejections.add(t.tx_id);

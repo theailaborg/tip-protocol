@@ -59,7 +59,10 @@ function makeBullshark(dag) {
   const groups = [];
   const b = createBullshark({
     dag, getNodeIds: () => NODES,
-    onOrderedTxs: (txs, round, ts) => { groups.push({ round, ts, ids: txs.map(t => t.tx_id) }); return { committed: txs.length, dropped: 0 }; },
+    onOrderedTxs: (txs, round, ts, opts = {}) => {
+      groups.push({ round, ts, ids: txs.map(t => t.tx_id), voidRotations: opts.voidRotations || [] });
+      return { committed: txs.length, dropped: 0 };
+    },
   });
   return { b, groups };
 }
@@ -582,6 +585,127 @@ describe("past the committee-change window, after a restart", () => {
     feed(dagA, A.b, byRound, rounds, 71);
     expect(B.b.stats().deterministic.last_applied_wave).toBeGreaterThan(lastStalled);
     expect(A.b.stats().deterministic.last_applied_wave).toBe(B.b.stats().deterministic.last_applied_wave);
+  });
+});
+
+describe("a committee change no wave before its effective round can commit", () => {
+  // R* = 5. A signed next rotation rides NODES[1]'s round-7 certificate (the anchor at round 9 orders it,
+  // well before EFF - LEAD). From wave 2 until past EFF only the leader names its own anchor (1 vote,
+  // V = 2), then votes come back. EFF is clear of the rotation hold around R*.
+  const LEAD = CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS;
+  const EFF = 5 + 2 * LEAD + 5;
+  const LAST_STALLED = Math.floor(EFF / 2) + 3;
+  const ROUNDS = 2 * LAST_STALLED + 16;
+
+  /** hold: { wave, author, votes }: that member's vote-round certificate (naming the anchor or not) is late: no later certificate names it. */
+  function build(hold = null) {
+    const byRound = [[]];
+    let held = null;
+    for (let r = 1; r <= ROUNDS; r++) {
+      const w = Math.floor((r - 1) / 2);
+      const leaderPrev = NODES[Math.floor((r - 2) / 2) % NODES.length];
+      const stalled = r % 2 === 0 && w >= 2 && w <= LAST_STALLED;
+      const prev = byRound[r - 1].filter(c => c !== held);
+      const row = NODES.map(a => {
+        const isHeld = hold && r === 2 * hold.wave + 2 && a === hold.author;
+        const parents = (stalled && a !== leaderPrev && !(isHeld && hold.votes)) ? prev.filter(c => c.author_node_id !== leaderPrev) : prev;
+        const txs = r === 7 && a === NODES[1] ? [{ tx_id: "rot", tx_type: "COMMITTEE_ROTATION", data: rotationRecord(EFF) }] : [];
+        return cert(r, a, parents, undefined, txs);
+      });
+      if (hold && r === 2 * hold.wave + 2) held = row.find(c => c.author_node_id === hold.author);
+      byRound.push(row);
+    }
+    return { byRound, held };
+  }
+  function run(byRound, skip = null) {
+    const dag = withCommittee(initDAG({ dbPath: ":memory:" }));
+    const node = makeBullshark(dag);
+    for (let r = 1; r < byRound.length; r++) {
+      for (const c of byRound[r]) if (c !== skip) dag.saveCertificate(c);
+      if (r % 2 === 0) node.b.onRoundComplete(byRound[r], r);
+    }
+    return { dag, ...node };
+  }
+  const anchors = (b) => b.detAppliedAnchors().map(a => `${a.wave}|${a.anchor}|${a.index}|${a.time}`);
+  const voidedWith = (groups) => groups.filter(g => g.ids.includes("rot")).map(g => g.voidRotations);
+
+  test("the change is refused and the rule decides past it on the committee in force (it waited for ever before)", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "5";
+    const { b, groups } = run(build().byRound);
+    const s = b.stats();
+    expect(s.deterministic.last_applied_wave).toBeGreaterThan(LAST_STALLED);
+    expect(s.metrics.det_rotations_voided).toBe(1);
+    expect(voidedWith(groups)).toEqual([["rot"]]);
+  });
+
+  test("a certificate that could still vote keeps it waiting; when it votes, the change commits as on a node that had it", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "5";
+    const { byRound, held } = build({ wave: 20, author: NODES[2], votes: true });
+    const A = run(byRound, held);
+    expect(A.b.stats().deterministic.last_applied_wave).toBeLessThan(20);
+    expect(A.b.stats().metrics.det_rotations_voided).toBe(0);
+    A.dag.saveCertificate(held);
+    for (let i = 0; i < 3; i++) A.b.onRoundComplete(byRound[ROUNDS], ROUNDS);
+    const B = run(byRound);
+    expect(A.b.stats().deterministic.last_applied_wave).toBeGreaterThan(LAST_STALLED);
+    expect(anchors(A.b)).toEqual(anchors(B.b));
+    expect(voidedWith(A.groups)).toEqual([[]]);
+    expect(voidedWith(B.groups)).toEqual([[]]);
+  });
+
+  test("when the late certificate does not vote, both nodes refuse the change and apply the same anchors", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "5";
+    const { byRound, held } = build({ wave: 20, author: NODES[2], votes: false });
+    const A = run(byRound, held);
+    expect(A.b.stats().metrics.det_rotations_voided).toBe(0);
+    A.dag.saveCertificate(held);
+    for (let i = 0; i < 3; i++) A.b.onRoundComplete(byRound[ROUNDS], ROUNDS);
+    const B = run(byRound);
+    expect(A.b.stats().deterministic.last_applied_wave).toBeGreaterThan(LAST_STALLED);
+    expect(anchors(A.b)).toEqual(anchors(B.b));
+    expect(voidedWith(A.groups)).toEqual([["rot"]]);
+    expect(voidedWith(B.groups)).toEqual([["rot"]]);
+  });
+
+  test("a node that restarts during the stall decides the same anchors and refuses the same change", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "5";
+    const { byRound } = build();
+    const B = run(byRound);
+    const dag = withCommittee(initDAG({ dbPath: ":memory:" }));
+    let A = makeBullshark(dag);
+    feed(dag, A.b, byRound, 60);
+    const before = A.groups;
+    A = makeBullshark(dag);
+    feed(dag, A.b, byRound, ROUNDS, 61);
+    expect(anchors(A.b)).toEqual(anchors(B.b).slice(-anchors(A.b).length));
+    expect(A.b.stats().deterministic.last_applied_wave).toBe(B.b.stats().deterministic.last_applied_wave);
+    expect(voidedWith([...before, ...A.groups])).toEqual([["rot"]]);
+  });
+
+  test("an anchor this node does not hold: a certificate naming a parent it lacks counts as a possible vote", () => {
+    process.env[ENV] = "5";
+    const { byRound } = build();
+    const certs = new Map();
+    for (const row of byRound) for (const c of row) certs.set(c.hash, c);
+    // Wave 20's anchor (NODES[0] at round 41) missing: its own round-42 certificate names it.
+    const missing = byRound[41].find(c => c.author_node_id === NODES[0]);
+    certs.delete(missing.hash);
+    const d = createShadowDecider({
+      getCertificate: (h) => certs.get(h) || null,
+      getCertificateByAuthorRound: (a, r) => [...certs.values()].find(c => c.author_node_id === a && c.round === r) || null,
+      getCertificatesByRound: (r) => [...certs.values()].filter(c => c.round === r),
+      committeeAt: () => NODES, floorWave: 2, lastCommittedWave: 1, requireParentQuorum: true, votesAtVoteRound: true,
+    });
+    expect(d.noDirectCommitBefore(42)).toBe(true);    // waves 2 to 19
+    expect(d.noDirectCommitBefore(EFF)).toBe(true);   // wave 20: one possible vote, V = 2
+    // A second certificate naming that unknown parent: two possible votes.
+    const other = byRound[42].find(c => c.author_node_id === NODES[1]);
+    certs.set(other.hash, { ...other, parent_hashes: [...other.parent_hashes, missing.hash] });
+    expect(d.noDirectCommitBefore(EFF)).toBe(false);
   });
 });
 
