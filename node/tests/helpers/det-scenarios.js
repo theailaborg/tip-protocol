@@ -52,8 +52,12 @@ const START_MS = Date.UTC(2026, 11, 20, 12, 0, 0);
 const SCENARIOS = [
   "normal", "far", "oneway", "cutoff_replay", "cutoff_sync", "cutoff_snapshot",
   "restart_one", "restart_all", "crash", "byz_withhold", "byz_short", "rotation", "heavy", "suppress",
-  "byz_equivocate",
+  "byz_equivocate", "rotation_stall",
 ];
+// rotation_stall: a committee change (one node swapped in) enters the mempools while every leader's
+// certificates arrive late, and stays late until past the change's effective round, so no wave before
+// it can commit. Every node refuses the change and goes on with the committee in force; the same change
+// proposed again later takes effect.
 // byz_equivocate (in the pass set): a Byzantine committee member that, from
 // the round before the activation, sends two different batches for one round
 // (another parent set, or other records) to two halves of the honest nodes,
@@ -373,7 +377,7 @@ async function runScenario(name, o = {}) {
   const seed = o.seed || 1;
   const N = o.nodeCount || 6;
   // Rotation: a later activation, so the first rotation commits well before it.
-  const R = o.activation || (name === "rotation" ? 41 : 21);
+  const R = o.activation || (name === "rotation" || name === "rotation_stall" ? 41 : 21);
   const past = o.past || 120;
   const rand = rng(seed * 7919 + N * 104729 + SCENARIOS.indexOf(name) * 1299709);
   const failures = [];
@@ -388,10 +392,11 @@ async function runScenario(name, o = {}) {
   let dbDir = null;
   if (name === "cutoff_snapshot") dbDir = fs.mkdtempSync(path.join(os.tmpdir(), "det-sim-"));
   const rotation = name === "rotation";
+  const rotStall = name === "rotation_stall";
   // Rotation: one node starts outside the committee; the rotations swap it in and back out.
-  const committeeSize = rotation ? N - 1 : N;
+  const committeeSize = rotation || rotStall ? N - 1 : N;
   const cluster = createInProcessCluster({
-    nodeCount: N, committeeSize, committee: rotation ? "rotation" : "static", dbDir,
+    nodeCount: N, committeeSize, committee: rotation || rotStall ? "rotation" : "static", dbDir,
     modsFor: o.modsFor || null, activationMs: o.activationMs,
     // Today's clock, so every time-based rule in force on the network today
     // (the sealed-record requeue among them) is in force here too.
@@ -414,8 +419,14 @@ async function runScenario(name, o = {}) {
     closeAt: R + 20 + LEAD + 40, closeEff: R + 20 + 2 * LEAD + 20,
     secondAt: R + 20 + LEAD + 80, secondEff: R + 20 + 2 * LEAD + 110,
   };
+  // rotation_stall: leaders late from before the record is batched until past its effective round.
+  const SS = {
+    lateFrom: R + 16, recordAt: R + 20, eff: R + 20 + 2 * LEAD, lateTo: R + 20 + 2 * LEAD + 14,
+    againAt: R + 160, againEff: R + 160 + 2 * LEAD,
+  };
   let rounds = R + past;
   if (rotation) rounds = Math.max(rounds, RS.secondEff + 30);
+  if (rotStall) rounds = Math.max(rounds, SS.againEff + 30);
 
   const down = new Set();          // honest nodes currently cut off or stopped
   const excluded = new Set();      // nodes not held to the checks (crashed, Byzantine)
@@ -456,7 +467,7 @@ async function runScenario(name, o = {}) {
 
   const cutFrom = R + 10, cutTo = R + 50;
   const perRound = name === "heavy" ? 25 : 2;
-  const rot = { held: null, first: null, tooClose: null, second: null };
+  const rot = { held: null, first: null, tooClose: null, second: null, stalled: null, again: null };
 
   // Events fire on DAG rounds (the newest round a live honest node is at), not on ticks.
   // Records a node held in its own uncertified batch when its process
@@ -563,6 +574,33 @@ async function runScenario(name, o = {}) {
           rot.second = rotationTx(cluster, swapIn, { rotation_number: 2, effective_round: RS.secondEff, members: live });
           for (const n of cluster.nodes) n.mempool.add(JSON.parse(JSON.stringify(rot.second)));
         }
+      }
+
+      if (rotStall) {
+        const live = [...Array(N - 1).keys()];
+        const swapIn = [...Array(N - 2).keys(), N - 1];
+        if (at("rsrec", SS.recordAt)) {
+          rot.stalled = rotationTx(cluster, live, { rotation_number: 1, effective_round: SS.eff, members: swapIn });
+          for (const n of cluster.nodes) n.mempool.add(JSON.parse(JSON.stringify(rot.stalled)));
+        }
+        if (at("rsagain", SS.againAt)) {
+          rot.again = rotationTx(cluster, live, { rotation_number: 1, effective_round: SS.againEff, members: swapIn });
+          for (const n of cluster.nodes) n.mempool.add(JSON.parse(JSON.stringify(rot.again)));
+        }
+      }
+
+      if (rotStall) {
+        // The wave's leader is flooded through its propose and vote rounds: its batches and
+        // certificates arrive late (its acks still go out), so the rest seal the wave without it.
+        const on = cur >= SS.lateFrom && cur < SS.lateTo;
+        const committeeNow = cluster.nodes[0].getCommittee(cur);
+        const late = committeeNow[Math.floor((cur - 1) / 2) % committeeNow.length];
+        cluster.all.forEach((m, a) => {
+          for (let b = 0; b < N; b++) {
+            if (a === b) continue;
+            for (const topic of ["mempool", "certificates"]) cluster.setTopicDelay(a, b, topic, on && m.nodeId === late ? 8 : 0);
+          }
+        });
       }
 
       if (name === "suppress") {
@@ -763,7 +801,7 @@ async function runScenario(name, o = {}) {
     }
     info.max_stall_rounds = stall;
     info.newest_round = newest;
-    const stallLimit = name === "suppress" ? (o.suppressRounds || 70) + 20 : 40;
+    const stallLimit = name === "suppress" ? (o.suppressRounds || 70) + 20 : rotStall ? SS.lateTo - SS.lateFrom + 20 : 40;
     if (stall > stallLimit) fail("live", `no new anchor for ${stall} rounds`);
 
     // ── rotation ──
@@ -780,6 +818,21 @@ async function runScenario(name, o = {}) {
       const comm = H.map(n => [RS.firstEff - 1, RS.firstEff, RS.secondEff].map(r => n.getCommittee(r).map(x => x.slice(-2)).join("")).join("/"));
       info.committees = comm[0];
       if (new Set(comm).size !== 1) fail("rotation", comm);
+    }
+
+    if (rotStall) {
+      const rows = H.map(n => { const r = n.dag.getCommitteeRotation(1); return r ? `1@${r.effective_round}` : "1-"; });
+      info.rotations = rows[0];
+      if (new Set(rows).size !== 1) fail("rotation", rows);
+      if (rows[0] !== `1@${SS.againEff}`) fail("rotation", `the change proposed again is not in force: ${rows[0]}`);
+      info.voided = H.map(n => n.bullshark.stats().metrics.det_rotations_voided);
+      if (H.some(n => !n.dag.getTxRejection(rot.stalled.tx_id))) fail("rotation", "the stalled change was not refused on every node");
+      if (info.voided.some(v => v !== 1)) fail("rotation", `refused by the commit rule (once per node): ${info.voided}`);
+      const comm = H.map(n => [SS.eff - 1, SS.eff, SS.againEff].map(r => n.getCommittee(r).map(x => x.slice(-2)).join("")).join("/"));
+      info.committees = comm[0];
+      if (new Set(comm).size !== 1) fail("rotation", comm);
+      const [, atEff, atAgain] = comm[0].split("/");
+      if (atEff !== comm[0].split("/")[0] || atAgain === atEff) fail("rotation", `committees ${comm[0]}`);
     }
 
     // ── equivocation ──
