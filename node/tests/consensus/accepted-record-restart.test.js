@@ -3,6 +3,7 @@
  * @description A record this node accepted and cut into its own batch is kept
  * when the node stops before the batch is certified: it is batched again after
  * the restart. A record that is already settled or sealed is not sent twice.
+ * The same holds from the deterministic-commit activation, and across it.
  * Runs on SQLite, and on Postgres when TIP_CONFORMANCE_PG=1.
  *
  * © 2026 The AI Lab Intelligence Unobscured, Inc.
@@ -23,8 +24,8 @@ const { createMempool } = require(path.join(SRC, "consensus", "mempool"));
 const { createNarwhal } = require(path.join(SRC, "consensus", "narwhal"));
 const { createBatch, createBatchAck, createCertificate } = require(path.join(SRC, "consensus", "certificate"));
 const { nowMs } = require(path.join(SHARED, "time"));
-const { deserializeBatch } = require(path.join(SRC, "consensus", "certificate-codec"));
-const { loadTypes, decode } = require(path.join(SRC, "network", "proto"));
+const { serializeCertificate, deserializeBatch } = require(path.join(SRC, "consensus", "certificate-codec"));
+const { loadTypes, encode, decode } = require(path.join(SRC, "network", "proto"));
 const { getActiveCommittee } = require(path.join(SRC, "consensus", "participants"));
 
 const SELF = "tip://node/self";
@@ -108,6 +109,7 @@ async function node(makeStore) {
     });
     return {
       dag, mempool, narwhal,
+      sent,
       sentIn: (id) => sent.some((b) => b.txs.some((t) => t.tx_id === id)),
       /** Where a client's record is now: still queued, in a batch this process sent, rejected, or lost. */
       state(id) {
@@ -217,10 +219,86 @@ describe.each(STORES)("records of an uncertified own batch survive a restart (%s
     const boot = await node(makeStore);
     const a = await boot();
     for (const bad of ["{not json", "null", JSON.stringify({ round: 5 })]) {
-      a.dag.setConsensusMeta("narwhal_own_batch_txs", bad);
+      a.dag.setConsensusMeta("narwhal_own_batch", bad);
       expect(() => { a.narwhal.start(); a.narwhal.stop(); }).not.toThrow();
       expect(a.mempool.size()).toBe(0);
     }
     await a.down();
+  }, 20000);
+});
+
+describe.each(STORES)("the same from the deterministic-commit activation (%s)", (_store, makeStore) => {
+  const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
+  afterEach(() => { delete process.env[ENV]; });
+
+  const cert = (round, author, parents) => {
+    const b = createBatch(round, author, [], kp[author].privateKey, parents);
+    return createCertificate(round, author, b, [B, C].map((id) => createBatchAck(b.hash, id, nowMs(), kp[id].privateKey)), parents, kp[author].privateKey);
+  };
+  /** The peers' certificates of the two rounds below the node's round: a batch names a quorum of parents. */
+  async function parents(n) {
+    const r = n.narwhal.currentRound();
+    const below = [B, C].map((id) => { const c = cert(r - 2, id, []); n.dag.saveCertificate(c); return c.hash; });
+    for (const id of [B, C]) await n.narwhal.handleIncomingCertificate(encode("Certificate", serializeCertificate(cert(r - 1, id, below))));
+  }
+  const until = async (ok) => { for (let k = 0; k < 60 && !ok(); k++) await sleep(50); };
+
+  /** A record in the node's own batch of round 1000, not certified. */
+  async function batched(boot, i) {
+    const n = await boot();
+    const tx = record(i);
+    n.mempool.add(tx);
+    n.narwhal.start();
+    n.narwhal.exitSyncMode(999);
+    await parents(n);
+    await until(() => n.sentIn(tx.tx_id));
+    expect([n.sentIn(tx.tx_id), n.mempool.has(tx.tx_id)]).toEqual([true, false]);
+    return { n, tx, batch: n.sent.find((b) => b.txs.length > 0) };
+  }
+
+  test("back in the same round: the same batch is sent again, and its record is not queued twice", async () => {
+    process.env[ENV] = "1";
+    const boot = await node(makeStore);
+    const { n, tx, batch } = await batched(boot, 31);
+    expect(batch.parent_hashes).toHaveLength(2);
+    await n.down();
+    const b = await boot();
+    b.narwhal.start();
+    b.narwhal.exitSyncMode(999);
+    await until(() => b.sentIn(tx.tx_id));
+    const got = [b.sent.map((x) => x.hash), b.mempool.has(tx.tx_id)];
+    await b.down();
+    expect(got).toEqual([[batch.hash], false]);
+  }, 20000);
+
+  // 1: the batch was cut under the new rule. 1001: it was cut in the last round before it.
+  test.each([["", "1"], [", past the activation", "1001"]])("back at a later round%s: the record is batched again", async (_l, activation) => {
+    process.env[ENV] = activation;
+    const boot = await node(makeStore);
+    const { n, tx, batch } = await batched(boot, 32);
+    expect(Array.isArray(batch.parent_hashes)).toBe(activation === "1");
+    await n.down();
+    const b = await boot();
+    b.narwhal.start();
+    b.narwhal.exitSyncMode(1400);
+    await parents(b);
+    await until(() => b.sentIn(tx.tx_id));
+    const again = b.sent.find((x) => x.txs.some((t) => t.tx_id === tx.tx_id));
+    await b.down();
+    expect(again && again.round).toBe(1401);
+    expect(again.parent_hashes).toHaveLength(2);
+  }, 20000);
+
+  test("a node that stops during a sync keeps the record", async () => {
+    process.env[ENV] = "1";
+    const boot = await node(makeStore);
+    const { n, tx } = await batched(boot, 33);
+    n.narwhal.enterSyncMode();
+    await n.down();
+    const b = await boot();
+    b.narwhal.start();
+    const s = b.state(tx.tx_id);
+    await b.down();
+    expect(s).toBe("queued");
   }, 20000);
 });

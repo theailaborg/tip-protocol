@@ -290,6 +290,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // activation has not come yet. A rising requeue count means this node's
     // certificates often land too late for peers to link them.
     sealed_txs_requeued: 0,
+    own_batch_txs_restored: 0,   // txs of an uncertified own batch put back at start
     sealed_requeue_budget_spent: 0,
     // From the binding round: own certificates no other member's recent
     // certificate reaches (no anchor orders them unless a late certificate
@@ -355,6 +356,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
 
     log.notice(`Narwhal started at round ${_currentRound} (committee: ${_getCommittee().length}, registered: ${getNodeCount()}, quorum: ${_getQuorum()})`);
     _rehydrateSealedAwaiting();
+    _restoreOwnBatchTxs();
 
     if (_joinState === "ready") _scheduleNextRound(0);
   }
@@ -530,6 +532,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       // batch for (round, this node), and with the parents in the hash a
       // fresh batch would almost never match.
       const kept = _keptOwnBatch(_currentRound);
+      // Its txs went back to the mempool at start; they leave in this batch.
+      if (kept) mempool.remove((kept.txs || []).map(t => t.tx_id));
       if (kept) return _sendOwnBatch(kept, true);
       const parents = _batchParents(_currentRound);
       if (!parents) {
@@ -558,7 +562,10 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     const batch = createBatch(_currentRound, nodeId, txs, privateKey, parentHashes);
     // From the activation the batch is stored before it leaves (as votes_seen
     // is before an ack), so a restart in this round sends the same one.
+    // Before it only the txs are stored: drain() took them off the disk, and
+    // until a certificate holds them this is their only stored copy.
     if (parentHashes) _keepOwnBatch(batch);
+    else if (txs.length > 0) _keepOwnBatch({ round: _currentRound, txs });
     return _sendOwnBatch(batch, false);
   }
 
@@ -630,6 +637,30 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     } catch (err) {
       log.warn(`Round ${batch.round}: could not store own batch: ${err.message}`);
     }
+  }
+
+  /**
+   * At start: txs of the last own batch that no own certificate holds go back
+   * to the front of the mempool. Settled txs (committed or rejected) stay out,
+   * and a sealed batch is left to the sealed recovery. From the activation a
+   * node back in the batch's round sends that batch again (_produceBatch).
+   */
+  function _restoreOwnBatchTxs() {
+    let kept = null;
+    try {
+      const raw = typeof dag.getConsensusMeta === "function" ? dag.getConsensusMeta(OWN_BATCH_META_KEY) : null;
+      kept = raw ? JSON.parse(raw) : null;
+    } catch (err) {
+      log.warn(`Own batch could not be read at start: ${err.message}`);
+      return;
+    }
+    if (!kept || !Array.isArray(kept.txs)) return;
+    const own = typeof dag.getCertificateByAuthorRound === "function" ? dag.getCertificateByAuthorRound(nodeId, kept.round) : null;
+    const sealed = new Set(((own && own.batch && own.batch.txs) || []).map(t => t.tx_id));
+    const open = kept.txs.filter(t => t && t.tx_id && !sealed.has(t.tx_id) && !_txSettled(t.tx_id));
+    const restored = _requeueTxs(open);
+    _metrics.own_batch_txs_restored += restored;
+    if (restored > 0) log.info(`Restored ${restored} txs of the uncertified batch of round ${kept.round} to the mempool`);
   }
 
   /** This node's stored batch for round r (a check of hash and signature included), or null. */
