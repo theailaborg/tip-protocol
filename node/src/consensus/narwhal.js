@@ -189,6 +189,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   // trip from the quorum would never certify; it waits for its own acks (PARENT_WAIT_MS at most).
   let _ownCertWaitTimer = null;
   let _noOwnCertWaitUntil = 0;                      // first round the wait applies again
+  let _ownCertWaitRound = 0;
   // Certificates are immutable by hash: their round and author, and a
   // parent-rule verdict reached with every parent stored, never change.
   // Bounded caches so the parent checks do not re-read whole certificates.
@@ -608,6 +609,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     if (!_getCommittee(_currentRound).includes(nodeId)) return false;
     if (_ownCertWaitTimer) return true;
     const round = _currentRound;
+    _ownCertWaitRound = round;
     _metrics.rounds_held_for_own_cert++;
     _ownCertWaitTimer = setTimeout(() => {
       _ownCertWaitTimer = null;
@@ -821,7 +823,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     _roundCertificates.clear();
     _myCertificateCreated = false;
     if (_parentWaitTimer) { clearTimeout(_parentWaitTimer); _parentWaitTimer = null; }
-    if (_ownCertWaitTimer) { clearTimeout(_ownCertWaitTimer); _ownCertWaitTimer = null; }
+    // A round jump ends the wait; _beginRound again in the same round (a deferred cert save) does not.
+    if (_ownCertWaitTimer && _ownCertWaitRound !== _currentRound) { clearTimeout(_ownCertWaitTimer); _ownCertWaitTimer = null; }
     if (_retryTimer) { clearTimeout(_retryTimer); _retryTimer = null; }
     _retryCount = 0;
     _reloadRoundCertificates();

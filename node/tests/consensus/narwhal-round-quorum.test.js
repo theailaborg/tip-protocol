@@ -626,6 +626,30 @@ describe("narwhal: from the binding round a node waits for its own certificate b
     fx.narwhal.stop();
   }, 10000);
 
+  test("a deferred certificate save restarts the round in place and keeps the wait", async () => {
+    const fx = build();
+    const r = await peersCertifyFirst(fx);
+    const save = fx.dag.saveCertificate.bind(fx.dag);
+    let busy = true;
+    jest.spyOn(fx.dag, "saveCertificate").mockImplementation((c) => {
+      if (busy && c.author_node_id === SELF && c.round === r) { busy = false; throw new Error("database connection is busy"); }
+      return save(c);
+    });
+    ackOwn(fx, r, B);
+    await sleep(250);                                  // _beginRound ran again in round r
+    expect(busy).toBe(false);
+    const parents = [B, C].map((id) => fx.dag.getCertificateByAuthorRound(id, r).hash);
+    fx.narwhal.handleIncomingBatch(encode("Batch", serializeBatch(createBatch(r + 1, B, [], fx.kp[B].privateKey, parents))));
+    await sleep(50);
+    expect(fx.narwhal.currentRound()).toBe(r);
+    expect(fx.narwhal.stats().metrics.fast_forwards_held_for_own_cert).toBeGreaterThan(0);
+    ackOwn(fx, r, B);
+    await sleep(50);
+    expect(fx.dag.getCertificateByAuthorRound(SELF, r)).toBeTruthy();
+    expect(fx.narwhal.currentRound()).toBe(r + 1);
+    fx.narwhal.stop();
+  }, 10000);
+
   test("it waits for a member whose previous-round batch it signed, with no certificate of it two rounds back", async () => {
     const fx = build();
     fx.narwhal.start();
