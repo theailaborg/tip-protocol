@@ -196,7 +196,8 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
    * whose effective round is past 2w + 2 cannot matter, and one taking effect
    * fewer than LEAD rounds after the earliest round the chain can commit it
    * is refused by the lead rule (business-rules). Anything else: false (wait),
-   * or { voidRotations } once no wave before its effective round can commit.
+   * or { voidRotations } once no anchor that orders it can commit directly
+   * before it takes effect.
    */
   // Settled answers only ("unknown" is asked again once the previous rotation is stored). Lazy: the
   // validators load after consensus in some entry points.
@@ -223,12 +224,14 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       if (lr && Number.isInteger(lr.rotation_number)) latestRotation = lr.rotation_number;
     } catch { latestRotation = null; }
     const seen = new Set();
-    const voided = new Set();
+    const walked = [];
+    const holding = [];
     const stack = [start];
     while (stack.length > 0) {
       const c = stack.pop();
       if (seen.has(c.hash) || _orderedCertHashes.has(c.hash)) continue;
       seen.add(c.hash);
+      walked.push(c);
       for (const tx of (c.batch && c.batch.txs) || []) {
         if (!tx || tx.tx_type !== TX_TYPES.COMMITTEE_ROTATION) continue;
         const eff = Number(tx.data && tx.data.effective_round);
@@ -240,10 +243,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
         // is refused at commit on every node, so it cannot hold the decision.
         if (latestRotation != null && Number(tx.data && tx.data.rotation_number) !== latestRotation + 1) continue;
         if (_rotationSignatureState(tx) === "unsigned") continue;
-        // No node can commit a wave before it takes effect, so none decides it in time: every node decides
-        // this chain on the committee in force and refuses the record (else the rule would wait for ever).
-        if (tx.tx_id && _detDecider && _detDecider.noDirectCommitBefore(eff)) { voided.add(tx.tx_id); continue; }
-        return false;
+        holding.push({ tx, eff });
       }
       for (const h of c.parent_hashes || []) {
         if (seen.has(h) || _orderedCertHashes.has(h)) continue;
@@ -252,7 +252,25 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
         stack.push(p);
       }
     }
-    return voided.size > 0 ? { voidRotations: [...voided] } : true;
+    if (holding.length === 0) return true;
+    // When no anchor that orders the record can commit directly before it takes effect, no node decides it
+    // in time: every node decides this chain on the committee in force and refuses it (else the rule would
+    // wait for ever). Only anchors in this history whose own history holds the record can order it.
+    if (!_detDecider) return false;
+    walked.sort((a, b) => a.round - b.round);
+    const voided = new Set();
+    for (const { tx, eff } of holding) {
+      if (!tx.tx_id) return false;
+      if (voided.has(tx.tx_id)) continue;
+      const holders = new Set();
+      for (const c of walked) {
+        const here = ((c.batch && c.batch.txs) || []).some(t => t && t.tx_id === tx.tx_id);
+        if (here || (c.parent_hashes || []).some(h => holders.has(h))) holders.add(c.hash);
+      }
+      if (!_detDecider.noDirectCommitBefore(eff, (h) => holders.has(h))) return false;
+      voided.add(tx.tx_id);
+    }
+    return { voidRotations: [...voided] };
   }
 
   function _detStep(voteRound) {

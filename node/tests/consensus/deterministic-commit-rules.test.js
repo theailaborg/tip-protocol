@@ -686,26 +686,40 @@ describe("a committee change no wave before its effective round can commit", () 
     expect(voidedWith([...before, ...A.groups])).toEqual([["rot"]]);
   });
 
-  test("an anchor this node does not hold: a certificate naming a parent it lacks counts as a possible vote", () => {
+  test("a late certificate at a wave whose anchor cannot order the change does not hold it: both nodes refuse it alike", () => {
+    jest.useFakeTimers();
     process.env[ENV] = "5";
-    const { byRound } = build();
+    // Wave 3's anchor (round 7) is not above the record's certificate: committing it never orders the record.
+    for (const votes of [false, true]) {
+      const { byRound, held } = build({ wave: 3, author: NODES[2], votes });
+      const A = run(byRound, held);
+      const B = run(byRound);
+      expect({ votes, wave: A.b.stats().deterministic.last_applied_wave > LAST_STALLED }).toEqual({ votes, wave: true });
+      expect(anchors(A.b)).toEqual(anchors(B.b));
+      expect(voidedWith(A.groups)).toEqual([["rot"]]);
+      expect(voidedWith(B.groups)).toEqual([["rot"]]);
+    }
+  });
+
+  test("only anchors that could order the record count, and a member with no certificate there is a possible vote", () => {
+    process.env[ENV] = "5";
+    const { byRound, held } = build({ wave: 20, author: NODES[2], votes: false });
     const certs = new Map();
-    for (const row of byRound) for (const c of row) certs.set(c.hash, c);
-    // Wave 20's anchor (NODES[0] at round 41) missing: its own round-42 certificate names it.
-    const missing = byRound[41].find(c => c.author_node_id === NODES[0]);
-    certs.delete(missing.hash);
+    for (const row of byRound) for (const c of row) if (c !== held) certs.set(c.hash, c);
     const d = createShadowDecider({
       getCertificate: (h) => certs.get(h) || null,
       getCertificateByAuthorRound: (a, r) => [...certs.values()].find(c => c.author_node_id === a && c.round === r) || null,
       getCertificatesByRound: (r) => [...certs.values()].filter(c => c.round === r),
       committeeAt: () => NODES, floorWave: 2, lastCommittedWave: 1, requireParentQuorum: true, votesAtVoteRound: true,
     });
-    expect(d.noDirectCommitBefore(42)).toBe(true);    // waves 2 to 19
-    expect(d.noDirectCommitBefore(EFF)).toBe(true);   // wave 20: one possible vote, V = 2
-    // A second certificate naming that unknown parent: two possible votes.
-    const other = byRound[42].find(c => c.author_node_id === NODES[1]);
-    certs.set(other.hash, { ...other, parent_hashes: [...other.parent_hashes, missing.hash] });
-    expect(d.noDirectCommitBefore(EFF)).toBe(false);
+    const w20 = byRound[41].find(c => c.author_node_id === NODES[0]).hash;
+    expect(d.noDirectCommitBefore(EFF, () => false)).toBe(true);
+    expect(d.noDirectCommitBefore(42, () => true)).toBe(true);           // waves 2 to 19: one vote each, V = 2
+    expect(d.noDirectCommitBefore(EFF, () => true)).toBe(false);         // wave 20: its leader's vote and NODES[2]'s missing one
+    expect(d.noDirectCommitBefore(EFF, (h) => h !== w20)).toBe(true);
+    // An anchor this node does not hold is in no history it holds.
+    certs.delete(w20);
+    expect(d.noDirectCommitBefore(EFF, () => true)).toBe(true);
   });
 });
 
