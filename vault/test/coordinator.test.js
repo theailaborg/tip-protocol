@@ -99,10 +99,41 @@ test("a place that loses the file is replaced; residency limits where repairs go
   await net.places.find((p) => p.id === victim.place_id).gw.store.deleteObjectData(up.object_id);
   await coord.auditAll();
   const o = await coord.load(up.object_id);
-  assert.equal(o.copies.find((c) => c.place_id === victim.place_id).state, "lost");
+  assert.ok(o.events.some((e) => e.what.startsWith(`${victim.place_id} lost`)));
   const live = o.copies.filter((c) => c.state !== "lost");
   assert.ok(live.every((c) => ["us-e", "us-w", "eu"].includes(placesCfg.find((p) => p.id === c.place_id).region)), "repair stayed inside the chosen regions");
-  assert.ok(o.events.some((e) => /no healthy copy|copied|failed/.test(e.what)));
+  assert.equal(live.length, 3, "the place that lost the file holds it again, as no other place is allowed");
+  assert.equal(o.copies.length, 3, "the new copy replaced the lost one's record");
+  assert.ok(o.copies.every((c) => c.state === "healthy"));
+  const back = await ana.client.download({ place: net.places.find((p) => p.id === victim.place_id), id: up.object_id, identity: ana.session.owner });
+  assert.ok(equal(back.data, data), "and it opens from there alone");
+  assert.ok((await coord.auditAll()).filter((x) => x.object_id === up.object_id).every((x) => x.state === "healthy"));
+});
+
+test("a place that was off for days counts again once it is back, with the changes it missed", async () => {
+  const data = randomBytes(500_000);
+  const { up, r } = await storeAndRegister(data, { residency: ["us-e", "us-w", "eu"] });
+  const victim = r.copies.find((c) => c.place_id !== "place-0"), pl = placesCfg.find((p) => p.id === victim.place_id), url = pl.url;
+  pl.url = "http://127.0.0.1:9";
+  try { for (let k = 0; k < 4; k++) await coord.auditAll(); } finally { pl.url = url; }
+  let o = await coord.load(up.object_id);
+  assert.equal(o.copies.find((c) => c.place_id === victim.place_id).state, "lost");
+  assert.equal(o.events.filter((e) => /no other place can take a copy/.test(e.what)).length, 1, "said once, not on every pass");
+  await coord.auditAll();
+  o = await coord.load(up.object_id);
+  assert.equal(o.copies.length, 3); assert.ok(o.copies.every((c) => c.state === "healthy"), JSON.stringify(o.copies));
+  assert.ok(o.events.some((e) => /it has the file again/.test(e.what))); assert.ok(!o.events.some((e) => /^copied to/.test(e.what) && e.at > o.events.find((x) => /no other place/.test(x.what)).at), "nothing was copied twice");
+});
+
+test("a place that answers with wrong bytes is not given the file again", async () => {
+  const data = randomBytes(500_000);
+  const { up, r } = await storeAndRegister(data, { residency: ["us-e", "us-w", "eu"] });
+  const victim = r.copies.find((c) => c.place_id !== "place-0"), P = net.places.find((p) => p.id === victim.place_id);
+  for (let i = 0; i < up.n; i++) { const s = await P.gw.store.getSegment(up.object_id, i); for (let j = 0; j < s.length; j += 1000) s[j] ^= 1; await P.gw.store.putSegment(up.object_id, i, s); }
+  for (let k = 0; k < 5; k++) await coord.auditAll();
+  const o = await coord.load(up.object_id), c = o.copies.find((x) => x.place_id === victim.place_id);
+  assert.equal(c.state, "lost"); assert.equal(o.copies.length, 3);
+  assert.equal(o.events.filter((e) => /no other place can take a copy/.test(e.what)).length, 1);
 });
 
 test("a deletion beats repair: copies are deleted everywhere and never rebuilt", async () => {
