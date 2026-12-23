@@ -102,7 +102,7 @@ const MUTATIONS = [
     "      if (!_passesParentRule(p)) continue;", "      if (false) continue;"],
   ["anchor-parents-off", "decider accepts an anchor short of a parent quorum", B, "      requireParentQuorum: true,\n", "      requireParentQuorum: false,\n"],
   ["window-extension-off", "no decision past the window when nothing inside it commits", B, "      extendWindow: (anchorHash, w) => _chainIsRotationFree(anchorHash, w),\n", "\n"],
-  ["window-extension-ungated", "past the window even when the chain commits a rotation", B, "        if (_rotationSignatureState(tx) === \"unsigned\") continue;\n        return false;", "        continue;"],
+  ["window-extension-ungated", "past the window even when the chain commits a rotation", B, "        if (tx.tx_id && _detDecider && _detDecider.noDirectCommitBefore(eff)) { voided.add(tx.tx_id); continue; }\n        return false;", "        continue;"],
   ["park-no-gap", "a parked decided anchor hides its gap from the back-fill", B, "      _pendingAnchorCommit = { voteRound, anchorCert: leaderCert, missingHashes, timer, missingMinRound, parkedAt: nowMs(), det: true };", "      _pendingAnchorCommit = { voteRound, anchorCert: leaderCert, missingHashes, timer, det: true };"],
   ["restart-below-too", "restart also marks every certificate below the last old-rule anchor", B, "    _rebuildOrdered(anchor);\n    _lastCommittedRound = resumeRound;", "    _rebuildOrdered(anchor);\n    if (!underRule) for (let r = 1; r <= anchor.round; r++) for (const c of dag.getCertificatesByRound(r)) _orderedCertHashes.add(c.hash);\n    _lastCommittedRound = resumeRound;"],
   // Acks bind the parent set (certificate equivocation).
@@ -140,7 +140,7 @@ const MUTATIONS = [
   ["votes-floor-off", "after a restart a batch whose earlier vote was pruned is signed again", N,
     "    if (batch.round < _currentRound - horizon || batch.round < _votesFloor) {", "    if (batch.round < _currentRound - horizon) {"],
   ["window-scan-stop", "the window scan stops at the newest direct anchor whose chain fails", "node/src/consensus/shadow-decide.js",
-    "if (!gate(anchor.hash, w)) { _metrics.shadow_undecided_waits++; continue; }", "if (!gate(anchor.hash, w)) { _metrics.shadow_undecided_waits++; return \"wait\"; }"],
+    "if (!g) { _metrics.shadow_undecided_waits++; continue; }", "if (!g) { _metrics.shadow_undecided_waits++; return \"wait\"; }"],
   ["acker-no-hold", "an acker signs a batch whose parents it does not hold", N, "      if (pc.missing) {\n        _parkBatchForParents(batch, data, pc.missing);\n        return;\n      }", "      if (false) {\n        _parkBatchForParents(batch, data, pc.missing);\n        return;\n      }"],
   ["own-cert-hold-off", "a node leaves its round while its own batch is still collecting acks", N,
     "    if (_holdForOwnCertificate()) return;\n", "\n"],
