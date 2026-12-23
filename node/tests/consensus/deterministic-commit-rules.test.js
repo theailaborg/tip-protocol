@@ -718,7 +718,7 @@ describe("an applied anchor and its cursor", () => {
     expect(outside).toEqual([]);
   });
 
-  test("an anchor whose transaction fails is applied on the retry as on a node where it did not fail", () => {
+  test("an anchor whose transaction fails is applied without its records, at the index and time it would have had", () => {
     process.env[ENV] = "5";                          // W* = 2
     const byRound = fullDag(24, { txs: (r, a) => (a === NODES[0] ? [{ tx_id: `t${r}` }] : []) });
     const run = (failAt) => {
@@ -726,27 +726,55 @@ describe("an applied anchor and its cursor", () => {
       const { b, groups } = makeBullshark(dag);
       const tx = dag.runInTransaction.bind(dag);
       let calls = 0;
+      let lost = null;
       dag.runInTransaction = (fn) => tx(() => {
         const mark = groups.length;
         const res = fn();
         // The COMMIT fails after the whole anchor ran: the store rolls back what it wrote.
-        if (++calls === failAt) { groups.length = mark; throw new Error("disk I/O error"); }
+        if (++calls === failAt) { lost = groups.splice(mark); throw new Error("disk I/O error"); }
         return res;
       });
       feed(dag, b, byRound);
       return {
-        groups,
+        groups, lost,
         applied: b.detAppliedAnchors().map((x) => `${x.wave}:${x.index}:${x.time}`),
         index: b.stats().consensusIndex,
         failures: b.stats().metrics.det_apply_failures,
+        floorLifts: b.stats().metrics.det_index_floor_lifts,
       };
     };
     const clean = run(0);
     const failed = run(3);
     expect(failed.failures).toBe(1);
-    expect(failed.groups).toEqual(clean.groups);
+    expect(failed.lost.length).toBe(1);
+    expect(failed.groups).toEqual(clean.groups.filter((g) => g.round !== failed.lost[0].round));
     expect(failed.applied).toEqual(clean.applied);
     expect(failed.index).toBe(clean.index);
+    expect(failed.floorLifts).toBe(0);
+  });
+
+  test("an error every node meets on an anchor does not stall the rule there", () => {
+    process.env[ENV] = "5";                          // W* = 2
+    const byRound = fullDag(24, { txs: (r, a) => (a === NODES[0] ? [{ tx_id: `t${r}` }] : []) });
+    const run = (poison) => {
+      const dag = initDAG({ dbPath: ":memory:" });
+      const groups = [];
+      const b = createBullshark({
+        dag, getNodeIds: () => NODES,
+        onOrderedTxs: (txs, round, ts) => {
+          if (txs.some((t) => t.tx_id === poison)) throw new TypeError("Cannot read properties of null");
+          groups.push({ round, ts, ids: txs.map((t) => t.tx_id) });
+          return { committed: txs.length, dropped: 0 };
+        },
+      });
+      feed(dag, b, byRound);
+      return { groups, applied: b.detAppliedAnchors().map((x) => `${x.wave}:${x.index}:${x.time}`) };
+    };
+    const clean = run(null);
+    const poisoned = run("t11");
+    expect(poisoned.applied).toEqual(clean.applied);
+    const at = clean.groups.find((g) => g.ids.includes("t11")).round;
+    expect(poisoned.groups).toEqual(clean.groups.filter((g) => g.round !== at));
   });
 
   test("a restart after a snapshot whose boundary anchor is not stored does not resume from the old rule's last anchor", () => {
@@ -767,5 +795,22 @@ describe("an applied anchor and its cursor", () => {
     feed(dag, restarted, byRound, 26, 21);
     expect(groups.length).toBeGreaterThan(0);
     expect(groups.flatMap((g) => g.ids).filter((id) => Number(id.slice(1)) <= 20)).toEqual([]);
+  });
+
+  test("a restart after a snapshot before the activation resumes from the snapshot's anchor, as a node that never restarted", () => {
+    process.env[ENV] = "41";                         // the old rule throughout
+    const byRound = fullDag(20, { txs: (r, a) => (a === NODES[0] ? [{ tx_id: `t${r}` }] : []) });
+    const sdag = initDAG({ dbPath: ":memory:" });
+    const straight = makeBullshark(sdag);
+    feed(sdag, straight.b, byRound);
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b } = makeBullshark(dag);
+    feed(dag, b, byRound, 8);
+    for (let r = 9; r <= 12; r++) for (const c of byRound[r]) dag.saveCertificate(c);   // the snapshot's certificates
+    b.alignToSnapshot(12, 6);
+    const { b: restarted, groups } = makeBullshark(dag);
+    expect(restarted.lastCommittedRound()).toBe(12);
+    feed(dag, restarted, byRound, 20, 13);
+    expect(groups).toEqual(straight.groups.filter((g) => g.round > 12));
   });
 });

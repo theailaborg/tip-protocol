@@ -78,7 +78,7 @@ describe("the binding round", () => {
   });
 
   test("an activation round that is not a round number stops the node at startup", () => {
-    for (const bad of ["12a", "1,000", "4.5e3", "-21", "abc"]) {
+    for (const bad of ["12a", "1,000", "4.5e3", "-21", "abc", "9007199254740991", "99999999999999999999"]) {
       process.env[ENV] = bad;
       expect(det.checkActivationConfig()).toEqual(expect.any(String));
     }

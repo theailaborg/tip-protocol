@@ -33,6 +33,7 @@ function checkActivationConfig() {
   const raw = process.env.TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND;
   if (raw == null || String(raw).trim() === "") return null;
   if (!/^[0-9]+$/.test(String(raw).trim())) return `TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND="${raw}" is not a round number`;
+  if (Number(String(raw).trim()) >= NEVER) return `TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND="${raw}" is past the last usable round`;
   return null;
 }
 
