@@ -557,15 +557,21 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // pause/carve-out deadlocks cannot form.
     // Soft cap under the genesis validity limit: a round's commit applies in
     // one synchronous event-loop task, so batch size bounds the stall.
-    const txs = mempool.drain(Math.min(CONSENSUS.MAX_TXS_PER_CERTIFICATE || BATCH_TX_SOFT_CAP, BATCH_TX_SOFT_CAP));
-
-    const batch = createBatch(_currentRound, nodeId, txs, privateKey, parentHashes);
-    // From the activation the batch is stored before it leaves (as votes_seen
-    // is before an ack), so a restart in this round sends the same one.
-    // Before it only the txs are stored: drain() took them off the disk, and
-    // until a certificate holds them this is their only stored copy.
-    if (parentHashes) _keepOwnBatch(batch);
-    else if (txs.length > 0) _keepOwnBatch({ round: _currentRound, txs });
+    // The batch is signed and stored while its txs are still in the stored
+    // mempool, and drain() takes them off the disk after that: until a
+    // certificate holds them this is their only stored copy, and a process can
+    // die at any point in between. From the activation the batch itself is
+    // stored, before it leaves (as votes_seen is before an ack), so a restart in
+    // this round sends the same one. Before it only the txs are stored.
+    const cut = (txs) => {
+      const b = createBatch(_currentRound, nodeId, txs, privateKey, parentHashes);
+      if (parentHashes) _keepOwnBatch(b);
+      else if (txs.length > 0) _keepOwnBatch({ round: _currentRound, txs });
+      return b;
+    };
+    let batch = null;
+    mempool.drain(Math.min(CONSENSUS.MAX_TXS_PER_CERTIFICATE || BATCH_TX_SOFT_CAP, BATCH_TX_SOFT_CAP), (taken) => { batch = cut(taken); });
+    if (!batch) batch = cut([]);
     return _sendOwnBatch(batch, false);
   }
 
