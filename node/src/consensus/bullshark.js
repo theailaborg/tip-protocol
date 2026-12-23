@@ -1738,6 +1738,14 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
             dag.setConsensusMeta("det_prev_anchor", "");
             dag.setConsensusMeta("det_prev_anchor_round", "");
           } catch { /* best effort */ }
+        } else if (dag.setConsensusMeta) {
+          // Before the rule a restart resumes from the snapshot's anchor (none stored: the full ordered
+          // set), never from this node's last anchor before the snapshot.
+          try {
+            const anchor = _anchorAt(boundaryRound);
+            dag.setConsensusMeta("det_prev_anchor", anchor ? anchor.hash : "");
+            dag.setConsensusMeta("det_prev_anchor_round", anchor ? boundaryRound : "");
+          } catch { /* best effort */ }
         }
         _resetDet();
       }

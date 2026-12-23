@@ -796,4 +796,21 @@ describe("an applied anchor and its cursor", () => {
     expect(groups.length).toBeGreaterThan(0);
     expect(groups.flatMap((g) => g.ids).filter((id) => Number(id.slice(1)) <= 20)).toEqual([]);
   });
+
+  test("a restart after a snapshot before the activation resumes from the snapshot's anchor, as a node that never restarted", () => {
+    process.env[ENV] = "41";                         // the old rule throughout
+    const byRound = fullDag(20, { txs: (r, a) => (a === NODES[0] ? [{ tx_id: `t${r}` }] : []) });
+    const sdag = initDAG({ dbPath: ":memory:" });
+    const straight = makeBullshark(sdag);
+    feed(sdag, straight.b, byRound);
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b } = makeBullshark(dag);
+    feed(dag, b, byRound, 8);
+    for (let r = 9; r <= 12; r++) for (const c of byRound[r]) dag.saveCertificate(c);   // the snapshot's certificates
+    b.alignToSnapshot(12, 6);
+    const { b: restarted, groups } = makeBullshark(dag);
+    expect(restarted.lastCommittedRound()).toBe(12);
+    feed(dag, restarted, byRound, 20, 13);
+    expect(groups).toEqual(straight.groups.filter((g) => g.round > 12));
+  });
 });
