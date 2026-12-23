@@ -88,6 +88,15 @@ describe("which rule decides which wave", () => {
     expect(s.metrics.anchors_committed - s.metrics.det_anchors_applied).toBe(4);
     expect(applied.map(a => a.wave)).toEqual(Array.from({ length: applied.length }, (_, i) => 4 + i));
   });
+
+  test("with the rule from round 1 its first anchor is wave 0's (no stored cursor is not a cursor at wave 0)", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "1";                          // W* = 0
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b } = makeBullshark(dag);
+    feed(dag, b, fullDag(12));
+    expect(b.detAppliedAnchors()[0].wave).toBe(0);
+  });
 });
 
 describe("anchor time", () => {
@@ -707,5 +716,56 @@ describe("an applied anchor and its cursor", () => {
     feed(dag, b, fullDag(16, { txs: (r, a) => (a === NODES[0] ? [{ tx_id: `t${r}` }] : []) }));
     expect(b.stats().deterministic.last_applied_wave).toBeGreaterThan(4);
     expect(outside).toEqual([]);
+  });
+
+  test("an anchor whose transaction fails is applied on the retry as on a node where it did not fail", () => {
+    process.env[ENV] = "5";                          // W* = 2
+    const byRound = fullDag(24, { txs: (r, a) => (a === NODES[0] ? [{ tx_id: `t${r}` }] : []) });
+    const run = (failAt) => {
+      const dag = initDAG({ dbPath: ":memory:" });
+      const { b, groups } = makeBullshark(dag);
+      const tx = dag.runInTransaction.bind(dag);
+      let calls = 0;
+      dag.runInTransaction = (fn) => tx(() => {
+        const mark = groups.length;
+        const res = fn();
+        // The COMMIT fails after the whole anchor ran: the store rolls back what it wrote.
+        if (++calls === failAt) { groups.length = mark; throw new Error("disk I/O error"); }
+        return res;
+      });
+      feed(dag, b, byRound);
+      return {
+        groups,
+        applied: b.detAppliedAnchors().map((x) => `${x.wave}:${x.index}:${x.time}`),
+        index: b.stats().consensusIndex,
+        failures: b.stats().metrics.det_apply_failures,
+      };
+    };
+    const clean = run(0);
+    const failed = run(3);
+    expect(failed.failures).toBe(1);
+    expect(failed.groups).toEqual(clean.groups);
+    expect(failed.applied).toEqual(clean.applied);
+    expect(failed.index).toBe(clean.index);
+  });
+
+  test("a restart after a snapshot whose boundary anchor is not stored does not resume from the old rule's last anchor", () => {
+    process.env[ENV] = "9";                          // W* = 4: the old rule applies waves 0 to 3
+    const leader19 = NODES[Math.floor((19 - 1) / 2) % NODES.length];
+    const byRound = fullDag(26, {
+      txs: (r, a) => (a === NODES[0] ? [{ tx_id: `t${r}` }] : []),
+      skip: (r, a) => r === 19 && a === leader19,
+    });
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b } = makeBullshark(dag);
+    feed(dag, b, byRound, 8);
+    expect(dag.getConsensusMeta("det_prev_anchor")).toBeTruthy();
+    for (let r = 9; r <= 20; r++) for (const c of byRound[r]) dag.saveCertificate(c);   // the snapshot's certificates
+    b.alignToSnapshot(20, 10);
+    const { b: restarted, groups } = makeBullshark(dag);
+    expect(restarted.lastCommittedRound()).toBe(20);
+    feed(dag, restarted, byRound, 26, 21);
+    expect(groups.length).toBeGreaterThan(0);
+    expect(groups.flatMap((g) => g.ids).filter((id) => Number(id.slice(1)) <= 20)).toEqual([]);
   });
 });

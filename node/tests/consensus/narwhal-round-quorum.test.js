@@ -610,6 +610,22 @@ describe("narwhal: from the binding round a node waits for its own certificate b
     fx.narwhal.stop();
   }, 10000);
 
+  test("a resync past its round ends the wait: a later peer batch moves it at once", async () => {
+    const fx = build();
+    const r = await peersCertifyFirst(fx);
+    const atR = [B, C].map((id) => fx.dag.getCertificateByAuthorRound(id, r).hash);
+    const r1 = [B, C].map((id) => { const c = makeCert(fx, r + 1, id, [B, C], atR); fx.dag.saveCertificate(c); return c.hash; });
+    fx.narwhal.enterSyncMode();
+    fx.narwhal.exitSyncMode(r + 1);
+    expect(fx.narwhal.currentRound()).toBe(r + 2);
+    const r2 = [B, C].map((id) => { const c = makeCert(fx, r + 2, id, [B, C], r1); fx.dag.saveCertificate(c); return c.hash; });
+    fx.narwhal.handleIncomingBatch(encode("Batch", serializeBatch(createBatch(r + 3, B, [], fx.kp[B].privateKey, r2))));
+    await sleep(20);
+    expect(fx.narwhal.stats().metrics.fast_forwards_held_for_own_cert).toBe(0);
+    expect(fx.narwhal.currentRound()).toBe(r + 3);
+    fx.narwhal.stop();
+  }, 10000);
+
   test("it waits for a member whose previous-round batch it signed, with no certificate of it two rounds back", async () => {
     const fx = build();
     fx.narwhal.start();

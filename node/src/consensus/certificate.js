@@ -144,7 +144,7 @@ function _verifyBatchHash(batch, { parentHashes, bound, createdAt } = {}) {
     expectedHash = batchHashOf(batch.round, batch.author_node_id, batch.txs, null, false);
   }
   if (expectedHash !== batch.hash) {
-    log.warn(`Batch hash mismatch debug — expected: ${expectedHash.slice(0, 16)}, got: ${String(batch.hash).slice(0, 16)}, round ${batch.round}, author ${batch.author_node_id}${isBound ? ", parents bound" : ""}`);
+    log.warn(`Batch hash mismatch debug: expected: ${expectedHash.slice(0, 16)}, got: ${String(batch.hash).slice(0, 16)}, round ${batch.round}, author ${batch.author_node_id}${isBound ? ", parents bound" : ""}`);
     return { valid: false, error: "Batch hash mismatch" };
   }
   return { valid: true };

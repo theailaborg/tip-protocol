@@ -77,6 +77,21 @@ describe("the binding round", () => {
     expect(det.checkBindingConfig()).toBeNull();
   });
 
+  test("an activation round that is not a round number stops the node at startup", () => {
+    for (const bad of ["12a", "1,000", "4.5e3", "-21", "abc"]) {
+      process.env[ENV] = bad;
+      expect(det.checkActivationConfig()).toEqual(expect.any(String));
+    }
+    process.env[ENV] = "1,000";
+    expect(det.activationRound()).toBe(det.NEVER);     // what the node would run without the check
+    for (const ok of ["21", " 21 ", "0", ""]) {
+      process.env[ENV] = ok;
+      expect(det.checkActivationConfig()).toBeNull();
+    }
+    delete process.env[ENV];
+    expect(det.checkActivationConfig()).toBeNull();
+  });
+
   test("the activation round and its wave do not move", () => {
     process.env[ENV] = "21";
     process.env[BIND] = "1001";

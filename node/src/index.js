@@ -63,11 +63,12 @@ async function main() {
   verifyGenesisVPSignature();
   const config = loadConfig();
 
-  // A later binding round for the deterministic commit must be usable: read
-  // as the activation round instead, it would judge every stored certificate
-  // past the activation by the bound batch hash.
+  // The deterministic-commit rounds must be usable: a mistyped activation would read as off, and
+  // a binding round read as the activation would judge stored certificates by the bound hash.
   {
     const dc = require("./consensus/deterministic-commit");
+    const activationProblem = dc.checkActivationConfig();
+    if (activationProblem) throw new Error(`Deterministic commit: ${activationProblem}`);
     const bindingProblem = dc.checkBindingConfig();
     if (bindingProblem) throw new Error(`Deterministic commit: ${bindingProblem}`);
     if (dc.bindingRound() !== dc.activationRound()) {

@@ -163,7 +163,8 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
   function _newDetDecider() {
     const W = activationWave();
     if (!Number.isFinite(W)) return null;
-    const saved = Number(_detMeta("det_last_applied_wave"));
+    const raw = _detMeta("det_last_applied_wave");
+    const saved = raw == null || raw === "" ? NaN : Number(raw);
     _detLastAppliedWave = Number.isSafeInteger(saved) && saved >= W ? saved : W - 1;
     return createShadowDecider({
       getCertificate: (h) => dag.getCertificate(h),
@@ -273,14 +274,29 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       if (!anchorCert) { log.warn(`Deterministic commit: decided anchor ${a.anchor.slice(0, 12)} not stored, waiting`); return; }
       // One transaction: the anchor's records, presence, commit row and the cursor. A crash between
       // them would leave the anchor applied with the old cursor, and a restart would apply it twice.
+      const det = { anchorCert, leader: a.leader, wave: a.wave, direct: a.direct, marked: null };
+      const before = {
+        index: _consensusIndex, ts: _lastAnchorTimestamp, round: _lastCommittedRound, pruned: _lastPrunedRotation,
+        anchors: _metrics.anchors_committed, txs: _metrics.txs_committed,
+      };
       let r;
       try {
         r = _inTransaction(() => {
-          const res = _checkAnchorCommit(a.round + 1, { det: { anchorCert, leader: a.leader, wave: a.wave, direct: a.direct } });
+          const res = _checkAnchorCommit(a.round + 1, { det });
           if (res === "applied") _saveDetCursor(a.wave, a.anchor);
           return res;
         });
       } catch (err) {
+        // The store rolled the anchor back, so this process does too: a retry that found its
+        // certificates already ordered would apply it with no records.
+        for (const c of det.marked || []) _orderedCertHashes.delete(c.hash);
+        _consensusIndex = before.index;
+        _lastAnchorTimestamp = before.ts;
+        _lastCommittedRound = before.round;
+        _lastPrunedRotation = before.pruned;
+        _metrics.anchors_committed = before.anchors;
+        _metrics.txs_committed = before.txs;
+        _metrics.det_apply_failures++;
         log.error(`Deterministic commit: applying wave ${a.wave} failed: ${err.message}`);
         return;
       }
@@ -318,6 +334,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     det_anchors_applied: 0,     // anchors applied under the deterministic rule
     anchors_committed_linked: 0, // of those, anchors reached by a later direct commit
     det_index_floor_lifts: 0,   // a wave index at or below the old counter (must stay 0)
+    det_apply_failures: 0,      // anchor transactions that threw and were rolled back (retried)
     anchors_no_support: 0,
     txs_committed: 0,
     certs_pruned: 0,
@@ -676,6 +693,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     // commit LEAD rounds before activating and walks are commit-ordered, so
     // every node maps the same cert to the same rotation (bit-identical RP).
     const { certs: anchoredCerts, missingHashes, missingMinRound } = _walkAnchoredCertChain(leaderCert);
+    if (det && missingHashes.size === 0) det.marked = anchoredCerts;
 
     // Option A — DAG completeness gate. If any parent certs are missing, park
     // this anchor commit instead of producing a truncated causal history.
@@ -1717,6 +1735,9 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
             dag.setConsensusMeta("det_last_applied_wave", w);
             dag.setConsensusMeta("det_last_applied_anchor", anchor ? anchor.hash : "");
             if (ts > 0) dag.setConsensusMeta("det_last_anchor_ts", ts);
+            // The old rule's last anchor predates the snapshot: a restart must never resume from it.
+            dag.setConsensusMeta("det_prev_anchor", "");
+            dag.setConsensusMeta("det_prev_anchor_round", "");
           } catch { /* best effort */ }
         }
         _resetDet();

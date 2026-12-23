@@ -45,7 +45,7 @@
 const { mldsaVerify, canonicalJson, shake256 } = require("../../../shared/crypto");
 const {
   TX_TYPES, SNAPSHOT_DOWNLOAD, SNAPSHOT_REQUEST, SNAPSHOT_SERVE,
-  SNAPSHOT_FRAME_KIND, SNAPSHOT_INSTALL_MARKER_KEY, SNAPSHOT_INSTALL_BATCH_ROWS,
+  SNAPSHOT_FRAME_KIND, SNAPSHOT_INSTALL_MARKER_KEY, SNAPSHOT_INSTALL_BATCH_ROWS, BATCH_TIME_MAX_AHEAD_MS,
 } = require("../../../shared/constants");
 const { NETWORK } = require("../../../shared/protocol-constants");
 const { nowMs } = require("../../../shared/time");
@@ -1154,6 +1154,11 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
       const peerLastAnchorTs = Number(header.peerLastAnchorTs || 0);
       if (peerLastAnchorTs > 0 && peerLastAnchorTs < Number(header.certTimestamp || 0)) {
         throw new Error(`peer_last_anchor_ts (${peerLastAnchorTs}) is older than the snapshot's own anchor time (${header.certTimestamp})`);
+      }
+      // Unsigned and from one peer: bounded as an acker bounds a batch time, so a lie costs at most
+      // seconds of anchor time (and the root check then resyncs this node), never a far-future floor.
+      if (peerLastAnchorTs > nowMs() + BATCH_TIME_MAX_AHEAD_MS) {
+        throw new Error(`peer_last_anchor_ts (${peerLastAnchorTs}) is more than ${BATCH_TIME_MAX_AHEAD_MS} ms ahead of this node's clock`);
       }
 
       if (commitIndexes.has(snapshotConsensusIndex)) {

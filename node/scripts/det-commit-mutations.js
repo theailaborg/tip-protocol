@@ -41,6 +41,8 @@ const UNIT = [
   "tests/consensus/sealed-unreachable-requeue",
   "tests/consensus/bullshark-rotation-proposer",
   "tests/consensus/commit-round-boundary",
+  "tests/consensus/deterministic-commit-binding",
+  "tests/sync/snapshot-anchor-time",
 ];
 const SCEN = "tests/consensus/deterministic-commit-scenarios";
 const MIXED = "tests/consensus/deterministic-commit-versions";
@@ -143,6 +145,21 @@ const MUTATIONS = [
     "    if (ffTarget > _currentRound && !_ownCertWaitTimer) {", "    if (ffTarget > _currentRound) {"],
   ["parent-wait-acked-off", "no parent wait for a member whose previous-round batch this node signed", N,
     "dag.getCertificateByAuthorRound(m, r - 2) || dag.getSeenVote(r - 1, m)", "dag.getCertificateByAuthorRound(m, r - 2)"],
+  ["own-cert-wait-survives-reset", "the own-certificate wait outlives a round jump", N,
+    "    if (_ownCertWaitTimer) { clearTimeout(_ownCertWaitTimer); _ownCertWaitTimer = null; }\n    if (_retryTimer)", "    if (_retryTimer)"],
+  // A failed anchor transaction, the snapshot header's anchor time, the cursor after a snapshot.
+  ["apply-failure-ordered-kept", "a failed anchor transaction leaves its certificates ordered", B,
+    "        for (const c of det.marked || []) _orderedCertHashes.delete(c.hash);\n", "\n"],
+  ["apply-failure-state-kept", "a failed anchor transaction leaves the index and anchor time advanced", B,
+    "        _consensusIndex = before.index;\n        _lastAnchorTimestamp = before.ts;\n", "\n"],
+  ["snapshot-time-unbounded", "a snapshot's last anchor time is taken however far ahead", "node/src/sync/snapshot-handler.js",
+    "      if (peerLastAnchorTs > nowMs() + BATCH_TIME_MAX_AHEAD_MS) {", "      if (false) {"],
+  ["snapshot-keeps-prev-anchor", "a restart after a snapshot can resume from the old rule's last anchor", B,
+    "            dag.setConsensusMeta(\"det_prev_anchor\", \"\");\n            dag.setConsensusMeta(\"det_prev_anchor_round\", \"\");\n", "\n"],
+  ["cursor-null-is-wave-0", "no stored cursor reads as a cursor at wave 0", B,
+    "    const saved = raw == null || raw === \"\" ? NaN : Number(raw);", "    const saved = Number(raw);"],
+  ["activation-typo-unchecked", "a malformed activation round passes the startup check", D,
+    "  if (!/^[0-9]+$/.test(String(raw).trim())) return", "  if (false) return"],
   ["restart-new-batch", "after a restart a node signs a new batch for the same round", N, "      if (kept) return _sendOwnBatch(kept, true);", "      if (false) return _sendOwnBatch(kept, true);"],
   ["stale-seal", "a late ack seals the previous round's batch under the new round", N, "    if (parentsBoundAt(_currentRound) && _myBatch.round !== _currentRound) return;\n", "\n"],
   ["parent-wait-off", "no wait for a member still producing", N, "      if (_parentWaitRound !== _currentRound && _lateParentAuthors(_currentRound, parents).length > 0) {", "      if (false) {"],

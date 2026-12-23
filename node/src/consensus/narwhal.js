@@ -447,7 +447,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
         // A batch held back for a parent quorum goes out once it is there.
         if (parentsBoundAt(_currentRound)) _produceBatch();
         if (!_myCertificateCreated) {
-          log.debug(`Round ${_currentRound}: timeout — attempting certificate with ${(_batchAcks.get(_myBatch?.hash) || []).length} acks`);
+          log.debug(`Round ${_currentRound}: timeout, attempting certificate with ${(_batchAcks.get(_myBatch?.hash) || []).length} acks`);
           _tryCreateCertificate();
         }
         _tryAdvanceRound();
@@ -821,6 +821,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     _roundCertificates.clear();
     _myCertificateCreated = false;
     if (_parentWaitTimer) { clearTimeout(_parentWaitTimer); _parentWaitTimer = null; }
+    if (_ownCertWaitTimer) { clearTimeout(_ownCertWaitTimer); _ownCertWaitTimer = null; }
     if (_retryTimer) { clearTimeout(_retryTimer); _retryTimer = null; }
     _retryCount = 0;
     _reloadRoundCertificates();
@@ -966,7 +967,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     if (ffTarget > _currentRound && _ownCertWaitTimer) _metrics.fast_forwards_held_for_own_cert++;
     if (ffTarget > _currentRound && !_ownCertWaitTimer) {
       _metrics.fast_forwards++;
-      log.info(`Round ${_currentRound}: peer ${batch.author_node_id} is at round ${batch.round} — fast-forwarding to ${ffTarget}`);
+      log.info(`Round ${_currentRound}: peer ${batch.author_node_id} is at round ${batch.round}, fast-forwarding to ${ffTarget}`);
       _currentRound = ffTarget;
       // Following the committee is progress: a node whose own batches land late
       // fast-forwards every round and otherwise reported sub_quorum (AZ, 2026-09-30).
@@ -1268,7 +1269,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     if (prior && prior.hash !== batch.hash) {
       _metrics.equivocation_refused = (_metrics.equivocation_refused || 0) + 1;
       log.error(`EQUIVOCATION detected from ${batch.author_node_id} at round ${batch.round}: ` +
-        `already holding ${prior.hash.slice(0, 16)} for its parents, now seeing ${batch.hash.slice(0, 16)} — refusing`);
+        `already holding ${prior.hash.slice(0, 16)} for its parents, now seeing ${batch.hash.slice(0, 16)}: refusing`);
       return;
     }
     if (!prior && batch.round > _currentRound + 2) {
@@ -1284,7 +1285,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       parkedAt: prior ? prior.parkedAt : nowMs(),
     });
     if (!prior) _metrics.batches_parked_parents++;
-    log.debug(`Round ${_currentRound}: holding batch from ${batch.author_node_id} round ${batch.round} — waiting on ${missing.length} parent(s)`);
+    log.debug(`Round ${_currentRound}: holding batch from ${batch.author_node_id} round ${batch.round}: waiting on ${missing.length} parent(s)`);
   }
 
   function _parkedBatchCap() {
