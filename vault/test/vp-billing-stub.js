@@ -15,8 +15,8 @@ export function vpSigner(key = sig.keygen()) {
   const signed = (body, ctx) => ({ body, sig: std(sig.sign(te.encode(canon(body)), key.secretKey, ctx)) });
   return {
     key, pub: key.publicKey,
-    // VP's standing_statement(a, now, cap_bytes)
-    standing: ({ tip_id, state, since, hold_ends = null, cap_bytes = null, seq }) => signed({ t: "tip-vault-standing", tip_id, state, since, hold_ends, cap_bytes, seq }, CTX.billingStanding),
+    // VP's standing_statement(a, now, cap_bytes, node_org)
+    standing: ({ tip_id, state, since, hold_ends = null, cap_bytes = null, seq, node_org = null }) => signed({ t: "tip-vault-standing", tip_id, state, since, hold_ends, cap_bytes, seq, ...(node_org ? { node_org } : {}) }, CTX.billingStanding),
     // VP's deletion_order(a, now). dry_run is signed in the body: true (VP's default until the
     // founder switches deletion on), false for a live order, null to leave the field out (a dry run).
     order: ({ tip_id, reason = "unpaid", hold_start, hold_end, invoices = ["in_1"], at = Date.now(), order_id, dry_run = true }) => signed({ t: "tip-vault-billing-delete", order_id: order_id ?? `del-${tip_id.split("/").pop()}-${hold_start}`, tip_id, reason, hold_start, hold_end, invoices, at, ...(dry_run === null ? {} : { dry_run }) }, CTX.billingDelete),

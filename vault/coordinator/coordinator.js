@@ -46,6 +46,7 @@ export async function createCoordinator(cfg) {
   // comments) go at every start (SPEC section 23).
   { const n = repo.comments.sweepOrphans(); if (n && !cfg.quiet) console.log(`[vault audit] removed ${n} comments of deleted files`); }
   const places = new Map(cfg.places.map((p) => [p.id, p]));
+  for (const p of places.values()) if (p.node_org != null && !/^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/.test(p.node_org)) throw new Error(`places.json: node_org of ${p.id} must be the organization's TIP-ID`);
   let backups = null; // set at the end of start-up; health may be asked before that
   // Signing keys (lib/rotation.js, SPEC section 8a): the key ring is kept on disk; the key that
   // signs is the configured one until rotateKey() moves to a new one. During the overlap the old
@@ -103,7 +104,12 @@ export async function createCoordinator(cfg) {
   // An approved-only place keeps files only for the creators its operator approved. Asked of the
   // place itself, remembered for ten minutes.
   const approvals = new Map();
-  async function placeTakes(p, owner) {
+  // A place on an organization's own node takes the accounts VP says store there, nobody else.
+  const billedTo = (o) => o.payer ?? o.payer_pending ?? o.owner;
+  const nodeTakes = (p, tip) => p.node_org == null || billing.nodeOrgOf(tip) === p.node_org;
+  const ownNode = (p, tip) => p.node_org != null && billing.nodeOrgOf(tip) === p.node_org;
+  async function placeTakes(p, owner, billed = owner) {
+    if (p.node_org != null) return nodeTakes(p, billed);
     if (!p.restricted) return true;
     const k = p.id + "|" + owner, hit = approvals.get(k);
     if (hit && hit.until > now()) return hit.ok;
@@ -230,9 +236,9 @@ export async function createCoordinator(cfg) {
     const used = new Set(o.copies.map((c) => c.place_id));
     const regions = new Set(o.copies.filter((c) => c.state !== "lost").map((c) => places.get(c.place_id)?.region));
     const domains = new Set(o.copies.filter((c) => c.state !== "lost").map((c) => places.get(c.place_id)?.domain));
-    const ok = [...places.values()].filter((p) => !used.has(p.id) && p.accepting !== false && !standby(p) && (!o.residency || o.residency.includes(p.region)));
-    // Prefer a new domain first, then a new region, then anything allowed.
-    ok.sort((a, b) => (domains.has(a.domain) - domains.has(b.domain)) || (regions.has(a.region) - regions.has(b.region)) || a.id.localeCompare(b.id));
+    const ok = [...places.values()].filter((p) => !used.has(p.id) && p.accepting !== false && !standby(p) && nodeTakes(p, billedTo(o)) && (!o.residency || o.residency.includes(p.region)));
+    // The organization's own node first, then a new domain, a new region, then anything allowed.
+    ok.sort((a, b) => (ownNode(b, billedTo(o)) - ownNode(a, billedTo(o))) || (domains.has(a.domain) - domains.has(b.domain)) || (regions.has(a.region) - regions.has(b.region)) || a.id.localeCompare(b.id));
     const out = [];
     for (const p of ok) { if (out.length >= count) break; out.push(p); domains.add(p.domain); regions.add(p.region); }
     return out;
@@ -624,8 +630,9 @@ export async function createCoordinator(cfg) {
       if (v.files + 1 > d.max_files) throw HTTPError(429, "This request link has taken as many files as it allows.");
       if (v.used_bytes + stored_len > d.budget_bytes) throw HTTPError(413, "This file does not fit in what the request link has left.");
       // A place that takes uploads, chosen at random so no one place holds every quarantine.
-      const ready = [];
-      for (const p of places.values()) if (await placesAccept({ copies: [{ place_id: p.id, state: "healthy" }] }, "drop-pass")) ready.push(p);
+      let ready = [];
+      for (const p of places.values()) if (await placeTakes(p, d.owner) && await placesAccept({ copies: [{ place_id: p.id, state: "healthy" }] }, "drop-pass")) ready.push(p);
+      if (ready.some((p) => ownNode(p, d.owner))) ready = ready.filter((p) => ownNode(p, d.owner));   // on their own node when there is one
       const place = ready.length ? ready[Math.floor(Math.random() * ready.length)] : null;
       if (!place) throw HTTPError(503, "No place can take uploads right now. Try again in a minute.");
       repo.drops.putUpload({ object_id: oid, request_id: d.id, owner: d.owner, state: "reserved", at: t, stored_len, place_id: place.id, reserved_until: t + DROP_PASS_MS });
@@ -665,22 +672,29 @@ export async function createCoordinator(cfg) {
   // folder it sits in, the ticket names that folder's owner as payer (SPEC section 19): the file
   // counts toward the owner's storage and bill, at a place that knows payers ("payer-ticket").
   // bytes: the file's size, so a folder owner's full storage refuses it here already.
+  // Who pays for a file this person adds to a folder: null when the folder is their own.
+  function folderPayer(tip, folderId) {
+    const f = typeof folderId === "string" && RES_ID_RE.test(folderId) ? repo.resources.get("folder", folderId) : null;
+    if (!f || !canRead(f, tip)) throw HTTPError(404, "Unknown folder.");
+    if (ownerOf(f) === tip) return null;
+    const root = rootIdOf(f);
+    if (!root || !folderEditor(tip, root)) throw HTTPError(403, "You cannot add files to this folder.");
+    return { payer: ownerOf(f), root };
+  }
   async function issueTicket(owner, object_id, place_id, { folderId = null, bytes = null } = {}) {
     if (typeof object_id !== "string" || !OBJ_ID_RE_STRICT.test(object_id)) throw HTTPError(400, "Bad object id.");
     if (!places.get(place_id)) throw HTTPError(400, "Unknown place.");
     notErasing(owner);
     let payer = null, payerRoot = null, reserve = null;
     if (folderId != null) {
-      const f = typeof folderId === "string" && RES_ID_RE.test(folderId) ? repo.resources.get("folder", folderId) : null;
-      if (!f || !canRead(f, owner)) throw HTTPError(404, "Unknown folder.");
-      if (ownerOf(f) !== owner) {
-        const root = rootIdOf(f);
-        if (!root || !folderEditor(owner, root)) throw HTTPError(403, "You cannot add files to this folder.");
+      const pays = folderPayer(owner, folderId);
+      if (pays) {
         if (!Number.isSafeInteger(bytes) || bytes < 0) throw HTTPError(400, "Say how large the file is (bytes) to add it to a shared folder.");
-        payer = ownerOf(f); payerRoot = root; reserve = placeCharge(bytes);
+        payer = pays.payer; payerRoot = pays.root; reserve = placeCharge(bytes);
         if (!(await placesAccept({ copies: [{ place_id, state: "healthy" }] }, "payer-ticket"))) throw HTTPError(409, "This storage place cannot keep files for a shared folder's owner yet. Upload to another place.");
       }
     }
+    if (!nodeTakes(places.get(place_id), payer ?? owner)) throw HTTPError(403, "This storage is for one organization, its team and the guests it lets in.");
     if (!payer && billing.isHeld(owner)) throw HTTPError(403, "This vault is read-only while its storage bill is unpaid. Files still open, download and delete.");
     if (payer && erasure.waiting(payer)) throw HTTPError(403, NO_ROOM);
     // One payer's tickets are checked and reserved one at a time, so parallel requests cannot
@@ -798,7 +812,7 @@ export async function createCoordinator(cfg) {
     const picked = [];
     // A file billed to someone other than its creator goes only to places that know payers.
     const billedElse = !!(o.payer || o.payer_pending);
-    for (const p of choosePlaces(o, places.size)) { if (picked.length >= need) break; if (await placeTakes(p, o.owner) && (!billedElse || (await placesAccept({ copies: [{ place_id: p.id, state: "healthy" }] }, "payer-ticket")))) picked.push(p); }
+    for (const p of choosePlaces(o, places.size)) { if (picked.length >= need) break; if (await placeTakes(p, o.owner, billedTo(o)) && (!billedElse || (await placesAccept({ copies: [{ place_id: p.id, state: "healthy" }] }, "payer-ticket")))) picked.push(p); }
     for (const dst of picked) {
       let slot;
       try { slot = nextSlot(o); } catch { o.events.push({ at: now(), what: "every copy slot is used; no more repairs for this file" }); break; }
@@ -879,7 +893,7 @@ export async function createCoordinator(cfg) {
   // The id a file is billed under in the ledger: its object id (one add and one remove).
   function billId(o) { return o.object_id; }
   const GROWING_OPS = ["share", "add-owner", "team-lock", "ctid"];
-  const billing = await createBilling({ dir, now, signer: () => signer, log, cfg: { beforeSend: (t) => expireDueBefore(t), usage: cfg.usage, billingPubs: cfg.billingPubs ?? (cfg.billingPub ? [cfg.billingPub] : []), closedTestBytes: cfg.closedTestBytes, paidSafetyCapBytes: cfg.paidSafetyCapBytes, signedCapMaxBytes: cfg.signedCapMaxBytes, fetch: cfg.fetch } });
+  const billing = await createBilling({ dir, now, signer: () => signer, log, cfg: { beforeSend: (t) => expireDueBefore(t), usage: cfg.usage, billingPubs: cfg.billingPubs ?? (cfg.billingPub ? [cfg.billingPub] : []), closedTestBytes: cfg.closedTestBytes, paidSafetyCapBytes: cfg.paidSafetyCapBytes, signedCapMaxBytes: cfg.signedCapMaxBytes, allowanceTtlMs: cfg.allowanceTtlMs, fetch: cfg.fetch } });
   // A file counts once, at its plaintext size, from the earliest time a place saw it complete.
   async function noteAdd(o, rb, storedAt, source) {
     if (!rb || !Number.isSafeInteger(rb.stored_len) || !Number.isSafeInteger(rb.n)) return;
@@ -923,21 +937,40 @@ export async function createCoordinator(cfg) {
     o.tombstone_pending = out.filter((r) => !r.ok).map((r) => r.place_id); await save(o);
     return out;
   }
-  const allowanceFor = (tip) => ALLOW.sign(billing.allowanceStatement(tip), signer.sk);
-  // Allowance statements go to every place when an account's standing changes; places that
-  // missed one get it on the next pass.
-  const allowanceDue = new Set();
+  const allowanceFor = (tip, place = null) => ALLOW.sign(billing.allowanceStatement(tip, place), signer.sk);
+  // Allowance statements go to every place when an account's standing changes; a place that missed
+  // one gets it on a later pass. A place on an organization's node hears only about the accounts
+  // that store there or once did (nodeTold, kept across restarts), so taking someone off always
+  // reaches it, and it never learns who stores on another organization's node. Its statements end
+  // by themselves, so each is renewed once a day.
+  const nodePlaces = [...places.values()].filter((p) => p.node_org != null);
+  const nodeTold = repo.kv.get("node-told", {});
+  const allowanceDue = new Map([...places.keys()].map((id) => [id, new Set()]));
+  const queueAllowance = (tip) => { for (const p of places.values()) if (p.node_org == null || ownNode(p, tip) || nodeTold[p.id]?.[tip] != null) allowanceDue.get(p.id).add(tip); };
+  function queueNodeAccounts(olderThan) {
+    for (const p of nodePlaces) for (const tip of new Set([...billing.nodeAccounts(p.node_org), ...Object.keys(nodeTold[p.id] ?? {})]))
+      if (now() - (nodeTold[p.id]?.[tip] ?? 0) >= olderThan) allowanceDue.get(p.id).add(tip);
+  }
   async function pushAllowances() {
-    if (!allowanceDue.size) return;
-    const list = [...allowanceDue].map(allowanceFor);
-    let ok = true;
-    for (const p of places.values()) { try { await svc.call(p, "POST", "/v1/vault/allowance", { allowances: list }); } catch { ok = false; } }
-    if (ok) allowanceDue.clear();
+    queueNodeAccounts(cfg.nodeRenewMs ?? DAY_MS);
+    await Promise.all([...places.values()].map(async (p) => {
+      const waiting = allowanceDue.get(p.id), due = [...waiting], told = p.node_org != null ? (nodeTold[p.id] ??= {}) : null;
+      for (let i = 0; i < due.length; i += 100) {
+        const tips = due.slice(i, i + 100);
+        tips.forEach((t) => waiting.delete(t));           // a change made while this is on its way counts again
+        // Written down before it is sent: a crash in between must not lose who the node knows.
+        if (told) { for (const t of tips) told[t] ??= 0; repo.kv.put("node-told", nodeTold); }
+        try {
+          await svc.call(p, "POST", "/v1/vault/allowance", { allowances: tips.map((t) => allowanceFor(t, p)) });
+          if (told) { for (const t of tips) told[t] = now(); repo.kv.put("node-told", nodeTold); }
+        } catch { tips.forEach((t) => waiting.add(t)); }
+      }
+    }));
   }
   async function takeStanding(stmt) {
     const r = await billing.acceptStanding(stmt);
     const tip = stmt.body.tip_id;
-    if (r.changed) { allowanceDue.add(tip); await pushAllowances().catch(() => {}); await holdNotices([tip]).catch((e) => log("hold notices", e?.message)); }
+    if (r.changed) { queueAllowance(tip); await pushAllowances().catch(() => {}); await holdNotices([tip]).catch((e) => log("hold notices", e?.message)); }
     return { ok: true, result: r.result, seq: r.seq, allowance: billing.allowanceOf(tip) };
   }
   // Co-owners hear on hold day 1 and day 80 that a file they co-own will be deleted (only this
@@ -1888,6 +1921,12 @@ export async function createCoordinator(cfg) {
           return send(200, { links: repo.links.byObject(oid).map(linkView) });
         }
       }
+      // The places on the node of a shared folder's owner, for an editor about to add a file there.
+      if (req.method === "GET" && url.pathname === "/v1/coord/folder-places") {
+        rateLimit("ticket|" + v.tipId, cfg.ticketsPerMinute ?? 120);
+        const payer = folderPayer(v.tipId, url.searchParams.get("folder_id"))?.payer ?? v.tipId;
+        return send(200, { node_places: nodePlaces.filter((p) => ownNode(p, payer)).map((p) => p.id) });
+      }
       // folder_id (and bytes): an upload into a folder; for an editor of a shared folder the
       // answer also names the payer and carries the payer's allowance for the place.
       if (req.method === "POST" && url.pathname === "/v1/coord/ticket") {
@@ -1965,7 +2004,9 @@ export async function createCoordinator(cfg) {
       }
     } finally { lagRunning = false; }
   }
-  const lagTimer = setInterval(() => { retryLagging().catch(() => {}); }, cfg.lagRetryMs ?? 300000); lagTimer.unref?.();
+  const lagTimer = setInterval(() => { retryLagging().catch(() => {}); pushAllowances().catch(() => {}); }, cfg.lagRetryMs ?? 300000); lagTimer.unref?.();
+  queueNodeAccounts(0);     // at a start, every node hears again about everyone it should know of
+  pushAllowances().catch((e) => log("allowance push", e?.message));
   if (cfg.auditEveryMs) { timer = setInterval(() => auditSample().catch((e) => log("audit error", e)), cfg.auditEveryMs); timer.unref?.(); }
   if (cfg.usage?.url && cfg.usage?.everyMs !== 0) { usageTimer = setInterval(() => billing.pushUsage().catch((e) => log("usage push error", e?.message)), cfg.usage.everyMs ?? 600e3); usageTimer.unref?.(); }
   // A folder change and its billing are two writes: a file a folder item already points at but

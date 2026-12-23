@@ -40,6 +40,7 @@ The node always comes first. Every rule below exists so the vault can be turned 
 7. Node.js is told to keep its heap at about 60% of the memory cap, so it cleans up before it reaches the cap.
 8. The vault also has its own upload brake (`server/brake.js`). It pauses uploads when its disk falls under 10% free, its event loop lags, or its memory passes about 80% of the container's memory cap, which it reads from its own cgroup (about 410 MB at the 512 MB cap). There is no brake setting in `.env`; change `VAULT_PLACE_MEM` and the brake follows. That brake is for the vault's own health. The 30% rule for the node's disk is enforced by `install.sh` and watched by `disk-alert.sh`.
 9. Each place has a storage budget (`VAULT_PLACE_BUDGET_BYTES`, and `VAULT_COPY2_PLACE_BUDGET_BYTES` for copy 2). Past it the place refuses new files and new copies, and the audit service puts them elsewhere; changes and deletions always work. For a place on the local disk `install.sh` sets it once to `VAULT_DISK_BUDGET`; when you change the disk budget later, change this one too. For a place on S3 or Azure it must be set, and it counts what the place keeps in the bucket. The place's health check shows `storage.used_bytes` and `storage.budget_bytes`.
+10. A place can start small and grow with use. Set `VAULT_PLACE_BUDGET_START_BYTES` (for example 50000000000, which is 50 GB). When the files would fill 80% of the current budget it doubles, up to `VAULT_PLACE_BUDGET_BYTES`, before any upload is refused. Each step is one line in the log ("storage budget grew") and the health check shows it as `storage.budget_now_bytes`. On S3 and Azure nothing is bought ahead in either case, because a bucket is billed by what is in it.
 
 Change any cap in `.env`, then run `./install.sh` again.
 
@@ -98,6 +99,16 @@ Step 7. For HTTPS, copy `cloudflared/tunnel.env.example` to `cloudflared/tunnel.
 Step 8. Copy 2, when wanted. Set the `VAULT_COPY2_*` values (its own place id, the cool tier, its budget), list its place id in `places.json`, then run `./switch-copy2.sh on`. It starts the container, waits for health, then tells the audit service: copy 2's place leaves standby and copy 1's files want their second copy again, which the audit service makes at its repair rate. `./switch-copy2.sh off` asks the audit service first (copy 2's place goes on standby and copy 1's files stop wanting a second copy), and stops the container only when the audit service took it. Without `VAULT_OPS_URL` and `VAULT_OPS_TOKEN` only the container is switched, and the script says what to ask the audit operator.
 
 Step 9. Run `./preflight.sh` and keep the output with the change record.
+
+## A place on an organization's own node
+
+An organization with a managed node can have its vault storage on that node. Install the place as above, with these differences.
+
+1. Set `VAULT_NODE_ORG` to the organization's TIP-ID. The place then keeps files only for the organization, its team and the guests it lets in. The organization chooses its guests in its vault, VP signs who stores there, and the audit service passes that on, so there is no list to keep on this machine.
+2. Give it a bucket of its own, `VAULT_PLACE_BUDGET_BYTES` a little above what the contract includes (files are padded, so 5% more), and `VAULT_PLACE_BUDGET_START_BYTES=50000000000`.
+3. In the audit service's `places.json`, add the place with `"node_org"` set to the same TIP-ID. Other accounts are never sent there.
+4. In VP's vault settings (`TIP_VAULT_CONFIG`), add the place with the same `node_org` and `"restricted": true`. The vault page shows it only to people who store there.
+5. Upgrade the audit service and VP before the first such place goes in. An older audit service does not pass the organization on, and the place then refuses everyone.
 
 ## Upgrade
 
