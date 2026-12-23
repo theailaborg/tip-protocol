@@ -48,7 +48,11 @@ const sizes = process.env.DET_NODES ? process.env.DET_NODES.split(",").map(Numbe
 const out = process.env.DET_SWEEP_OUT || null;
 
 const cases = [];
-for (const name of names) for (const n of sizes) for (let s = from; s <= to; s++) cases.push([name, n, s]);
+for (const name of names) for (const n of sizes) for (let s = from; s <= to; s++) {
+  // Three nodes leave a two-member committee: both seal every round, so no leader can be left out.
+  if (name === "rotation_stall" && n < 4) continue;
+  cases.push([name, n, s]);
+}
 // A far node in a 3-node committee: these seeds lost its records when its
 // unreachable certificates waited for the 30-round requeue (not in a sweep
 // that names its scenarios or node counts).
