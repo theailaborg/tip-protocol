@@ -232,13 +232,16 @@ export async function createCoordinator(cfg) {
   function* allPages(limit = 1000) { yield* repo.objects.pages(limit); }
 
   // ---------- placement
+  // A place whose copy was lost because the file is gone there can hold it again; a place that
+  // answered with wrong bytes cannot.
+  const goneAt = (o, id) => o.copies.find((c) => c.place_id === id && c.state === "lost" && c.gone);
   function choosePlaces(o, count) {
-    const used = new Set(o.copies.map((c) => c.place_id));
+    const used = new Set(o.copies.filter((c) => !(c.state === "lost" && c.gone)).map((c) => c.place_id));
     const regions = new Set(o.copies.filter((c) => c.state !== "lost").map((c) => places.get(c.place_id)?.region));
     const domains = new Set(o.copies.filter((c) => c.state !== "lost").map((c) => places.get(c.place_id)?.domain));
     const ok = [...places.values()].filter((p) => !used.has(p.id) && p.accepting !== false && !standby(p) && nodeTakes(p, billedTo(o)) && (!o.residency || o.residency.includes(p.region)));
-    // The organization's own node first, then a new domain, a new region, then anything allowed.
-    ok.sort((a, b) => (ownNode(b, billedTo(o)) - ownNode(a, billedTo(o))) || (domains.has(a.domain) - domains.has(b.domain)) || (regions.has(a.region) - regions.has(b.region)) || a.id.localeCompare(b.id));
+    // The organization's own node first, then a place that never lost this file, a new domain, a new region, then anything allowed.
+    ok.sort((a, b) => (ownNode(b, billedTo(o)) - ownNode(a, billedTo(o))) || (!!goneAt(o, a.id) - !!goneAt(o, b.id)) || (domains.has(a.domain) - domains.has(b.domain)) || (regions.has(a.region) - regions.has(b.region)) || a.id.localeCompare(b.id));
     const out = [];
     for (const p of ok) { if (out.length >= count) break; out.push(p); domains.add(p.domain); regions.add(p.region); }
     return out;
@@ -798,6 +801,22 @@ export async function createCoordinator(cfg) {
     return o;
   }
 
+  const NO_PLACE = "no other place can take a copy of this file";
+  // Before a new copy is made, the places whose copy was lost are asked once more. A place that was
+  // only unreachable still has the file: its copy counts again, after the changes it missed.
+  async function askLost(o) {
+    let back = false;
+    for (const c of o.copies.filter((x) => x.state === "lost")) {
+      if (!places.has(c.place_id) || !takeRequest(c.place_id)) continue;
+      const r = await auditOne(o, c, `${now()}|lost|${o.object_id}|${c.place_id}`);
+      if (r.deleted) return;
+      c.last_audit = now();
+      if (r.ok) { c.state = "healthy"; c.misses = 0; c.last_ok = now(); delete c.first_miss; delete c.gone; back = true; o.events.push({ at: now(), what: `${c.place_id} healthy: it has the file again` }); }
+      else if (!!r.gone !== !!c.gone) { if (r.gone) c.gone = true; else delete c.gone; }
+    }
+    await save(o);
+    if (back && o.state && o.copies.some((c) => c.state !== "lost" && (c.seq ?? 0) < o.state.seq)) await pushChanges(o);
+  }
   async function fill(o, budget = null) {
     if (o.tombstoned) return o;
     const live = o.copies.filter((c) => c.state !== "lost");
@@ -813,14 +832,18 @@ export async function createCoordinator(cfg) {
     // A file billed to someone other than its creator goes only to places that know payers.
     const billedElse = !!(o.payer || o.payer_pending);
     for (const p of choosePlaces(o, places.size)) { if (picked.length >= need) break; if (await placeTakes(p, o.owner, billedTo(o)) && (!billedElse || (await placesAccept({ copies: [{ place_id: p.id, state: "healthy" }] }, "payer-ticket")))) picked.push(p); }
+    // Said once, until a place is found again: a file must not sit on too few copies unnoticed.
+    if (picked.length < need) { if (!o.no_place) { o.no_place = now(); o.events.push({ at: now(), what: NO_PLACE }); await save(o); log("vault repair", NO_PLACE, o.object_id); } }
+    else if (o.no_place) delete o.no_place;
     for (const dst of picked) {
-      let slot;
-      try { slot = nextSlot(o); } catch { o.events.push({ at: now(), what: "every copy slot is used; no more repairs for this file" }); break; }
+      let slot; const old = goneAt(o, dst.id);      // the new copy takes the lost one's slot and record
+      try { slot = old ? old.slot : nextSlot(o); } catch { o.events.push({ at: now(), what: "every copy slot is used; no more repairs for this file" }); break; }
       try {
         // The budget is taken before the copy starts, so passes working in parallel share it.
         if (budget) { if (budget.copies <= 0 || budget.bytes <= 0) { o.repair_waiting = o.repair_waiting ?? now(); break; } budget.copies--; budget.bytes -= (source.n_blocks ?? 1) * 65536; }
         const r = await copy(o, source, dst, slot);
         const c = { place_id: dst.id, slot, state: "healthy", misses: 0, last_ok: now(), last_audit: now(), ...r }; c.signed = signRoot(o, c);
+        if (old) o.copies = o.copies.filter((x) => x !== old);
         o.copies.push(c); o.events.push({ at: now(), what: `copied to ${dst.id}` }); delete o.repair_waiting;
       } catch (e) {
         if (e.status === 410 && o.tombstoned) { o.events.push({ at: now(), what: "deleted by owner, repair stopped" }); await save(o); break; }
@@ -1185,12 +1208,13 @@ export async function createCoordinator(cfg) {
           for (const { place_id, slot, r } of results) {
             const c = o.copies.find((x) => x.place_id === place_id && x.slot === slot); if (!c) continue;
             c.last_audit = now();
-            if (r.ok) { c.state = "healthy"; c.misses = 0; c.last_ok = now(); delete c.first_miss; }
+            if (r.ok) { c.state = "healthy"; c.misses = 0; c.last_ok = now(); delete c.first_miss; delete c.gone; }
             else {
               // How long a copy has been failing counts from its first failed audit, not from its
               // last good one, since a sampled copy may not have been asked for weeks.
               c.misses = (c.misses ?? 0) + 1; c.last_why = r.why; c.first_miss = c.first_miss ?? now();
               const age = now() - c.first_miss;
+              if (r.gone) c.gone = true; else delete c.gone;
               c.state = r.gone || c.misses >= 3 ? "lost" : (c.misses >= 2 || age > 72 * 3600e3) ? "suspect" : "late";
               o.events.push({ at: now(), what: `${c.place_id} ${c.state}: ${r.why}` });
             }
@@ -1204,7 +1228,13 @@ export async function createCoordinator(cfg) {
       // The operations switch is read here too: copy 2 off keeps one place (where its backup
       // qualifies), copy 2 back on re-copies missing files at the repair rate limit.
       if (!o.tombstoned) { const w = wantNow(o); if (w !== o.want) { o.events.push({ at: now(), what: `copies wanted now ${w}` }); o.want = w; await save(o); } }
-      if (!o.tombstoned && o.copies.filter((c) => c.state !== "lost").length < o.want) await fill(o, budget);
+      const short = () => !o.tombstoned && o.copies.filter((c) => c.state !== "lost").length < o.want;
+      if (short() && o.copies.some((c) => c.state === "lost")) {
+        const release = await lockFile(id);
+        try { o = await load(id); if (o && short()) await askLost(o); } finally { release(); }
+        if (!o) return;
+      }
+      if (short()) await fill(o, budget);
     });
     // After the files, so today's deletions count today (SPEC section 24).
     await erasure.run().catch((e) => log("vault erasures", e?.message));
