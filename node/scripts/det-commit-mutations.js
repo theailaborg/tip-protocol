@@ -43,6 +43,7 @@ const UNIT = [
   "tests/consensus/commit-round-boundary",
   "tests/consensus/deterministic-commit-binding",
   "tests/sync/snapshot-anchor-time",
+  "tests/consensus/commit-handler-committee-rotation",
 ];
 const SCEN = "tests/consensus/deterministic-commit-scenarios";
 const MIXED = "tests/consensus/deterministic-commit-versions";
@@ -51,6 +52,8 @@ const B = "node/src/consensus/bullshark.js";
 const N = "node/src/consensus/narwhal.js";
 const D = "node/src/consensus/deterministic-commit.js";
 const CE = "node/src/consensus/certificate.js";
+const SD = "node/src/consensus/shadow-decide.js";
+const CH = "node/src/consensus/commit-handler.js";
 
 // [id, description, file, find, replace, extra suites]
 const MUTATIONS = [
@@ -181,6 +184,20 @@ const MUTATIONS = [
   ["unreachable-budget-3", "3 requeues per tx after unreachable certificates", N, "const UNREACHABLE_REQUEUE_MAX_ATTEMPTS = 64;", "const UNREACHABLE_REQUEUE_MAX_ATTEMPTS = 3;"],
   ["unreachable-settled", "settled txs are requeued too", N,
     "    const open = entry.txs.filter(t => t && t.tx_id && !_txSettled(t.tx_id));\n    _metrics.sealed_certs_unreachable++;", "    const open = entry.txs.filter(t => t && t.tx_id);\n    _metrics.sealed_certs_unreachable++;"],
+  // A committee change no wave before its effective round can commit.
+  ["void-off", "the rule waits for ever on such a change", B,
+    "        if (tx.tx_id && _detDecider && _detDecider.noDirectCommitBefore(eff)) { voided.add(tx.tx_id); continue; }\n", ""],
+  ["void-unproven", "a change is refused while a wave before it could still commit", B,
+    "_detDecider && _detDecider.noDirectCommitBefore(eff)) { voided", "_detDecider) { voided"],
+  ["void-missing-not-counted", "a member with no certificate at the vote round is not a possible vote", SD,
+    "if (!c || (anchor ? ph.includes(anchor.hash) : ph.some(h => !getCertificate(h)))) possible++;",
+    "if (c && (anchor ? ph.includes(anchor.hash) : ph.some(h => !getCertificate(h)))) possible++;"],
+  ["void-unknown-parent", "an anchor not held: a certificate naming an unknown parent is not a possible vote", SD,
+    "(anchor ? ph.includes(anchor.hash) : ph.some(h => !getCertificate(h)))", "(anchor ? ph.includes(anchor.hash) : false)"],
+  ["void-not-refused", "the commit handler applies a change the rule decided past", CH,
+    "if (tx.tx_type === TX_TYPES.COMMITTEE_ROTATION && voidRotations.has(tx.tx_id)) {", "if (false) {"],
+  ["void-not-passed", "bullshark does not hand the refused changes to the commit handler", B,
+    "onOrderedTxs(orderedTxs, voteRound, certTs, { voidRotations: voids.map(t => t.tx_id) })", "onOrderedTxs(orderedTxs, voteRound, certTs, { voidRotations: [] })"],
 ];
 
 function jest(suites, env = {}) {
