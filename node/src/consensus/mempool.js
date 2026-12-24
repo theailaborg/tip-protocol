@@ -24,6 +24,7 @@ const { nowMs } = require("../../../shared/time");
 const { CONSENSUS } = require("../../../shared/protocol-constants");
 const { TX_REJECTION_REASON } = require("../../../shared/constants");
 const { createRejectionSink } = require("./tx-rejection-sink");
+const { valueProblem } = require("../lib/record-shape");
 const { getLogger } = require("../logger");
 
 const log = getLogger("tip.mempool");
@@ -118,6 +119,13 @@ function createMempool(dag, options = {}) {
       return { added: false, reason: "persistence_backpressure" };
     }
 
+    const problem = valueProblem(tx);
+    if (problem) {
+      _counters.rejected_total++;
+      log.warn(`Rejecting tx ${tx.tx_id}: ${problem}`);
+      return { added: false, reason: TX_REJECTION_REASON.MEMPOOL_RECORD_SHAPE };
+    }
+
     // Over-budget tx can never ride a valid cert; admitting it would
     // head-of-line block drain forever (drain always takes the first tx).
     const txBytes = Buffer.byteLength(JSON.stringify(tx));
@@ -143,13 +151,29 @@ function createMempool(dag, options = {}) {
     return { added: true };
   }
 
+  function _setAside(txId, tx, problem) {
+    _pending.delete(txId);
+    _counters.rejected_total++;
+    log.warn(`Taking tx ${txId} out of the mempool: ${problem}`);
+    // Without its body, which may be what cannot be stored.
+    _persistRejection({ tx_id: txId, tx_type: tx.tx_type }, TX_REJECTION_REASON.MEMPOOL_RECORD_SHAPE, problem);
+    if (dag && typeof dag.deleteMempoolTxs === "function") {
+      try { dag.deleteMempoolTxs([txId]); } catch (err) {
+        log.warn(`Mempool disk cleanup failed: ${err.message}`);
+      }
+    }
+  }
+
   /**
    * Drain up to `limit` txs from the mempool for certificate creation.
    * Removes drained txs from memory and disk. Evicts stale txs first.
    * @param {number} limit  Max txs to drain
    * @param {(txs: Array<Object>) => void} [store]  Called with the drained txs
    *   while they are still on disk: a caller that stores them again does it
-   *   here, so a process that dies in between leaves them in one place at least
+   *   here, so a process that dies in between leaves them in one place at least.
+   *   If it throws, they stay in the mempool, in their order.
+   * @param {(tx: Object) => string|null} [problemOf]  A tx it names a problem
+   *   for could not be in a batch that peers accept: it is taken out for good
    * @returns {Array<Object>}  The drained txs
    */
   // 85% of the cert cap: headroom for 2f+1 acks + parent refs + framing
@@ -158,7 +182,7 @@ function createMempool(dag, options = {}) {
   // peers reject the cert, stalling consensus (live halt, 2026-07-04).
   const _batchByteBudget = () => Math.floor(CONSENSUS.CERTIFICATE_MAX_BYTES * 0.85);
 
-  function drain(limit = CONSENSUS.MAX_TXS_PER_CERTIFICATE, store = null) {
+  function drain(limit = CONSENSUS.MAX_TXS_PER_CERTIFICATE, store = null, problemOf = valueProblem) {
     _evictStale();
 
     const byteBudget = _batchByteBudget();
@@ -179,14 +203,17 @@ function createMempool(dag, options = {}) {
     // No owner-chain: the cert DAG is the order. Drain in insertion order up to
     // the count + byte budget; consensus fixes the final ordering.
     for (const [txId, entry] of _pending) {
+      if (drained.length >= limit) break;
+      const problem = problemOf(entry.tx);
+      if (problem) { _setAside(txId, entry.tx, problem); continue; }
       if (!_take(txId, entry)) break;
     }
+
+    if (store && drained.length > 0) store(drained);
 
     // Remove from memory
     for (const id of drainedIds) _pending.delete(id);
     _counters.drained_total += drained.length;
-
-    if (store && drained.length > 0) store(drained);
 
     // Remove from disk
     if (drainedIds.length > 0 && dag && typeof dag.deleteMempoolTxs === "function") {

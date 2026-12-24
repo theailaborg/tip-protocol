@@ -38,6 +38,7 @@ const {
   createCertificate,
   computeQuorum, bftHaltThreshold,
   parentsBoundAt,
+  recordProblem,
 } = require("./certificate");
 const {
   serializeBatch, deserializeBatch,
@@ -45,7 +46,7 @@ const {
 } = require("./certificate-codec");
 const { encode, decode, bytesToHex, hexToBytes } = require("../network/proto");
 const { createCertGate } = require("./cert-gate");
-const { activeAtRound } = require("./deterministic-commit");
+const { activeAtRound, recordsBoundAtRound } = require("./deterministic-commit");
 const { quorumSize } = require("../../../shared/quorum");
 const { parentQuorumRefusal, hasParentQuorum: _parentsHoldQuorum } = require("./parent-quorum");
 const { getLogger } = require("../logger");
@@ -241,6 +242,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // get quorum on its own batches (lagging, partitioned, or under-
     // weighted in committee).
     my_batches_orphaned: 0,
+    batch_cuts_failed: 0,
 
     // Every round where our own batch failed to certify, empty or not.
     // my_batches_orphaned deliberately ignores empty batches, which makes a
@@ -436,7 +438,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // Try certificate immediately (works in single-node mode where quorum=1)
     // In single-node, this will create cert + advance round synchronously.
     const roundBeforeTry = _currentRound;
-    _produceBatch();
+    // Whatever fails in here, the round timer below is set.
+    try { _produceBatch(); } catch (err) { log.error(`Round ${_currentRound}: could not produce a batch: ${err.message}`); }
 
     // Only set the timeout if the round hasn't already advanced.
     // In single-node, _tryCreateCertificate → _tryAdvanceRound fires synchronously,
@@ -569,8 +572,17 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       else if (txs.length > 0) _keepOwnBatch({ round: _currentRound, txs });
       return b;
     };
+    // Txs no batch could be cut from stay in the mempool, and the round goes on
+    // with an empty batch.
     let batch = null;
-    mempool.drain(Math.min(CONSENSUS.MAX_TXS_PER_CERTIFICATE || BATCH_TX_SOFT_CAP, BATCH_TX_SOFT_CAP), (taken) => { batch = cut(taken); });
+    try {
+      mempool.drain(Math.min(CONSENSUS.MAX_TXS_PER_CERTIFICATE || BATCH_TX_SOFT_CAP, BATCH_TX_SOFT_CAP), (taken) => { batch = cut(taken); },
+        recordsBoundAtRound(_currentRound) ? recordProblem : undefined);
+    } catch (err) {
+      batch = null;
+      _metrics.batch_cuts_failed++;
+      log.error(`Round ${_currentRound}: no batch could be made from the mempool's records: ${err.message}`);
+    }
     if (!batch) batch = cut([]);
     return _sendOwnBatch(batch, false);
   }
