@@ -589,7 +589,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       // round certificate is not here yet: a parent set fixed without it
       // would leave its certificate out for good. Each such certificate that
       // arrives re-runs this; the wait runs out after PARENT_WAIT_MS.
-      if (_parentWaitRound !== _currentRound && _waitForLateParents(parents)) return false;
+      // A round that has its quorum already is decided without it: no wait.
+      if (_parentWaitRound !== _currentRound && _roundQuorumCount() < _getQuorum() && _waitForLateParents(parents)) return false;
       parentHashes = parents.map(c => c.hash);
     }
 
@@ -2332,11 +2333,10 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
 
     const quorum = _getQuorum();
     if (_roundQuorumCount() < quorum) return;
-    if (_parentWaitTimer && !_myBatch) {
-      // The round is decided: a longer wait for a late parent would only leave this node without a batch in it.
+    if (!_myBatch && parentsBoundAt(_currentRound)) {
+      // The round is decided: a longer pause, or a wait for a late parent, would only leave this node without a batch in it.
       const round = _currentRound;
-      clearTimeout(_parentWaitTimer);
-      _parentWaitTimer = null;
+      if (_parentWaitTimer) { clearTimeout(_parentWaitTimer); _parentWaitTimer = null; }
       _parentWaitRound = round;
       _tryProduceBatch();
       if (_currentRound !== round) return;   // that sealed it and advanced
