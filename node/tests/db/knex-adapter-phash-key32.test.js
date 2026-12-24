@@ -43,7 +43,7 @@ describe("phash_key32 on the Knex adapter", () => {
     a.savePhashCodes([code("OH-b", 0, 90, "cd".repeat(32))]);
     await settle(a);
     expect(exit).not.toHaveBeenCalled();
-    expect(warns.some((w) => /phash_key32 write failed/.test(w))).toBe(true);
+    expect(warns.some((w) => /phash_key32 write skipped/.test(w))).toBe(true);
     expect((await a.knex("phash_code").count({ n: "*" }))[0].n).toBe(1);
     exit.mockRestore();
   });

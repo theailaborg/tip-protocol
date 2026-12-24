@@ -132,9 +132,10 @@ async function rebuild(dag, scheme, { resume = null, isStopped = () => false } =
     st.bands += bands.length;
     const last = rows[rows.length - 1];
     st.after = [last.ctid, last.component_idx];
-    _save(dag, scheme, st);
     // Drain the write queue each batch: a backlog past the persistence guard fail-stops the node.
+    // The place reached is saved after the bands, so a stop between the two repeats a batch.
     await dag.flush();
+    _save(dag, scheme, st);
     await _yield();
   }
   const done = { state: STATE.COMPLETE, started_at: st.started_at, built_at: nowMs(), texts: st.texts, bands: st.bands };

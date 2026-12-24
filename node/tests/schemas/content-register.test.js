@@ -631,7 +631,7 @@ describe("perceptual fingerprint — commit + signed-payload strip-rule", () => 
   const zlib = require("zlib");
   const ITEMS = [
     { kind: "image", role: "primary", perceptual: { profile: "cf-image-1", kind: "image", pdq: "ab".repeat(32), quality: 95 } },
-    { kind: "text", role: "caption", perceptual: { profile: TEXT_PROFILE, kind: "text", tier: "char", shingle: "char-5", shingles: 100, minhash: [1, 2, 3] } },
+    { kind: "text", role: "caption", perceptual: { profile: TEXT_PROFILE, kind: "text", tier: "char", shingle: "char-5", shingles: 100, minhash: Array.from({ length: 128 }, (_, i) => i) } },
   ];
   const pack = (items, encoding = "gzip+base64") => {
     const json = JSON.stringify(items);
@@ -659,9 +659,9 @@ describe("perceptual fingerprint — commit + signed-payload strip-rule", () => 
     expect(schema.fingerprintsCommit(pack(ITEMS, "identity"))).toBe(expected);
   });
 
-  test("parseFingerprintItems recovers the ordered items[] (both encodings)", () => {
-    expect(schema.parseFingerprintItems(ENVELOPE)).toEqual(ITEMS);
-    expect(schema.parseFingerprintItems(pack(ITEMS, "identity"))).toEqual(ITEMS);
+  test("openFingerprints recovers the ordered items[] (both encodings)", () => {
+    expect(schema.openFingerprints(ENVELOPE, schema.fingerprintsCommit(ENVELOPE))).toEqual(ITEMS);
+    expect(schema.openFingerprints(pack(ITEMS, "identity"), schema.fingerprintsCommit(ENVELOPE))).toEqual(ITEMS);
   });
 
   test("strip-rule: no fingerprint_commit → field absent from canonical payload", () => {
@@ -739,7 +739,7 @@ describe("perceptual fingerprint — validateRequest envelope gate (throws befor
     const badItems = [{ kind: "hologram", perceptual: { profile: "x", kind: "hologram" } }];
     const env = pack(badItems);
     expectThrowCode(
-      () => schema.validateRequest(base({ fingerprints: env, fingerprint_commit: schema.fingerprintsCommit(env) }), deps),
+      () => schema.openFingerprints(env, schema.fingerprintsCommit(env)),
       "fingerprint_kind_invalid",
     );
   });
@@ -750,19 +750,17 @@ describe("perceptual fingerprint — validateRequest envelope gate (throws befor
     for (const bad of [ok.slice(0, 126), [...ok, 1, 2], [...ok.slice(0, 127), -1], [...ok.slice(0, 127), 2 ** 32], [...ok.slice(0, 127), 1.5], "x"]) {
       const env = pack(text(bad));
       expectThrowCode(
-        () => schema.validateRequest(base({ fingerprints: env, fingerprint_commit: schema.fingerprintsCommit(env) }), deps),
+        () => schema.openFingerprints(env, schema.fingerprintsCommit(env)),
         "fingerprint_text_invalid",
       );
     }
     const env = pack(text(ok));
-    let err;
-    try { schema.validateRequest(base({ fingerprints: env, fingerprint_commit: schema.fingerprintsCommit(env) }), deps); } catch (e) { err = e; }
-    expect(String(err && err.code)).not.toMatch(/^fingerprint/);
+    expect(schema.openFingerprints(env, schema.fingerprintsCommit(env))).toHaveLength(1);
   });
 
   test("commit that doesn't match the envelope → reject", () => {
     expectThrowCode(
-      () => schema.validateRequest(base({ fingerprints: ENV, fingerprint_commit: "b".repeat(64) }), deps),
+      () => schema.openFingerprints(ENV, "b".repeat(64)),
       "fingerprint_commit_mismatch",
     );
   });
@@ -770,13 +768,16 @@ describe("perceptual fingerprint — validateRequest envelope gate (throws befor
   test("reject-tier item is accepted (no profile required) — passes the fingerprint gate", () => {
     const items = [{ kind: "image", role: "primary", perceptual: { kind: "image", tier: "reject", reason: "decode_failed" } }];
     const env = pack(items);
+    expect(schema.openFingerprints(env, schema.fingerprintsCommit(env))).toEqual(items);
+  });
+
+  test("validateRequest never unpacks: contents are not looked at before the signature check", () => {
+    const gunzip = jest.spyOn(require("zlib"), "gunzipSync");
     let err;
-    try {
-      schema.validateRequest(base({ fingerprints: env, fingerprint_commit: schema.fingerprintsCommit(env) }), deps);
-    } catch (e) { err = e; }
-    // It must NOT fail with a fingerprint_* code (it gets past the gate and
-    // trips a later, unrelated check — authors/DAG — which is fine here).
+    try { schema.validateRequest(base({ fingerprints: { ...ENV, data: "not gzip" }, fingerprint_commit: "b".repeat(64) }), deps); } catch (e) { err = e; }
     expect(String(err && err.code)).not.toMatch(/^fingerprint/);
+    expect(gunzip).not.toHaveBeenCalled();
+    gunzip.mockRestore();
   });
 });
 

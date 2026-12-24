@@ -11,27 +11,17 @@ const { initDAG } = require("../../src/dag");
 const { KnexAdapter } = require("../../src/db/knex-adapter");
 const { createRejectionSink } = require("../../src/consensus/tx-rejection-sink");
 const { ingestFingerprint } = require("../../src/perceptual/ingest");
-const { toDb, fromDb, rowToDb, noteText } = require("../../src/lib/db-text");
+const { noteText } = require("../../src/lib/db-text");
 const { log } = require("../../src/logger");
 
 const TIP = "tip://id/US-aabbccdd11223344";
-const ODD = ["cut \ud83d", "\udc00 first", "nul \u0000 inside", "\u0001json:\"x\"", "\u0001json:", "fine \ud83d\ude00"];
+const ODD = ["cut \ud83d", "\udc00 first", "nul \u0000 inside", "\u0001json:\"x\"", "\u0001json:", "fine \ud83d\ude00", "\ud83d".repeat(700)];
 
 describe("db-text", () => {
-  test.each(ODD)("%j comes back as it was, in characters any database holds", (s) => {
-    const stored = toDb(s);
-    expect(/\u0000|\p{Surrogate}/u.test(stored)).toBe(false);
-    expect(fromDb(stored)).toBe(s);
-  });
-  test("ordinary values are left alone", () => {
-    const row = { a: "plain", b: 1, c: null, d: "\ud83d\ude00" };
-    expect(rowToDb(row)).toBe(row);
-    expect(fromDb("\u0001json:not json")).toBe("\u0001json:not json");
-    expect(fromDb("\u0001json:12")).toBe("\u0001json:12");
-  });
   test("notes always fit", () => {
-    expect(noteText("a\u0000b\ud83d", 10)).toBe("a\ufffdb\ufffd");
-    expect(noteText("x".repeat(9) + "\ud83d\ude00", 10)).toBe("x".repeat(9) + "\ufffd");
+    expect(noteText("a\u0000b\ud83d", 10)).toBe("a?b\ufffd");
+    expect(noteText("x".repeat(9) + "\ud83d\ude00", 10)).toBe("x".repeat(9));
+    for (const s of ["\u0000", "\ud83d", "\ud83d\ude00", "\u20ac", "x"]) expect(Buffer.byteLength(noteText(s.repeat(900), 512))).toBeLessThanOrEqual(512);
     expect(noteText({ toString: 1 }, 64)).toBe('{"toString":1}');
     expect(noteText(null, 5)).toBeNull();
   });
@@ -58,12 +48,12 @@ describe.each(["SQLite store", "Knex store"])("%s", (kind) => {
     if (kind === "SQLite store") return initDAG({ dbPath: f });
     const store = new KnexAdapter("better-sqlite3", { dbName: f }, log);
     await store.migrate();
-    store.flushed = () => store._ffChain;
+    store.flushed = () => store.flush();
     return store;
   };
   const settle = async (d) => { if (d.flushed) await d.flushed(); };
 
-  test.each(ODD)("%j has the same value and state root after a restart", async (s) => {
+  test.each(ODD.map((s, i) => [i, s]))("text %i has the same value and state root after a restart", async (_i, s) => {
     const open = opener(file());
     const a = await open();
     rows(a, s);
@@ -78,6 +68,24 @@ describe.each(["SQLite store", "Knex store"])("%s", (kind) => {
   });
 });
 
+describe("SQLite file", () => {
+  test("no value can be taken for an escaped one", async () => {
+    await initCrypto();
+    const f = file();
+    const a = initDAG({ dbPath: f });
+    const markOf = (file) => { const raw = new (require("better-sqlite3"))(file); try { return raw.prepare("SELECT mark FROM text_mark").pluck().get(); } finally { raw.close(); } };
+    const mark = markOf(f);
+    const other = file();
+    initDAG({ dbPath: other }); initDAG({ dbPath: f });
+    expect(markOf(other)).not.toBe(mark);
+    expect(markOf(f)).toBe(mark);
+    rows(a, "\u0001json:\"x\"");   // a file written before this release holds such text as it is
+    const raw = new (require("better-sqlite3"))(f);
+    expect(raw.prepare("SELECT creator_name AS n FROM identities WHERE tip_id=?").get(TIP).n).toBe("\u0001json:\"x\"");
+    raw.close();
+  });
+});
+
 describe("stores agree", () => {
   test("the same rows give the same root in memory, SQLite and Knex", async () => {
     await initCrypto();
@@ -87,12 +95,11 @@ describe("stores agree", () => {
       const knex = new KnexAdapter("better-sqlite3", { dbName: file() }, log);
       await knex.migrate();
       rows(mem, s); rows(lite, s); rows(knex, s);
-      await knex._ffChain;
+      await knex.flush();
       const fresh = (st) => JSON.stringify([...st.iterateCanonicalState()].filter((r) => ["identities", "platform_links", "prescan_reviews"].includes(r.table) && JSON.stringify(r.row).includes(TIP)));
       const base = mem._store || mem;
       expect(fresh(knex.mirror)).toBe(fresh(base));
       expect(fresh(lite._store || lite)).toBe(fresh(base));
-      expect(JSON.stringify([...(lite._store || lite).iterateCanonicalState({ rawTransfer: true })])).not.toContain("\\u0001json:\\\"cut");
       expect(fresh(base)).toContain(JSON.stringify(s).slice(1, -1));
       knex.close();
     }
@@ -116,17 +123,17 @@ describe("a write the database refuses", () => {
   test.each(["perceptual_fingerprint", "phash_code"])("%s: the item is left out, the node runs on", async (table) => {
     await refuse(table);
     await ingestFingerprint(dag, image, { ctid: "tip://c/OH-1", createdAt: 1 });
-    await store._ffChain;
+    await store.flush();
     expect(exit).not.toHaveBeenCalled();
     rows(dag, "after");
-    await store._ffChain;
+    await store.flush();
     expect((await store.knex("platform_links").select("*")).length).toBe(1);
   });
 
   test("a record's own table still stops the node", async () => {
     await refuse("platform_links");
     rows(dag, "x");
-    await store._ffChain;
+    await store.flush();
     expect(exit).toHaveBeenCalledWith(78);
   });
 
@@ -136,14 +143,14 @@ describe("a write the database refuses", () => {
       rows(dag, "kept");
       dag.savePhashCodes([{ ctid: "tip://c/OH-1", component_idx: 0, frame: 0, profile: "p", modality: "image", quality: 80, pdq: image.pdq }]);
     });
-    await store._ffChain;
+    await store.flush();
     expect((await store.knex("platform_links").select("*")).length).toBe(1);
     store.beginBulkInstall();
     dag.savePerceptualFingerprint({ ctid: "tip://c/OH-2", component_idx: 0, modality: "image", profile: "p", pipeline: "{}", quality: 1, fingerprint: "{}", created_at: 1 });
-    await store._ffChain;
+    await store.flush();
     expect((await store.knex("perceptual_fingerprint").select("*")).length).toBe(1);
     store.endBulkInstall();
-    await store._ffChain;
+    await store.flush();
     expect(exit).not.toHaveBeenCalled();
   });
 
@@ -157,7 +164,7 @@ describe("a write the database refuses", () => {
       { tx_id: "revoke2", tx_type: "REVOKE_VOLUNTARY", data: { tip_id: { c: 1 } } },
     ];
     for (const tx of bad) persist(tx, "revalidation_failed", `detail \u0000 ${"d".repeat(5000)}`, { round: 1 });
-    await store._ffChain;
+    await store.flush();
     expect(exit).not.toHaveBeenCalled();
     const saved = await store.knex("tx_rejections").select("*");
     expect(saved.length).toBe(bad.length);
