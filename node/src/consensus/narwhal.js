@@ -448,9 +448,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     if (!_nextRoundTimer || parentsBoundAt(_currentRound)) _tryProduceBatch();
     _attempt("acknowledge its batch", _ackOwnBatch);
     _attempt("seal its batch", _tryCreateCertificate);
-    if (!_attempt("advance", _tryAdvanceRound)) return true;
     let short = true;
-    _attempt("count its certificates", () => { short = _roundQuorumCount() < _getQuorum(); });
+    _attempt("advance", () => { _tryAdvanceRound(); short = _roundQuorumCount() < _getQuorum(); });
     return short;
   }
 
