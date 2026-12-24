@@ -22,6 +22,7 @@ const { createInProcessCluster } = require(path.join(__dirname, "..", "helpers",
 const { historyDigest } = require(path.join(SRC, "consensus", "history-digest"));
 const det = require(path.join(SRC, "consensus", "deterministic-commit"));
 const { thresholds } = require(path.join(SHARED, "quorum"));
+const { DETERMINISTIC_COMMIT_ACTIVATION_ROUND } = require(path.join(SHARED, "constants"));
 
 const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
 // Every node logs every round: keep it out of jest's console buffer (a full
@@ -40,10 +41,14 @@ function rng(seed) {
 }
 
 describe("activation helper", () => {
-  test("off by default, odd round, wave", () => {
+  test("the release round by default, odd round, wave", () => {
     delete process.env[ENV];
-    expect(det.activeAtRound(10 ** 9)).toBe(false);
-    expect(det.activationWave()).toBe(Infinity);
+    const R = DETERMINISTIC_COMMIT_ACTIVATION_ROUND;
+    expect(R % 2).toBe(1);
+    expect(det.activationRound()).toBe(R);
+    expect(det.activationWave()).toBe((R - 1) / 2);
+    expect(det.activeAtRound(R - 1)).toBe(false);
+    expect(det.activeAtRound(R)).toBe(true);
     process.env[ENV] = "20";
     expect(det.activationRound()).toBe(21);
     expect(det.activationWave()).toBe(10);
@@ -51,6 +56,17 @@ describe("activation helper", () => {
     expect(det.activeAtRound(21)).toBe(true);
     process.env[ENV] = "junk";
     expect(det.activationRound()).toBe(det.NEVER);
+  });
+
+  test("a release that leaves the rule off: never active, at any round", () => {
+    delete process.env[ENV];
+    jest.isolateModules(() => {
+      jest.doMock(path.join(SHARED, "constants"), () => ({ ...jest.requireActual(path.join(SHARED, "constants")), DETERMINISTIC_COMMIT_ACTIVATION_ROUND: Number.MAX_SAFE_INTEGER }));
+      const off = require(path.join(SRC, "consensus", "deterministic-commit"));
+      expect(off.activationRound()).toBe(off.NEVER);
+      expect(off.activationWave()).toBe(Infinity);
+      expect(off.activeAtRound(10 ** 12)).toBe(false);
+    });
   });
 
   test("quorum numbers", () => {
@@ -196,14 +212,16 @@ describe("deterministic commit across the activation", () => {
     }
   }, 120000);
 
-  test("before the activation nothing changes (activation never)", async () => {
+  test("before the activation nothing changes (the release round is far ahead)", async () => {
     delete process.env[ENV];
     const cluster = createInProcessCluster({ nodeCount: 4 });
     try {
       const id = cluster.nodes[0].submitTx();
       await cluster.tickRounds(30);
       expect(cluster.nodes.every(n => n.dag.getTx(id)) || cluster.commitHandlerRejections.has(id)).toBe(true);
-      expect(cluster.nodes[0].bullshark.stats().deterministic).toBeNull();
+      const st = cluster.nodes[0].bullshark.stats().deterministic;
+      expect(st.activation_wave).toBe((DETERMINISTIC_COMMIT_ACTIVATION_ROUND - 1) / 2);
+      expect([st.decider, st.last_applied_wave, st.queued]).toEqual([null, -1, 0]);
     } finally {
       cluster.stop();
     }
