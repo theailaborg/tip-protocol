@@ -19,6 +19,7 @@ const SHARED = path.resolve(__dirname, "../../../shared");
 const SRC = path.resolve(__dirname, "../../src");
 const { shake256, canonicalJson, initCrypto, generateMLDSAKeypair, mldsaSign } = require(path.join(SHARED, "crypto"));
 const { CONSENSUS } = require(path.join(SHARED, "protocol-constants"));
+const { nowMs } = require(path.join(SHARED, "time"));
 const { initDAG, MemoryStore } = require(path.join(SRC, "dag"));
 const { createBullshark } = require(path.join(SRC, "consensus", "bullshark"));
 const { createShadowDecider } = require(path.join(SRC, "consensus", "shadow-decide"));
@@ -253,6 +254,15 @@ describe("a decision that waits for a certificate at or below the last committed
     const body = createMetricsService({ dag: new MemoryStore(), config: { nodeId: "n1" }, consensus, network: null }).buildBody();
     return /^tip_bullshark_commit_waiting_seconds(?:\{[^}]*\})? (\S+)$/m.exec(body)?.[1];
   }
+
+  test.each([-3600000, 3600000])("the age is the time waited, also when the wall clock is set by %i ms", (step) => {
+    const { b } = stuck(12);
+    jest.advanceTimersByTime(2000);
+    jest.setSystemTime(nowMs() + step);
+    jest.advanceTimersByTime(2000);
+    expect(b.parkedAnchorGap()).toEqual({ round: 6, ageMs: 4000 });
+    expect(waitingMetric(b)).toBe("4");
+  });
 
   test("reports the gap with its age, and commits on once the certificate is stored", () => {
     const { dag, b, rows, late } = stuck(12);

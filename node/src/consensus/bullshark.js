@@ -297,7 +297,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       if (decided.length > 0) _detWait = null;
       else if (_detWait && !dag.getCertificate(_detWait.hash)) {
         if (_detMissing && _detMissing.round < _detWait.round) _detWait = { ..._detMissing, since: _detWait.since };
-      } else _detWait = _detMissing && { ..._detMissing, since: nowMs() };
+      } else _detWait = _detMissing && { ..._detMissing, since: performance.now() };
       for (const a of decided) _detQueue.push(a);
     } catch (err) {
       log.error(`Deterministic commit: decision at round ${voteRound} failed: ${err.message}`);
@@ -770,7 +770,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       // missingMinRound and parkedAt let the restart back-fill find the gap
       // (parkedAnchorGap); without them a decided anchor waited for the
       // timer's snapshot resync instead of a pull from a peer.
-      _pendingAnchorCommit = { voteRound, anchorCert: leaderCert, missingHashes, timer, missingMinRound, parkedAt: nowMs(), det: true };
+      _pendingAnchorCommit = { voteRound, anchorCert: leaderCert, missingHashes, timer, missingMinRound, parkedAt: performance.now(), det: true };
       return "parked";
     }
     if (missingHashes.size > 0 && !_pendingAnchorCommit && !force) {
@@ -809,7 +809,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
           }
         }
       }, DEFER_MS);
-      _pendingAnchorCommit = { voteRound, anchorCert: leaderCert, missingHashes, timer, missingMinRound, parkedAt: nowMs() };
+      _pendingAnchorCommit = { voteRound, anchorCert: leaderCert, missingHashes, timer, missingMinRound, parkedAt: performance.now() };
       return;
     }
 
@@ -1613,12 +1613,13 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
    * The gap the commit waits on, a parked anchor's or that of a decision not yet made:
    * { round, ageMs } (lowest round a missing parent can be at), or null.
    */
+  // Ages use the monotonic clock: a wall clock set back must not put off the pull or hide the wait.
   function parkedAnchorGap() {
     if (!_pendingAnchorCommit && _detWait && !dag.getCertificate(_detWait.hash)) {
-      return { round: _detWait.round, ageMs: nowMs() - _detWait.since };
+      return { round: _detWait.round, ageMs: performance.now() - _detWait.since };
     }
     if (!_pendingAnchorCommit || !Number.isFinite(_pendingAnchorCommit.missingMinRound)) return null;
-    return { round: _pendingAnchorCommit.missingMinRound, ageMs: nowMs() - (_pendingAnchorCommit.parkedAt || nowMs()) };
+    return { round: _pendingAnchorCommit.missingMinRound, ageMs: performance.now() - _pendingAnchorCommit.parkedAt };
   }
 
   function onCertSaved(certHash) {

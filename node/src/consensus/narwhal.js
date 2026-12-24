@@ -1322,7 +1322,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     }
     _batchesAwaitingParents.set(key, {
       round: batch.round, author: batch.author_node_id, hash: batch.hash, data, missing: new Set(missing),
-      parkedAt: prior ? prior.parkedAt : nowMs(),
+      parkedAt: prior ? prior.parkedAt : performance.now(),   // monotonic: a wall clock set back must not put off the back-fill
     });
     if (!prior) _metrics.batches_parked_parents++;
     log.debug(`Round ${_currentRound}: holding batch from ${batch.author_node_id} round ${batch.round}: waiting on ${missing.length} parent(s)`);
@@ -1954,7 +1954,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
    */
   function _parkPendingCert(cert, missingParents) {
     const missingSet = new Set(missingParents);
-    _pendingCerts.set(cert.hash, { cert, missing: missingSet, parkedAt: nowMs() });
+    _pendingCerts.set(cert.hash, { cert, missing: missingSet, parkedAt: performance.now() });
     for (const parentHash of missingSet) {
       if (!_pendingByParent.has(parentHash)) _pendingByParent.set(parentHash, new Set());
       _pendingByParent.get(parentHash).add(cert.hash);
@@ -2036,14 +2036,14 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   /** Oldest parked certificate: { round, ageMs } of the lowest round, or null. */
   function oldestPendingCert() {
     let best = null;
-    const now = nowMs();
+    const now = performance.now();
     for (const { cert, parkedAt } of _pendingCerts.values()) {
-      if (!best || cert.round < best.round) best = { round: cert.round, ageMs: now - (parkedAt || now) };
+      if (!best || cert.round < best.round) best = { round: cert.round, ageMs: now - parkedAt };
     }
     // A batch held for its parents waits on round - 1 certificates in the same
     // way, so the back-fill fetches them (one bounded catch-up pull a pass).
     for (const e of _batchesAwaitingParents.values()) {
-      if (!best || e.round < best.round) best = { round: e.round, ageMs: now - (e.parkedAt || now) };
+      if (!best || e.round < best.round) best = { round: e.round, ageMs: now - e.parkedAt };
     }
     return best;
   }

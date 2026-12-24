@@ -1371,6 +1371,8 @@ const KEY_ROTATION_MAX_LEAD_MS = 24 * 60 * 60 * 1000;
 // below the gap (the catch-up sync request), checked every BACKFILL_INTERVAL_MS.
 const BACKFILL_AFTER_MS = 3000;
 const BACKFILL_INTERVAL_MS = 5000;
+// A pull still open after this long no longer keeps the back-fill from asking another peer.
+const BACKFILL_SLOW_MS = 30000;
 // Deterministic commit (Phase 1): from this DAG round (a propose round) every
 // node commits anchors by the same rule from the certificates alone (direct
 // commit at V votes, earlier anchors through paths, oldest first), seals only
@@ -1478,6 +1480,7 @@ module.exports = {
   SCORE_CAUSE_CHECK_ACTIVATION_MS,
   BACKFILL_AFTER_MS,
   BACKFILL_INTERVAL_MS,
+  BACKFILL_SLOW_MS,
   DETERMINISTIC_COMMIT_ACTIVATION_ROUND,
   BATCH_TIME_MAX_AHEAD_MS,
   ENDPOINT_ANNOUNCE_RETRY_FIRST_MS,
