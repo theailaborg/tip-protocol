@@ -310,7 +310,13 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
     let over = false;
     let timer;
     const abort = new AbortController();
-    const close = () => { try { if (stream) stream.close(); } catch { /* ignore */ } };
+    let whole = false;
+    // A plain close never tells the sender to stop; the reset does.
+    const close = () => {
+      if (!stream) return;
+      if (!whole) return _abortStream(stream, new Error("certificate request ended"));
+      try { stream.close(); } catch { /* ignore */ }
+    };
     const read = async () => {
       stream = await network.openStream(peerId, SYNC_PROTOCOL, { signal: abort.signal });
       if (over) return close();
@@ -324,6 +330,7 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
         if (total > FETCH_MAX_BYTES) throw new Error(`answer exceeds ${FETCH_MAX_BYTES} bytes`);
         chunks.push(c);
       }
+      whole = true;
       return parseLengthPrefixedFrames(Buffer.concat(chunks), Math.min(hashes.length, FETCH_MAX_HASHES) + 2).slice(1, -1);
     };
     const reading = read();
