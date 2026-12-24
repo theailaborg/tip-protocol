@@ -257,7 +257,9 @@ const SCHEMA = {
 };
 
 // ─── Layer 1: Base structure ──────────────────────────────────────────────────
-function validateStructure(tx) {
+// `now` is the time to judge the record's timestamp by: this node's clock at
+// the API, the committing anchor's time when a commit passes it.
+function validateStructure(tx, now = nowMs()) {
   const errors = [];
 
   if (!tx || typeof tx !== "object") { return fail("Transaction must be a non-null object"); }
@@ -279,7 +281,7 @@ function validateStructure(tx) {
   // Timestamp must be a valid epoch ms integer
   if (!isValidMs(tx.timestamp)) {
     errors.push(`timestamp must be a valid epoch ms integer: ${tx.timestamp}`);
-  } else if (tx.timestamp > nowMs() + 60_000) {
+  } else if (tx.timestamp > now + 60_000) {
     // Must not be in the future (allow 60s clock skew)
     errors.push(`Transaction timestamp is in the future: ${tx.timestamp}`);
   }
@@ -872,16 +874,17 @@ function validateState(tx, dag) {
  * @param {Object} [options]
  * @param {string} [options.authorPublicKey]  For signature verification
  * @param {boolean} [options.skipCrypto]      Skip crypto layer (for internal/system txs)
+ * @param {number}  [options.now]             Time to judge the timestamp by (default: this node's clock)
  * @param {boolean} [options.skipState]       Skip state layer (for sync from peers)
  * @param {boolean} [options.skipPrevCheck]   Skip prev-reference existence check (sync replay;
  *                                            chain integrity guaranteed by the BFT cert instead)
  * @returns {{ valid: boolean, errors: string[], warnings: string[] }}
  */
 function validateTransaction(tx, dag, options = {}) {
-  const { authorPublicKey, skipCrypto = false, skipState = false, skipPrevCheck = false, pendingTxIds = null } = options;
+  const { authorPublicKey, skipCrypto = false, skipState = false, skipPrevCheck = false, pendingTxIds = null, now } = options;
 
   // Layer 1: Structure
-  const structResult = validateStructure(tx);
+  const structResult = validateStructure(tx, now);
   if (!structResult.valid) {
     return { valid: false, errors: structResult.errors, layer: "structure" };
   }
