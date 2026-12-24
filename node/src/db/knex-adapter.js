@@ -92,7 +92,8 @@ const BIGINT_COLUMN_NAMES = new Set([
 ]);
 
 const NOTE_CHARS = 2000;
-const ADVISORY_QUEUE_MAX = 10000;
+const ADVISORY_QUEUE_MAX = 10000;        // writes, and
+const ADVISORY_QUEUE_MAX_ROWS = 250_000; // rows of the writes that wait behind the first
 const ADVISORY_WRITE_TIMEOUT_MS = 60_000;
 
 // Every table read into memory at boot (see _hydrate).
@@ -303,7 +304,8 @@ class KnexAdapter {
       useNullAsDefault: client === "better-sqlite3",
       pool: {
         min: config.dbPoolMin != null ? config.dbPoolMin : Number(process.env.DB_POOL_MIN || 2),
-        max: config.dbPoolMax != null ? config.dbPoolMax : Number(process.env.DB_POOL_MAX || 10),
+        // Two at least: the search index has a connection of its own beside the state's.
+        max: Math.max(2, config.dbPoolMax != null ? config.dbPoolMax : Number(process.env.DB_POOL_MAX || 10)),
       },
       acquireConnectionTimeout: 10000,
       // Universal BIGINT → Number fallback. Runs after the driver-level
@@ -325,6 +327,7 @@ class KnexAdapter {
     this._odd = new OddRows();   // rows their table cannot hold exactly
     this._advisoryChain = Promise.resolve();
     this._advisoryDepth = 0;
+    this._advisoryRows = 0;
     this._ffPendingSince = [];
     this._ffLastSettledMs = nowMs();
     this._parityLastOkMs = 0;
@@ -809,12 +812,7 @@ class KnexAdapter {
       .then(() => fn())
       .catch(err => {
         if (_isDuplicateKeyError(err)) return;   // idempotent re-write, benign
-        // A lost persistence write means this node rebuilds DIVERGENT state
-        // at its next restart (live incident 2026-07-04: disk-full dropped
-        // rows silently, node forked after restart). Fail-stop: crash loudly
-        // now; restart + anti-entropy resync self-heal from peers.
-        this.log.error(`KnexAdapter write failed , persistence lost, fail-stop: ${err.message}`);
-        process.exit(78);
+        this._failStop("write failed", err);
       })
       .finally(() => {
         this._ffPendingSince.shift();
@@ -822,19 +820,29 @@ class KnexAdapter {
       });
   }
 
+  // A lost persistence write means this node rebuilds DIVERGENT state
+  // at its next restart (live incident 2026-07-04: disk-full dropped
+  // rows silently, node forked after restart). Fail-stop: crash loudly
+  // now; restart + anti-entropy resync self-heal from peers.
+  _failStop(what, err) {
+    this.log.error(`KnexAdapter ${what} , persistence lost, fail-stop: ${err.message}`);
+    process.exit(78);
+  }
+
   // The perceptual index is an advisory, node-local search aid: a row it cannot hold is
   // left out with a warning, never a reason to stop the node. Its writes have a queue and a
   // connection of their own, with a time limit each, so a slow one holds nothing else up.
-  _advisoryWrite(table, fn) {
-    if (this._advisoryDepth >= ADVISORY_QUEUE_MAX) {
+  _advisoryWrite(table, fn, rows = 1) {
+    if (this._advisoryDepth >= ADVISORY_QUEUE_MAX || (this._advisoryDepth > 0 && this._advisoryRows + rows > ADVISORY_QUEUE_MAX_ROWS)) {
       this.log.warn(`${table} write skipped (search may miss this item): the queue is full`);
       return;
     }
     this._advisoryDepth++;
+    this._advisoryRows += rows;
     this._advisoryChain = this._advisoryChain
       .then(fn)
       .catch((err) => this.log.warn(`${table} write skipped (search may miss this item): ${err.message}`))
-      .finally(() => { this._advisoryDepth--; });
+      .finally(() => { this._advisoryDepth--; this._advisoryRows -= rows; });
   }
 
   // Active connection for writes: the running transaction (during a
@@ -879,7 +887,7 @@ class KnexAdapter {
       const held = odd || (pkFits ? await k(table).where(pk).first() : null);
       if (onConflict !== "merge" && held) return;
       const full = { ...held, ...row };
-      const column = this._odd.misfit(table, full);
+      const column = this._odd.misfit(table, full, !!odd);
       if (column) {
         if (!odd) this.log.info(`a ${table} row is kept in odd_rows: its ${column} does not fit the column`);
         await this._odd.put(k, table, key, full);
@@ -930,15 +938,13 @@ class KnexAdapter {
   async _dbInsertNow(table, pkCols, row, onConflict, k = (t) => this._k(t)) {
     if (!this._noOnConflict) {
       const pks = Array.isArray(pkCols) ? pkCols : [pkCols];
-      const q = k(table).insert(row).onConflict(pks.length === 1 ? pks[0] : pks);
-      const promise = onConflict === "merge" ? q.merge() : q.ignore();
+      const q = k(table).insert(row);
+      const promise = onConflict === "merge" ? q.onConflict(pks.length === 1 ? pks[0] : pks).merge() : q.onConflict().ignore();
       // Some tables carry MULTIPLE unique constraints (e.g. commits has PK
       // on round AND a unique index on consensus_index). ON CONFLICT(col)
-      // only catches conflicts on `col`; a violation of any OTHER unique
-      // index still bubbles up. For "ignore" mode we want to swallow ALL
-      // duplicate-key errors — the mirror already has the row and the
-      // DB constraint is just preventing a stale rewrite. Catch the
-      // generic duplicate-key error here too.
+      // only catches conflicts on `col`, and an error from any OTHER unique
+      // index would undo the whole transaction it happens in. "ignore" names
+      // no column, so a conflict on any of them just leaves the row out.
       return promise.catch(err => {
         if (onConflict === "ignore" && _isDuplicateKeyError(err)) return;
         throw err;
@@ -1224,7 +1230,7 @@ class KnexAdapter {
     if (!rows || !rows.length) return;
     const mapped = rows.map(({ ctid, ...rest }) => ({ tip_ctid: ctid, ...rest }));
     this._advisoryWrite("minhash_band", () => this._chunkedInsertIgnore("minhash_band", mapped,
-      ["profile", "band_idx", "band_hash", "tip_ctid"]));
+      ["profile", "band_idx", "band_hash", "tip_ctid"]), mapped.length);
   }
   savePhashCodes(rows) {
     if (!rows || !rows.length) return;
@@ -1232,14 +1238,14 @@ class KnexAdapter {
     // INSERT OR IGNORE on (tip_ctid, component_idx, frame): a re-ingest of the
     // same content (frames fixed per ctid) is skipped, not duplicated.
     this._advisoryWrite("phash_code", () => this._chunkedInsertIgnore("phash_code", mapped,
-      ["tip_ctid", "component_idx", "frame"]));
+      ["tip_ctid", "component_idx", "frame"]), mapped.length);
     const keys = key32Rows(rows.map(({ ctid, ...rest }) => ({ tip_ctid: ctid, ...rest })));
     if (keys.length) {
       // Advisory, node-local index: never on the fail-stop persistence chain.
       // Written after the codes above; a failure only warns
       // (the record is still found by the register-time check and /similar).
       this._advisoryWrite("phash_key32", () => this._chunkedInsertIgnore("phash_key32", keys,
-        ["profile", "modality", "key", "tip_ctid", "component_idx", "frame"]));
+        ["profile", "modality", "key", "tip_ctid", "component_idx", "frame"]), keys.length);
     }
   }
   // 32-bit key candidate-gen for public lookups (see perceptual/key32.js): one
@@ -1370,7 +1376,7 @@ class KnexAdapter {
     if (!rows || !rows.length) return;
     const mapped = rows.map(({ ctid, ...rest }) => ({ tip_ctid: ctid, ...rest }));
     this._advisoryWrite("document_passage", () => this._chunkedInsertIgnore("document_passage", mapped,
-      ["profile", "passage_key", "owner", "tip_ctid", "component_idx"]));
+      ["profile", "passage_key", "owner", "tip_ctid", "component_idx"]), mapped.length);
   }
   async findDocumentsByTextHash(profile, textHash) {
     const rows = await this.knex("document_text").where({ profile, text_hash: textHash }).select("tip_ctid", "component_idx");
@@ -1461,7 +1467,7 @@ class KnexAdapter {
   saveAudioLandmarks(rows) {
     if (!rows || !rows.length) return;
     this._advisoryWrite("audio_landmark", () => this._chunkedInsertIgnore("audio_landmark", rows,
-      ["profile", "hash", "clip_id", "t"]));
+      ["profile", "hash", "clip_id", "t"]), rows.length);
   }
   async findAudioCandidates(profile, hashes, limit, opts = {}) {
     if (!hashes || !hashes.length) return [];
@@ -1658,7 +1664,9 @@ class KnexAdapter {
 
   addDedupHash(hash, createdAt, tipId) {
     this.mirror.addDedupHash(hash, createdAt, tipId);
-    this._ff(() => this._dbInsert("dedup_registry", "dedup_hash", { dedup_hash: hash, created_at: createdAt, tip_id: tipId || null }, "ignore"));
+    // A snapshot brings the time as text; the column holds a number.
+    const at = typeof createdAt === "string" && String(Number(createdAt)) === createdAt ? Number(createdAt) : createdAt;
+    this._ff(() => this._dbInsert("dedup_registry", "dedup_hash", { dedup_hash: hash, created_at: at, tip_id: tipId || null }, "ignore"));
   }
 
   hasDedupHash(h) { return this.mirror.hasDedupHash(h); }
@@ -2003,7 +2011,7 @@ class KnexAdapter {
   // can land ahead of the delete, and local rows cannot collide with it on consensus_index.
   async clearCommits() {
     this.mirror.clearCommits();
-    await this._flushState();
+    await this.flushState();
     try {
       await this._dropRows("commits", (q) => q, () => true);
     } catch (err) {
@@ -2094,7 +2102,7 @@ class KnexAdapter {
   async pruneCommitteeRotationsAfter(rotationNumber) {
     const removed = this.mirror.pruneCommitteeRotationsAfter(rotationNumber);
     if (removed.length === 0) return removed;
-    await this._flushState();
+    await this.flushState();
     try {
       await this._dropRows("committee_history", (q) => q.where("rotation_number", ">", rotationNumber), (r) => r.rotation_number > rotationNumber);
     } catch (err) {
@@ -2105,7 +2113,7 @@ class KnexAdapter {
   }
   async pruneTransactionsExcept(keepIds) {
     const ids = this.mirror.pruneTransactionsExcept(keepIds);
-    await this._flushState();
+    await this.flushState();
     try {
       await this._dropByIds("transactions", "tx_id", ids);
     } catch (err) {
@@ -2192,7 +2200,9 @@ class KnexAdapter {
             this._activeTrx = prevTrx;
           }
         }))
-        .catch(err => this.log.warn(`KnexAdapter transaction rolled back: ${err.message}`))
+        // The whole round is missing on disk. Rounds written after it would leave a hole that a
+        // restart cannot see; stopping here, the restart goes on from the round before.
+        .catch(err => this._failStop("transaction rolled back", err))
         .finally(() => {
           this._ffPendingSince.shift();
           this._ffLastSettledMs = nowMs();
@@ -2380,11 +2390,11 @@ class KnexAdapter {
    * for the claim-timeout safety net to recover.
    */
   async flush() {
-    await this._flushState();
+    await this.flushState();
     await this._advisoryChain;   // each of its writes has a time limit
   }
 
-  async _flushState() {
+  async flushState() {
     this._chainBulkPass();
     if (this._ffChain) {
       try { await this._ffChain; } catch { /* per-write errors already logged */ }
@@ -2429,16 +2439,16 @@ class KnexAdapter {
     const pks = Array.isArray(pkCols) ? pkCols : [pkCols];
     const conflictTarget = pks.length === 1 ? pks[0] : pks;
     // Postgres rejects one upsert statement touching a key twice; collapse
-    // merge buffers to the last write per key (same as applying in order).
-    let rowsOut = rows;
-    if (onConflict === "merge") {
-      const byPk = new Map();
-      for (const r of rows) byPk.set(JSON.stringify(pks.map(c => r[c])), r);
-      rowsOut = [...byPk.values()];
+    // the buffer to one row per key (same as applying in order): the last for
+    // "merge", the first for "ignore".
+    const byPk = new Map();
+    for (const r of rows) {
+      const key = JSON.stringify(pks.map(c => r[c]));
+      if (onConflict === "merge" || !byPk.has(key)) byPk.set(key, r);
     }
+    let rowsOut = [...byPk.values()];
     try {
       // One key, one row here, so the few that go through odd_rows can be written first.
-      const pks = Array.isArray(pkCols) ? pkCols : [pkCols];
       const special = new Set(rowsOut.filter((r) => this._odd.misfit(table, r)
         || (this._odd.has(table) && this._odd.get(table, OddRows.key(pks, r)))));
       if (special.size > 0) {
@@ -2447,13 +2457,13 @@ class KnexAdapter {
       }
       for (let i = 0; i < rowsOut.length; i += SNAPSHOT_BULK_CHUNK_ROWS) {
         const chunk = rowsOut.slice(i, i + SNAPSHOT_BULK_CHUNK_ROWS);
-        const q = this._k(table).insert(chunk).onConflict(conflictTarget);
-        await (onConflict === "merge" ? q.merge() : q.ignore())
+        // "ignore" names no column: a conflict on another unique index must not lose the chunk.
+        const q = this._k(table).insert(chunk);
+        await (onConflict === "merge" ? q.onConflict(conflictTarget).merge() : q.onConflict().ignore())
           .catch(err => { if (!_isDuplicateKeyError(err)) throw err; });
       }
     } catch (err) {
-      this.log.error(`KnexAdapter bulk install failed on ${table} , persistence lost, fail-stop: ${err.message}`);
-      process.exit(78);
+      this._failStop(`bulk install failed on ${table}`, err);
     }
   }
 

@@ -10,6 +10,7 @@ const os = require("os");
 const { randomBytes } = require("crypto");
 const { initCrypto } = require("../../../shared/crypto");
 const { KnexAdapter } = require("../../src/db/knex-adapter");
+const { loadTypes } = require("../../src/network/proto");
 const { log } = require("../../src/logger");
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "odd-rows-"));
@@ -30,7 +31,7 @@ if (process.env.TIP_CONFORMANCE_PG === "1") {
     };
   }]);
 }
-beforeAll(() => initCrypto());
+beforeAll(async () => { await initCrypto(); await loadTypes(); });
 afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
 const T = 1767225600000;
@@ -262,11 +263,97 @@ describe.each(DATABASES)("%s", (_name, database) => {
     expect((await s.knex("odd_rows").select("*"))).toEqual([]);
   });
 
+  test("a snapshot install leaves every ordinary row in its table", async () => {
+    const { buildCommittedDag } = require("../helpers/commit-builder");
+    const { attemptInstall } = require("../helpers/snapshot-install");
+    const fx = buildCommittedDag({ committeeSize: 3, round: 4, seedTxs: 5,
+      preCommitMutate: (d) => { for (let i = 0; i < 50; i++) d.addDedupHash(`7${i}`.padEnd(20, "0"), Math.floor(T / 1000) + i, A); } });
+    const { initDAGAsync } = require("../../src/dag");
+    const s = db.open();
+    stores.push(s);
+    const make = jest.spyOn(require("../../src/db/index"), "createStore").mockReturnValue(s);
+    const dag = await initDAGAsync({});
+    make.mockRestore();
+    await attemptInstall(fx.sourceDag, dag, { chunkSize: 65536 });
+    expect(s.dedupCount()).toBeGreaterThanOrEqual(50);
+    const again = await settled(s);
+    expect(again.stateRoot()).toBe(fx.stateRoot);
+    expect(await s.knex("odd_rows").select("*")).toEqual([]);
+  });
+
+  test("a row without a required column stays whole through later changes", async () => {
+    const s = await open();
+    const { signer_tip_id: _s, ...content } = SAVES.saveContent;
+    const { tx_id: _t, ...link } = SAVES.savePlatformLink;
+    s.saveContent(content); s.savePlatformLink(link);
+    await s.flush();
+    s.updateContentStatus(content.ctid, "disputed");
+    s.savePlatformLink({ ...link, handle: "other" });
+    const again = await settled(s);
+    expect(again.getContent(content.ctid).status).toBe("disputed");
+  });
+
+  test("bytes in an odd row come back as bytes", async () => {
+    const s = await open();
+    await s._putRow("prescan_jobs", "job_id", { job_id: "j".repeat(900), tip_ctid: "c", status: "pending", payload: Buffer.from([0, 1, 255]) }, "ignore");
+    const again = await open();
+    const [row] = again._odd.all("prescan_jobs");
+    expect([Buffer.isBuffer(row.payload), [...row.payload]]).toEqual([true, [0, 1, 255]]);
+  });
+
+  test("a bulk install with two rows of one key keeps the first, odd or not", async () => {
+    const s = await open();
+    const tx = (type, id) => ({ tx_id: id.repeat(64), tx_type: type, timestamp: T, data: {}, signature: "s" });
+    s.beginBulkInstall();
+    s.saveTx(tx("T".repeat(90), "a")); s.saveTx(tx("SHORT", "a"));
+    s.saveTx(tx("SHORT", "b")); s.saveTx(tx("T".repeat(90), "b"));
+    s.endBulkInstall();
+    await settled(s);
+    expect((await s._allRows("transactions")).map((r) => [r.tx_id[0], r.tx_type.length]).sort()).toEqual([["a", 90], ["b", 5]]);
+  });
+
+  test("a commit whose index is taken is left out alone: the rest of its round, or of its chunk, is kept", async () => {
+    const s = await open();
+    const commit = (round, index) => ({ round, consensus_index: index, anchor_cert_hash: `c${round}`, leader_node_id: "n", committee: [], support_count: 2,
+      committed_at: T, state_merkle_root: "r", txs_merkle_root: "r", ack_signer_ids: [], ack_signatures: [], ack_signed_ats: [], cert_timestamp: T });
+    s.saveCommit(commit(1, 1));
+    s.runInTransaction(() => { s.saveCommit(commit(2, 1)); s.saveVP(SAVES.saveVP); });
+    s.beginBulkInstall();
+    for (const c of [commit(3, 1), commit(4, 4)]) s.saveCommit(c);
+    s.endBulkInstall();
+    await s.flush();
+    expect(exit).not.toHaveBeenCalled();
+    expect((await s.knex("commits").select("round").orderBy("round")).map((r) => r.round)).toEqual([1, 4]);
+    expect((await s.knex("verification_providers").select("*")).length).toBe(1);
+  });
+
+  test("a transaction the database refuses stops the node: nothing is written after the hole", async () => {
+    const s = await open();
+    s.runInTransaction(() => { s.saveVP(SAVES.saveVP); s._ff(() => { throw new Error("connection lost"); }); });
+    await s.flush();
+    expect(exit).toHaveBeenCalledWith(78);
+    expect(await s.knex("verification_providers").select("*")).toEqual([]);
+  });
+
+  test("the search queue holds a bounded number of rows, and one large item still goes in", async () => {
+    const s = await open();
+    const ran = [];
+    s._advisoryWrite("a", async () => ran.push("a"), 1_000_000);
+    s._advisoryWrite("b", async () => ran.push("b"), 1);
+    await s.flush();
+    s._advisoryWrite("c", async () => ran.push("c"), 200_000);
+    s._advisoryWrite("d", async () => ran.push("d"), 50_000);
+    s._advisoryWrite("e", async () => ran.push("e"), 1);
+    await s.flush();
+    expect(ran).toEqual(["a", "c", "d"]);
+    expect([s._advisoryDepth, s._advisoryRows]).toEqual([0, 0]);
+  });
+
   test("a search index write that hangs holds nothing else up", async () => {
     const s = await open();
     s._advisoryWrite("phash_code", () => new Promise(() => {}));
     s.saveVP(SAVES.saveVP);
-    await s._ffChain;
+    await s.flushState();   // what a snapshot install waits for
     expect((await s.knex("verification_providers").select("*")).length).toBe(1);
   });
 });
