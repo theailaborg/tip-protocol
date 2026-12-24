@@ -401,6 +401,7 @@ function narwhalSection(s) {
     counter("tip_narwhal_certs_parked_total", "Certs parked on missing-parent waiter", nm.certs_parked),
     counter("tip_narwhal_own_batch_uncertified_total", "Rounds where this node's own batch failed to certify, empty or not. A registered non-committee node carries no traffic, so this is the only visible signal that it cannot earn its way into the committee", nm.my_batches_uncertified),
     counter("tip_narwhal_own_certs_sealed_total", "Rounds where this node did seal its own certificate. Divided by rounds advanced this is the seal rate, which decides whether a registered node can earn committee admission", nm.own_certs_sealed),
+    counter("tip_narwhal_batch_cuts_failed_total", "Rounds whose batch went out empty because none could be made from the mempool's records", nm.batch_cuts_failed),
     counter("tip_narwhal_own_batch_orphaned_total", "Subset of the above where the uncertified batch carried transactions (delay, not loss: they are requeued)", nm.my_batches_orphaned),
     counter("tip_narwhal_sealed_txs_requeued_total", "Txs from this node's own certificates that no committed anchor reached, put back in the mempool. Rising means this node's certificates often land too late to be linked", nm.sealed_txs_requeued),
     counter("tip_narwhal_sealed_requeue_before_activation_total", "Txs that were due for requeue before the activation and were left alone", nm.sealed_requeue_before_activation),

@@ -17,6 +17,7 @@ const { nowMs } = require("../../../shared/time");
 const { shake256, mldsaSign, mldsaVerify, computeTxId } = require("../../../shared/crypto");
 const { getLogger } = require("../logger");
 const { hexToBytes } = require("../network/proto");
+const { valueProblem } = require("../lib/record-shape");
 const { bindingActiveAtRound, recordsBoundAtRound } = require("./deterministic-commit");
 
 const log = getLogger("tip.certificate");
@@ -138,15 +139,31 @@ function createBatch(round, authorNodeId, txs, privateKey, parentHashes, created
  * @returns {{ valid: boolean, error?: string }}
  */
 function verifyBatch(batch, publicKey, opts = {}) {
+  const signed = () => mldsaVerify(batch.hash, batch.signature, publicKey);
+  const unsigned = { valid: false, error: "Batch signature invalid" };
+  // The digest of whole records costs more than the signature: only the
+  // author's own batch gets that far.
+  const whole = opts.records !== undefined ? opts.records === true : !!batch && recordsBoundAtRound(batch.round);
+  if (whole && batch.hash && batch.signature && !signed()) return unsigned;
   const h = _verifyBatchHash(batch, opts);
   if (!h.valid) return h;
+  return whole || signed() ? { valid: true } : unsigned;
+}
 
-  // Verify signature
-  if (!mldsaVerify(batch.hash, batch.signature, publicKey)) {
-    return { valid: false, error: "Batch signature invalid" };
-  }
-
-  return { valid: true };
+/**
+ * Why a record cannot be in a batch whose hash covers its records, or null.
+ * The author asks it before cutting a batch, a receiver before the digest, so
+ * the two never disagree about a record.
+ */
+function recordProblem(t) {
+  if (!t || typeof t !== "object") return "is not an object";
+  if (typeof t.tx_id !== "string" || !t.tx_id || typeof t.tx_type !== "string" || !t.tx_type) return "has no id or type";
+  // A sender always writes a data object; any other form would read as one in the digest.
+  if (!t.data || typeof t.data !== "object" || Array.isArray(t.data)) return "has no data object";
+  if (!Number.isSafeInteger(t.timestamp) || t.timestamp <= 0) return "has no valid time";
+  if (t.prev && !(Array.isArray(t.prev) && t.prev.every(p => typeof p === "string"))) return "has no valid prev list";
+  try { hexToBytes(t.signature); } catch { return "has no valid signature form"; }
+  return valueProblem(t);
 }
 
 function _verifyBatchHash(batch, { parentHashes, bound, createdAt, records } = {}) {
@@ -162,9 +179,11 @@ function _verifyBatchHash(batch, { parentHashes, bound, createdAt, records } = {
     const t = createdAt !== undefined ? createdAt : batch.created_at;
     if (!Number.isSafeInteger(t) || t <= 0) return { valid: false, error: "Batch time must be a positive integer ms" };
     const whole = records !== undefined ? records === true : recordsBoundAtRound(batch.round);
-    // A sender always writes a data object; any other form would read as one in the digest.
-    if (whole && (batch.txs || []).some(x => !x || !x.data || typeof x.data !== "object")) {
-      return { valid: false, error: "Batch record without a data object" };
+    if (whole) {
+      for (const x of batch.txs || []) {
+        const problem = recordProblem(x);
+        if (problem) return { valid: false, error: `Batch record ${problem}` };
+      }
     }
     try {
       expectedHash = batchHashOf(batch.round, batch.author_node_id, batch.txs, parents, true, t, whole);
@@ -505,6 +524,7 @@ module.exports = {
   parentsDigest,
   batchHashOf,
   certHashOf,
+  recordProblem,
   createBatch,
   verifyBatch,
   createBatchAck,

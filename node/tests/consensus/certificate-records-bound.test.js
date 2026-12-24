@@ -10,6 +10,8 @@
 
 "use strict";
 
+const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const SHARED = path.resolve(__dirname, "../../../shared");
 const SRC = path.resolve(__dirname, "../../src");
@@ -27,9 +29,10 @@ const ACT = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND", BIND = det.BINDING_ENV,
 const NODES = ["a", "b", "c", "d"].map((x) => `tip://node/${x}`);
 const T = 1_790_000_000_000;
 const saved = {};
-let keys;
+let keys, dir;
 
-beforeAll(async () => { await initCrypto(); await loadTypes(); keys = NODES.map(() => generateMLDSAKeypair()); });
+beforeAll(async () => { await initCrypto(); await loadTypes(); keys = NODES.map(() => generateMLDSAKeypair()); dir = fs.mkdtempSync(path.join(os.tmpdir(), "tip-bound-")); });
+afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
 beforeEach(() => { for (const k of [ACT, BIND, REC]) { saved[k] = process.env[k]; delete process.env[k]; } process.env[ACT] = "9"; });
 afterEach(() => { for (const k of [ACT, BIND, REC]) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; } });
 
@@ -77,12 +80,33 @@ describe("a certificate's hash stands for one list of records", () => {
     expect(check(copy(cert, (t) => { t[0].data = null; })).valid).toBe(false);
   });
 
-  test("a nesting too deep to read is a refusal, not a crash", () => {
-    const cert = certOf(11, [rec(1)]);
-    let deep = {};
-    for (let i = 0; i < 200_000; i++) deep = { d: deep };
-    const other = { ...cert, batch: { ...cert.batch, txs: [{ ...cert.batch.txs[0], data: deep }] } };
-    expect(check(other).valid).toBe(false);
+  const shaped = (data) => { const c = certOf(11, [rec(1)]); return { ...c, batch: { ...c.batch, txs: [{ ...c.batch.txs[0], data }] } }; };
+  const nested = (n) => JSON.parse('{"d":'.repeat(n) + "1" + "}".repeat(n));
+
+  test.each([[64], [1000], [2000], [3000], [200_000]])("a record nested %i deep is refused for its nesting, here and in a worker", async (n) => {
+    const error = "Batch invalid: Batch record nests deeper than 64 levels";
+    expect(check(shaped(nested(n)))).toEqual({ valid: false, error });
+    const pool = createCryptoPool({ size: 1 });
+    try {
+      const r = await pool.verifyCert(shaped(nested(n)), Object.fromEntries(NODES.map((id) => [id, keyOf(id)])), 3, { parentsBound: true, recordsBound: true, committee: NODES });
+      expect(r.valid).toBe(false);
+      expect([error, "Certificate cannot be handed to a worker"]).toContain(r.error);
+    } finally { await pool.shutdown(); }
+  });
+
+  test("a number that is not finite is refused: a database gives it back as null", () => {
+    const wire = (n) => JSON.parse(`{"n":${n}}`);
+    const cert = certOf(11, [rec(1, { data: wire("null") })]);
+    expect(check(cert).valid).toBe(true);
+    const other = copy(cert, (t) => { t[0].data = wire("1e400"); });
+    expect(check(other)).toEqual({ valid: false, error: "Batch invalid: Batch record holds a number that is not finite" });
+  });
+
+  test("the digest is only worked out for a batch its author signed", () => {
+    const b = createBatch(11, NODES[0], [rec(1)], keys[0].privateKey, ["x", "y", "z"], T);
+    const forged = { ...b, signature: "00".repeat(3309), txs: [{ ...b.txs[0], data: nested(100) }] };
+    expect(verifyBatch(forged, keyOf(NODES[0])).error).toBe("Batch signature invalid");
+    expect(verifyBatch({ ...forged, signature: b.signature }, keyOf(NODES[0])).error).toContain("nests deeper");
   });
 });
 
@@ -104,10 +128,14 @@ describe("an honest batch always passes", () => {
     const cert = createCertificate(11, NODES[0], b, acks, b.parent_hashes, keys[0].privateKey);
     const sent = travel(cert);
     expect(check(sent)).toEqual({ valid: true });
-    const dag = initDAG({ dbPath: ":memory:" });
+    const file = path.join(dir, `${cert.hash.slice(0, 12)}.db`);
+    let dag = initDAG({ dbPath: file });
     dag.saveCertificate(sent);
+    dag.close();
+    dag = initDAG({ dbPath: file });
     expect(check(JSON.parse(JSON.stringify(dag.getCertificate(cert.hash))))).toEqual({ valid: true });
     expect(check(travel(dag.getCertificate(cert.hash)))).toEqual({ valid: true });
+    dag.close();
   });
 });
 

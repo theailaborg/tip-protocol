@@ -370,3 +370,39 @@ describe.each(STORES)("the same from the deterministic-commit activation (%s)", 
     expect(s).toBe("queued");
   }, 20000);
 });
+
+describe.each([["before the activation", null], ["from the activation", "1"]])("records no batch can be made from, %s", (_name, act) => {
+  const KEY = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
+  let was;
+  beforeEach(() => { was = process.env[KEY]; if (act) process.env[KEY] = act; else delete process.env[KEY]; });
+  afterEach(() => { if (was === undefined) delete process.env[KEY]; else process.env[KEY] = was; });
+
+  test("a stored one is taken out and the others are batched", async () => {
+    const n = await (await node(STORES[0][1]))();
+    const bad = { ...record(2), data: JSON.parse('{"d":'.repeat(2000) + "1" + "}".repeat(2000)) };
+    n.dag.saveMempoolTx(bad);
+    for (const i of [1, 3]) n.mempool.add(record(i));
+    n.mempool.addFront(bad, nowMs());
+    n.narwhal.start();
+    try { n.narwhal.exitSyncMode(0); } catch { /* not in sync mode */ }
+    for (let t = 0; t < 60 && n.sent.length === 0; t++) await sleep(50);
+    expect([1, 3].map((i) => n.state(record(i).tx_id))).toEqual(["batched", "batched"]);
+    expect(n.state(bad.tx_id)).toBe("rejected");
+    await n.down();
+  });
+
+  test("the round still gets its batch, empty, and the records wait", async () => {
+    const n = await (await node(STORES[0][1]))();
+    n.mempool.add(record(1));
+    const drain = n.mempool.drain;
+    n.mempool.drain = (limit, store, problemOf) => drain(limit, () => { throw new Error("cannot"); }, problemOf);
+    n.narwhal.start();
+    try { n.narwhal.exitSyncMode(0); } catch { /* not in sync mode */ }
+    for (let t = 0; t < 60 && n.sent.length === 0; t++) await sleep(50);
+    expect(n.sent[0].txs).toEqual([]);
+    expect(n.state(record(1).tx_id)).toBe("queued");
+    expect(n.dag.getMempoolTxs()).toHaveLength(1);
+    expect(n.narwhal.stats().metrics.batch_cuts_failed).toBe(1);
+    await n.down();
+  });
+});
