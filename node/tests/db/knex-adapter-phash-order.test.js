@@ -50,7 +50,7 @@ describe("phash rows read back in (component_idx, frame) order", () => {
     for (let i = 0; i < n; i++) rows.push(phashRow(1, (i * 173) % n)); // 173 coprime with 300: a permutation
     for (let i = 0; i < 20; i++) rows.push(phashRow(0, 19 - i));
     a.savePhashCodes(rows);
-    await a._ffChain;
+    await a.flush();
 
     const got = await a.getPhashCodesByCtid(CTID);
     expect(got).toHaveLength(n + 20);

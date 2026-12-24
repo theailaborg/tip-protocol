@@ -41,11 +41,15 @@ function valueProblem(value, max = MAX_NESTING) {
 }
 
 // Record fields kept in columns of their own, with the longest value a column holds.
-const COLUMN_TEXT = { profile_url: 2048, handle: 255, creator_name: Infinity, decision_note: Infinity, recusal_reason: Infinity };
+const COLUMN_TEXT = {
+  profile_url: 2048, handle: 255, creator_name: Infinity, decision_note: Infinity, recusal_reason: Infinity,
+  content_type_hint: 16, prescan_status: 16, prescan_tier: 16, prescan_assigned_node_id: 512,
+};
 
 /** What is wrong with one such field, or null. Absent is fine. */
 function textProblem(field, v) {
-  if (typeof v !== "string") return null;
+  if (v == null) return null;
+  if (typeof v !== "string") return `${field} must be text`;
   if (!isPlain(v)) return `${field} holds a character that cannot be stored`;
   if (v.length > COLUMN_TEXT[field]) return `${field} is longer than ${COLUMN_TEXT[field]} characters`;
   return null;

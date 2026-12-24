@@ -36,7 +36,7 @@ const { createSMT } = require("../../shared/smt");
 const { STATE_PK, stateLeafKey } = require("./consensus/state-root");
 const { nowMs } = require("../../shared/time");
 const monthBuckets = require("./lib/month-buckets");
-const { toDb, fromDb, rowToDb, noteText } = require("./lib/db-text");
+const { noteText, markStatement } = require("./lib/db-text");
 const { TX_TYPES, PRESCAN_REVIEW_STATES, PENDING_OWNER_HEAD_TTL_MS, UPLOAD_SESSION_STATE, TEXT_LSH, DOCUMENT_MATCH } = require("../../shared/constants");
 const { SCORE, CONTENT_GRACE, REVIEWER, CONSENSUS } = require("../../shared/protocol-constants");
 const { subjectTipId, subjectTipIds } = require("./tx-attribution");
@@ -2886,7 +2886,17 @@ class SQLiteStore {
     }
 
     this._migrate();
+    this._markText();
     this._prepare();
+  }
+
+  // From here on every statement reads and writes any text exactly (see lib/db-text.js).
+  _markText() {
+    this.db.exec("CREATE TABLE IF NOT EXISTS text_mark (id INTEGER PRIMARY KEY CHECK (id = 1), mark TEXT NOT NULL)");
+    this.db.prepare("INSERT OR IGNORE INTO text_mark (id, mark) VALUES (1, ?)").run(`\u0001${randomUUID()}:`);
+    const { mark } = this.db.prepare("SELECT mark FROM text_mark").get();
+    const prepare = this.db.prepare.bind(this.db);
+    this.db.prepare = (sql) => markStatement(prepare(sql), mark);
   }
 
   /**
@@ -3918,7 +3928,7 @@ class SQLiteStore {
       rec.juror_consent ? 1 : 0,
       rec.expert_consent ? 1 : 0,
       JSON.stringify(Array.isArray(rec.interests) ? rec.interests : []),
-      rec.registered_at, toDb(rec.creator_name || null), rec.tx_id || null,
+      rec.registered_at, rec.creator_name || null, rec.tx_id || null,
       rec.org_type || null, rec.biometric_commit || null, rec.org_id_basis || null
     );
   }
@@ -3937,7 +3947,6 @@ class SQLiteStore {
     }
     return {
       ...row,
-      creator_name: fromDb(row.creator_name),
       founding: row.founding === 1,
       reviewer_consent: row.reviewer_consent === 1,
       juror_consent: row.juror_consent === 1,
@@ -4241,18 +4250,15 @@ class SQLiteStore {
   getAllDomainBindings() { return this._stmts.getAllDomainBindings.all(); }
 
   // ── Platform links (canonical) ───────────────────────────────────────────
-  savePlatformLink(rec) { this._stmts.savePlatformLink.run(rowToDb(rec)); }
-  _platformLinkRow(row) {
-    return row ? { ...row, handle: fromDb(row.handle), profile_url: fromDb(row.profile_url) } : null;
-  }
+  savePlatformLink(rec) { this._stmts.savePlatformLink.run(rec); }
   updatePlatformLinkStatus(tipId, platform, update) {
     this._stmts.updatePlatformLinkStatus.run({ tip_id: tipId, platform, ...update });
   }
   getPlatformLink(tipId, platform) {
-    return this._platformLinkRow(this._stmts.getPlatformLink.get(tipId, platform));
+    return this._stmts.getPlatformLink.get(tipId, platform) || null;
   }
   getPlatformLinksByTipId(tipId) {
-    return this._stmts.getPlatformLinksByTipId.all(tipId).map(r => this._platformLinkRow(r));
+    return this._stmts.getPlatformLinksByTipId.all(tipId);
   }
 
   // ── Org members (canonical) ──────────────────────────────────────────────
@@ -4599,7 +4605,7 @@ class SQLiteStore {
       rec.confirmed_at_round == null ? null : rec.confirmed_at_round,
       rec.confirmed_at_ms == null ? null : rec.confirmed_at_ms,
       rec.state || PRESCAN_REVIEW_STATES.TRIGGERED,
-      toDb(rec.decision_note || null),
+      rec.decision_note || null,
       rec.suggested_origin || null,
     );
   }
@@ -4607,7 +4613,7 @@ class SQLiteStore {
     if (!row) return null;
     // DB column is `tip_ctid` (uniform across all backends); callers use `ctid`.
     const { tip_ctid, ...rest } = row;
-    return { ...rest, decision_note: fromDb(rest.decision_note), ctid: tip_ctid };
+    return { ...rest, ctid: tip_ctid };
   }
   getPrescanReview(reviewId) {
     return this._hydratePrescanReview(this._stmts.getPrescanReview.get(reviewId));
@@ -4761,7 +4767,6 @@ class SQLiteStore {
     const raw = rawTransfer || contentRaw;
     const db = this.db;
     for (const r of db.prepare("SELECT * FROM identities ORDER BY tip_id").iterate()) {
-      r.creator_name = fromDb(r.creator_name);
       yield { table: "identities", row: raw ? r : _canonIdentity(r) };
     }
     for (const r of db.prepare("SELECT * FROM content ORDER BY tip_ctid").iterate()) {
@@ -4788,7 +4793,7 @@ class SQLiteStore {
       yield { table: "domain_bindings", row: _canonDomainBinding(r) };
     }
     for (const r of db.prepare("SELECT * FROM platform_links ORDER BY id").iterate()) {
-      yield { table: "platform_links", row: _canonPlatformLink(this._platformLinkRow(r)) };
+      yield { table: "platform_links", row: _canonPlatformLink(r) };
     }
     for (const r of db.prepare("SELECT * FROM org_members ORDER BY invite_tx_id").iterate()) {
       yield { table: "org_members", row: _canonOrgMember(r) };

@@ -39,12 +39,14 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-**Stored text reads back exactly as it was, on every database** (node-local storage, API and mempool; no consensus change, no migration)
+**Stored records read back exactly as they were, on every database** (node-local storage, API and mempool; no consensus change, no migration)
 
-- Text columns keep any JavaScript string: the rare one a database cannot hold as it stands is written escaped and read back unchanged, so memory, disk and the state root agree after a restart (`node/src/lib/db-text.js`). The API answers 400 for such a value in a profile link, handle, display name or review note, and the mempool refuses the record.
-- Perceptual index writes are advisory: a row the database refuses is skipped with a warning (`... write skipped`) instead of stopping the node.
+- A row its table cannot hold as it is (a longer text, a character the database refuses, another type) is kept whole in a new node-local table, `odd_rows`, and read back from there, so memory, disk and the state root agree after a restart. What a column holds is read from the database at boot (`node/src/db/odd-rows.js`). Ordinary rows are stored as before.
+- `odd_rows` is made at startup, not by a migration, so a node can go back to the release before. Before going back, check that it is empty.
+- The API answers 400 for a text that cannot be stored in a profile link, handle, display name or review note, and the mempool refuses the record. A record refused for its shape is answered with 400 instead of 503.
+- Search index writes have a queue of their own, with a time limit each. A row the database refuses is skipped with a warning (`... write skipped`).
 - Rejection notes are cut and cleaned to fit their columns.
-- A fingerprint envelope unpacks to at most 64 MB (413 `fingerprints_too_large`), and a declared mime type is at most 128 characters.
+- A fingerprint envelope is unpacked once, after the signature check, to at most 64 MB (413 `fingerprints_too_large`). A declared mime type is at most 128 characters.
 
 ### Changed
 

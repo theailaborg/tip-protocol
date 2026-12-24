@@ -48,7 +48,7 @@ describe("bulk perceptual inserts chunk under the bind-parameter cap", () => {
       rows.push({ profile: PROFILE, hash: i, clip_id: clipId, t: i % 4096 });
     }
     a.saveAudioLandmarks(rows);
-    await a._ffChain;
+    await a.flush();
     expect(await count("audio_landmark")).toBe(20000);
   });
 
@@ -59,7 +59,7 @@ describe("bulk perceptual inserts chunk under the bind-parameter cap", () => {
       rows.push({ profile: PROFILE, hash: i, clip_id: clipId, t: i % 4096 });
     }
     a.saveAudioLandmarks(rows);
-    await a._ffChain;
+    await a.flush();
     expect(await count("audio_landmark")).toBe(20000);
   });
 
@@ -76,7 +76,7 @@ describe("bulk perceptual inserts chunk under the bind-parameter cap", () => {
       rows.push(row);
     }
     a.savePhashCodes(rows);
-    await a._ffChain;
+    await a.flush();
     expect(await count("phash_code")).toBe(2000);
   });
 
@@ -86,7 +86,7 @@ describe("bulk perceptual inserts chunk under the bind-parameter cap", () => {
       rows.push({ ctid: "tip://c/OH-bulktext-test", profile: "cf-text-minhash-1", band_idx: b, band_hash: `h${b}` });
     }
     a.saveMinhashBands(rows);
-    await a._ffChain;
+    await a.flush();
     expect(await count("minhash_band")).toBe(32);
   });
 });

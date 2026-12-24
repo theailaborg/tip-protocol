@@ -22,21 +22,17 @@ const pack = (items) => {
   const data = zlib.gzipSync(Buffer.from(JSON.stringify(items), "utf8")).toString("base64");
   return { profile: "cf-fingerprints-1", count: items.length, encoding: "gzip+base64", data };
 };
-const base = (extra) => ({ signer_tip_id: "tip://id/US-fp", origin_code: "OH", signature: "x", media: [], ...extra });
-const deps = { mediaLimits: {}, dag: {} };
-
 function codeFor(perceptual) {
   const env = pack([{ kind: "document", role: "document", perceptual }]);
   try {
-    schema.validateRequest(base({ fingerprints: env, fingerprint_commit: schema.fingerprintsCommit(env) }), deps);
+    schema.openFingerprints(env, schema.fingerprintsCommit(env));
   } catch (e) {
     return e.code;
   }
   return null;
 }
 
-// Past the fingerprint gate, validateRequest trips a later, unrelated check (authors/DAG).
-const passesGate = (perceptual) => !/^fingerprint/.test(String(codeFor(perceptual)));
+const passesGate = (perceptual) => codeFor(perceptual) === null;
 
 describe("cf-doc-1 bounds match the vendored library", () => {
   test("node constants equal the library's for the profile", () => {
