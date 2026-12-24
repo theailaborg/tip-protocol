@@ -33,7 +33,7 @@ const { createRateLimiter } = require("./rate-limiter");
 const { createDirectPeersManager, makeAuthorizationWrapper } = require("./direct-peers");
 const { buildKnownPeers, buildPeerEntry, broadcastAnnounce, registerAnnounceHandler } = require("./peer-discovery");
 const { createBootstrapReconnect } = require("./bootstrap-reconnect");
-const { createRegisteredAuthors, createGossipValidator, makeSeenForgetter, checkGossipsubInternals } = require("./gossip-trust");
+const { createRegisteredAuthors, createGossipValidator, withStaleFilter, makeSeenForgetter, checkGossipsubInternals } = require("./gossip-trust");
 const { installGossipStreamGate } = require("./gossip-stream-gate");
 const { deriveP2pPeerId } = require("./peer-key");
 const { createConnectionTrust } = require("./connection-trust");
@@ -149,6 +149,7 @@ async function createNetworkNode(options = {}) {
   const _authorizedPeers = new Map();
   let _onPeerAuthorized = null;
   let _transferGuard = null;   // (peerId) => true while a rebuild would kill a sync in flight
+  let _staleGossipCheck = null;   // (topic, data) => true for a message consensus drops as stale
 
   // Cumulative connection-churn counters. Gauges (current peer count) alias
   // through sub-scrape flaps; these survive so rate() exposes the flap itself.
@@ -166,6 +167,8 @@ async function createNetworkNode(options = {}) {
     gossip_unauthorized_source_ignored: 0,
     // Gossip refused because its author is not a registered node.
     gossip_unregistered_author_ignored: 0,
+    // Late gossip consensus drops as stale anyway, not forwarded.
+    gossip_stale_ignored: 0,
     // Handshakes this node started itself because the peer that should have
     // started (the lower id) had not within the fallback delay.
     handshake_fallback_initiations: 0,
@@ -418,7 +421,11 @@ async function createNetworkNode(options = {}) {
     },
     onForgetFailed: () => { _netMetrics.gossip_forget_failures++; },
   });
-  for (const topic of Object.values(TOPICS)) pubsub.topicValidators.set(topic, validateGossip);
+  const validateFreshGossip = withStaleFilter(validateGossip, {
+    getStaleCheck: () => _staleGossipCheck,
+    onStale: () => { _netMetrics.gossip_stale_ignored++; },
+  });
+  for (const topic of Object.values(TOPICS)) pubsub.topicValidators.set(topic, validateFreshGossip);
   // Binding announcements are checked by their ML-DSA signature, not by the
   // author list (a node announcing a new peer id is not on it yet).
   const _forgetBindingSeen = makeSeenForgetter(pubsub);
@@ -964,6 +971,7 @@ async function createNetworkNode(options = {}) {
     /** Register callback for when a peer completes TIP handshake */
     onPeerAuthorized(fn) { _onPeerAuthorized = fn; },
     setTransferGuard(fn) { _transferGuard = fn; },
+    setStaleGossipCheck(fn) { _staleGossipCheck = fn; },
 
     /** Set GossipSub topic handlers (called after consensus init) */
     setTopicHandlers(h) { _topicHandlers = h; },

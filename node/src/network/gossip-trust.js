@@ -154,6 +154,26 @@ function createGossipValidator({ isAuthorizedSource, authors, pubsub, onIgnored 
 }
 
 /**
+ * An accepted message that consensus would drop as stale is not forwarded: a copy that
+ * arrives after gossipsub's seen window counts as new, so a slow link's backlog would
+ * reach every node again. Its seen mark stays, so later copies are dropped as duplicates.
+ * @param {Function} o.getStaleCheck  () => ((topic, data) => boolean) | null
+ */
+function withStaleFilter(validate, { getStaleCheck, onStale = () => { } }) {
+  return async function validateFresh(propagationSource, msg) {
+    const result = await validate(propagationSource, msg);
+    if (result !== RESULT.Accept) return result;
+    const isStale = getStaleCheck();
+    if (!isStale) return result;
+    let stale = false;
+    try { stale = isStale(msg.topic, msg.data) === true; } catch { stale = false; }
+    if (!stale) return result;
+    onStale(msg.topic);
+    return RESULT.Ignore;
+  };
+}
+
+/**
  * The validator relies on two gossipsub internals (msgIdFn and
  * seenCache.entries) and on there being no second dedup cache (fastMsgIdFn).
  * The dependency is pinned; this makes a silent change visible at boot.
@@ -172,4 +192,4 @@ function checkGossipsubInternals(pubsub) {
   return problems;
 }
 
-module.exports = { createRegisteredAuthors, createGossipValidator, makeSeenForgetter, checkGossipsubInternals, RESULT };
+module.exports = { createRegisteredAuthors, createGossipValidator, withStaleFilter, makeSeenForgetter, checkGossipsubInternals, RESULT };

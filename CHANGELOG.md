@@ -25,6 +25,14 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Lookups stay open during a consensus halt (they read only).
 - Simulation on Postgres with 1,000,000 pictures: about 4,100 rows and 50 ms per lookup with the 16-bit index (54,000 rows and up to 14 s for blank-like pictures) against 1 to 23 rows and 3 to 20 ms with `phash_key32`, every copy within 15 bits found. `node/tests/sim/content-lookup-scale-sim.js`.
 
+### Fixed
+
+**Late gossip that consensus drops as stale is no longer forwarded** (network path only, no consensus change, no activation date)
+
+- A batch older than the stale horizon (`VOTES_RETENTION_ROUNDS`), or a certificate the node already stores from `GOSSIP_STALE_CERT_ROUNDS` (50) or more rounds below its own, is ignored at the gossip check instead of being forwarded to every peer and dropped afterwards. A copy that arrives after gossipsub's 2-minute seen window counted as new, so a slow link draining its queue re-flooded old batches through the whole network: every node got busier, and the one with the least headroom stopped.
+- Such a batch is no longer signature-checked either. Its seen mark stays, so later copies are dropped as duplicates.
+- New counter `tip_network_gossip_stale_ignored_total`.
+
 ### Changed
 
 **A production node env from `register-node.js` matches the fleet** (scripts only; no consensus,
