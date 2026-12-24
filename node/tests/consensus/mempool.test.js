@@ -499,3 +499,30 @@ describe("mempool — exported surface", () => {
     }
   });
 });
+
+describe("mempool expiry pause (a syncing node cannot batch what it holds)", () => {
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  test("nothing is evicted while expiry is paused, however old", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    const mempool = createMempool(dag, { maxTxAgeSec: 1 });
+    mempool.addFront(makeTx("OLD"), nowMs() - 5000);
+    mempool.pauseExpiry();
+    expect(ids(mempool.getAll())).toEqual(["OLD"]);
+    expect(mempool.stats().counters.evicted_total).toBe(0);
+  });
+
+  test("after a pause longer than the TTL, records live on, then age from the resume", async () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    const mempool = createMempool(dag, { maxTxAgeSec: 1 });
+    mempool.add(makeTx("BEFORE"));
+    mempool.pauseExpiry();
+    await wait(1500);
+    mempool.add(makeTx("DURING"));
+    mempool.resumeExpiry();
+    expect(ids(mempool.getAll()).sort()).toEqual(["BEFORE", "DURING"]);
+    await wait(1300);
+    expect(ids(mempool.getAll())).toEqual([]);
+    expect(mempool.stats().counters.evicted_total).toBe(2);
+  });
+});
