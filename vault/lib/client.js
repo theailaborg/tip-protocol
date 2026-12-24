@@ -13,7 +13,7 @@ import { resourceChange as RCHANGE, resourceSeq as RSEQ } from "./signed.js";
 import { resStartHash, resourceAt, resChangeHash, initialResource, applyResource } from "./resources.js";
 import { newItemKey, sealName, openName, wrapItemKey, unwrapItemKey } from "./resource-crypto.js";
 import { readObject, linkKeys, newLinkId, newLinkSecret, sealLinkPackage, LINK_MAX_MS } from "./links.js";
-import { linkStatement as LINKST, dropRequest as DROPREQ, comment as COMMENT } from "./signed.js";
+import { linkStatement as LINKST, dropRequest as DROPREQ, comment as COMMENT, vaultErase as VERASE } from "./signed.js";
 import { commentKey, sealComment, openComment, newCommentId, COMMENT_ID_RE } from "./comments.js";
 
 // keyOf(tipId, at) returns the TIP-ID's identity public key that was valid at time `at` (from a
@@ -146,11 +146,11 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   // in order and sends it to every copy. Rules are in state.js.
   async function status(coord, id) { return call(coord, "GET", `/v1/coord/objects/${id}`); }
   // `as`: an organization that owns the file, when this person acts as an editor of its team.
-  async function propose({ coord, id, ops, header, retries = 1, as = null }) {
+  async function propose({ coord, id, ops, header, retries = 1, as = null, forErase = null }) {
     for (let attempt = 0; ; attempt++) {
       const st = await status(coord, id);
       const change = CHANGE.sign({ t: "tip-vault-change", v: 1, object_id: id, seq: st.seq + 1, prev: st.head, by: tipId, ...(as ? { as } : {}), at: Date.now(), ops: typeof ops === "function" ? await ops(st) : ops }, deviceSk);
-      try { return await call(coord, "POST", `/v1/coord/objects/${id}/changes`, { change, ...(header ? { header: typeof header === "function" ? await header(st) : header } : {}) }); }
+      try { return await call(coord, "POST", `/v1/coord/objects/${id}/changes`, { change, ...(header ? { header: typeof header === "function" ? await header(st) : header } : {}), ...(forErase ? { for_erase: forErase } : {}) }); }
       catch (e) { if (e.status !== 409 || attempt >= retries) throw e; }
     }
   }
@@ -232,11 +232,19 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   const requestDelete = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "delete-request" }] });
   const approveDelete = ({ coord, id, requestSeq, as = null }) => propose({ coord, id, as, ops: [{ op: "delete-approve", request_seq: requestSeq }], retries: 0 });
   const cancelDelete = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "delete-cancel" }], retries: 0 });
+  // Deleting the whole vault, or keeping it after all (SPEC section 24). `erase` is signed under an
+  // erase certificate, so it is called on the client that holds one.
+  const eraseStatus = (coord) => call(coord, "GET", "/v1/coord/erase");
+  const eraseStatement = (coord, op, request_id, acct = {}) => call(coord, "POST", "/v1/coord/erase", { statement: VERASE.sign({ t: "tip-vault-erase", v: 1, op, request_id, ...acct, by: tipId, at: Date.now() }, deviceSk) });
+  // acctPub: acct_pub of the account record, so the request is good for this vault and no later one.
+  const eraseVault = (coord, acctPub) => eraseStatement(coord, "erase", b64(randomBytes(16)), { acct_pub: acctPub });
+  const keepVault = (coord, requestId) => eraseStatement(coord, "keep", requestId);
   // Trash (SPEC section 13a). The creator moves a file to Trash; any other owner asks, and a
   // second owner approves with approveDelete. Restore: the creator directly, or one owner asks
   // and a second approves. Deleting for good is requestDelete signed under an erase
   // certificate (a client made with the short certificate from a fresh check).
-  const trash = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "trash" }], retries: 0 });
+  // forErase: the waiting request to delete the whole vault this is part of (SPEC section 24).
+  const trash = ({ coord, id, as = null, forErase = null }) => propose({ coord, id, as, forErase, ops: [{ op: "trash" }], retries: 0 });
   const askTrash = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "delete-request", trash: true }], retries: 0 });
   const restore = ({ coord, id, requestSeq = null, as = null }) => propose({ coord, id, as, ops: [{ op: "restore", ...(requestSeq != null ? { request_seq: requestSeq } : {}) }], retries: 0 });
   const askRestore = ({ coord, id, as = null }) => propose({ coord, id, as, ops: [{ op: "restore-request" }], retries: 0 });
@@ -830,7 +838,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   // A shared folder's owner moves a file an editor added, billed to them, to Trash, without the
   // creator's approval; it is deleted for good 30 days later unless the payer or the creator
   // restores it (SPEC sections 13a and 19). Same changes as trash and restore.
-  const payerTrash = ({ coord, id }) => propose({ coord, id, ops: [{ op: "trash" }], retries: 0 });
+  const payerTrash = ({ coord, id, forErase = null }) => propose({ coord, id, forErase, ops: [{ op: "trash" }], retries: 0 });
   const payerRestore = ({ coord, id }) => propose({ coord, id, ops: [{ op: "restore" }], retries: 0 });
   // A file uploaded with a payer ticket names its payer in its history before it goes into the
   // folder (createFileEntry and addVersion do this by themselves).
@@ -904,7 +912,7 @@ export function createClient({ tipId, deviceSk, cert, fetchImpl = globalThis.fet
   const sharing = (coord) => call(coord, "GET", "/v1/coord/sharing");
   const setSharing = (coord, change) => call(coord, "POST", "/v1/coord/sharing", change);
 
-  return { uploadTicket, payerTrash, payerRestore, abortUpload, call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, trash, askTrash, restore, askRestore, cancelRestore, ticket, createFolder, createFileEntry, itemName, renameItem, moveItem, addVersion, selectVersion, trashItem, restoreItem, children, spaceChanges, itemHistory, restorePlan, applyRestorePlan, shareFolder, inviteMember, setMemberRole, removeMember, rotateScopeKey, stopSharing, acceptFolder, leaveFolder, scopeWrap, scopes, allScopes, scopeItems, scopeKeyOf, memberScopeKey, scopeRing, itemKeyOf, scopedName, settleScope, settleAll, settleFile, createLink, revokeLink, links, addComment, removeComment, comments, commentCounts, createDropRequest, revokeDropRequest, dropRequests, waitingDrops, settleDrop, openDrop, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
+  return { eraseStatus, eraseVault, keepVault, uploadTicket, payerTrash, payerRestore, abortUpload, call, upload, download, record, thumb, meta, status, compareCopies, propose, share, unshare, leave, addOwner, removeOwner, teamLock, teamUnlock, requestDelete, approveDelete, cancelDelete, trash, askTrash, restore, askRestore, cancelRestore, ticket, createFolder, createFileEntry, itemName, renameItem, moveItem, addVersion, selectVersion, trashItem, restoreItem, children, spaceChanges, itemHistory, restorePlan, applyRestorePlan, shareFolder, inviteMember, setMemberRole, removeMember, rotateScopeKey, stopSharing, acceptFolder, leaveFolder, scopeWrap, scopes, allScopes, scopeItems, scopeKeyOf, memberScopeKey, scopeRing, itemKeyOf, scopedName, settleScope, settleAll, settleFile, createLink, revokeLink, links, addComment, removeComment, comments, commentCounts, createDropRequest, revokeDropRequest, dropRequests, waitingDrops, settleDrop, openDrop, linkCtid, unlinkCtid, adoptShare, remove, library, signLibrary, putAccount, sharing, setSharing };
 }
 
 // A settle watermark store kept in a Storage (localStorage), one entry per person and shared

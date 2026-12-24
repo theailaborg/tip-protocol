@@ -171,6 +171,9 @@ export async function createBilling({ dir, now = () => Date.now(), signer, log =
         months = []; sent += batch.length; attempts = 0; await writeJson(pushFile, push); continue;
       }
       if (r.status === 409 && Number.isSafeInteger(out.cursor) && out.cursor >= 0 && attempts++ < retries) {
+        // VP holds entries this ledger does not: these records are older than what was sent (a
+        // restore without VP's list, RUNBOOK). Skipping ahead would lose entries, so nothing is sent.
+        if (out.cursor > entries.length) { log("usage push stopped: VP holds entries this ledger does not", out.cursor, entries.length); return { ok: false, status: 409, error: "ledger behind VP", cursor: push.cursor, sent }; }
         // VP's cursor: resend from there (a gap) or sign again (issued too long ago).
         push.cursor = Math.min(out.cursor, entries.length); await writeJson(pushFile, push); continue;
       }
@@ -189,7 +192,8 @@ export async function createBilling({ dir, now = () => Date.now(), signer, log =
     if (!billingPubs().length) throw HTTPError(503, "Billing is not configured on this audit service.");
     const b = stmt?.body;
     if (!b || b.t !== "tip-vault-standing" || !TIP_ID_RE.test(b.tip_id ?? "") || !STATES.includes(b.state) || !Number.isSafeInteger(b.seq) || b.seq < 0 || !Number.isSafeInteger(b.since)
-      || (b.hold_ends != null && !Number.isSafeInteger(b.hold_ends)) || (b.cap_bytes != null && (!Number.isSafeInteger(b.cap_bytes) || b.cap_bytes < 0))) throw HTTPError(400, "That is not a standing statement.");
+      || (b.hold_ends != null && !Number.isSafeInteger(b.hold_ends)) || (b.cap_bytes != null && (!Number.isSafeInteger(b.cap_bytes) || b.cap_bytes < 0))
+      || (b.node_org != null && !TIP_ID_RE.test(b.node_org))) throw HTTPError(400, "That is not a standing statement.");
     if (!verifyStd(stmt, billingPubs(), CTX.billingStanding)) throw HTTPError(401, "The standing statement is not signed by VP's billing key.");
     if (b.since > now() + 5 * 60e3) throw HTTPError(400, "The standing statement is dated in the future.");
     if (READ_ONLY.has(b.state) && b.state.startsWith("hold") && b.hold_ends == null) throw HTTPError(400, "A hold needs its end date.");
@@ -205,21 +209,28 @@ export async function createBilling({ dir, now = () => Date.now(), signer, log =
   }
   const standingOf = (tip) => standing[tip]?.latest?.body ?? null;
   const isHeld = (tip) => { const s = standingOf(tip); return !!s && READ_ONLY.has(s.state); };
+  // The organization whose managed node includes this account's storage, as VP signed it, or null.
+  const nodeOrgOf = (tip) => standingOf(tip)?.node_org ?? null;
+  const nodeAccounts = (org) => Object.keys(standing).filter((t) => standing[t].latest.body.node_org === org);
   const heldAccounts = () => Object.keys(standing).filter(isHeld);
 
   // ---------- allowance (SPEC section 16): what a place lets an account store.
   const closedTestBytes = cfg.closedTestBytes ?? 10 * 2 ** 30;
   const paidCapBytes = cfg.paidSafetyCapBytes ?? 2 ** 40;
+  // A cap VP signed may go above the safety cap (a managed node includes up to 4 TB), never above this.
+  const signedCapMax = Math.max(paidCapBytes, cfg.signedCapMaxBytes ?? 16 * 2 ** 40);
   const allowanceTtl = cfg.allowanceTtlMs ?? 7 * DAY;
   function allowanceOf(tip) {
     const s = standingOf(tip);
     if (s && READ_ONLY.has(s.state)) return { plan: "hold", read_only: true, max_bytes: paidCapBytes, standing_seq: s.seq, hold_ends: s.hold_ends ?? null };
-    if (s && FULL_ACCESS.has(s.state)) return { plan: "paid", read_only: false, max_bytes: Math.min(s.cap_bytes ?? paidCapBytes, paidCapBytes), standing_seq: s.seq, hold_ends: null };
+    if (s && FULL_ACCESS.has(s.state)) return { plan: "paid", read_only: false, max_bytes: Math.min(s.cap_bytes ?? paidCapBytes, signedCapMax), standing_seq: s.seq, hold_ends: null };
     return { plan: "closed-test", read_only: false, max_bytes: closedTestBytes, standing_seq: s?.seq ?? null, hold_ends: null };
   }
-  function allowanceStatement(tip) {
-    const a = allowanceOf(tip), t = now();
-    return { t: "tip-vault-allowance", v: 1, tip_id: tip, ...a, issued_at: t, expires_at: t + allowanceTtl };
+  // place: the storage place it goes to. A place hears which organization's node an account stores
+  // on only when that node is its own. Without a place it is the account's own copy.
+  function allowanceStatement(tip, place = null) {
+    const a = allowanceOf(tip), t = now(), mine = nodeOrgOf(tip), org = !place || place.node_org === mine ? mine : null;
+    return { t: "tip-vault-allowance", v: 1, tip_id: tip, ...a, ...(org ? { node_org: org } : {}), issued_at: t, expires_at: t + allowanceTtl };
   }
 
   // ---------- deletion orders from VP
@@ -246,7 +257,7 @@ export async function createBilling({ dir, now = () => Date.now(), signer, log =
 
   return {
     record, hasAdd, addOf, live, liveAdds, entries: () => entries, get cursor() { return push.cursor; }, monthStatement, storedNow, pushUsage, dueMonths,
-    acceptStanding, standingOf, isHeld, heldAccounts, standingRecord: (tip) => standing[tip] ?? null, allowanceOf, allowanceStatement,
+    acceptStanding, standingOf, nodeOrgOf, nodeAccounts, isHeld, heldAccounts, standingRecord: (tip) => standing[tip] ?? null, allowanceOf, allowanceStatement,
     checkOrder, orders, saveOrders,
   };
 }

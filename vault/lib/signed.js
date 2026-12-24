@@ -46,3 +46,6 @@ export function acceptLibrary(pinned, state, ownerDevicePubOk) {
   if (!Number.isSafeInteger(state.body.counter) || state.body.counter < (pinned ?? 0)) throw new Error("stale library state");
   return state.body.counter;
 }
+export const vaultErase = make("tip-vault-erase", CTX.vaultErase);        // an owner: delete my whole vault, or keep it after all (SPEC section 24)
+export const accountErase = make("tip-vault-account-erase", CTX.accountErase); // audit service: a place deletes one account record, with the owner's request
+export const erasureCertificate = make("tip-vault-erasure-certificate", CTX.erasureCertificate); // audit service: what was deleted, and what was kept

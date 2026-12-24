@@ -19,7 +19,8 @@ import { join as joinPath } from "node:path";
 import { makeEntryVerifier } from "../lib/history.js";
 import { asRing } from "../lib/rotation.js";
 import { chargeOf } from "./store-fs.js";
-import { allowance as ALLOW, serviceDelete as SDEL, linkPass as LINKPASS, dropPass as DROPPASS, payerDelete as PAYDEL } from "../lib/signed.js";
+import { allowance as ALLOW, serviceDelete as SDEL, linkPass as LINKPASS, dropPass as DROPPASS, payerDelete as PAYDEL, vaultErase as VERASE, accountErase as ACCERASE } from "../lib/signed.js";
+import { ERASE_WAIT_MS } from "../lib/erase.js";
 import { headerCore } from "../lib/format.js";
 import { verifyStd, sha256hex, keyBytes } from "../lib/vpsig.js";
 import { CTX } from "../lib/pq.js";
@@ -27,9 +28,9 @@ import { AUDIT_BLOCK, createLeafBuilder, levelsFromLeaves, rootOf, prove, segmen
 
 // What this place's history rules accept, so the audit service never sends a change an older
 // place would refuse and stall on (review 2026-12-17, finding 4).
-export const PLACE_FEATURES = ["self-leave", "trash", "upload-ticket", "link-pass", "drop-pass", "payer-ticket", "upload-abort"];
+export const PLACE_FEATURES = ["self-leave", "trash", "upload-ticket", "link-pass", "drop-pass", "payer-ticket", "upload-abort", "account-erase", "trash-over-request"];
 
-export const VERSION = "0.9.0";
+export const VERSION = "0.11.0";
 const HTTPError = (status, message) => Object.assign(new Error(message), { status });
 const isStr = (x, max = 4096) => typeof x === "string" && x.length <= max;
 export const TIP_ID_RE = /^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/;
@@ -72,13 +73,38 @@ export async function createGateway(cfg) {
   // Per-place storage budget (VAULT_PLACE_BUDGET_BYTES): the most this place stores in total.
   // New uploads and new copies past it are refused; changes, removals and deletes always work.
   const placeBudget = cfg.placeBudgetBytes ?? null;
+  // A place can start small and grow with use (VAULT_PLACE_BUDGET_START_BYTES): when the files here
+  // would fill 80% of the current budget it doubles, up to placeBudget, before the upload is
+  // refused. Every step is logged and kept across restarts.
+  const budgetFile = joinPath(cfg.dataDir ?? ".", "storage-budget.json");
+  const startBudget = cfg.placeBudgetStartBytes ?? null;
+  let budgetNow = placeBudget, budgetSaving = Promise.resolve();
+  if (startBudget != null) {
+    if (!Number.isSafeInteger(startBudget) || startBudget <= 0 || (placeBudget != null && startBudget > placeBudget)) throw new Error("VAULT_PLACE_BUDGET_START_BYTES must be above zero and not above VAULT_PLACE_BUDGET_BYTES.");
+    let saved = 0; try { const n = JSON.parse(await readFileFs(budgetFile, "utf8")).budget_bytes; if (Number.isSafeInteger(n)) saved = n; } catch {}
+    budgetNow = Math.min(placeBudget ?? Infinity, Math.max(startBudget, saved));
+  }
   const sizes = new Map(); let placeUsed = 0;
   const track = (id, m) => { const nb = m && m.state !== "purged" ? chargeOf(m) : 0; placeUsed += nb - (sizes.get(id) ?? 0); if (nb) sizes.set(id, nb); else sizes.delete(id); };
   for (const id of await store.listObjects()) { try { track(id, await store.getMeta(id)); } catch {} }
   { const put = store.putMeta.bind(store), del = store.deleteObjectData.bind(store);
     store.putMeta = async (id, mt) => { await put(id, mt); track(id, mt); };
     store.deleteObjectData = async (id) => { await del(id); track(id, null); }; }
-  const storageState = () => ({ used_bytes: placeUsed, budget_bytes: placeBudget, full: placeBudget != null && placeUsed >= placeBudget });
+  const storageState = () => ({ used_bytes: placeUsed, budget_bytes: placeBudget, full: placeBudget != null && placeUsed >= placeBudget, ...(startBudget != null ? { budget_now_bytes: budgetNow } : {}) });
+  // Whether this many more bytes fit, growing the budget first when it may grow.
+  function roomForBytes(adding) {
+    const need = placeUsed + adding;
+    if (placeBudget != null && need > placeBudget) return false;
+    if (startBudget == null) return true;
+    const max = placeBudget ?? Number.MAX_SAFE_INTEGER, from = budgetNow;
+    while (need > budgetNow * 0.8 && budgetNow < max) budgetNow = Math.min(max, budgetNow * 2);
+    if (budgetNow !== from) {
+      const line = JSON.stringify({ budget_bytes: budgetNow, from_bytes: from, used_bytes: placeUsed, at: now() });
+      if (!cfg.quiet) console.log("[vault] storage budget grew " + line);
+      budgetSaving = budgetSaving.then(async () => { await writeFileFs(budgetFile + ".tmp", line); await renameFs(budgetFile + ".tmp", budgetFile); }).catch((e) => console.error("[vault] storage budget not saved:", e.message));
+    }
+    return need <= budgetNow;
+  }
   async function saveAuditKeys() { await writeFileFs(auditKeysFile + ".tmp", JSON.stringify(auditPub.toJSON())); await renameFs(auditKeysFile + ".tmp", auditKeysFile); }
   const placeId = cfg.placeId;
   const purgeDelayMs = cfg.purgeDelayMs ?? 7 * 24 * 3600 * 1000;
@@ -118,8 +144,21 @@ export async function createGateway(cfg) {
   let access = { mode: cfg.accessMode === "approved" ? "approved" : "open", allow: [...(cfg.allow ?? [])] };
   try { const f = JSON.parse(await readFileFs(accessFile, "utf8")); if (f && Array.isArray(f.allow)) access = { mode: f.mode === "approved" ? "approved" : access.mode, allow: f.allow }; } catch {}
   async function saveAccess() { await writeFileFs(accessFile + ".tmp", JSON.stringify(access)); await renameFs(accessFile + ".tmp", accessFile); }
+  // The place on an organization's own TIP node (VAULT_NODE_ORG). It keeps files only for accounts
+  // that store on that organization's storage: the organization, its team and the guests it let in.
+  // VP decides who that is and signs it into the account's standing; the audit service repeats it
+  // in the allowance statement this place already checks, so there is no list to keep here. Such a
+  // statement ends by itself unless the audit service renews it, and every upload needs a ticket.
+  const nodeOrg = cfg.nodeOrg ?? null;
+  if (nodeOrg != null) {
+    if (!TIP_ID_RE.test(nodeOrg)) throw new Error("VAULT_NODE_ORG must be the organization's TIP-ID.");
+    if (!auditPub) throw new Error("VAULT_NODE_ORG needs VAULT_AUDIT_PUB, the key that signs who may store here.");
+    access.mode = "approved";
+  }
+  const onNodeStorage = (tip) => nodeOrg != null && allowanceOk(allowances[tip], tip) && allowances[tip].body.expires_at > now() && allowances[tip].body.node_org === nodeOrg;
   async function approvedFor(tip) {
     if (access.mode !== "approved") return true;
+    if (onNodeStorage(tip)) return true;
     if (access.allow.some((e) => e.tip_id === tip)) return true;
     for (const e of access.allow) if (e.kind === "org") {
       if (!membership) continue;
@@ -127,7 +166,7 @@ export async function createGateway(cfg) {
     }
     return false;
   }
-  async function mustBeApproved(tip) { if (!(await approvedFor(tip))) throw HTTPError(403, "This place keeps files only for TIP-IDs its operator approved."); }
+  async function mustBeApproved(tip) { if (!(await approvedFor(tip))) throw HTTPError(403, nodeOrg != null ? "This storage is for one organization, its team and the guests it lets in." : "This place keeps files only for TIP-IDs its operator approved."); }
   const ownerLocks = new Map();
   async function lockOwner(owner) {
     const prev = ownerLocks.get(owner) ?? Promise.resolve(); let release;
@@ -294,7 +333,7 @@ export async function createGateway(cfg) {
         if (!record || !isStr(record.iv, 64) || !isStr(record.ct, 65536)) throw HTTPError(400, "Bad file record.");
         if (await store.getMeta(id) || await store.getTombstone(id)) throw HTTPError(409, "This object id is taken.");
         await mustBeApproved(pb.owner);
-        if (placeBudget != null && placeUsed + stored_len > placeBudget) throw HTTPError(507, "This place is full. Try again later.");
+        if (!roomForBytes(stored_len)) throw HTTPError(507, "This place is full. Try again later.");
         await store.putMeta(id, { object_id: id, owner: pb.owner, header, record, slot: 0, n, stored_len, state: "uploading", drop: { request_id: pb.request_id }, created_at: t, expires_at: t + 3 * 3600e3 });
         return json(res, 200, { ok: true });
       }
@@ -357,6 +396,28 @@ export async function createGateway(cfg) {
       return json(res, 200, { ok: true });
     }
 
+    // The account record of a vault its owner deleted (SPEC section 24). It takes the owner's own
+    // signed request, made after a fresh fingerprint or face check and at least 30 days old, and
+    // the audit service's order for it. Never while this place keeps a file the account pays for.
+    if (m === "DELETE" && seg[2] === "account" && seg.length === 3) {
+      if (!a.service) throw HTTPError(403, "Audit service only.");
+      const { request: rq, cert, order } = parseJson(body);
+      const rb = rq?.body, ob = order?.body;
+      if (rb?.t !== "tip-vault-erase" || rb.v !== 1 || rb.op !== "erase" || !Number.isSafeInteger(rb.at) || rb.at > now() - ERASE_WAIT_MS) throw HTTPError(403, "This request cannot delete a vault.");
+      const v = await certAt(cert, rb.at);
+      if (v.tipId !== rb.by || !eraseScope(v) || !VERASE.verify(rq, v.devicePub)) throw HTTPError(403, "The owner did not sign this.");
+      if (ob?.t !== "tip-vault-account-erase" || ob.v !== 1 || ob.tip_id !== rb.by || ob.request_id !== rb.request_id || ob.request_sha256 !== sha256hex(canon(rb)) || !Number.isSafeInteger(ob.at) || Math.abs(now() - ob.at) > MAX_SKEW_MS || !auditPub?.verifyAt([ob.at, now()], (pub) => ACCERASE.verify(order, pub))) throw HTTPError(403, "The audit service did not sign this.");
+      if (store.billedObjects(rb.by).some((x) => !["deleted", "purged"].includes(x.state))) throw HTTPError(409, "This place still keeps files of this vault.");
+      // The request names the vault it was made for, so it never deletes one set up later.
+      const rec = await store.getAccount(rb.by);
+      if (typeof rb.acct_pub !== "string") throw HTTPError(400, "The request must name the vault it is for.");
+      // Another vault is here, so the one it names is already gone. This one stays as it is.
+      if (rec && rec.acct_pub !== rb.acct_pub) return json(res, 200, { ok: true, other_vault: true });
+      await store.deleteAccount(rb.by);
+      if (allowances[rb.by]) { delete allowances[rb.by]; await saveAllowances(); }
+      return json(res, 200, { ok: true });
+    }
+
     // Uploads waiting in quarantine (SPEC section 22): their owner and the audit service read
     // them; the owner accepts by storing the file anew, then it is deleted, or declines.
     if (seg[2] === "drops" && seg.length >= 4) {
@@ -412,14 +473,15 @@ export async function createGateway(cfg) {
       }
       if (!isStr(owner, 128)) throw HTTPError(400, "Missing owner.");
       // An approved-only place keeps files only for the creators it approved, whoever sends them.
-      await mustBeApproved(owner);
+      // On an organization's node the account that pays for the file counts instead (below).
+      if (nodeOrg == null) await mustBeApproved(owner);
       // The first copy of a file comes from its owner's device only with the audit service's
       // ticket for this file at this place, one ticket per file. Every other copy is made by the
       // audit service, which keeps a file in at most the places its account allows (SPEC 16a).
       // A ticket that names a payer (an editor adding to someone's shared folder, SPEC section
       // 19) is checked whatever the switch: the file then counts toward the payer's allowance here.
       let payer = null;
-      if (!a.service && ((cfg.requireTicket ?? false) || b.ticket?.body?.payer != null)) {
+      if (!a.service && ((cfg.requireTicket ?? false) || nodeOrg != null || b.ticket?.body?.payer != null)) {
         const tk = b.ticket, tb = tk?.body;
         if (!tb || tb.t !== "tip-vault-upload-ticket" || tb.v !== 1 || tb.object_id !== id || tb.place_id !== placeId || tb.owner !== owner || !Number.isSafeInteger(tb.expires_at) || tb.expires_at < now() || !Number.isSafeInteger(tb.issued_at) || tb.issued_at > now() + MAX_SKEW_MS || !auditPub || !auditPub.verifyAt([tb.issued_at], (pub) => TICKET.verify(tk, pub))) throw HTTPError(403, "Ask your vault for an upload ticket for this file, then upload again.");
         if (tb.payer != null) {
@@ -432,6 +494,10 @@ export async function createGateway(cfg) {
       // A copy the audit service makes carries the payer it keeps for the file.
       if (a.service && b.payer != null) { if (!TIP_ID_RE.test(b.payer) || b.payer === owner) throw HTTPError(400, "Bad payer."); payer = b.payer; }
       const billed = payer ?? owner;
+      if (nodeOrg != null) {
+        if (!a.service && b.allowance != null) await allowanceFor(billed, b.allowance);   // the newest statement first
+        await mustBeApproved(billed);
+      }
       const existing = await store.getMeta(id);
       if (existing && (existing.owner !== owner || existing.drop)) throw HTTPError(409, "This object id is taken.");
       if (existing && existing.state === "stored") return json(res, 200, { ok: true, state: "stored" });
@@ -452,7 +518,7 @@ export async function createGateway(cfg) {
         if (!al && cfg.requireAllowance && !a.service) throw HTTPError(403, "Ask your vault for a fresh storage allowance, then upload again.");
         if (al?.read_only && !a.service) throw HTTPError(403, "This vault is read-only while its storage bill is unpaid. Files still open, download and delete.");
         if (used + adding > (al ? al.max_bytes : defaultAllowance)) throw HTTPError(413, "This would go over your storage allowance.");
-        if (placeBudget != null && placeUsed + adding > placeBudget) throw HTTPError(507, "This place is full. Your vault will keep the file in another place.");
+        if (!roomForBytes(adding)) throw HTTPError(507, "This place is full. Your vault will keep the file in another place.");
         if (!a.service) {
           const open = mine.filter((x) => x.state === "uploading" && x.expires_at > now()).length;
           if (open >= maxConcurrent) throw HTTPError(429, `You can upload ${maxConcurrent} files at a time. Wait for one to finish.`);
@@ -772,7 +838,7 @@ export async function createGateway(cfg) {
     if (req.url.split("?")[0] === "/v1/vault/admin/access") {
       // The operator approves or removes a TIP-ID (a person, or an organization whose team
       // members are then approved), or switches between open and approved-only.
-      if (b.mode != null) { if (!["open", "approved"].includes(b.mode)) throw HTTPError(400, "Bad mode."); access.mode = b.mode; }
+      if (b.mode != null) { if (!["open", "approved"].includes(b.mode)) throw HTTPError(400, "Bad mode."); if (nodeOrg != null && b.mode === "open") throw HTTPError(409, "This place is on an organization's node, so it is never open to everyone."); access.mode = b.mode; }
       if (b.tip_id != null) {
         if (!TIP_ID_RE.test(b.tip_id) || !["person", "org"].includes(b.kind ?? "person")) throw HTTPError(400, "Bad TIP-ID.");
         access.allow = access.allow.filter((e) => e.tip_id !== b.tip_id);
@@ -854,6 +920,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     auditPub: env.VAULT_AUDIT_PUB ? unb64(env.VAULT_AUDIT_PUB) : null,
     adminTokenSha256: env.VAULT_ADMIN_TOKEN_SHA256, quotaBytes: env.VAULT_QUOTA_BYTES ? Number(env.VAULT_QUOTA_BYTES) : undefined,
     defaultAllowanceBytes: env.VAULT_DEFAULT_ALLOWANCE_BYTES ? Number(env.VAULT_DEFAULT_ALLOWANCE_BYTES) : undefined, requireAllowance: env.VAULT_REQUIRE_ALLOWANCE === "1", trustCfIp: env.VAULT_TRUST_CF_IP === "on", requireTicket: env.VAULT_REQUIRE_TICKET === "1", ...(env.VAULT_ERASE_CHECK_FROM ? { eraseFrom: eraseFromEnv(env.VAULT_ERASE_CHECK_FROM) } : {}),
+    nodeOrg: env.VAULT_NODE_ORG || undefined, placeBudgetStartBytes: env.VAULT_PLACE_BUDGET_START_BYTES ? Number(env.VAULT_PLACE_BUDGET_START_BYTES) : undefined,
     placeBudgetBytes: env.VAULT_PLACE_BUDGET_BYTES ? Number(env.VAULT_PLACE_BUDGET_BYTES) : undefined, billingPub: env.VAULT_BILLING_PUB ? keyBytes(env.VAULT_BILLING_PUB) : undefined,
     purgeDelayMs: env.VAULT_PURGE_DELAY_MS ? Number(env.VAULT_PURGE_DELAY_MS) : undefined, corsOrigin: env.VAULT_CORS_ORIGIN,
   });

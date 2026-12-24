@@ -20,6 +20,8 @@ import { allowance as ALLOW, serviceDelete as SDEL, deletionReceipt as DRECEIPT,
 import { sha256hex, keyBytes } from "../lib/vpsig.js";
 import { canon } from "../lib/util.js";
 import { openRepo, noticeHash } from "./repo.js";
+import { createErasure } from "./erasure.js";
+import { createBackups } from "./backup.js";
 import { LINK_ID_RE, LINK_MAX_MS, LINK_MAX_DOWNLOADS, LINKS_PER_FILE, LINKS_PER_PERSON, LINK_PASS_MS, LINK_SESSION_MS, MAX_BLOB } from "../lib/links.js";
 import { linkStatement as LINKST, linkPass as LINKPASS, dropRequest as DROPREQ, dropPass as DROPPASS } from "../lib/signed.js";
 import { DROP_ID_RE, DROP_MAX_MS, DROP_MAX_BUDGET, DROP_MAX_FILES, DROPS_PER_PERSON, DROP_PASS_MS, QUARANTINE_MS, DROP_TITLE_MAX, DROP_MAX_FILE } from "../lib/drops.js";
@@ -44,6 +46,8 @@ export async function createCoordinator(cfg) {
   // comments) go at every start (SPEC section 23).
   { const n = repo.comments.sweepOrphans(); if (n && !cfg.quiet) console.log(`[vault audit] removed ${n} comments of deleted files`); }
   const places = new Map(cfg.places.map((p) => [p.id, p]));
+  for (const p of places.values()) if (p.node_org != null && !/^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/.test(p.node_org)) throw new Error(`places.json: node_org of ${p.id} must be the organization's TIP-ID`);
+  let backups = null; // set at the end of start-up; health may be asked before that
   // Signing keys (lib/rotation.js, SPEC section 8a): the key ring is kept on disk; the key that
   // signs is the configured one until rotateKey() moves to a new one. During the overlap the old
   // key is kept in memory to send the rotation to places that missed it.
@@ -100,7 +104,12 @@ export async function createCoordinator(cfg) {
   // An approved-only place keeps files only for the creators its operator approved. Asked of the
   // place itself, remembered for ten minutes.
   const approvals = new Map();
-  async function placeTakes(p, owner) {
+  // A place on an organization's own node takes the accounts VP says store there, nobody else.
+  const billedTo = (o) => o.payer ?? o.payer_pending ?? o.owner;
+  const nodeTakes = (p, tip) => p.node_org == null || billing.nodeOrgOf(tip) === p.node_org;
+  const ownNode = (p, tip) => p.node_org != null && billing.nodeOrgOf(tip) === p.node_org;
+  async function placeTakes(p, owner, billed = owner) {
+    if (p.node_org != null) return nodeTakes(p, billed);
     if (!p.restricted) return true;
     const k = p.id + "|" + owner, hit = approvals.get(k);
     if (hit && hit.until > now()) return hit.ok;
@@ -227,9 +236,9 @@ export async function createCoordinator(cfg) {
     const used = new Set(o.copies.map((c) => c.place_id));
     const regions = new Set(o.copies.filter((c) => c.state !== "lost").map((c) => places.get(c.place_id)?.region));
     const domains = new Set(o.copies.filter((c) => c.state !== "lost").map((c) => places.get(c.place_id)?.domain));
-    const ok = [...places.values()].filter((p) => !used.has(p.id) && p.accepting !== false && !standby(p) && (!o.residency || o.residency.includes(p.region)));
-    // Prefer a new domain first, then a new region, then anything allowed.
-    ok.sort((a, b) => (domains.has(a.domain) - domains.has(b.domain)) || (regions.has(a.region) - regions.has(b.region)) || a.id.localeCompare(b.id));
+    const ok = [...places.values()].filter((p) => !used.has(p.id) && p.accepting !== false && !standby(p) && nodeTakes(p, billedTo(o)) && (!o.residency || o.residency.includes(p.region)));
+    // The organization's own node first, then a new domain, a new region, then anything allowed.
+    ok.sort((a, b) => (ownNode(b, billedTo(o)) - ownNode(a, billedTo(o))) || (domains.has(a.domain) - domains.has(b.domain)) || (regions.has(a.region) - regions.has(b.region)) || a.id.localeCompare(b.id));
     const out = [];
     for (const p of ok) { if (out.length >= count) break; out.push(p); domains.add(p.domain); regions.add(p.region); }
     return out;
@@ -330,6 +339,7 @@ export async function createCoordinator(cfg) {
       }
       // A creator can always take a link back, even with links switched off.
       if (b.op !== "create") throw HTTPError(400, "Bad link.");
+      notErasing(tipId);
       if (!linksOn()) throw HTTPError(403, OFF);
       if (linkBlocked(tipId)) throw HTTPError(403, "Share links are not available for this vault. Write to tip@theailab.org.");
       if (cur) throw HTTPError(409, "That link id is taken.");
@@ -556,6 +566,7 @@ export async function createCoordinator(cfg) {
         return dropView(cur);
       }
       if (b.op !== "create") throw HTTPError(400, "Bad request link.");
+      notErasing(tipId);
       if (!dropsOn()) throw HTTPError(403, "Request links are switched off right now.");
       if (linkBlocked(tipId)) throw HTTPError(403, "Request links are not available for this vault. Write to tip@theailab.org.");
       if (billing.isHeld(tipId)) throw HTTPError(403, "This vault is read-only while its storage bill is unpaid.");
@@ -619,8 +630,9 @@ export async function createCoordinator(cfg) {
       if (v.files + 1 > d.max_files) throw HTTPError(429, "This request link has taken as many files as it allows.");
       if (v.used_bytes + stored_len > d.budget_bytes) throw HTTPError(413, "This file does not fit in what the request link has left.");
       // A place that takes uploads, chosen at random so no one place holds every quarantine.
-      const ready = [];
-      for (const p of places.values()) if (await placesAccept({ copies: [{ place_id: p.id, state: "healthy" }] }, "drop-pass")) ready.push(p);
+      let ready = [];
+      for (const p of places.values()) if (await placeTakes(p, d.owner) && await placesAccept({ copies: [{ place_id: p.id, state: "healthy" }] }, "drop-pass")) ready.push(p);
+      if (ready.some((p) => ownNode(p, d.owner))) ready = ready.filter((p) => ownNode(p, d.owner));   // on their own node when there is one
       const place = ready.length ? ready[Math.floor(Math.random() * ready.length)] : null;
       if (!place) throw HTTPError(503, "No place can take uploads right now. Try again in a minute.");
       repo.drops.putUpload({ object_id: oid, request_id: d.id, owner: d.owner, state: "reserved", at: t, stored_len, place_id: place.id, reserved_until: t + DROP_PASS_MS });
@@ -660,22 +672,31 @@ export async function createCoordinator(cfg) {
   // folder it sits in, the ticket names that folder's owner as payer (SPEC section 19): the file
   // counts toward the owner's storage and bill, at a place that knows payers ("payer-ticket").
   // bytes: the file's size, so a folder owner's full storage refuses it here already.
+  // Who pays for a file this person adds to a folder: null when the folder is their own.
+  function folderPayer(tip, folderId) {
+    const f = typeof folderId === "string" && RES_ID_RE.test(folderId) ? repo.resources.get("folder", folderId) : null;
+    if (!f || !canRead(f, tip)) throw HTTPError(404, "Unknown folder.");
+    if (ownerOf(f) === tip) return null;
+    const root = rootIdOf(f);
+    if (!root || !folderEditor(tip, root)) throw HTTPError(403, "You cannot add files to this folder.");
+    return { payer: ownerOf(f), root };
+  }
   async function issueTicket(owner, object_id, place_id, { folderId = null, bytes = null } = {}) {
     if (typeof object_id !== "string" || !OBJ_ID_RE_STRICT.test(object_id)) throw HTTPError(400, "Bad object id.");
     if (!places.get(place_id)) throw HTTPError(400, "Unknown place.");
+    notErasing(owner);
     let payer = null, payerRoot = null, reserve = null;
     if (folderId != null) {
-      const f = typeof folderId === "string" && RES_ID_RE.test(folderId) ? repo.resources.get("folder", folderId) : null;
-      if (!f || !canRead(f, owner)) throw HTTPError(404, "Unknown folder.");
-      if (ownerOf(f) !== owner) {
-        const root = rootIdOf(f);
-        if (!root || !folderEditor(owner, root)) throw HTTPError(403, "You cannot add files to this folder.");
+      const pays = folderPayer(owner, folderId);
+      if (pays) {
         if (!Number.isSafeInteger(bytes) || bytes < 0) throw HTTPError(400, "Say how large the file is (bytes) to add it to a shared folder.");
-        payer = ownerOf(f); payerRoot = root; reserve = placeCharge(bytes);
+        payer = pays.payer; payerRoot = pays.root; reserve = placeCharge(bytes);
         if (!(await placesAccept({ copies: [{ place_id, state: "healthy" }] }, "payer-ticket"))) throw HTTPError(409, "This storage place cannot keep files for a shared folder's owner yet. Upload to another place.");
       }
     }
+    if (!nodeTakes(places.get(place_id), payer ?? owner)) throw HTTPError(403, "This storage is for one organization, its team and the guests it lets in.");
     if (!payer && billing.isHeld(owner)) throw HTTPError(403, "This vault is read-only while its storage bill is unpaid. Files still open, download and delete.");
+    if (payer && erasure.waiting(payer)) throw HTTPError(403, NO_ROOM);
     // One payer's tickets are checked and reserved one at a time, so parallel requests cannot
     // each find room that only one of them has.
     const release = payer ? await lockFile("ticket:" + payer) : null;
@@ -791,7 +812,7 @@ export async function createCoordinator(cfg) {
     const picked = [];
     // A file billed to someone other than its creator goes only to places that know payers.
     const billedElse = !!(o.payer || o.payer_pending);
-    for (const p of choosePlaces(o, places.size)) { if (picked.length >= need) break; if (await placeTakes(p, o.owner) && (!billedElse || (await placesAccept({ copies: [{ place_id: p.id, state: "healthy" }] }, "payer-ticket")))) picked.push(p); }
+    for (const p of choosePlaces(o, places.size)) { if (picked.length >= need) break; if (await placeTakes(p, o.owner, billedTo(o)) && (!billedElse || (await placesAccept({ copies: [{ place_id: p.id, state: "healthy" }] }, "payer-ticket")))) picked.push(p); }
     for (const dst of picked) {
       let slot;
       try { slot = nextSlot(o); } catch { o.events.push({ at: now(), what: "every copy slot is used; no more repairs for this file" }); break; }
@@ -872,7 +893,7 @@ export async function createCoordinator(cfg) {
   // The id a file is billed under in the ledger: its object id (one add and one remove).
   function billId(o) { return o.object_id; }
   const GROWING_OPS = ["share", "add-owner", "team-lock", "ctid"];
-  const billing = await createBilling({ dir, now, signer: () => signer, log, cfg: { beforeSend: (t) => expireDueBefore(t), usage: cfg.usage, billingPubs: cfg.billingPubs ?? (cfg.billingPub ? [cfg.billingPub] : []), closedTestBytes: cfg.closedTestBytes, paidSafetyCapBytes: cfg.paidSafetyCapBytes, fetch: cfg.fetch } });
+  const billing = await createBilling({ dir, now, signer: () => signer, log, cfg: { beforeSend: (t) => expireDueBefore(t), usage: cfg.usage, billingPubs: cfg.billingPubs ?? (cfg.billingPub ? [cfg.billingPub] : []), closedTestBytes: cfg.closedTestBytes, paidSafetyCapBytes: cfg.paidSafetyCapBytes, signedCapMaxBytes: cfg.signedCapMaxBytes, allowanceTtlMs: cfg.allowanceTtlMs, fetch: cfg.fetch } });
   // A file counts once, at its plaintext size, from the earliest time a place saw it complete.
   async function noteAdd(o, rb, storedAt, source) {
     if (!rb || !Number.isSafeInteger(rb.stored_len) || !Number.isSafeInteger(rb.n)) return;
@@ -916,21 +937,40 @@ export async function createCoordinator(cfg) {
     o.tombstone_pending = out.filter((r) => !r.ok).map((r) => r.place_id); await save(o);
     return out;
   }
-  const allowanceFor = (tip) => ALLOW.sign(billing.allowanceStatement(tip), signer.sk);
-  // Allowance statements go to every place when an account's standing changes; places that
-  // missed one get it on the next pass.
-  const allowanceDue = new Set();
+  const allowanceFor = (tip, place = null) => ALLOW.sign(billing.allowanceStatement(tip, place), signer.sk);
+  // Allowance statements go to every place when an account's standing changes; a place that missed
+  // one gets it on a later pass. A place on an organization's node hears only about the accounts
+  // that store there or once did (nodeTold, kept across restarts), so taking someone off always
+  // reaches it, and it never learns who stores on another organization's node. Its statements end
+  // by themselves, so each is renewed once a day.
+  const nodePlaces = [...places.values()].filter((p) => p.node_org != null);
+  const nodeTold = repo.kv.get("node-told", {});
+  const allowanceDue = new Map([...places.keys()].map((id) => [id, new Set()]));
+  const queueAllowance = (tip) => { for (const p of places.values()) if (p.node_org == null || ownNode(p, tip) || nodeTold[p.id]?.[tip] != null) allowanceDue.get(p.id).add(tip); };
+  function queueNodeAccounts(olderThan) {
+    for (const p of nodePlaces) for (const tip of new Set([...billing.nodeAccounts(p.node_org), ...Object.keys(nodeTold[p.id] ?? {})]))
+      if (now() - (nodeTold[p.id]?.[tip] ?? 0) >= olderThan) allowanceDue.get(p.id).add(tip);
+  }
   async function pushAllowances() {
-    if (!allowanceDue.size) return;
-    const list = [...allowanceDue].map(allowanceFor);
-    let ok = true;
-    for (const p of places.values()) { try { await svc.call(p, "POST", "/v1/vault/allowance", { allowances: list }); } catch { ok = false; } }
-    if (ok) allowanceDue.clear();
+    queueNodeAccounts(cfg.nodeRenewMs ?? DAY_MS);
+    await Promise.all([...places.values()].map(async (p) => {
+      const waiting = allowanceDue.get(p.id), due = [...waiting], told = p.node_org != null ? (nodeTold[p.id] ??= {}) : null;
+      for (let i = 0; i < due.length; i += 100) {
+        const tips = due.slice(i, i + 100);
+        tips.forEach((t) => waiting.delete(t));           // a change made while this is on its way counts again
+        // Written down before it is sent: a crash in between must not lose who the node knows.
+        if (told) { for (const t of tips) told[t] ??= 0; repo.kv.put("node-told", nodeTold); }
+        try {
+          await svc.call(p, "POST", "/v1/vault/allowance", { allowances: tips.map((t) => allowanceFor(t, p)) });
+          if (told) { for (const t of tips) told[t] = now(); repo.kv.put("node-told", nodeTold); }
+        } catch { tips.forEach((t) => waiting.add(t)); }
+      }
+    }));
   }
   async function takeStanding(stmt) {
     const r = await billing.acceptStanding(stmt);
     const tip = stmt.body.tip_id;
-    if (r.changed) { allowanceDue.add(tip); await pushAllowances().catch(() => {}); await holdNotices([tip]).catch((e) => log("hold notices", e?.message)); }
+    if (r.changed) { queueAllowance(tip); await pushAllowances().catch(() => {}); await holdNotices([tip]).catch((e) => log("hold notices", e?.message)); }
     return { ok: true, result: r.result, seq: r.seq, allowance: billing.allowanceOf(tip) };
   }
   // Co-owners hear on hold day 1 and day 80 that a file they co-own will be deleted (only this
@@ -952,6 +992,7 @@ export async function createCoordinator(cfg) {
       holdSent[key] = now(); repo.kv.put("hold-notices", holdSent);
     }
   }
+  function forgetHoldNotices(tip) { for (const k of Object.keys(holdSent)) if (k.startsWith(tip + "|")) delete holdSent[k]; repo.kv.put("hold-notices", holdSent); }
   // VP's deletion order after the 90-day hold. Dry run by default: nothing is deleted, the plan
   // and the receipts are returned. Live: each file of the account gets this service's
   // countersignature, every place holding it is told to delete (places check both signatures),
@@ -1165,6 +1206,8 @@ export async function createCoordinator(cfg) {
       if (!o.tombstoned) { const w = wantNow(o); if (w !== o.want) { o.events.push({ at: now(), what: `copies wanted now ${w}` }); o.want = w; await save(o); } }
       if (!o.tombstoned && o.copies.filter((c) => c.state !== "lost").length < o.want) await fill(o, budget);
     });
+    // After the files, so today's deletions count today (SPEC section 24).
+    await erasure.run().catch((e) => log("vault erasures", e?.message));
     stats.finished = now(); lastPass = stats;
     return report;
   }
@@ -1206,10 +1249,11 @@ export async function createCoordinator(cfg) {
 
   // ---------- file history: owners send changes here; this service puts them in order,
   // countersigns each one and sends it to every copy (lib/state.js has the rules).
-  async function change({ object_id, change: ch, header, cert, devicePub, tipId }) {
+  async function change({ object_id, change: ch, header, cert, devicePub, tipId, forErase = null }) {
     const release = await lockFile(object_id);
     try {
       const o = await load(object_id); if (!o) throw HTTPError(404, "Unknown file.");
+      if (!o.state) throw HTTPError(404, "Unknown file.");
       const b = ch?.body;
       if (!b || b.by !== tipId || !CHANGE.verify(ch, devicePub)) throw HTTPError(403, "A change must be signed by the owner who sends it.");
       // Owners and editors manage a file; a person it was shared with may only take themselves off.
@@ -1226,6 +1270,10 @@ export async function createCoordinator(cfg) {
       // a deletion for good, or stall on a restore (review 2026-12-19, finding 3).
       const trashOp = b.ops?.some((x) => ["trash", "restore", "restore-request", "restore-cancel"].includes(x?.op) || (x?.op === "delete-request" && x.trash) || (x?.op === "delete-approve" && o.state?.deletion?.trash));
       if (trashOp && !(await placesAccept(o, "trash"))) throw HTTPError(503, "Trash is not available on every storage place that keeps this file yet. Nothing changed. Try again later.");
+      // Trash while a co-owner's request waits is a newer rule: an older place would refuse it.
+      if (o.state.deletion && b.ops?.some((x) => x?.op === "trash") && !(await placesAccept(o, "trash-over-request"))) throw HTTPError(503, "A deletion is already waiting for this file, and not every storage place can move it to Trash yet. Cancel that request first.");
+      // While the vault this file is billed to is being deleted, nobody else brings the file back.
+      if (b.ops?.some((x) => ["restore", "restore-request"].includes(x?.op)) && ![b.by, b.as].includes(o.payer ?? o.payer_pending ?? o.owner) && erasure.waiting(o.payer ?? o.payer_pending ?? o.owner)) throw HTTPError(403, "The vault that pays for this file is being deleted, so it cannot be restored.");
       // The creator always stays an owner (it is billed for the file, and it is the owner every
       // other owner can leave to): letting go of a file is a deletion. Otherwise a stranger could
       // make someone an owner, step out, and leave them as the last owner of a file they never
@@ -1255,6 +1303,12 @@ export async function createCoordinator(cfg) {
       if (targets.length) shareRoom(b.by, targets);
       let r; try { r = await applyChange(o.state, { change: ch, header }, o.header, { isEditor, erase: hasErase(cert), eraseFrom }); } catch (e) { if (e instanceof StateError) throw HTTPError(403, "Change refused: " + e.message + "."); throw e; }
       const entry = { change: ch, cert, seq: await sequence(ch, signer.sk, now()), ...(header ? { header } : {}) };
+      // Trash for a request to delete the whole vault counts only while that request waits, so a
+      // second tab or device stops at once when the vault is kept. Nothing below this line waits
+      // before the file is saved, except the usage record of a file deleted for good.
+      if (forErase != null && erasure.waitingId(tipId) !== forErase) throw HTTPError(409, "This vault is no longer set to be deleted.");
+      if (b.ops.some((x) => ["trash", "restore"].includes(x?.op)) || r.state.trash == null) delete o.erase_for;
+      if (forErase != null && r.state.trash) o.erase_for = forErase;
       // History size is counted exactly as places count it (lib/state.js logBytes), so a place
       // never stalls on a change this service accepted (review B, CR-B-6).
       const bytes = (o.log_bytes ?? logBytes(o.log)) + entryBytes(entry);
@@ -1304,6 +1358,38 @@ export async function createCoordinator(cfg) {
     for (const { c, m } of metas) for (const [tip, sl] of locks) if (!m.self_locks?.[tip]) await svc.call(places.get(c.place_id), "POST", `/v1/vault/objects/${id}/self-lock`, { lock: sl.lock, cert: sl.cert }).catch(() => {});
   }
 
+  // ---------- after a restore from a backup (SPEC section 25). The places kept what changed since:
+  // each file's history, signed by the people and by this service. The longest one that continues
+  // the history restored here, and checks out, is taken over, so a file moved to Trash, unshared or
+  // deleted after the backup is so here too. True when every place that keeps the file answered.
+  async function catchUp(id, down) {
+    const release = await lockFile(id);
+    try {
+      const o = await load(id); if (!o?.state || o.tombstoned || o.erased_at) return true;
+      let best = o.log, all = true;
+      for (const c of o.copies.filter((x) => x.state !== "lost")) {
+        if (down.has(c.place_id)) { all = false; continue; }
+        try { const h = (await svc.call(places.get(c.place_id), "GET", `/v1/vault/objects/${id}/history`)).log ?? []; c.seq = Math.max(c.seq ?? 0, h.length); if (h.length > best.length) best = h; }
+        catch (e) { if (!e.status) down.add(c.place_id); if (e.status !== 404 && e.status !== 410) all = false; }
+      }
+      if (best === o.log) return all;
+      if (canon(best.slice(0, o.log.length)) !== canon(o.log)) { log("after a restore, a place has another history", id); return all; }
+      const r = await replay({ objectId: id, creator: o.owner, firstHeader: o.first_header, log: best, verifyEntry, notBefore: o.stored_at, isEditor, eraseFrom }).catch((e) => { log("after a restore, a history does not check out", id, e.message); return null; });
+      if (!r) return all;
+      o.events.push({ at: now(), what: `caught up with the places after a restore, from change ${o.state.seq} to ${r.state.seq}` });
+      o.log = best; o.state = r.state; o.header = r.header; o.log_bytes = logBytes(best);
+      if (o.state.deleted) { o.tombstoned = true; o.tombstone = { history_seq: o.state.seq }; await billing.record({ at_ms: best.at(-1).seq.body.at, tip_id: o.owner, object_id: billId(o), kind: "remove", source: "history-delete" }); }
+      await save(o); await pushChanges(o); return all;
+    } finally { release(); }
+  }
+  // Runs before this service answers anyone, and again while a place that was away has not answered.
+  async function catchUpAll() {
+    if (!repo.kv.get("restored", null)) return;
+    let open = 0, n = 0; const down = new Set(); // a place that does not answer is asked once a pass
+    for (const ids of repo.objects.pages(1000)) await inPool(ids, 8, async (id) => { n++; if (!(await catchUp(id, down).catch((e) => { log("after a restore", id, e?.message); return false; }))) open++; });
+    log("after a restore:", n, "files compared with their places,", open, "to try again"); if (!open) repo.kv.put("restored", null);
+  }
+
   // ---------- folders and logical files (SPEC section 18). Each item belongs to the folders of one
   // person (its creator, or a shared folder's owner for what an editor added, SPEC section 19).
   // Each change is signed by a device of the person who sends it, checked here against the folder
@@ -1313,7 +1399,7 @@ export async function createCoordinator(cfg) {
   const rootIdOf = (r) => (r.kind === "folder" && r.scope ? r.id : repo.resources.scopeOf(r.kind, r.id));
   // An item as a list shows it, with the shared folder it sits in (scope_root), if any.
   // A file shows who pays for its current version (payer), so a page can say whose storage it uses.
-  const itemView = (r, tip) => { const v = { ...resourceSummary(r, tip), scope_root: rootIdOf(r) ?? null }; if (r.kind === "file" && r.current) { const o = repo.objects.get(r.current); v.payer = o ? (o.payer ?? o.payer_pending ?? o.owner) : null; } return v; };
+  const itemView = (r, tip) => { const v = { ...resourceSummary(r, tip), scope_root: rootIdOf(r) ?? null }; if (r.kind === "file" && r.current) { const o = repo.objects.get(r.current); v.payer = o && !o.erased_at ? (o.payer ?? o.payer_pending ?? o.owner) : null; } return v; };
   // An editor of a shared folder: an accepted member with the editor role, while editors are on.
   function folderEditor(tip, root) {
     if (!allow.editors || !tip || !root) return false;
@@ -1599,6 +1685,15 @@ export async function createCoordinator(cfg) {
     };
     send(0);
   }
+  // Deleting a whole vault (SPEC section 24). VP is told apart from the share emails: true only
+  // when it answered, so the caller keeps the message until then.
+  async function tellVp(tip, n) {
+    if (!notifyOk || !cfg.notifyToken) return false;
+    try { return (await fetch(cfg.notifyUrl, { method: "POST", headers: { "content-type": "application/json", "x-tip-vault-notify": cfg.notifyToken }, body: JSON.stringify({ tip_id: tip, ...n }), signal: AbortSignal.timeout(10000) })).ok; } catch { return false; }
+  }
+  const allPlacesAccept = (feature) => placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, feature);
+  const erasure = createErasure({ repo, places, now, signer: () => signer, svc: () => svc, inPool, lockFile, allPlacesAccept, hasErase, tell: tellVp, forget: forgetHoldNotices, skewMs: MAX_SKEW_MS, log });
+  function notErasing(tip) { if (erasure.waiting(tip)) throw HTTPError(403, "This vault is set to be deleted. Keep the vault first."); }
   // Whether a file sits in a shared folder that `tip` owns, was invited to or belongs to, and
   // (with actor) whether the one acting is that folder's owner or one of its editors.
   function folderOf(objectId) {
@@ -1686,7 +1781,7 @@ export async function createCoordinator(cfg) {
         if (req.method === "POST" && seg.length === 4 && seg[3] === "renew") return send(200, await linkRenewReq(seg[2], parseBody(await readBody(req))));
         throw HTTPError(404, "Not found.");
       }
-      if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, payer_pending: repo.objects.pendingCount(), payer_unremovable: unremovableCount(), features: { consent: true, sharing: allow.share, owners: allow.owners, trash: await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "trash"), links: allow.links && allow.share && (await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "link-pass")), drops: allow.links && allow.share && (await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "drop-pass")), comments: allow.comments, folder_editors: allow.editors, upload_ticket: !!cfg.requireTicket, max_copies: maxWant }, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label, backup_ok: backupQualifies(p, now()).ok, standby: standby(p) })), copies: { target: maxWant, second_copy: ops.second_copy, second_copy_off_for: ops.second_copy_off_for }, audits: { cycle_days: cycleDays, sample_rate: sampleRate, concurrency, requests_per_place_per_day: requestsPerDay, last_pass: lastPass }, kem_pub: b64(cfg.kemPub), sig_pub: b64(signer.pub), sig_keys: ring.toJSON().keys, rotations: ring.rotations });
+      if (req.method === "GET" && url.pathname === "/v1/coord/health") return send(200, { ok: true, backup: backups?.status() ?? "off", payer_pending: repo.objects.pendingCount(), payer_unremovable: unremovableCount(), features: { consent: true, sharing: allow.share, owners: allow.owners, trash: await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "trash"), links: allow.links && allow.share && (await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "link-pass")), drops: allow.links && allow.share && (await placesAccept({ copies: [...places.values()].map((p) => ({ place_id: p.id, state: "healthy" })) }, "drop-pass")), comments: allow.comments, folder_editors: allow.editors, upload_ticket: !!cfg.requireTicket, max_copies: maxWant }, places: [...places.values()].map((p) => ({ id: p.id, region: p.region, domain: p.domain, label: p.label, backup_ok: backupQualifies(p, now()).ok, standby: standby(p) })), copies: { target: maxWant, second_copy: ops.second_copy, second_copy_off_for: ops.second_copy_off_for }, audits: { cycle_days: cycleDays, sample_rate: sampleRate, concurrency, requests_per_place_per_day: requestsPerDay, last_pass: lastPass }, kem_pub: b64(cfg.kemPub), sig_pub: b64(signer.pub), sig_keys: ring.toJSON().keys, rotations: ring.rotations });
       // The VP server reads a person's notices for their Inbox with its own token (hash
       // configured here, never the token), only after its own sign-in check for that person.
       if (req.method === "GET" && seg[2] === "notices" && seg[3] && req.headers["x-tip-vault-relay"] != null) {
@@ -1699,7 +1794,7 @@ export async function createCoordinator(cfg) {
       }
       // Operations switch, with its own token (hash configured here, never the token). The AI
       // Lab can also switch off one share link (abuse reports): POST /v1/coord/ops/links/{id}.
-      if (seg[1] === "coord" && seg[2] === "ops" && (seg.length === 3 || (seg.length === 5 && (seg[3] === "links" || seg[3] === "links-owner")))) {
+      if (seg[1] === "coord" && seg[2] === "ops" && (seg.length === 3 || (seg.length === 4 && seg[3] === "erasures") || (seg.length === 5 && (seg[3] === "links" || seg[3] === "links-owner")))) {
         const want = cfg.opsTokenSha256 ? Buffer.from(cfg.opsTokenSha256, "hex") : null;
         const got = createHash("sha256").update(String(req.headers["x-tip-vault-ops"] ?? "")).digest();
         if (!want || want.length !== got.length || !timingSafeEqual(want, got)) throw HTTPError(401, "Not authorized.");
@@ -1721,6 +1816,7 @@ export async function createCoordinator(cfg) {
           repo.kv.put("links-blocked", list.slice(-10000));
           return send(200, { tip_id: tip, blocked: on });
         }
+        if (seg.length === 4) { if (req.method !== "GET") throw HTTPError(405, "Read only."); return send(200, { erasures: erasure.open() }); }
         if (req.method === "GET") return send(200, { ...ops });
         if (req.method === "POST") return send(200, await setOps(parseBody(await readBody(req))));
       }
@@ -1825,6 +1921,12 @@ export async function createCoordinator(cfg) {
           return send(200, { links: repo.links.byObject(oid).map(linkView) });
         }
       }
+      // The places on the node of a shared folder's owner, for an editor about to add a file there.
+      if (req.method === "GET" && url.pathname === "/v1/coord/folder-places") {
+        rateLimit("ticket|" + v.tipId, cfg.ticketsPerMinute ?? 120);
+        const payer = folderPayer(v.tipId, url.searchParams.get("folder_id"))?.payer ?? v.tipId;
+        return send(200, { node_places: nodePlaces.filter((p) => ownNode(p, payer)).map((p) => p.id) });
+      }
       // folder_id (and bytes): an upload into a folder; for an editor of a shared folder the
       // answer also names the payer and carries the payer's allowance for the place.
       if (req.method === "POST" && url.pathname === "/v1/coord/ticket") {
@@ -1839,14 +1941,20 @@ export async function createCoordinator(cfg) {
         return send(200, summary(o));
       }
       if (req.method === "GET" && seg[1] === "coord" && seg[2] === "objects" && seg[3]) {
-        const o = await load(seg[3]); if (!o || !(o.owner === v.tipId || (await canManage(o, v.tipId)))) throw HTTPError(404, "Unknown file.");
+        const o = await load(seg[3]); if (!o || !(o.owner === v.tipId || o.payer === v.tipId || (await canManage(o, v.tipId)))) throw HTTPError(404, "Unknown file.");
         // Live comments, for people who take part in them, so the page can skip asking for none.
         return send(200, { ...summary(o), ...((await inComments(o, v.tipId, false)) ? { comments: repo.comments.liveForObject(o.object_id) } : {}) });
       }
       if (req.method === "POST" && seg[2] === "objects" && seg[3] && seg[4] === "changes") {
         const b = parseBody(body);
-        const r = await change({ object_id: seg[3], change: b.change, header: b.header ?? undefined, cert: parseCertHeader(req.headers["x-tip-vault-cert"]), devicePub: v.devicePub, tipId: v.tipId });
+        const r = await change({ object_id: seg[3], change: b.change, header: b.header ?? undefined, cert: parseCertHeader(req.headers["x-tip-vault-cert"]), devicePub: v.devicePub, tipId: v.tipId, forErase: b.for_erase ?? null });
         return send(200, { seq: r.seq, head: r.head });
+      }
+      // Deleting the whole vault (SPEC section 24): its state and certificates, and the owner's
+      // signed request or change of mind.
+      if (url.pathname === "/v1/coord/erase") {
+        if (req.method === "GET") return send(200, erasure.view(v.tipId, { list: true, restore: true }));
+        if (req.method === "POST") { rateLimit("erase|" + v.tipId, 10); return send(200, await erasure.request(v.tipId, v.devicePub, parseCertHeader(req.headers["x-tip-vault-cert"]), parseBody(body).statement)); }
       }
       if (req.method === "GET" && url.pathname === "/v1/coord/notices") return send(200, { notices: await notices(v.tipId) });
       // Who may put files in this person's vault (signed in as that person).
@@ -1877,28 +1985,34 @@ export async function createCoordinator(cfg) {
     return "at-risk";
   }
   server.headersTimeout = cfg.headersTimeoutMs ?? 15000; server.requestTimeout = cfg.requestTimeoutMs ?? 60000;
+  await catchUpAll();
   await new Promise((r) => server.listen(cfg.port ?? 0, cfg.host ?? "127.0.0.1", r));
   if (cfg.nextSig && !equal(signer.pub, cfg.nextSig.pub)) await rotateKey({ newSk: cfg.nextSig.sk, newPub: cfg.nextSig.pub }).catch((e) => log("key rotation failed", e?.message));
   let timer = null, usageTimer = null;
+  // Encrypted backups of these records (SPEC section 25), off unless a restore key is set.
+  if (cfg.backup?.pub) backups = createBackups({ db: repo.db, dataDir: dir, outDir: cfg.backup.dir, keyFiles: cfg.backup.keyFiles, signer: () => signer, backupPub: cfg.backup.pub, everyMs: cfg.backup.everyMs, now, log, ...(cfg.backup.timers ?? {}) });
   let lagRunning = false;
   async function retryLagging() {
     if (lagRunning) return; lagRunning = true;
     try {
+      await catchUpAll();
       for (const id of [...laggingIds]) {
         const release = await lockFile(id);
-        try { const o = await load(id); if (o) await pushChanges(o); else laggingIds.delete(id); }
+        try { const o = await load(id); if (o && !o.erased_at) await pushChanges(o); else laggingIds.delete(id); }
         catch (e) { log("lag retry", id, e?.message); }
         finally { release(); }
       }
     } finally { lagRunning = false; }
   }
-  const lagTimer = setInterval(() => { retryLagging().catch(() => {}); }, cfg.lagRetryMs ?? 300000); lagTimer.unref?.();
+  const lagTimer = setInterval(() => { retryLagging().catch(() => {}); pushAllowances().catch(() => {}); }, cfg.lagRetryMs ?? 300000); lagTimer.unref?.();
+  queueNodeAccounts(0);     // at a start, every node hears again about everyone it should know of
+  pushAllowances().catch((e) => log("allowance push", e?.message));
   if (cfg.auditEveryMs) { timer = setInterval(() => auditSample().catch((e) => log("audit error", e)), cfg.auditEveryMs); timer.unref?.(); }
   if (cfg.usage?.url && cfg.usage?.everyMs !== 0) { usageTimer = setInterval(() => billing.pushUsage().catch((e) => log("usage push error", e?.message)), cfg.usage.everyMs ?? 600e3); usageTimer.unref?.(); }
   // A folder change and its billing are two writes: a file a folder item already points at but
   // still waiting for its payer (a crash between them) is billed now.
   for (const ids of repo.objects.pendingIds()) for (const oid of ids) if (repo.resources.objectItem(oid)) await attachPayer(oid).catch((e) => log("attach payer", e?.message));
-  return { server, port: server.address().port, repo, issueTicket, register, fill, auditAll, auditSample, rotateKey, keyRing: ring, get signingPub() { return signer.pub; }, dueToday, get lastPass() { return lastPass; }, auditOne, deleteObject, setOps, get ops() { return { ...ops }; }, copyState, applyTombstone, learnDeletion, reconcile, change, pushChanges, notices, load, save, summary, choosePlaces, billing, takeStanding, billingDelete, allowanceFor, holdNotices, async close() { clearInterval(timer); clearInterval(usageTimer); clearInterval(lagTimer); await new Promise((r) => server.close(r)); if (!cfg.repo) repo.close(); } };
+  return { server, port: server.address().port, repo, issueTicket, register, fill, auditAll, auditSample, rotateKey, keyRing: ring, get signingPub() { return signer.pub; }, dueToday, get lastPass() { return lastPass; }, auditOne, deleteObject, setOps, get ops() { return { ...ops }; }, copyState, applyTombstone, learnDeletion, reconcile, change, pushChanges, notices, load, save, summary, choosePlaces, billing, takeStanding, billingDelete, allowanceFor, holdNotices, get backups() { return backups; }, catchUpAll, async close() { await backups?.close(); clearInterval(timer); clearInterval(usageTimer); clearInterval(lagTimer); await new Promise((r) => server.close(r)); if (!cfg.repo) repo.close(); } };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -1908,10 +2022,11 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const nk = env.VAULT_AUDIT_NEXT_KEY_FILE ? JSON.parse(readFileSync(env.VAULT_AUDIT_NEXT_KEY_FILE, "utf8")) : null;
   const places = JSON.parse(readFileSync(env.VAULT_PLACES_FILE, "utf8"));
   const c = await createCoordinator({ dataDir: env.VAULT_DATA_DIR ?? "./audit", places, sigSk: unb64(k.sig_sk), sigPub: unb64(k.sig_pub), nextSig: nk ? { sk: unb64(nk.sig_sk), pub: unb64(nk.sig_pub) } : undefined, keylogUrl: env.VAULT_KEYLOG_URL, kemSk: unb64(k.kem_sk), kemPub: unb64(k.kem_pub), identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), relayTokenSha256: env.VAULT_RELAY_TOKEN_SHA256, identityUrl: env.VAULT_IDENTITY_URL, port: Number(env.VAULT_PORT ?? 7670), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN, auditEveryMs: Number(env.VAULT_AUDIT_EVERY_MS ?? 24 * 3600 * 1000), copies: env.VAULT_COPIES ? Number(env.VAULT_COPIES) : undefined, opsTokenSha256: env.VAULT_OPS_TOKEN_SHA256, ops: env.VAULT_SECOND_COPY === "off" ? { second_copy: false } : undefined, auditBlocks: Number(env.VAULT_AUDIT_BLOCKS ?? 32), auditCycleDays: env.VAULT_AUDIT_CYCLE_DAYS ? Number(env.VAULT_AUDIT_CYCLE_DAYS) : undefined, auditSampleRate: env.VAULT_AUDIT_SAMPLE_RATE ? Number(env.VAULT_AUDIT_SAMPLE_RATE) : undefined, auditConcurrency: env.VAULT_AUDIT_CONCURRENCY ? Number(env.VAULT_AUDIT_CONCURRENCY) : undefined, placeAuditRequestsPerDay: env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY ? Number(env.VAULT_AUDIT_REQUESTS_PER_PLACE_PER_DAY) : undefined,
+    backup: env.VAULT_BACKUP_PUB ? { pub: unb64(env.VAULT_BACKUP_PUB), dir: env.VAULT_BACKUP_DIR ?? "/backup", everyMs: Number(env.VAULT_BACKUP_EVERY_HOURS || 24) * 3600e3, keyFiles: { "vault-audit-key.json": env.VAULT_AUDIT_KEY_FILE, "vault-audit-next-key.json": env.VAULT_AUDIT_NEXT_KEY_FILE } } : undefined,
     billingPub: env.VAULT_BILLING_PUB ? keyBytes(env.VAULT_BILLING_PUB) : undefined, billingDeletions: { dryRun: env.VAULT_BILLING_DELETE_LIVE !== "1" },
     usage: env.VAULT_USAGE_URL ? { url: env.VAULT_USAGE_URL, token: env.VAULT_USAGE_TOKEN, source: env.VAULT_USAGE_SOURCE ?? "audit" } : undefined,
     allowShare: env.VAULT_SHARING === "on", allowOwners: env.VAULT_OWNERS === "on", allowLinks: env.VAULT_LINKS === "on", allowComments: env.VAULT_COMMENTS === "on", allowEditors: env.VAULT_FOLDER_EDITORS === "on", notifyUrl: env.VAULT_NOTIFY_URL || null, notifyToken: env.VAULT_NOTIFY_TOKEN || null, trustCfIp: env.VAULT_TRUST_CF_IP === "on", requireTicket: env.VAULT_REQUIRE_TICKET === "1", ...(env.VAULT_ERASE_CHECK_FROM ? { eraseFrom: eraseFromEnv(env.VAULT_ERASE_CHECK_FROM) } : {}),
-    closedTestBytes: env.VAULT_CLOSED_TEST_BYTES ? Number(env.VAULT_CLOSED_TEST_BYTES) : undefined, paidSafetyCapBytes: env.VAULT_PAID_SAFETY_CAP_BYTES ? Number(env.VAULT_PAID_SAFETY_CAP_BYTES) : undefined, log: (...a) => console.log("[vault audit]", ...a) });
+    closedTestBytes: env.VAULT_CLOSED_TEST_BYTES ? Number(env.VAULT_CLOSED_TEST_BYTES) : undefined, paidSafetyCapBytes: env.VAULT_PAID_SAFETY_CAP_BYTES ? Number(env.VAULT_PAID_SAFETY_CAP_BYTES) : undefined, signedCapMaxBytes: env.VAULT_SIGNED_CAP_MAX_BYTES ? Number(env.VAULT_SIGNED_CAP_MAX_BYTES) : undefined, log: (...a) => console.log("[vault audit]", ...a) });
   console.log(`[vault audit] listening on ${c.port}, ${places.length} places`);
 }
 

@@ -167,7 +167,7 @@ export function createObjectStore(backend, { stagingDir, hotBelowBytes = 128 * 1
         await Promise.all(ids.slice(k, k + 16).map(async (id) => { try { const m = await this.getMeta(id); if (m) track(id, m); } catch (e) { log("could not read", id, e.message); } }));
       }
     },
-    ownerObjects: ix.ownerObjects, personObjects: ix.personObjects,
+    ownerObjects: ix.ownerObjects, personObjects: ix.personObjects, billedObjects: ix.billedObjects,
     async getMeta(id) {
       safeId(id);
       let s = metaCache.get(id);
@@ -232,6 +232,7 @@ export function createObjectStore(backend, { stagingDir, hotBelowBytes = 128 * 1
     },
     async getAccount(tipId) { return getJson(K.acct(tipId)); },
     async putAccount(tipId, rec) { await putJson(K.acct(tipId), rec); },
+    async deleteAccount(tipId) { await backend.del(K.acct(tipId)); },
     async getTombstone(id) { return getJson(K.tomb(safeId(id))); },
     async putTombstone(id, t) { await putJson(K.tomb(safeId(id)), t); },
     async deleteTombstone(id) { await backend.del(K.tomb(safeId(id))); },
