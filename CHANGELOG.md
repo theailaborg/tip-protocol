@@ -40,6 +40,8 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - From R*: one certificate per (round, author), named by its batch; acks count only from committee members; a batch names a quorum of previous-round committee parents; a node never jumps to a round it cannot seal in. A committee change that no anchor able to order it can commit before it takes effect is refused instead of holding the rule.
 - A far committee member keeps its round until its own batch is sealed (at most `PARENT_WAIT_MS`), so its certificates are referenced instead of skipped.
 - Restart and snapshot install resume from the rule's last applied anchor; an anchor apply is one transaction.
+- The last applied anchor is stored as one value (`det_cursor`) and written again at the next round when the store refuses it. The three separate keys are still written, for older releases.
+- After a snapshot install a node puts its own removed records back in their first order, the records of one certificate at a time, then the ones that were waiting in its mempool. Their order is stored, so a restart goes on where it was.
 - `DETERMINISTIC_COMMIT_ACTIVATION_ROUND` in `shared/constants.js` is 32,365,237. `TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND` and `TIP_DETERMINISTIC_COMMIT_BINDING_ROUND` override it on an isolated test network only.
 - Before R* nothing changes: a read-only shadow of the rule has run on mainnet since 2.9.23, and its decisions were the same on all 8 nodes (December 24, 4,047 waves).
 

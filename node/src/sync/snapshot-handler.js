@@ -45,7 +45,7 @@
 const { mldsaVerify, canonicalJson, shake256 } = require("../../../shared/crypto");
 const {
   TX_TYPES, SNAPSHOT_DOWNLOAD, SNAPSHOT_REQUEST, SNAPSHOT_SERVE,
-  SNAPSHOT_FRAME_KIND, SNAPSHOT_INSTALL_MARKER_KEY, SNAPSHOT_INSTALL_BATCH_ROWS, BATCH_TIME_MAX_AHEAD_MS,
+  SNAPSHOT_FRAME_KIND, SNAPSHOT_INSTALL_MARKER_KEY, REPLAY_DUE_META_KEY, SNAPSHOT_INSTALL_BATCH_ROWS, BATCH_TIME_MAX_AHEAD_MS,
 } = require("../../../shared/constants");
 const { NETWORK } = require("../../../shared/protocol-constants");
 const { nowMs } = require("../../../shared/time");
@@ -853,6 +853,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
             // intact (wiping them deadlocked recovery, prod 2026-07-10).
             _installProgress = { phase: "syncing", installed: 0, total: snapTotalRows, bytes: totalBytes, percent: 0 };
             dag.setConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY, `in_progress:${Number(header.round)}`);
+            dag.setConsensusMeta(REPLAY_DUE_META_KEY, "1");   // narwhal clears it once this node's removed records are held
             await dag.flushState();
             markerArmed = true;
             _snapServing = true;

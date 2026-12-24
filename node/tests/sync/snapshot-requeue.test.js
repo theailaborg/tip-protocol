@@ -50,7 +50,7 @@ function revocation(tag) {
 }
 
 /** This node with its own certificate of `round` holding `txs`, already past the 30-round check. */
-function node({ round = 10, at = 60, txs, author = ME, on = "memory" }) {
+function node({ round = 10, at = 60, txs, author = ME, on = "memory", more = [], maxSize }) {
   const kp = { [A]: generateMLDSAKeypair(), [ME]: generateMLDSAKeypair() };
   const dag = on === "memory" ? initDAG({ inMemory: true }) : initDAG({ dbPath: ":memory:" });
   for (const id of [A, ME]) dag.saveNode({ node_id: id, name: id, public_key: kp[id].publicKey, status: "active", registered_at: T0 });
@@ -66,23 +66,28 @@ function node({ round = 10, at = 60, txs, author = ME, on = "memory" }) {
     return c;
   };
   const cert = save(round, author, txs);
+  for (const [atRound, list] of more) save(atRound, ME, list);
   save(at, A, []);
-  const mempool = createMempool({ dag });
-  const narwhal = createNarwhal({
-    dag, mempool,
-    network: { TOPICS: { MEMPOOL: "m", CERTIFICATES: "c", CONSENSUS: "x" }, publish: () => { }, authorizedPeers: () => ({}) },
-    config: { nodeId: ME, nodeRegisteredId: ME, nodePrivateKey: kp[ME].privateKey, nodePublicKey: kp[ME].publicKey },
-    getNodeKey: (id) => dag.getNode(id)?.public_key || null,
-    getNodeCount: () => 2,
-    getCommittee: (r) => getActiveCommittee(dag, r != null ? r : 1),
-    onCommit: () => { }, onCertSaved: () => { },
-  });
-  for (const t of txs) dag.addTx(t);              // recorded on this node's side
-  narwhal.start();
+  const boot = () => {                            // the process, again on the same store after a stop
+    const mempool = createMempool(dag, { nodeId: ME, ...(maxSize ? { maxSize } : {}) });
+    const narwhal = createNarwhal({
+      dag, mempool,
+      network: { TOPICS: { MEMPOOL: "m", CERTIFICATES: "c", CONSENSUS: "x" }, publish: () => { }, authorizedPeers: () => ({}) },
+      config: { nodeId: ME, nodeRegisteredId: ME, nodePrivateKey: kp[ME].privateKey, nodePublicKey: kp[ME].publicKey },
+      getNodeKey: (id) => dag.getNode(id)?.public_key || null,
+      getNodeCount: () => 2,
+      getCommittee: (r) => getActiveCommittee(dag, r != null ? r : 1),
+      onCommit: () => { }, onCertSaved: () => { },
+    });
+    narwhal.start();
+    return { mempool, narwhal };
+  };
+  for (const t of [...txs, ...more.flatMap(([, list]) => list)]) dag.addTx(t);   // recorded on this node's side
+  const { mempool, narwhal } = boot();
   narwhal.exitSyncMode(at);
   narwhal._checkSealedAwaiting();
   expect(narwhal.stats().sealedAwaitingCommit).toBe(0);   // it looked settled
-  return { dag, mempool, narwhal, cert };
+  return { dag, mempool, narwhal, cert, boot };
 }
 
 /** What an install does to this node's history: everything the peer does not have goes. */
@@ -156,9 +161,168 @@ describe("a record of this node that a snapshot repair removed", () => {
     await attemptInstall(fx.sourceDag, n.dag, { chunkSize: 4096, destOptions: { narwhal: n.narwhal } });
     expect(n.dag.getTx(tx.tx_id)).toBeNull();
     expect(n.narwhal.joinState()).toBe("catching_up");
+    expect(n.dag.getConsensusMeta("narwhal_replay_due")).toBe("");   // set by the install, cleared once it looked
     n.narwhal.exitSyncMode(60);
     n.narwhal._checkSealedAwaiting();
     expect(n.mempool.has(tx.tx_id)).toBe(true);
     n.narwhal.stop();
+  });
+
+  describe("one certificate at a time, oldest first: a later record can need an earlier one", () => {
+    const ROTATION = { tx_id: "ab".repeat(32), tx_type: "COMMITTEE_ROTATION", timestamp: T0, prev: [], data: { rotation_number: 2 } };
+    const three = () => [revocation("first"), revocation("second"), revocation("third")];
+    const inMempool = (n, txs) => txs.map((t) => n.mempool.has(t.tx_id));
+    const next = (n, round) => { if (round) { n.narwhal.enterSyncMode(); n.narwhal.exitSyncMode(round); } n.narwhal._checkSealedAwaiting(); };
+    const setup = (o = {}) => {
+      const txs = three();
+      return { txs, n: node({ txs: [txs[0]], more: [[15, [txs[1]]], [20, [txs[2]]]], ...o }) };
+    };
+
+    test.each(["memory", "sqlite"])("the next goes back once the one before it is committed or refused (%s)", (on) => {
+      const { txs, n } = setup({ on });
+      repair(n);
+      expect(inMempool(n, txs)).toEqual([true, false, false]);
+      expect(n.narwhal.stats().sealedAwaitingCommit).toBe(2);
+      next(n);
+      expect(inMempool(n, txs)).toEqual([true, false, false]);
+      n.dag.addTx(txs[0]); n.mempool.remove([txs[0].tx_id]);
+      next(n);
+      expect(inMempool(n, txs)).toEqual([false, true, false]);
+      n.dag.saveTxRejection({ tx_id: txs[1].tx_id, reason: "revalidation_failed", dropper_node_id: ME }); n.mempool.remove([txs[1].tx_id]);
+      next(n);
+      expect(inMempool(n, txs)).toEqual([false, false, true]);
+      n.dag.addTx(txs[2]); n.mempool.remove([txs[2].tx_id]);
+      next(n);
+      expect(n.narwhal.stats().sealedAwaitingCommit).toBe(0);
+      expect(n.dag.getMempoolTxs()).toEqual([]);
+      expect(JSON.parse(n.dag.getConsensusMeta("narwhal_replay"))).toEqual([]);
+      n.narwhal.stop();
+    });
+
+    test("the records of one certificate go back together, in their order", () => {
+      const txs = three();
+      const n = node({ txs });
+      repair(n);
+      expect(n.mempool.getAll().map((t) => t.tx_id)).toEqual(txs.map((t) => t.tx_id));
+      n.narwhal.stop();
+    });
+
+    test("one that never settles holds the others for the time its tries take, no longer", () => {
+      const { txs, n } = setup();
+      repair(n);
+      next(n, 60 + 119);
+      expect(inMempool(n, txs)).toEqual([true, false, false]);
+      next(n, 60 + 125);
+      expect(inMempool(n, txs)).toEqual([true, true, false]);
+      n.narwhal.stop();
+    });
+
+    test("a stop in between: the ones still waiting are on disk and keep their turn", () => {
+      const { txs, n } = setup({ on: "sqlite" });
+      repair(n);
+      expect(n.dag.getMempoolTxs().map((t) => t.tx_id).sort()).toEqual(txs.map((t) => t.tx_id).sort());
+      n.narwhal.stop();
+      Object.assign(n, n.boot());
+      expect(inMempool(n, txs)).toEqual([true, false, false]);
+      n.narwhal.exitSyncMode(60);
+      next(n);
+      expect(inMempool(n, txs)).toEqual([true, false, false]);
+      n.dag.addTx(txs[0]); n.mempool.remove([txs[0].tx_id]);
+      next(n);
+      expect(inMempool(n, txs)).toEqual([false, true, false]);
+      n.narwhal.stop();
+      Object.assign(n, n.boot());
+      n.dag.addTx(txs[1]); n.mempool.remove([txs[1].tx_id]);
+      n.narwhal.exitSyncMode(60);
+      next(n);
+      expect(inMempool(n, txs)).toEqual([false, false, true]);
+      n.narwhal.stop();
+    });
+
+    test("a stop right after the install, before this node looked: the next start looks as far back", () => {
+      const { txs, n } = setup({ on: "sqlite", at: 2000 });
+      n.narwhal.stop();
+      n.dag.pruneTransactionsExcept(new Set());
+      n.dag.setConsensusMeta("narwhal_replay_due", "1");
+      Object.assign(n, n.boot());
+      n.narwhal.exitSyncMode(2000);
+      next(n);
+      expect(inMempool(n, txs)).toEqual([true, false, false]);
+      expect(n.narwhal.stats().sealedAwaitingCommit).toBe(2);
+      expect(n.dag.getConsensusMeta("narwhal_replay_due")).toBe("");
+      n.narwhal.stop();
+    });
+
+    test("a row the disk lost comes from its certificate again", () => {
+      const { txs, n } = setup({ on: "sqlite" });
+      repair(n);
+      n.narwhal.stop();
+      n.dag.deleteMempoolTxs([txs[1].tx_id]);
+      Object.assign(n, n.boot());
+      n.dag.addTx(txs[0]); n.mempool.remove([txs[0].tx_id]);
+      n.narwhal.exitSyncMode(60);
+      next(n);
+      expect(inMempool(n, txs)).toEqual([false, true, false]);
+      n.narwhal.stop();
+    });
+
+    test("a second install before all are back: every one still goes back, in the first order", () => {
+      const { txs, n } = setup();
+      repair(n);
+      n.dag.addTx(txs[0]); n.mempool.remove([txs[0].tx_id]);
+      next(n);
+      expect(inMempool(n, txs)).toEqual([false, true, false]);
+      repair(n);                                    // the first is gone again, the second waits in the mempool
+      expect(inMempool(n, txs)).toEqual([true, false, false]);
+      for (const t of txs) { expect(n.mempool.has(t.tx_id)).toBe(true); n.dag.addTx(t); n.mempool.remove([t.tx_id]); next(n); }
+      n.narwhal.stop();
+    });
+
+    test("a record still waiting in the mempool can need a removed one: it goes after them", () => {
+      const { txs, n } = setup();
+      const later = revocation("later");
+      const rotation = { ...ROTATION };
+      n.mempool.add(later); n.mempool.add(rotation);
+      repair(n);
+      expect(inMempool(n, [...txs, later])).toEqual([true, false, false, false]);
+      expect(n.mempool.has(rotation.tx_id)).toBe(true);
+      for (const t of txs) { n.dag.addTx(t); n.mempool.remove([t.tx_id]); next(n); }
+      next(n, 60 + 31);
+      expect(n.mempool.has(later.tx_id)).toBe(true);
+      n.narwhal.stop();
+    });
+
+    test("nothing removed: a waiting record stays where it is", () => {
+      const { txs, n } = setup();
+      const later = revocation("later");
+      n.mempool.add(later);
+      repair(n, txs.map((t) => t.tx_id));
+      expect(n.mempool.has(later.tx_id)).toBe(true);
+      expect(n.narwhal.stats().sealedAwaitingCommit).toBe(0);
+      n.narwhal.stop();
+    });
+
+    test("a second install that brings the held records: nothing is left to put back, also after a restart", () => {
+      const { txs, n } = setup({ on: "sqlite" });
+      repair(n);
+      for (const t of txs) n.dag.addTx(t);
+      repair(n, txs.map((t) => t.tx_id));
+      expect(n.narwhal.stats().sealedAwaitingCommit).toBe(0);
+      expect(JSON.parse(n.dag.getConsensusMeta("narwhal_replay"))).toEqual([]);
+      n.narwhal.stop();
+    });
+
+    test("a full mempool: they wait, and none is lost", () => {
+      const { txs, n } = setup({ maxSize: 1 });
+      const other = { ...ROTATION };                // stays in the mempool over an install
+      n.mempool.add(other);
+      repair(n);
+      expect(inMempool(n, txs)).toEqual([false, false, false]);
+      expect(n.narwhal.stats().sealedAwaitingCommit).toBe(3);
+      n.mempool.remove([other.tx_id]);
+      next(n);
+      expect(inMempool(n, txs)).toEqual([true, false, false]);
+      n.narwhal.stop();
+    });
   });
 });

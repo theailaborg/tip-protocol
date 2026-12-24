@@ -296,6 +296,7 @@ describe("restart on a store without det_last_anchor_ts", () => {
       feed(dag, b, byRound, 1, 12);                  // wave 5 applied (vote round 12)
       expect(b.detAppliedAnchors().pop().wave).toBe(5);
       dag.setConsensusMeta("det_last_anchor_ts", null);   // a store from before the key existed
+      dag.setConsensusMeta("det_cursor", "");
       b = mk(dag);
       feed(dag, b, byRound, 13, 24);
       return b.detAppliedAnchors();
@@ -305,5 +306,53 @@ describe("restart on a store without det_last_anchor_ts", () => {
     expect(w6.time).toBe(w5.time + 1);              // lifted
     expect(restarted.find(a => a.wave === 6).time).toBe(w6.time);
     for (const a of restarted) expect(straight.find(s => s.wave === a.wave)).toEqual(a);
+  });
+});
+
+describe("the cursor of the last applied anchor", () => {
+  const KEYS = ["det_cursor", "det_last_applied_wave", "det_last_applied_anchor", "det_last_anchor_ts"];
+  /** Rounds 1 to 12, a restart, then 13 to 24. `between` changes the store before the restart. */
+  function run({ refuse = [], between = () => { }, more = 0 } = {}) {
+    jest.useFakeTimers();
+    process.env[ENV] = "5";
+    process.env[BIND] = "41";
+    const byRound = fullDag(24, { ts: (r, a) => (r === 13 && a === NODES[2] ? T + 1 : T + r * 1000) });
+    const dag = initDAG({ dbPath: ":memory:" });
+    let b = mk(dag);
+    feed(dag, b, byRound, 1, 11);
+    const write = dag.setConsensusMeta;
+    dag.setConsensusMeta = (k, ...rest) => { if (refuse.includes(k)) throw new Error("refused"); return write(k, ...rest); };
+    feed(dag, b, byRound, 12, 12);                   // wave 5's anchor
+    dag.setConsensusMeta = write;
+    if (more) { feed(dag, b, byRound, 13, 12 + more); b.onRoundComplete(byRound[12 + more], 12 + more); }
+    between(dag);
+    const before = b.detAppliedAnchors();
+    b = mk(dag);
+    feed(dag, b, byRound, 13 + more, 24);
+    return { all: [...before, ...b.detAppliedAnchors()], lifts: b.stats().metrics.det_index_floor_lifts };
+  }
+  const right = () => run();
+
+  test("every anchor is applied once over a restart", () => {
+    const waves = right().all.map((a) => a.wave);
+    expect(waves).toEqual([...new Set(waves)]);
+    expect(waves).toContain(5);
+  });
+
+  test.each(KEYS.slice(1).map((k) => [k]))("%s refused: the restart still resumes after the right anchor, at its time", (key) => {
+    expect(run({ refuse: [key] })).toEqual(right());
+  });
+
+  test("the one value refused: it is written again at the next round", () => {
+    expect(run({ refuse: KEYS, more: 1 })).toEqual(right());
+  });
+
+  test("a store of a release with the separate keys only", () => {
+    expect(run({ between: (dag) => dag.setConsensusMeta("det_cursor", "") })).toEqual(right());
+  });
+
+  test("such a release ran after this one: its later anchor is the last one", () => {
+    const stale = JSON.stringify({ wave: 4, anchor: "x", ts: 1 });
+    expect(run({ between: (dag) => dag.setConsensusMeta("det_cursor", stale) })).toEqual(right());
   });
 });

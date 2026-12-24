@@ -30,7 +30,7 @@ const { nowMs } = require("../../../shared/time");
 const { safeSetInterval } = require("../safe-timer");
 
 const { CONSENSUS } = require("../../../shared/protocol-constants");
-const { SNAPSHOT_INSTALL_MARKER_KEY, BATCH_TX_SOFT_CAP, BATCH_TIME_MAX_AHEAD_MS, GOSSIP_STALE_CERT_ROUNDS, TX_REJECTION_REASON } = require("../../../shared/constants");
+const { SNAPSHOT_INSTALL_MARKER_KEY, REPLAY_DUE_META_KEY, BATCH_TX_SOFT_CAP, BATCH_TIME_MAX_AHEAD_MS, GOSSIP_STALE_CERT_ROUNDS, TX_REJECTION_REASON, TX_TYPES } = require("../../../shared/constants");
 const { requeueActive } = require("./sealed-requeue-gate");
 const {
   createBatch, verifyBatch,
@@ -172,6 +172,15 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   // back to the front of the mempool (see the constants above). Rebuilt from
   // the stored certificates at start, so a restart does not forget them.
   const _sealedAwaiting = new Map();                // certHash → { round, txs, reachChecked? }
+  // After a snapshot install: this node's records the install removed, by the certificate they were in,
+  // oldest first. A later one can need an earlier one committed before it (a revocation and its
+  // identity), so one certificate's records go back at a time (_releaseReplay). The records wait in the
+  // stored mempool only, their order in REPLAY_META_KEY, and how far it came in REPLAY_AT_META_KEY.
+  // An install in progress sets REPLAY_DUE_META_KEY, so a stop before this node looked makes the next start look.
+  const REPLAY_META_KEY = "narwhal_replay", REPLAY_AT_META_KEY = "narwhal_replay_at";
+  let _replay = [];                                 // [{ round, txs }]
+  let _replayOut = null;                            // { round, ids }: put back, not settled yet
+  let _replayDone = 0;                              // how many of the stored list are through
   const _requeueAttempts = new Map();               // txId → requeues so far
   const _unreachableRequeues = new Map();           // txId → requeues after an unreachable certificate
 
@@ -373,6 +382,10 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     _currentRound = _joinRound(_currentRound);
 
     log.notice(`Narwhal started at round ${_currentRound} (committee: ${_getCommittee().length}, registered: ${getNodeCount()}, quorum: ${_getQuorum()})`);
+    _attempt("read the records to put back", () => {
+      _restoreReplay();
+      if (typeof dag.getConsensusMeta === "function" && dag.getConsensusMeta(REPLAY_DUE_META_KEY) === "1") _holdForReplay();
+    });
     _rehydrateSealedAwaiting();
     _restoreOwnBatchTxs();
     if (parentsBoundAt(_currentRound)) {
@@ -1844,16 +1857,124 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   // anything older is left to the cert GC sweep, which records it.
   function _rehydrateWindowRounds() { return _requeueAfterRounds() * (SEALED_REQUEUE_MAX_ATTEMPTS + 1); }
 
+  function _replayMeta(key, value) {
+    if (typeof dag.setConsensusMeta === "function") _attempt("store the records to put back", () => dag.setConsensusMeta(key, JSON.stringify(value)));
+  }
+
   /**
-   * At start and after a snapshot install, find this node's own stored
-   * certificates from recent rounds whose txs are not settled and track them
-   * again. One indexed lookup per round. An install deletes the txs only this
-   * node had committed (its side of a split), so a certificate that looked
-   * settled can be open again, and no other node will propose those txs.
+   * After an install: every own record that is not settled, back to the oldest certificate kept, in its
+   * first order. An install deletes the txs only this node had committed (its side of a split), so a
+   * certificate that looked settled can be open again, and no other node will propose those txs.
    */
-  function _rehydrateSealedAwaiting(windowRounds = _rehydrateWindowRounds()) {
+  function _holdForReplay() {
     if (!nodeId || typeof dag.getCertificateByAuthorRound !== "function") return;
-    const from = Math.max(1, _currentRound - windowRounds);
+    // A split can be found long after it began: look back as far as certificates are kept.
+    const from = Math.max(1, _currentRound - Math.max(_rehydrateWindowRounds(), Number(CONSENSUS.CERT_RETENTION_MIN_ROUNDS || 0)));
+    const seen = new Set(), held = [];
+    const take = (round, list) => {
+      const txs = list.filter((t) => t && t.tx_id && !seen.has(t.tx_id) && !_txSettled(t.tx_id));
+      for (const t of txs) seen.add(t.tx_id);
+      if (txs.length > 0) held.push({ round, txs });
+      return txs.length > 0;
+    };
+    let found = 0;
+    try {
+      const before = [..._replay];                  // an earlier install's, some older than any certificate kept
+      for (let r = from; r <= _currentRound; r++) {
+        while (before.length > 0 && before[0].round <= r) { const e = before.shift(); take(e.round, e.txs); }
+        const cert = dag.getCertificateByAuthorRound(nodeId, r);
+        if (cert && take(cert.round, (cert.batch && cert.batch.txs) || [])) found++;
+      }
+      for (const e of before) take(e.round, e.txs);
+    } catch (err) {
+      log.warn(`Sealed recovery: could not read own certificates: ${err.message}`);
+      return;
+    }
+    const certificates = held.length;
+    if (certificates > 0) {
+      // One still waiting here can need a removed one too: after them. A rotation is due at its round.
+      const waiting = mempool.getAll().filter((t) => t.tx_type !== TX_TYPES.COMMITTEE_ROTATION);
+      for (let i = 0; i < waiting.length; i += BATCH_TX_SOFT_CAP) take(_currentRound, waiting.slice(i, i + BATCH_TX_SOFT_CAP));
+    }
+    // Tracked until now, or waiting here: they go back in this order instead.
+    for (const [hash, entry] of _sealedAwaiting) if (!entry.peer) _sealedAwaiting.delete(hash);
+    const stored = held.length > 0 || _replay.length > 0;
+    _replay = held;
+    _replayOut = null;
+    _replayDone = 0;
+    if (stored) {
+      _replayMeta(REPLAY_META_KEY, held.map((e) => [e.round, e.txs.map((t) => t.tx_id)]));
+      _replayMeta(REPLAY_AT_META_KEY, { done: 0, out: [] });
+      mempool.takeOut([...seen]);
+      if (typeof dag.saveMempoolTx === "function") {
+        for (const e of held) for (const t of e.txs) _attempt("store a record to put back", () => dag.saveMempoolTx(t));
+      }
+    }
+    if (typeof dag.setConsensusMeta === "function") _attempt("note that the own records are held", () => dag.setConsensusMeta(REPLAY_DUE_META_KEY, ""));
+    _metrics.sealed_rehydrated += found;
+    if (found > 0) log.info(`Sealed recovery: ${seen.size} own record(s) from ${certificates} certificate(s) since round ${from} go back one certificate at a time`);
+  }
+
+  /** At start: what a stop left of it. Its records came back with the stored mempool, or are in their certificate. */
+  function _restoreReplay() {
+    if (typeof dag.getConsensusMeta !== "function") return;
+    const list = JSON.parse(dag.getConsensusMeta(REPLAY_META_KEY) || "[]");
+    if (!Array.isArray(list) || list.length === 0) return;
+    const at = JSON.parse(dag.getConsensusMeta(REPLAY_AT_META_KEY) || "{}");
+    const waiting = new Map(mempool.getAll().map((t) => [t.tx_id, t]));
+    _replayDone = Number(at.done) || 0;
+    _replay = list.slice(_replayDone).map(([round, ids]) => {
+      if (ids.some((id) => !waiting.has(id))) {
+        const cert = dag.getCertificateByAuthorRound(nodeId, round);
+        for (const t of (cert && cert.batch && cert.batch.txs) || []) if (!waiting.has(t.tx_id)) waiting.set(t.tx_id, t);
+      }
+      return { round, txs: ids.map((id) => waiting.get(id)).filter(Boolean) };
+    });
+    mempool.takeOut(_replay.flatMap((e) => e.txs.map((t) => t.tx_id)));
+    if (Array.isArray(at.out) && at.out.length > 0) _replayOut = { round: _currentRound, ids: at.out };
+  }
+
+  /** The next certificate's records go back once the last ones are settled, or did not settle in the time all their tries take. */
+  function _releaseReplay() {
+    if (_replay.length === 0 && !_replayOut) return;
+    if (_replayOut && _currentRound - _replayOut.round < _rehydrateWindowRounds() && !_replayOut.ids.every(_txSettled)) return;
+    let changed = !!_replayOut;
+    _replayOut = null;
+    while (_replay.length > 0 && !_replayOut) {
+      const { round, txs } = _replay[0];
+      if (_currentRound - round < _requeueAfterRounds() || !requeueActive(nowMs())) break;
+      const open = txs.filter((t) => !_txSettled(t.tx_id));
+      const back = [];
+      let full = false;
+      for (const tx of [...open].reverse()) {       // each goes to the front, so the first one last
+        const res = mempool.addFront(tx, nowMs());
+        if (res.added) _metrics.sealed_txs_requeued++;
+        if (res.added || res.reason === "duplicate") back.push(tx.tx_id);
+        full ||= res.reason === "mempool_full";
+      }
+      if (full) break;                              // the rest of this certificate at the next round
+      mempool.forget(txs.filter((t) => !back.includes(t.tx_id)).map((t) => t.tx_id));
+      _replay.shift();
+      _replayDone++;
+      changed = true;
+      if (back.length === 0) continue;
+      _replayOut = { round: _currentRound, ids: back };
+      log.warn(`Round ${_currentRound}: own certificate from round ${round} was undone by a snapshot install, requeued ${back.length}/${txs.length} txs, ${_replay.length} certificate(s) to go`);
+    }
+    if (!changed) return;
+    if (_replay.length === 0 && !_replayOut) { _replayMeta(REPLAY_META_KEY, []); _replayDone = 0; }
+    _replayMeta(REPLAY_AT_META_KEY, { done: _replayDone, out: _replayOut ? _replayOut.ids : [] });
+  }
+
+  /**
+   * At start, find this node's own stored certificates from recent rounds whose
+   * txs are not settled and track them again. One indexed lookup per round.
+   * Records waiting in _replay keep their turn there.
+   */
+  function _rehydrateSealedAwaiting() {
+    if (!nodeId || typeof dag.getCertificateByAuthorRound !== "function") return;
+    const from = Math.max(1, _currentRound - _rehydrateWindowRounds());
+    const held = new Set(_replay.flatMap((e) => e.txs.map((t) => t.tx_id)));
     let found = 0;
     try {
       // Up to and including the current round: from the deterministic-commit
@@ -1864,7 +1985,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       for (let r = from; r <= _currentRound; r++) {
         const cert = dag.getCertificateByAuthorRound(nodeId, r);
         if (!cert || _sealedAwaiting.has(cert.hash)) continue;
-        const txs = (cert.batch && cert.batch.txs) || [];
+        const txs = ((cert.batch && cert.batch.txs) || []).filter(t => !t || !held.has(t.tx_id));
         if (txs.some(t => t && t.tx_id && !_txSettled(t.tx_id))) {
           _sealedAwaiting.set(cert.hash, { round: cert.round, txs });
           found++;
@@ -1898,6 +2019,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
    * cert GC sweep records it only when its certificate is pruned uncommitted.
    */
   function _checkSealedAwaiting() {
+    _releaseReplay();
     if (_sealedAwaiting.size === 0) return;
     const after = _requeueAfterRounds();
     let allowed = null;
@@ -2337,7 +2459,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     const quorum = _getQuorum();
     if (_roundQuorumCount() < quorum) return;
     if (!_myBatch && parentsBoundAt(_currentRound)) {
-      // The round is decided: a longer pause, or a wait for a late parent, would only leave this node without a batch in it.
+      // The round is decided: waiting longer for a late parent would only leave this node without a batch in it.
+      // (In the pause before a round _myBatch still holds the last round's batch, so that pause runs its time.)
       const round = _currentRound;
       if (_parentWaitTimer) { clearTimeout(_parentWaitTimer); _parentWaitTimer = null; }
       _parentWaitRound = round;
@@ -2467,8 +2590,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     _catchingUpEnteredAt = nowMs();
     _catchUpTarget = Math.max(0, peerCommittedRound || round);
     log.notice(`Snapshot installed at round ${round}; catching up to peer head ${_catchUpTarget}`);
-    // A split can be found long after it began: look back as far as certificates are kept.
-    _rehydrateSealedAwaiting(Math.max(_rehydrateWindowRounds(), Number(CONSENSUS.CERT_RETENTION_MIN_ROUNDS || 0)));
+    _holdForReplay();
     _resetTailWatch();
     _startWatchdog();
   }
@@ -2684,7 +2806,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       certificatesThisRound: _roundCertificates.size,
       pendingCerts: _pendingCerts.size,
       batchesAwaitingParents: _batchesAwaitingParents.size,
-      sealedAwaitingCommit: _sealedAwaiting.size,
+      sealedAwaitingCommit: _sealedAwaiting.size + _replay.length,
       quorum: _getQuorum(),
       activeParticipants: _getCommittee().length,
       registeredNodes: getNodeCount(),

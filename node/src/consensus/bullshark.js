@@ -173,10 +173,20 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
   function _detMeta(key) {
     try { return dag.getConsensusMeta ? dag.getConsensusMeta(key) : null; } catch { return null; }
   }
+  // The last applied anchor, as one value: { wave, anchor, ts }. The three separate keys are kept for a
+  // release that reads only those, and are read when they are ahead (such a release ran in between).
+  const DET_CURSOR_META_KEY = "det_cursor";
+  let _detCursorOwed = null;                        // a cursor the store refused
+  function _detCursor() {
+    const old = { wave: _detMeta("det_last_applied_wave"), anchor: _detMeta("det_last_applied_anchor"), ts: _detMeta("det_last_anchor_ts") };
+    let one = null;
+    try { one = JSON.parse(_detMeta(DET_CURSOR_META_KEY) || "null"); } catch { one = null; }
+    return one && Number.isSafeInteger(one.wave) && !(Number(old.wave) > one.wave) ? one : old;
+  }
   function _newDetDecider() {
     const W = activationWave();
     if (!Number.isFinite(W)) return null;
-    const raw = _detMeta("det_last_applied_wave");
+    const raw = _detCursor().wave;
     const saved = raw == null || raw === "" ? NaN : Number(raw);
     _detLastAppliedWave = Number.isSafeInteger(saved) && saved >= W ? saved : W - 1;
     return createShadowDecider({
@@ -335,6 +345,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
         _lastSweptCutoff = before.swept;
         _metrics.anchors_committed = before.anchors;
         _metrics.txs_committed = before.txs;
+        _detCursorOwed = null;
         _metrics.det_apply_failures++;
         log.error(`Deterministic commit: applying wave ${a.wave} failed, it is applied without its records: ${err.message}`);
         return;
@@ -353,12 +364,16 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     return typeof dag.runInTransaction === "function" ? dag.runInTransaction(fn) : fn();
   }
 
-  function _saveDetCursor(wave, anchorHash) {
+  function _saveDetCursor(wave, anchor, ts = _lastAnchorTimestamp) {
     if (!dag.setConsensusMeta) return;
+    _detCursorOwed = { wave, anchor, ts };
     try {
+      // First, so the separate keys are never ahead of it.
+      dag.setConsensusMeta(DET_CURSOR_META_KEY, JSON.stringify(_detCursorOwed));
+      _detCursorOwed = null;
       dag.setConsensusMeta("det_last_applied_wave", wave);
-      dag.setConsensusMeta("det_last_applied_anchor", anchorHash);
-      dag.setConsensusMeta("det_last_anchor_ts", _lastAnchorTimestamp);
+      dag.setConsensusMeta("det_last_applied_anchor", anchor);
+      dag.setConsensusMeta("det_last_anchor_ts", ts);
     } catch (err) { log.warn(`Deterministic commit: cursor write failed: ${err.message}`); }
   }
 
@@ -480,8 +495,9 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     const raiseFloor = (ts) => { if (Number.isSafeInteger(ts) && ts > _lastAnchorTimestamp) _lastAnchorTimestamp = ts; };
     let anchorHash = null, resumeRound = NaN, underRule = false, wave = NaN;
     try {
-      wave = Number(meta("det_last_applied_wave"));
-      anchorHash = meta("det_last_applied_anchor");
+      const cursor = _detCursor();
+      wave = Number(cursor.wave);
+      anchorHash = cursor.anchor;
       if (Number.isSafeInteger(wave) && wave >= W && anchorHash) {
         resumeRound = 2 * wave + 2;
         underRule = true;
@@ -511,7 +527,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     _rebuildOrdered(anchor);
     _lastCommittedRound = resumeRound;
     if (underRule) {
-      const saved = meta("det_last_anchor_ts");
+      const saved = _detCursor().ts;
       let ts = saved == null || saved === "" ? NaN : Number(saved);
       // A store written before det_last_anchor_ts existed (the rule run
       // without it): the last applied anchor's own time, never below the
@@ -564,6 +580,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       return;
     }
 
+    if (_detCursorOwed) _saveDetCursor(_detCursorOwed.wave, _detCursorOwed.anchor, _detCursorOwed.ts);
     if (round <= _lastCommittedRound) return;
 
     // Only check for anchor on even rounds (vote rounds)
@@ -1743,8 +1760,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
         // anchor's time, which an empty anchor past the last commit row
         // moves too (alignToSnapshot records it).
         if (Number.isFinite(activationWave())) {
-          const key = _lastCommittedRound >= 2 * activationWave() + 2 ? "det_last_anchor_ts" : "det_prev_anchor_ts";
-          const detTs = Number(dag.getConsensusMeta ? dag.getConsensusMeta(key) : NaN);
+          const detTs = Number(_lastCommittedRound >= 2 * activationWave() + 2 ? _detCursor().ts : _detMeta("det_prev_anchor_ts"));
           if (Number.isSafeInteger(detTs) && detTs > ts) ts = detTs;
         }
         if (ts > 0 && ts !== _lastAnchorTimestamp) {
@@ -1802,9 +1818,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
               anchor && Number.isInteger(anchor.timestamp) ? anchor.timestamp : 0,
               Number.isSafeInteger(lastAnchorTs) ? lastAnchorTs : 0,
             );
-            dag.setConsensusMeta("det_last_applied_wave", w);
-            dag.setConsensusMeta("det_last_applied_anchor", anchor ? anchor.hash : "");
-            if (ts > 0) dag.setConsensusMeta("det_last_anchor_ts", ts);
+            _saveDetCursor(w, anchor ? anchor.hash : "", ts > 0 ? ts : _detCursor().ts);
             // The old rule's last anchor predates the snapshot: a restart must never resume from it.
             dag.setConsensusMeta("det_prev_anchor", "");
             dag.setConsensusMeta("det_prev_anchor_round", "");

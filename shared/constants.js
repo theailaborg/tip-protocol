@@ -208,6 +208,9 @@ const BATCH_TX_SOFT_CAP = 250;
 // cleared on verified go-live or by resolveStaleInstallMarker. Still
 // in_progress at boot means mixed state: keep it and re-enter syncing.
 const SNAPSHOT_INSTALL_MARKER_KEY = "snapshot_install_state";
+// Set to "1" with that marker, cleared once narwhal holds this node's own
+// records the install removed, to put them back.
+const REPLAY_DUE_META_KEY = "narwhal_replay_due";
 
 // ─── Prescan tiers ──────────────────────────────────────────────────────────
 // Vocabulary enum for the 4-tier categorical model. Threshold values that
@@ -1529,6 +1532,7 @@ module.exports = {
   GOSSIP_STALE_CERT_ROUNDS,
   SNAPSHOT_FRAME_KIND,
   SNAPSHOT_INSTALL_MARKER_KEY,
+  REPLAY_DUE_META_KEY,
   SNAPSHOT_INSTALL_BATCH_ROWS,
   SNAPSHOT_BULK_CHUNK_ROWS,
   BULK_INSERT_CHUNK_ROWS,
