@@ -112,6 +112,14 @@ describe("a cert-tail serve whose reader stops reading", () => {
     expect(sync.isServingTo("peer-x")).toBe(false);
   });
 
+  test("a requester that resets before its request is read ends the serve without an error", async () => {
+    const sync = servingHandler();
+    const s = readerStream();
+    s.source = (async function* () { throw new Error("stream reset"); })();
+    await expect(sync.handleIncomingSync(s, "peer-x")).resolves.toBeUndefined();
+    expect(sync.isServingTo("peer-x")).toBe(false);
+  });
+
   test("one stalled serve does not clear another serve still streaming to the same peer", async () => {
     const sync = servingHandler();
     const stuck = readerStream({ take: 1 });
