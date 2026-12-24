@@ -20,7 +20,7 @@
 
 "use strict";
 
-const { signPayload, verifyPayload, schemaError } = require("./_common");
+const { signPayload, verifyPayload, schemaError, assertStorable } = require("./_common");
 const { buildSignedPayload } = require("../../../shared/crypto");
 const { TX_TYPES, PRESCAN_REVIEW_STATES, SIGNATURE_SCOPE, SIGNED_BY_KIND, TIP_ID_FIELDS } = require("../../../shared/constants");
 
@@ -81,6 +81,7 @@ function validateRequest(body, deps) {
   if (body.decision_note != null && typeof body.decision_note !== "string") {
     throw schemaError(400, "decision_note must be a string when present", "decision_note_invalid");
   }
+  assertStorable("decision_note", body.decision_note);
   resolveReviewer(body.reviewer_tip_id, deps.dag);
   resolveReview(body.review_id, body.reviewer_tip_id, deps.dag);
 }

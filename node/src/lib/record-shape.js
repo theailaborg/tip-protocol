@@ -10,6 +10,8 @@
 
 "use strict";
 
+const { isPlain } = require("./db-text");
+
 // Records nest a few levels; this leaves ample room.
 const MAX_NESTING = 64;
 // A body becomes part of a record, a few levels further down.
@@ -38,10 +40,32 @@ function valueProblem(value, max = MAX_NESTING) {
   return null;
 }
 
+// Record fields kept in columns of their own, with the longest value a column holds.
+const COLUMN_TEXT = { profile_url: 2048, handle: 255, creator_name: Infinity, decision_note: Infinity, recusal_reason: Infinity };
+
+/** What is wrong with one such field, or null. Absent is fine. */
+function textProblem(field, v) {
+  if (typeof v !== "string") return null;
+  if (!isPlain(v)) return `${field} holds a character that cannot be stored`;
+  if (v.length > COLUMN_TEXT[field]) return `${field} is longer than ${COLUMN_TEXT[field]} characters`;
+  return null;
+}
+
+/** Everything a node checks before it takes a new record in. */
+function recordShapeProblem(tx) {
+  const problem = valueProblem(tx);
+  if (problem || !tx || !tx.data || typeof tx.data !== "object") return problem;
+  for (const field of Object.keys(COLUMN_TEXT)) {
+    const p = textProblem(field, tx.data[field]);
+    if (p) return p;
+  }
+  return null;
+}
+
 /** Express middleware, right after the JSON parser. */
 function bodyShape(req, _res, next) {
   const problem = valueProblem(req.body, MAX_BODY_NESTING);
   next(problem ? { status: 400, code: "body_shape_invalid", error: `Request body ${problem}` } : undefined);
 }
 
-module.exports = { MAX_NESTING, MAX_BODY_NESTING, valueProblem, bodyShape };
+module.exports = { MAX_NESTING, MAX_BODY_NESTING, valueProblem, textProblem, recordShapeProblem, bodyShape };

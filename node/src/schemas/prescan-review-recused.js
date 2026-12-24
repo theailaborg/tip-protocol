@@ -27,7 +27,7 @@
 
 "use strict";
 
-const { signPayload, verifyPayload, schemaError } = require("./_common");
+const { signPayload, verifyPayload, schemaError, assertStorable } = require("./_common");
 const { mldsaVerify, canonicalTx, buildSignedPayload } = require("../../../shared/crypto");
 const { TX_TYPES, PRESCAN_REVIEW_STATES, SIGNATURE_SCOPE, SIGNED_BY_KIND, TIP_ID_FIELDS } = require("../../../shared/constants");
 
@@ -111,6 +111,7 @@ function validateRequest(body, deps) {
   if (body.recusal_reason != null && typeof body.recusal_reason !== "string") {
     throw schemaError(400, "recusal_reason must be a string when present", "recusal_reason_invalid");
   }
+  assertStorable("recusal_reason", body.recusal_reason);
   resolveReviewer(body.reviewer_tip_id, deps.dag);
   resolveReview(body.review_id, body.reviewer_tip_id, deps.dag);
 }

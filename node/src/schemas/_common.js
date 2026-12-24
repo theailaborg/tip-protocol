@@ -25,6 +25,7 @@
 "use strict";
 
 const { canonicalJson, shake256, mldsaSign, mldsaVerify, canonicalTx, signTransaction, verifyWithAlgorithm, signWithAlgorithm } = require("../../../shared/crypto");
+const { textProblem } = require("../lib/record-shape");
 const { SIGNED_BY_KIND, SIGNED_BY_KIND_VALUES, SIGNATURE_SCOPE, SIGNATURE_ALGORITHM_DEFAULT, TX_TYPES } = require("../../../shared/constants");
 
 // Cosignatures normalisation — see SIGNATURES.md "Cosignatures" section.
@@ -594,7 +595,14 @@ function collectTxSignatureInputs(tx, schema, dag) {
   return { ok: true, inputs };
 }
 
+// A field the database keeps in a column of its own must be text it can hold.
+function assertStorable(field, value) {
+  const problem = textProblem(field, value);
+  if (problem) throw schemaError(400, problem, `${field}_invalid`);
+}
+
 module.exports = {
+  assertStorable,
   payloadHashHex,
   signPayload,
   verifyPayload,

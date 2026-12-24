@@ -25,6 +25,7 @@ const { subjectTipId } = require("../tx-attribution");
 const { nowMs } = require("../../../shared/time");
 const { canonicalJson } = require("../../../shared/crypto");
 const { SNAPSHOT_BULK_CHUNK_ROWS, BULK_INSERT_CHUNK_ROWS, UPLOAD_SESSION_STATE, TEXT_LSH, DOCUMENT_MATCH } = require("../../../shared/constants");
+const { toDb, fromDb, rowToDb, noteText } = require("../lib/db-text");
 const { DB_WRITE_BACKPRESSURE_MS, DB_WRITE_STALL_FAIL_STOP_MS, DB_WATCHDOG_TICK_MS, DB_PARITY_PROBE_INTERVAL_MS } = require("../../../shared/local-config");
 
 // ─── BIGINT → JS Number coercion (driver-agnostic, every Knex backend) ───────
@@ -106,6 +107,8 @@ function _coerceBigIntRow(row) {
       // guarantee — coerce to Number.
       const n = Number(v);
       if (Number.isSafeInteger(n)) row[key] = n;
+    } else if (typeof v === "string") {
+      row[key] = fromDb(v);
     }
   }
   return row;
@@ -786,6 +789,14 @@ class KnexAdapter {
       });
   }
 
+  // The perceptual index is an advisory, node-local search aid: a row it cannot hold is
+  // left out with a warning, never a reason to stop the node. It keeps its place in the
+  // write order, on its own connection, outside any open transaction or bulk install.
+  _advisoryWrite(table, fn) {
+    this._chainWrite(() => Promise.resolve().then(fn)
+      .catch((err) => this.log.warn(`${table} write skipped (search may miss this item): ${err.message}`)));
+  }
+
   // Active connection for writes: the running transaction (during a
   // runInTransaction flush) else the pooled knex. Lets every write route
   // through one transaction connection without threading `trx` by hand (C-2).
@@ -813,7 +824,8 @@ class KnexAdapter {
     return this._dbInsertNow(table, pkCols, row, onConflict);
   }
 
-  async _dbInsertNow(table, pkCols, row, onConflict) {
+  async _dbInsertNow(table, pkCols, rawRow, onConflict) {
+    const row = rowToDb(rawRow);
     if (!this._noOnConflict) {
       const pks = Array.isArray(pkCols) ? pkCols : [pkCols];
       const q = this._k(table).insert(row).onConflict(pks.length === 1 ? pks[0] : pks);
@@ -1096,7 +1108,7 @@ class KnexAdapter {
   // exactly like content / prescan_jobs.
   savePerceptualFingerprint(rec) {
     const { ctid, ...rest } = rec;
-    this._ff(() => this._dbInsert("perceptual_fingerprint", ["tip_ctid", "component_idx"], { tip_ctid: ctid, ...rest }, "merge"));
+    this._advisoryWrite("perceptual_fingerprint", () => this._dbInsertNow("perceptual_fingerprint", ["tip_ctid", "component_idx"], { tip_ctid: ctid, ...rest }, "merge"));
   }
   // One statement per chunk: a full perceptual set as a single insert exceeds
   // per-statement limits (Postgres 65535 bind params; SQLite 500 UNION ALL
@@ -1109,7 +1121,7 @@ class KnexAdapter {
   saveMinhashBands(rows) {
     if (!rows || !rows.length) return;
     const mapped = rows.map(({ ctid, ...rest }) => ({ tip_ctid: ctid, ...rest }));
-    this._ff(() => this._chunkedInsertIgnore("minhash_band", mapped,
+    this._advisoryWrite("minhash_band", () => this._chunkedInsertIgnore("minhash_band", mapped,
       ["profile", "band_idx", "band_hash", "tip_ctid"]));
   }
   savePhashCodes(rows) {
@@ -1117,7 +1129,7 @@ class KnexAdapter {
     const mapped = rows.map(({ ctid, ...rest }) => ({ tip_ctid: ctid, ...rest }));
     // INSERT OR IGNORE on (tip_ctid, component_idx, frame): a re-ingest of the
     // same content (frames fixed per ctid) is skipped, not duplicated.
-    this._ff(() => this._chunkedInsertIgnore("phash_code", mapped,
+    this._advisoryWrite("phash_code", () => this._chunkedInsertIgnore("phash_code", mapped,
       ["tip_ctid", "component_idx", "frame"]));
     const keys = key32Rows(rows.map(({ ctid, ...rest }) => ({ tip_ctid: ctid, ...rest })));
     if (keys.length) {
@@ -1252,12 +1264,12 @@ class KnexAdapter {
   }
   saveDocumentText(row) {
     const { ctid, ...rest } = row;
-    this._ff(() => this._k("document_text").insert({ tip_ctid: ctid, ...rest }).onConflict(["tip_ctid", "component_idx"]).ignore());
+    this._advisoryWrite("document_text", () => this._k("document_text").insert({ tip_ctid: ctid, ...rest }).onConflict(["tip_ctid", "component_idx"]).ignore());
   }
   saveDocumentPassages(rows) {
     if (!rows || !rows.length) return;
     const mapped = rows.map(({ ctid, ...rest }) => ({ tip_ctid: ctid, ...rest }));
-    this._ff(() => this._chunkedInsertIgnore("document_passage", mapped,
+    this._advisoryWrite("document_passage", () => this._chunkedInsertIgnore("document_passage", mapped,
       ["profile", "passage_key", "owner", "tip_ctid", "component_idx"]));
   }
   async findDocumentsByTextHash(profile, textHash) {
@@ -1348,7 +1360,7 @@ class KnexAdapter {
   }
   saveAudioLandmarks(rows) {
     if (!rows || !rows.length) return;
-    this._ff(() => this._chunkedInsertIgnore("audio_landmark", rows,
+    this._advisoryWrite("audio_landmark", () => this._chunkedInsertIgnore("audio_landmark", rows,
       ["profile", "hash", "clip_id", "t"]));
   }
   async findAudioCandidates(profile, hashes, limit, opts = {}) {
@@ -1399,7 +1411,7 @@ class KnexAdapter {
     if (changed) {
       this._ff(() => this._k("prescan_jobs")
         .where("job_id", jobId)
-        .update({ status: "failed", completed_at: opts.completedAt, last_error: opts.lastError || null }));
+        .update({ status: "failed", completed_at: opts.completedAt, last_error: toDb(opts.lastError || null) }));
     }
     return changed;
   }
@@ -1412,7 +1424,7 @@ class KnexAdapter {
           status: "queued",
           claimed_at: null,
           claimed_by: null,
-          last_error: opts.lastError || null,
+          last_error: toDb(opts.lastError || null),
           retry_after: opts.retryAfter || 0,
         })
         .then(() => this._k("prescan_jobs")
@@ -1440,7 +1452,7 @@ class KnexAdapter {
           status: "queued",
           claimed_at: null,
           claimed_by: null,
-          last_error: opts.note || null,
+          last_error: toDb(opts.note || null),
           classifier_polls: opts.polls,
           retry_after: opts.retryAfter || 0,
         }));
@@ -2036,7 +2048,7 @@ class KnexAdapter {
       const at = rec.rejected_at_ms != null ? rec.rejected_at_ms : nowMs();
       const txData = rec.tx_data == null ? null
         : (typeof rec.tx_data === "string" ? rec.tx_data : JSON.stringify(rec.tx_data));
-      const subj = rec.tx_data && typeof rec.tx_data === "object" ? subjectTipId(rec.tx_data) : null;
+      const subj = rec.tx_data && typeof rec.tx_data === "object" ? noteText(subjectTipId(rec.tx_data), 512) : null;
       this._ff(() => this._dbInsert("tx_rejections", "tx_id", {
         tx_id: rec.tx_id,
         reason: rec.reason,
@@ -2333,7 +2345,7 @@ class KnexAdapter {
     }
     try {
       for (let i = 0; i < rowsOut.length; i += SNAPSHOT_BULK_CHUNK_ROWS) {
-        const chunk = rowsOut.slice(i, i + SNAPSHOT_BULK_CHUNK_ROWS);
+        const chunk = rowsOut.slice(i, i + SNAPSHOT_BULK_CHUNK_ROWS).map(rowToDb);
         const q = this._k(table).insert(chunk).onConflict(conflictTarget);
         await (onConflict === "merge" ? q.merge() : q.ignore())
           .catch(err => { if (!_isDuplicateKeyError(err)) throw err; });

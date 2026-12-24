@@ -32,6 +32,13 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Request bodies nest at most 56 levels and records 64, and hold finite numbers only (`node/src/lib/record-shape.js`). The API answers 400 `body_shape_invalid`; the mempool refuses with `record_shape_invalid`, and a record already waiting that breaks the limit leaves it with that reason.
 - A certificate that cannot be handed to a verify worker is refused with a reason instead of an exception.
 
+**Stored text reads back exactly as it was, on every database** (node-local storage, API and mempool; no consensus change, no migration)
+
+- Text columns keep any JavaScript string: the rare one a database cannot hold as it stands is written escaped and read back unchanged, so memory, disk and the state root agree after a restart (`node/src/lib/db-text.js`). The API answers 400 for such a value in a profile link, handle, display name or review note, and the mempool refuses the record.
+- Perceptual index writes are advisory: a row the database refuses is skipped with a warning (`... write skipped`) instead of stopping the node.
+- Rejection notes are cut and cleaned to fit their columns.
+- A fingerprint envelope unpacks to at most 64 MB (413 `fingerprints_too_large`), and a declared mime type is at most 128 characters.
+
 ### Changed
 
 **A production node env from `register-node.js` matches the fleet** (scripts only; no consensus,

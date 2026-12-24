@@ -24,7 +24,7 @@ const { nowMs } = require("../../../shared/time");
 const { CONSENSUS } = require("../../../shared/protocol-constants");
 const { TX_REJECTION_REASON } = require("../../../shared/constants");
 const { createRejectionSink } = require("./tx-rejection-sink");
-const { valueProblem } = require("../lib/record-shape");
+const { recordShapeProblem } = require("../lib/record-shape");
 const { getLogger } = require("../logger");
 
 const log = getLogger("tip.mempool");
@@ -119,7 +119,7 @@ function createMempool(dag, options = {}) {
       return { added: false, reason: "persistence_backpressure" };
     }
 
-    const problem = valueProblem(tx);
+    const problem = recordShapeProblem(tx);
     if (problem) {
       _counters.rejected_total++;
       log.warn(`Rejecting tx ${tx.tx_id}: ${problem}`);
@@ -198,7 +198,7 @@ function createMempool(dag, options = {}) {
     // the count + byte budget; consensus fixes the final ordering.
     for (const [txId, entry] of _pending) {
       if (drained.length >= limit) break;
-      const problem = valueProblem(entry.tx);
+      const problem = recordShapeProblem(entry.tx);
       if (problem) { _setAside(txId, entry.tx, problem); continue; }
       if (!_take(txId, entry)) break;
     }
