@@ -204,7 +204,7 @@ describe("own certificate no other member reaches (from the binding round)", () 
     narwhal.stop();
   });
 
-  test("budget: 64 requeues per tx, then the tx is left alone", () => {
+  test("64 requeues at once per tx, from then on one every 30 rounds, for as long as nobody reaches it", () => {
     process.env[ENV] = "1";
     const { mempool, narwhal } = setup();
     const tx = makeTx("budget");
@@ -216,6 +216,16 @@ describe("own certificate no other member reaches (from the binding round)", () 
     const m = narwhal.stats().metrics;
     expect(m.sealed_unreachable_txs_requeued).toBe(64);
     expect(m.sealed_unreachable_budget_spent).toBe(1);
+    for (let i = 1; i <= 12; i++) {
+      narwhal.exitSyncMode(8 + 40 * i);
+      narwhal._checkSealedAwaiting();
+      expect(mempool.has(tx.tx_id)).toBe(true);
+      mempool.remove([tx.tx_id]);
+      narwhal._noteOwnCertSealed({ hash: shake256(`slow-${i}`), round: narwhal.currentRound(), batch: { txs: [tx] } });
+      narwhal._checkSealedAwaiting();
+      expect(mempool.has(tx.tx_id)).toBe(false);
+    }
+    expect(narwhal.stats().metrics.sealed_requeue_budget_spent).toBe(0);
     narwhal.stop();
   });
 });

@@ -393,16 +393,18 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
     dag, network, isAuthorizedPeer, bullshark, narwhal,
     verifyCert: (cert) => certGate.verify(cert),
     admitCert: (cert) => _admitCert(cert),
-    // Called synchronously inside snapshot-handler, right after narwhal.markSnapshotInstalled,
-    // so alignToSnapshot + resetBftTimeFloor fire before any anti-entropy tick can
+    // Called synchronously inside snapshot-handler, before the install marker is cleared and narwhal
+    // leaves syncing, so alignToSnapshot + resetBftTimeFloor fire before any anti-entropy tick can
     // re-detect a stale deferred commit or BFT-time violation (SI-2 / CI-1). The boundary is
     // max(peerCommittedRound, snapshotRound): the frontier moves to it, down as well as up.
+    // False when the store refused the frontier: the install then counts as failed.
     onSnapshotInstalled: (boundaryRound, consensusIndex, lastAnchorTs) => {
+      let stored = true;
       if (bullshark) {
         // Exact, not only forward: commits made past the snapshot must be redone, and new ones
         // numbered from the network's anchor count (a lower local count collides on UNIQUE(consensus_index)).
         if (typeof bullshark.alignToSnapshot === "function") {
-          bullshark.alignToSnapshot(boundaryRound || 0, consensusIndex || 0, lastAnchorTs || 0);
+          stored = bullshark.alignToSnapshot(boundaryRound || 0, consensusIndex || 0, lastAnchorTs || 0);
         } else if (typeof bullshark.cancelPendingCommit === "function") {
           bullshark.cancelPendingCommit(boundaryRound || 0);
         }
@@ -419,6 +421,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
           coord.resetInflight();
         }
       }
+      return stored;
     },
   });
   snapshotHandlerForRetention = snapshotHandler;

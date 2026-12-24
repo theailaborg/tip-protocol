@@ -93,7 +93,8 @@ const SEALED_REQUEUE_MAX_ATTEMPTS = 3;
 // round reaches it through parent links, its open txs go back to the front
 // of the mempool at once, into this node's next batch. Every certificate
 // that carries them again is checked the same way, up to
-// UNREACHABLE_REQUEUE_MAX_ATTEMPTS requeues per tx. If a late certificate
+// UNREACHABLE_REQUEUE_MAX_ATTEMPTS requeues per tx; past those its certificate
+// waits for the 30-round requeue, for as long as none is reached. If a late certificate
 // still names the old one, the second copy is skipped at commit, as for the
 // 30-round requeue. A certificate found reached is left to the 30-round
 // requeue.
@@ -382,6 +383,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     _currentRound = _joinRound(_currentRound);
 
     log.notice(`Narwhal started at round ${_currentRound} (committee: ${_getCommittee().length}, registered: ${getNodeCount()}, quorum: ${_getQuorum()})`);
+    if (typeof mempool.keepStored === "function") mempool.keepStored(() => (_replayOut ? _heldIds([_replayOut.entry]) : null));
     _attempt("read the records to put back", _restoreReplay);
     _restoreOwnBatchTxs();
     _attempt("hold the records to put back", () => {
@@ -1992,7 +1994,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   /**
    * Its open records that are nowhere go to the front of the mempool: at first all, later one that expired
    * there or found no room. False once none is open. Given up are only one the mempool refuses for what it is,
-   * and one whose certificates others reached and that did not settle in all its tries.
+   * and one whose certificates others reached and that did not settle in all its tries (never before the
+   * binding round, where that is not known).
    */
   function _putBack({ entry, spent }) {
     const open = entry.txs.filter((t) => !spent.has(t.tx_id) && !_txSettled(t.tx_id));
@@ -2081,7 +2084,12 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       if (!entry.reachChecked && parentsBoundAt(entry.round) && _currentRound - 1 >= entry.round + UNREACHABLE_CHECK_ROUNDS) {
         const reached = _reachedByOthers(hash, entry.round);
         if (reached === true) entry.reachChecked = true;
-        if (reached === false) {
+        const quick = reached === false && entry.txs.every((t) => !t || (_unreachableRequeues.get(t.tx_id) || 0) < UNREACHABLE_REQUEUE_MAX_ATTEMPTS);
+        if (reached === false && !quick && !entry.slow) {
+          entry.slow = true;
+          _metrics.sealed_unreachable_budget_spent += entry.txs.length;
+        }
+        if (quick) {
           if (allowed === null) allowed = requeueActive(nowMs());
           if (allowed) {
             _sealedAwaiting.delete(hash);
@@ -2108,10 +2116,12 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       let requeued = 0;
       let spent = 0;
       for (const tx of open) {
-        const attempts = (_requeueAttempts.get(tx.tx_id) || 0) + 1;
+        // A certificate nobody is known to have is no try: it could not have settled anything. Before the
+        // binding round that is not asked.
+        const attempts = (_requeueAttempts.get(tx.tx_id) || 0) + (entry.reachChecked || !parentsBoundAt(entry.round) ? 1 : 0);
         if (attempts > SEALED_REQUEUE_MAX_ATTEMPTS) {
           _requeueAttempts.delete(tx.tx_id);
-          if (_replayOut) _replayOut.spent.add(tx.tx_id);
+          if (_replayOut && entry.reachChecked) _replayOut.spent.add(tx.tx_id);
           spent++;
           continue;
         }
@@ -2182,14 +2192,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     const open = entry.txs.filter(t => t && t.tx_id && !_txSettled(t.tx_id));
     _metrics.sealed_certs_unreachable++;
     let requeued = 0;
-    let spent = 0;
     for (const tx of open) {
       const attempts = (_unreachableRequeues.get(tx.tx_id) || 0) + 1;
-      if (attempts > UNREACHABLE_REQUEUE_MAX_ATTEMPTS) {
-        _unreachableRequeues.delete(tx.tx_id);
-        spent++;
-        continue;
-      }
       const r = mempool.addFront(tx, nowMs());
       if (r && r.added) {
         _unreachableRequeues.set(tx.tx_id, attempts);
@@ -2199,8 +2203,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       }
     }
     _metrics.sealed_unreachable_txs_requeued += requeued;
-    _metrics.sealed_unreachable_budget_spent += spent;
-    log.warn(`Round ${_currentRound}: ${entry.peer ? "a peer's" : "own"} certificate from round ${entry.round} is reached by no other member's certificate, requeued ${requeued}/${open.length} txs${spent ? `, ${spent} past the requeue budget` : ""}`);
+    log.warn(`Round ${_currentRound}: ${entry.peer ? "a peer's" : "own"} certificate from round ${entry.round} is reached by no other member's certificate, requeued ${requeued}/${open.length} txs`);
   }
 
   // ── Certificate reception ────────────────────────────────────────────────

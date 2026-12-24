@@ -374,6 +374,10 @@ function createMempool(dag, options = {}) {
     _expiryPausedAt = 0;
   }
 
+  // Ids of records another part still answers for: one that expires leaves memory, but not the disk.
+  let _answeredFor = () => null;
+  function keepStored(fn) { _answeredFor = fn; }
+
   function _evictStale() {
     if (_expiryPausedAt) return;
     const cutoff = nowMs() - (maxTxAgeSec * 1000);
@@ -400,7 +404,8 @@ function createMempool(dag, options = {}) {
         _persistRejection(e.tx, TX_REJECTION_REASON.MEMPOOL_TTL_EXPIRED, detail);
       }
 
-      const evictedIds = evicted.map(e => e.txId);
+      const kept = _answeredFor();
+      const evictedIds = evicted.map(e => e.txId).filter((id) => !(kept && kept.has(id)));
       if (dag && typeof dag.deleteMempoolTxs === "function") {
         try { dag.deleteMempoolTxs(evictedIds); } catch (err) {
           log.warn(`Mempool disk eviction failed: ${err.message}`);
@@ -549,7 +554,7 @@ function createMempool(dag, options = {}) {
     return null;
   }
 
-  return { add, addFront, addLast, drain, remove, takeOut, forget, has, getAll, size, clear, stats, onTxAdded, peekRotationTx, tombstone, isTombstoned, pauseExpiry, resumeExpiry };
+  return { add, addFront, addLast, drain, remove, takeOut, forget, has, getAll, size, clear, stats, onTxAdded, keepStored, peekRotationTx, tombstone, isTombstoned, pauseExpiry, resumeExpiry };
 }
 
 module.exports = { createMempool };
