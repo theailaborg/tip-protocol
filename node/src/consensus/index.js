@@ -21,14 +21,14 @@ const { createMempool } = require("./mempool");
 const { createNarwhal } = require("./narwhal");
 const { createBullshark } = require("./bullshark");
 const { createRotationCoordinator } = require("./rotation-coordinator");
+const { createVerifiedMarks } = require("./verified-marks");
+const { activationWave } = require("./deterministic-commit");
 const { createCommitHandler } = require("./commit-handler");
 const { createSyncHandler } = require("../sync/sync-handler");
 const { createCertGate } = require("./cert-gate");
 const { parentQuorumRefusal } = require("./parent-quorum");
 const { createBackfill } = require("./backfill");
 const { createCryptoPool } = require("../lib/crypto-pool");
-const { collectTxSignatureInputs } = require("../schemas/_common");
-const { SCHEMA_FOR_TX_TYPE } = require("../schemas/_schema-map");
 const { createSnapshotHandler } = require("../sync/snapshot-handler");
 const { foundingNodeKey } = require("../genesis");
 const { computeHaltStatus } = require("./halt-status");
@@ -177,22 +177,13 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
   // Locally-verified tx cache: addTx-only (schema verified the signature at
   // the API; tx_id is content-addressed), consumed once at commit. Gossip,
   // trigger, and rotation txs never enter it and always fully verify.
-  const _locallyVerified = new Map();
-  function _markLocallyVerified(txId) {
-    if (_locallyVerified.size >= LOCALLY_VERIFIED_TX_CACHE_CAP) {
-      _locallyVerified.delete(_locallyVerified.keys().next().value);
-    }
-    _locallyVerified.set(txId, true);
-  }
-  function _consumeLocallyVerified(txId) {
-    return _locallyVerified.delete(txId);
-  }
+  const _verifiedMarks = createVerifiedMarks({ dag, cap: LOCALLY_VERIFIED_TX_CACHE_CAP });
 
   // ── Create commit handler ─────────────────────────────────────────────────
   const commitHandler = createCommitHandler({
     dag, scoring, config, mempool,
     verdictTrigger, cleanRecordTrigger, prescanReviewTrigger, prescanCompletionTrigger,
-    isLocallyVerified: _consumeLocallyVerified,
+    isLocallyVerified: (_txId, tx, round) => _verifiedMarks.consume(tx, round),
   });
 
   // ── Create sync handler (Merkle tree + catch-up protocol) ──────────────────
@@ -251,7 +242,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
     // and post-round verdict triggers (Commit 3). Threaded through `opts`
     // so additional flags can be added without breaking call sites.
     onOrderedTxs: (orderedTxs, round, certTimestamp, opts = {}) => {
-      const result = commitHandler.commitOrderedTxs(orderedTxs, round, { certTimestamp, voidRotations: opts.voidRotations });
+      const result = commitHandler.commitOrderedTxs(orderedTxs, round, { certTimestamp, voidRotations: opts.voidRotations, recordsTime: opts.recordsTime });
       log.info(`Bullshark round ${round}: ${result.committed} committed, ${result.dropped} dropped`);
       // #73: surface accept/drop counts so bullshark can gate `saveCommit`
       // on actual state-change presence — a rotation-only round where the
@@ -334,9 +325,9 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
     for (const tx of txs) {
       try {
         if (!tx || !tx.tx_id || !tx.tx_type || dag.getTx(tx.tx_id)) { skipped++; continue; }
-        const collected = collectTxSignatureInputs(tx, SCHEMA_FOR_TX_TYPE[tx.tx_type] ?? null, dag);
+        const collected = _verifiedMarks.resolve(tx);
         if (!collected.ok) { unresolvable++; continue; }
-        if (await cryptoPool.verifyRaw(collected.inputs)) { _markLocallyVerified(tx.tx_id); marked++; }
+        if (await cryptoPool.verifyRaw(collected.inputs)) { _verifiedMarks.mark(tx.tx_id, collected.inputs); marked++; }
         else failed++;
       } catch { unresolvable++; }
     }
@@ -631,7 +622,11 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
      */
     addTx: (tx) => {
       const r = mempool.add(tx);
-      if (r && r.added && tx.tx_id) _markLocallyVerified(tx.tx_id);
+      if (r && r.added && tx.tx_id) {
+        _verifiedMarks.mark(tx.tx_id);
+        // Once an activation round is set, the mark must name what was verified.
+        if (Number.isFinite(activationWave())) _preVerifyIncomingTxs([tx]);
+      }
       return r;
     },
 

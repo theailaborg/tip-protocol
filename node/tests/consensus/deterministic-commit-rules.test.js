@@ -914,7 +914,28 @@ describe("a snapshot whose boundary anchor was lifted", () => {
     expect(after(joinAt({ dag }, byRound, boundary, 0))).not.toEqual(after(live));
   });
 
-  test("before the activation a node reports no anchor time for a snapshot", () => {
+  // W* = 4. The anchors before it carry no records, so they leave no commit row, and the
+  // first anchor under the rule has a time behind theirs.
+  test("a restart or a snapshot just before the activation gives the first anchors the same times", () => {
+    process.env[ENV] = "9";
+    const byRound = fullDag(20, { ts: (r) => 1_790_000_000_000 + r * 1000 - (r === 9 ? 8000 : 0) });
+    const times = (b) => b.detAppliedAnchors().map((a) => `${a.wave}:${a.time}`);
+    const run = (how) => {
+      const dag = initDAG({ dbPath: ":memory:" });
+      let { b } = makeBullshark(dag);
+      feed(dag, b, byRound, 8);
+      if (how === "restart") ({ b } = makeBullshark(dag));
+      if (how === "snapshot") return times(joinAt({ dag }, byRound, 8, b.detLastAnchorTime()));
+      feed(dag, b, byRound, 20, 9);
+      return times(b);
+    };
+    const straight = run("");
+    expect(straight[0]).toBe(`4:${1_790_000_000_000 + 7000 + 1}`);
+    expect(run("restart")).toEqual(straight);
+    expect(run("snapshot")).toEqual(straight);
+  });
+
+  test("with no activation round set a node reports no anchor time for a snapshot", () => {
     const dag = initDAG({ dbPath: ":memory:" });
     const { b } = makeBullshark(dag);
     feed(dag, b, fullDag(10));
