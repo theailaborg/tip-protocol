@@ -259,6 +259,7 @@ function networkSection(network, dag) {
   out.push(counter("tip_network_gossip_relayed_total", "Gossip accepted from an authorized neighbor that is not its author (a missing direct link)", cm.gossip_relayed || 0));
   out.push(counter("tip_network_gossip_unauthorized_source_ignored_total", "Gossip refused because the delivering connection never completed the handshake", cm.gossip_unauthorized_source_ignored || 0));
   out.push(counter("tip_network_gossip_unregistered_author_ignored_total", "Gossip refused because its author is not a registered node", cm.gossip_unregistered_author_ignored || 0));
+  out.push(counter("tip_network_gossip_stale_ignored_total", "Late gossip consensus drops as stale anyway (an old batch, or an old certificate already stored), not forwarded", cm.gossip_stale_ignored || 0));
   out.push(counter("tip_network_handshake_fallback_initiations_total", "Handshakes started by the higher-id side because the lower-id side had not", cm.handshake_fallback_initiations || 0));
   out.push(counter("tip_network_gossip_forget_failures_total", "Ignored gossip whose seen mark could not be cleared", cm.gossip_forget_failures || 0));
   out.push(gauge("tip_network_gossipsub_internals_ok", "1 when the gossipsub internals gossip trust relies on are present", cm.gossipsub_internals_ok == null ? 1 : cm.gossipsub_internals_ok));

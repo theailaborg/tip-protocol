@@ -441,6 +441,9 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
       || (typeof snapshotHandler.isServingTo === "function" && snapshotHandler.isServingTo(peerId))
       || (typeof syncHandler.isServingTo === "function" && syncHandler.isServingTo(peerId)));
   }
+  if (network && typeof network.setStaleGossipCheck === "function") {
+    network.setStaleGossipCheck((topic, data) => narwhal.isStaleGossip(topic, data));
+  }
 
   // Periodic heartbeat summary — emits one INFO line per interval with
   // deltas, stays silent during true idle. Per-round events are debug-level.
