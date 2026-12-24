@@ -37,6 +37,7 @@
 "use strict";
 
 const zlib = require("zlib");
+const { valueProblem } = require("../lib/record-shape");
 const {
   payloadHashHex, signPayload, verifyPayload, schemaError, canonicalJson, assertBounded,
 } = require("./_common");
@@ -769,6 +770,9 @@ function mediaCanonicalHash(media) {
 // Python disagree on float/key formatting, so we hash the received bytes
 // verbatim, never JSON.stringify a parsed object. See docs/NODE_FINGERPRINT_CONTRACT.md.
 
+// The largest set a post can carry, unpacked. Bounds the memory one request can use.
+const FINGERPRINTS_MAX_BYTES = 64 * 1024 * 1024;
+
 // Recover the raw fingerprints bytes the client committed over. Returns a
 // Buffer; throws a structured error on a bad envelope / undecodable data.
 function _recoverFingerprintBytes(fingerprints) {
@@ -784,8 +788,11 @@ function _recoverFingerprintBytes(fingerprints) {
   }
   if (encoding === "identity") return Buffer.from(data, "utf8");
   try {
-    return zlib.gunzipSync(Buffer.from(data, "base64"));
-  } catch {
+    return zlib.gunzipSync(Buffer.from(data, "base64"), { maxOutputLength: FINGERPRINTS_MAX_BYTES });
+  } catch (err) {
+    if (err.code === "ERR_BUFFER_TOO_LARGE") {
+      throw schemaError(413, `fingerprints unpack to more than ${FINGERPRINTS_MAX_BYTES} bytes`, "fingerprints_too_large");
+    }
     throw schemaError(400, "fingerprints.data failed gzip+base64 decode", "fingerprints_decode_failed");
   }
 }
@@ -812,6 +819,8 @@ function parseFingerprintItems(fingerprints) {
   if (!Array.isArray(items)) {
     throw schemaError(400, "fingerprints payload must be a JSON array of items", "fingerprints_items_invalid");
   }
+  const shape = valueProblem(items);
+  if (shape) throw schemaError(400, `fingerprints payload ${shape}`, "fingerprints_items_invalid");
   return items;
 }
 
