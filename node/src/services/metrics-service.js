@@ -417,6 +417,7 @@ function narwhalSection(s) {
     counter("tip_narwhal_batches_unparked_total", "Peer batches released once every parent they name was stored (deterministic commit rule)", nm.batches_unparked),
     counter("tip_narwhal_batches_parked_dropped_total", "Peer batches held for parents and dropped: too far ahead, or the bounded hold was full", nm.batches_parked_dropped),
     counter("tip_narwhal_own_batches_resent_total", "Own batches sent again after a restart in the same round (deterministic commit rule)", nm.own_batches_resent),
+    counter("tip_narwhal_parents_passed_on_total", "Certificates of other nodes published here because only a catch-up pull had brought them (deterministic commit)", nm.parents_passed_on),
     counter("tip_narwhal_batches_waiting_late_parent_total", "Own batches that waited for a late previous-round certificate (deterministic commit rule)", nm.batches_waiting_late_parent),
     counter("tip_narwhal_own_batch_superseded_total", "Own batches superseded by an own certificate already sealed at the round; their txs go back to the mempool", nm.my_batches_superseded),
     counter("tip_narwhal_batches_rejected_too_old_total", "Peer batches not signed: older than the late-batch horizon or below the stored votes floor", nm.batches_rejected_too_old),
@@ -450,6 +451,7 @@ function bullsharkSection(s) {
     counter("tip_commit_score_cause_mismatches_total", "Score changes in live rounds that did not match the record that caused them", Number(s.commitHandler?.metrics?.score_cause_mismatches || 0)),
     counter("tip_commit_score_cause_rejected_total", "Score changes refused because they did not match the record that caused them", Number(s.commitHandler?.metrics?.score_cause_rejected || 0)),
     counter("tip_commit_in_anchor_duplicates_skipped_total", "Second copies of one tx_id inside a single anchor, skipped by commit-handler (from the sealed-requeue activation)", Number(s.commitHandler?.metrics?.in_anchor_duplicates_skipped || 0)),
+    counter("tip_commit_copies_passed_over_total", "Copies of a record with a wrong id or signature, passed over at commit (from the records round)", Number(s.commitHandler?.metrics?.copies_passed_over || 0)),
   ].join("\n");
 }
 

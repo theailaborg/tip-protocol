@@ -21,6 +21,10 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A step of a round that fails (making the batch, its own acknowledgment, the certificate, the advance) is logged and tried again by the round's timer, before the activation too.
 - From the activation a batch's signature is checked before its records are read.
 - `TIP_DETERMINISTIC_COMMIT_RECORDS_ROUND` sets a later round for it, only for a network that is already past its binding round; the same on every node.
+- From the activation a round's batch waits up to half a second for the certificate of a registered node outside the committee whose previous batch this node signed, so its records and its participation count at any distance. A node outside the committee waits for its own acknowledgments as members do.
+- From the activation a batch and an acknowledgment leave a node only once they are on disk (`whenStored` in `node/src/db/knex-adapter.js`, on a queue and a connection of their own), and a batch or vote the database refused is kept in memory, so a node says one thing a round.
+- From the activation a parent that only a catch-up pull had brought is published before the batch that names it (`tip_narwhal_parents_passed_on_total`).
+- From the records round a copy of a record whose id or signature is wrong is passed over at commit and changes nothing for the record itself (`tip_commit_copies_passed_over_total`).
 - Once an activation round is set, a node that restarts or joins by snapshot takes up the last anchor's time also where that anchor carried no records, so it judges the next anchors as a node that ran throughout.
 - Tests in `node/tests/consensus/commit-time-judgement.test.js`, `verified-marks.test.js`, `certificate-records-bound.test.js` and `deterministic-commit-rules.test.js`.
 
