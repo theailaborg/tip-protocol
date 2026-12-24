@@ -337,6 +337,27 @@ describe.each(STORES)("the same from the deterministic-commit activation (%s)", 
     expect(again.parent_hashes).toHaveLength(2);
   }, 20000);
 
+  test("batch attempts for a later round do not read the stored batch back each time", async () => {
+    process.env[ENV] = "1";
+    const boot = await node(makeStore);
+    const { n, tx } = await batched(boot, 36);
+    await n.down();
+    const b = await boot();
+    let reads = 0;
+    const get = b.dag.getConsensusMeta;
+    b.dag.getConsensusMeta = (key) => { if (key === "narwhal_own_batch") reads++; return get(key); };
+    b.narwhal.start();
+    b.narwhal.exitSyncMode(1400);
+    await parents(b);
+    await until(() => b.sentIn(tx.tx_id));
+    const attempts = b.narwhal.stats().metrics.seals_waiting_parents;
+    const sent = b.sentIn(tx.tx_id);
+    await b.down();
+    expect(sent).toBe(true);
+    expect(attempts).toBeGreaterThan(0);   // it did try while parents were missing
+    expect(reads).toBe(1);                 // the restore at start, none per attempt
+  }, 20000);
+
   test("a node that dies while it cuts the batch keeps the record", async () => {
     process.env[ENV] = "1";
     const boot = await node(makeStore);

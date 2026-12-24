@@ -636,11 +636,16 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   }
 
   const OWN_BATCH_META_KEY = "narwhal_own_batch";
+  // Round of the stored own batch (undefined: not known), so a batch attempt for
+  // another round skips reading back and parsing up to 2 MB.
+  let _keptRound;
 
   function _keepOwnBatch(batch) {
     try {
       if (typeof dag.setConsensusMeta === "function") dag.setConsensusMeta(OWN_BATCH_META_KEY, JSON.stringify(batch));
+      _keptRound = batch.round;
     } catch (err) {
+      _keptRound = undefined;
       log.warn(`Round ${batch.round}: could not store own batch: ${err.message}`);
     }
   }
@@ -656,6 +661,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     try {
       const raw = typeof dag.getConsensusMeta === "function" ? dag.getConsensusMeta(OWN_BATCH_META_KEY) : null;
       kept = raw ? JSON.parse(raw) : null;
+      _keptRound = kept && Number.isSafeInteger(kept.round) ? kept.round : null;
     } catch (err) {
       log.warn(`Own batch could not be read at start: ${err.message}`);
       return;
@@ -671,11 +677,13 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
 
   /** This node's stored batch for round r (a check of hash and signature included), or null. */
   function _keptOwnBatch(r) {
+    if (_keptRound !== undefined && _keptRound !== r) return null;
     let raw = null;
-    try { raw = typeof dag.getConsensusMeta === "function" ? dag.getConsensusMeta(OWN_BATCH_META_KEY) : null; } catch { raw = null; }
-    if (!raw) return null;
+    try { raw = typeof dag.getConsensusMeta === "function" ? dag.getConsensusMeta(OWN_BATCH_META_KEY) : null; } catch { return null; }
+    if (!raw) { _keptRound = null; return null; }
     let b = null;
     try { b = JSON.parse(raw); } catch { return null; }
+    _keptRound = b && Number.isSafeInteger(b.round) ? b.round : null;
     if (!b || b.round !== r || b.author_node_id !== nodeId || !Array.isArray(b.parent_hashes)) return null;
     const key = getNodeKey(nodeId);
     if (!key || !verifyBatch(b, key).valid) return null;
