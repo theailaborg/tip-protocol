@@ -75,7 +75,18 @@ const MAYBE_TOO_LARGE = /[eE]\+?\d{3}|\d{100}/;
  */
 function parsePeerJson(text) {
   if (!MAYBE_TOO_LARGE.test(text)) return JSON.parse(text);
-  return JSON.parse(text, (_key, v) => (v === Infinity || v === -Infinity ? null : v));
+  const top = { value: JSON.parse(text) };
+  // A loop, not a reviver function: a reviver recurses, and how deep it gets differs per machine.
+  const open = [top];
+  while (open.length > 0) {
+    const o = open.pop();
+    for (const k of Object.keys(o)) {
+      const v = o[k];
+      if (v === Infinity || v === -Infinity) o[k] = null;
+      else if (v !== null && typeof v === "object") open.push(v);
+    }
+  }
+  return top.value;
 }
 
 /** Express middleware, right after the JSON parser. */
