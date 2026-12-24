@@ -5862,10 +5862,14 @@ function initDAG(config) {
 }
 
 // ─── Async entry point (Knex / SQLite / MemoryStore) ─────────────────────────
-// Used by node/src/index.js. Awaits KnexAdapter.migrate() for server-side DBs;
-// falls back to initDAG() for SQLite and memory paths (resolves synchronously).
+// Used by node/src/index.js. A configured server database is the only store the
+// node may run on: when it cannot be opened this throws, because on another store
+// the node would start a new chain. Without one, initDAG() takes the SQLite file
+// or memory.
+const DB_CONNECT_ATTEMPTS = 15; // with the pauses below: about two minutes
+
 async function initDAGAsync(config) {
-  const { createStore } = require("./db/index");
+  const { createStore, resolveDriver } = require("./db/index");
   const store = createStore(config, log);
   if (!store) {
     // SQLite or memory — run schema migrations then use sync path.
@@ -5876,28 +5880,28 @@ async function initDAGAsync(config) {
     return initDAG(config);
   }
 
-  // Retry up to 5 times so the node tolerates the DB container starting after
-  // the node container (profiles-based compose or slow DB init).
-  const MAX_ATTEMPTS = 5;
-  let lastErr;
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    try {
-      await store.migrate();
-      log.info(`DAG store: Knex (${config.dbDriver || process.env.DB_DRIVER}) @ ${config.dbName || process.env.DB_NAME || "tip_protocol"}`);
-      return _buildDagHandle(store, config);
-    } catch (err) {
-      lastErr = err;
-      if (attempt < MAX_ATTEMPTS) {
-        const delaySec = attempt * 2;
-        log.warn(`Knex init attempt ${attempt}/${MAX_ATTEMPTS} failed: ${err.message} — retrying in ${delaySec}s`);
+  const driver = resolveDriver(config);
+  try {
+    // The database container may start after the node's: wait for a connection.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await store.connect();
+        break;
+      } catch (err) {
+        if (attempt === DB_CONNECT_ATTEMPTS) throw err;
+        const delaySec = Math.min(attempt * 2, 10);
+        log.warn(`Database connection attempt ${attempt}/${DB_CONNECT_ATTEMPTS} failed: ${err.message || err.code}; next one in ${delaySec}s`);
         await new Promise(r => setTimeout(r, delaySec * 1000));
       }
     }
+    // What fails from here on (a migration this release does not know) does not fix itself.
+    await store.migrate();
+    log.info(`DAG store: Knex (${driver}) @ ${config.dbName || process.env.DB_NAME || "tip_protocol"}`);
+    return _buildDagHandle(store, config);
+  } catch (err) {
+    store.close();
+    throw new Error(`The configured database (${driver}) cannot be opened: ${err.message || err.code}. The node stops: on another store it would start a new chain.`, { cause: err });
   }
-
-  log.warn(`Knex init failed after ${MAX_ATTEMPTS} attempts (${lastErr.message}) — falling back to SQLite/memory`);
-  try { store.close(); } catch { /* ignore */ }
-  return initDAG(config);
 }
 
 // ─── Write genesis block and founding VP into a fresh store ──────────────────

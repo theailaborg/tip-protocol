@@ -417,6 +417,12 @@ class KnexAdapter {
 
   // ── Startup ────────────────────────────────────────────────────────────────
 
+  /** Open one connection: tells a database that is not up yet from one that refuses a migration. */
+  async connect() {
+    const { client } = this.knex;
+    await client.releaseConnection(await client.acquireConnection());
+  }
+
   async migrate() {
     await this.knex.migrate.latest();
     await this._hydrate();
