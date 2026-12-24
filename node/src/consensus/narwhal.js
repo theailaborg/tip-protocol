@@ -382,12 +382,12 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     _currentRound = _joinRound(_currentRound);
 
     log.notice(`Narwhal started at round ${_currentRound} (committee: ${_getCommittee().length}, registered: ${getNodeCount()}, quorum: ${_getQuorum()})`);
-    _attempt("read the records to put back", () => {
-      _restoreReplay();
+    _attempt("read the records to put back", _restoreReplay);
+    _restoreOwnBatchTxs();
+    _attempt("hold the records to put back", () => {
       if (typeof dag.getConsensusMeta === "function" && dag.getConsensusMeta(REPLAY_DUE_META_KEY) === "1") _holdForReplay();
     });
     _rehydrateSealedAwaiting();
-    _restoreOwnBatchTxs();
     if (parentsBoundAt(_currentRound)) {
       // Left on disk by a stop between their commit and forget(): not to be sealed again.
       _attempt("take settled records out of the mempool", () => mempool.remove(mempool.getAll().map((t) => t.tx_id).filter(_txSettled)));
@@ -978,7 +978,9 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   // Re-insert in reverse so the batch's first tx ends up at the mempool head.
   function _requeueTxs(txs) {
     let requeued = 0;
+    const held = _heldIds();                        // these keep their turn
     for (let k = txs.length - 1; k >= 0; k--) {
+      if (held.has(txs[k].tx_id)) continue;
       _attempt("put a record back in the mempool", () => { if (mempool.addFront(txs[k], nowMs())?.added) requeued++; });
     }
     return requeued;
@@ -1832,6 +1834,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
 
   // ── Sealed-but-never-committed recovery ──────────────────────────────────
 
+  const OPEN_REASONS = new Set([TX_REJECTION_REASON.MEMPOOL_FULL, TX_REJECTION_REASON.MEMPOOL_TTL_EXPIRED, TX_REJECTION_REASON.SEALED_NEVER_COMMITTED]);
+
   /** Track our own sealed certificate while its txs are uncommitted. */
   function _noteOwnCertSealed(cert) {
     if (!cert || !cert.hash) return;
@@ -1857,33 +1861,34 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   // anything older is left to the cert GC sweep, which records it.
   function _rehydrateWindowRounds() { return _requeueAfterRounds() * (SEALED_REQUEUE_MAX_ATTEMPTS + 1); }
 
+  function _heldIds() { return new Set(_replay.flatMap((e) => e.txs.map((t) => t.tx_id))); }
+
   function _replayMeta(key, value) {
-    if (typeof dag.setConsensusMeta === "function") _attempt("store the records to put back", () => dag.setConsensusMeta(key, JSON.stringify(value)));
+    return typeof dag.setConsensusMeta === "function" && _attempt("store the records to put back", () => dag.setConsensusMeta(key, JSON.stringify(value)));
   }
 
   /**
-   * After an install: every own record that is not settled, back to the oldest certificate kept, in its
-   * first order. An install deletes the txs only this node had committed (its side of a split), so a
+   * After an install: every own record that is not settled, from every own certificate kept, however long
+   * this node was away, in its first order. An install deletes the txs only this node had committed (its side of a split), so a
    * certificate that looked settled can be open again, and no other node will propose those txs.
    */
   function _holdForReplay() {
-    if (!nodeId || typeof dag.getCertificateByAuthorRound !== "function") return;
-    // A split can be found long after it began: look back as far as certificates are kept.
-    const from = Math.max(1, _currentRound - Math.max(_rehydrateWindowRounds(), Number(CONSENSUS.CERT_RETENTION_MIN_ROUNDS || 0)));
+    if (!nodeId || typeof dag.iterateCertsByAuthor !== "function") return;
     const seen = new Set(), held = [];
     const take = (round, list) => {
-      const txs = list.filter((t) => t && t.tx_id && !seen.has(t.tx_id) && !_txSettled(t.tx_id));
+      // A rotation is due at its round, not after the others.
+      const txs = list.filter((t) => t && t.tx_id && t.tx_type !== TX_TYPES.COMMITTEE_ROTATION && !seen.has(t.tx_id) && !_txSettled(t.tx_id));
       for (const t of txs) seen.add(t.tx_id);
       if (txs.length > 0) held.push({ round, txs });
       return txs.length > 0;
     };
     let found = 0;
     try {
-      const before = [..._replay];                  // an earlier install's, some older than any certificate kept
-      for (let r = from; r <= _currentRound; r++) {
-        while (before.length > 0 && before[0].round <= r) { const e = before.shift(); take(e.round, e.txs); }
-        const cert = dag.getCertificateByAuthorRound(nodeId, r);
-        if (cert && take(cert.round, (cert.batch && cert.batch.txs) || [])) found++;
+      // An earlier install's, the ones put back last included: some are older than any certificate kept.
+      const before = _replayOut ? [_replayOut.entry, ..._replay] : [..._replay];
+      for (const cert of dag.iterateCertsByAuthor(nodeId)) {
+        while (before.length > 0 && before[0].round <= cert.round) { const e = before.shift(); take(e.round, e.txs); }
+        if (take(cert.round, (cert.batch && cert.batch.txs) || [])) found++;
       }
       for (const e of before) take(e.round, e.txs);
     } catch (err) {
@@ -1892,27 +1897,37 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     }
     const certificates = held.length;
     if (certificates > 0) {
-      // One still waiting here can need a removed one too: after them. A rotation is due at its round.
-      const waiting = mempool.getAll().filter((t) => t.tx_type !== TX_TYPES.COMMITTEE_ROTATION);
+      // One that is still open here can need a removed one too: after them.
+      const waiting = [
+        ...[..._sealedAwaiting.values()].flatMap((e) => e.txs),
+        ...((_myBatch && _myBatch.txs) || []),
+        ...mempool.getAll(),
+      ];
       for (let i = 0; i < waiting.length; i += BATCH_TX_SOFT_CAP) take(_currentRound, waiting.slice(i, i + BATCH_TX_SOFT_CAP));
     }
     // Tracked until now, or waiting here: they go back in this order instead.
-    for (const [hash, entry] of _sealedAwaiting) if (!entry.peer) _sealedAwaiting.delete(hash);
+    for (const [hash, entry] of _sealedAwaiting) {
+      entry.txs = entry.txs.filter((t) => t && !seen.has(t.tx_id));
+      if (entry.txs.length === 0) _sealedAwaiting.delete(hash);
+    }
     const stored = held.length > 0 || _replay.length > 0;
     _replay = held;
     _replayOut = null;
     _replayDone = 0;
+    let kept = true;
     if (stored) {
-      _replayMeta(REPLAY_META_KEY, held.map((e) => [e.round, e.txs.map((t) => t.tx_id)]));
-      _replayMeta(REPLAY_AT_META_KEY, { done: 0, out: [] });
+      // The progress first: an old one must never count for the new list.
+      kept = _replayMeta(REPLAY_AT_META_KEY, { done: 0, out: [] })
+        && _replayMeta(REPLAY_META_KEY, held.map((e) => [e.round, e.txs.map((t) => t.tx_id)]));
       mempool.takeOut([...seen]);
       if (typeof dag.saveMempoolTx === "function") {
         for (const e of held) for (const t of e.txs) _attempt("store a record to put back", () => dag.saveMempoolTx(t));
       }
     }
-    if (typeof dag.setConsensusMeta === "function") _attempt("note that the own records are held", () => dag.setConsensusMeta(REPLAY_DUE_META_KEY, ""));
+    // Refused, the next start holds them again.
+    if (kept && typeof dag.setConsensusMeta === "function") _attempt("note that the own records are held", () => dag.setConsensusMeta(REPLAY_DUE_META_KEY, ""));
     _metrics.sealed_rehydrated += found;
-    if (found > 0) log.info(`Sealed recovery: ${seen.size} own record(s) from ${certificates} certificate(s) since round ${from} go back one certificate at a time`);
+    if (found > 0) log.info(`Sealed recovery: ${seen.size} own record(s) from ${certificates} certificate(s) go back one certificate at a time`);
   }
 
   /** At start: what a stop left of it. Its records came back with the stored mempool, or are in their certificate. */
@@ -1923,21 +1938,25 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     const at = JSON.parse(dag.getConsensusMeta(REPLAY_AT_META_KEY) || "{}");
     const waiting = new Map(mempool.getAll().map((t) => [t.tx_id, t]));
     _replayDone = Number(at.done) || 0;
-    _replay = list.slice(_replayDone).map(([round, ids]) => {
+    const entryOf = ([round, ids]) => {
       if (ids.some((id) => !waiting.has(id))) {
         const cert = dag.getCertificateByAuthorRound(nodeId, round);
         for (const t of (cert && cert.batch && cert.batch.txs) || []) if (!waiting.has(t.tx_id)) waiting.set(t.tx_id, t);
       }
       return { round, txs: ids.map((id) => waiting.get(id)).filter(Boolean) };
-    });
+    };
+    _replay = list.slice(_replayDone).map(entryOf);
     mempool.takeOut(_replay.flatMap((e) => e.txs.map((t) => t.tx_id)));
-    if (Array.isArray(at.out) && at.out.length > 0) _replayOut = { round: _currentRound, ids: at.out };
+    if (Array.isArray(at.out) && at.out.length > 0 && list[_replayDone - 1]) _replayOut = { waited: 0, ids: at.out, entry: entryOf(list[_replayDone - 1]) };
   }
 
-  /** The next certificate's records go back once the last ones are settled, or did not settle in the time all their tries take. */
+  /**
+   * Once a round: the next certificate's records go back once the last ones are settled, or did not settle in
+   * the time all their tries take. Only rounds this node could propose in count, not those it was carried over.
+   */
   function _releaseReplay() {
-    if (_replay.length === 0 && !_replayOut) return;
-    if (_replayOut && _currentRound - _replayOut.round < _rehydrateWindowRounds() && !_replayOut.ids.every(_txSettled)) return;
+    if (_joinState !== "ready" || (_replay.length === 0 && !_replayOut)) return;
+    if (_replayOut && ++_replayOut.waited <= _rehydrateWindowRounds() && !_replayOut.ids.every(_txSettled)) return;
     let changed = !!_replayOut;
     _replayOut = null;
     while (_replay.length > 0 && !_replayOut) {
@@ -1954,11 +1973,11 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       }
       if (full) break;                              // the rest of this certificate at the next round
       mempool.forget(txs.filter((t) => !back.includes(t.tx_id)).map((t) => t.tx_id));
-      _replay.shift();
+      const entry = _replay.shift();
       _replayDone++;
       changed = true;
       if (back.length === 0) continue;
-      _replayOut = { round: _currentRound, ids: back };
+      _replayOut = { waited: 0, ids: back, entry };
       log.warn(`Round ${_currentRound}: own certificate from round ${round} was undone by a snapshot install, requeued ${back.length}/${txs.length} txs, ${_replay.length} certificate(s) to go`);
     }
     if (!changed) return;
@@ -1974,7 +1993,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   function _rehydrateSealedAwaiting() {
     if (!nodeId || typeof dag.getCertificateByAuthorRound !== "function") return;
     const from = Math.max(1, _currentRound - _rehydrateWindowRounds());
-    const held = new Set(_replay.flatMap((e) => e.txs.map((t) => t.tx_id)));
+    const held = _heldIds();
     let found = 0;
     try {
       // Up to and including the current round: from the deterministic-commit
@@ -1999,11 +2018,14 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     if (found > 0) log.info(`Sealed recovery: tracking ${found} own certificate(s) from rounds ${from}..${_currentRound} with uncommitted txs`);
   }
 
-  /** A tx is settled once it is committed or explicitly rejected, not when a mempool had no room or time for it once. */
+  /**
+   * A tx is settled once it is committed or explicitly rejected, not when a mempool had no room or time for it
+   * once, or when a certificate that held it went uncommitted: a later one can still commit it.
+   */
   function _txSettled(txId) {
     if (dag.getTx(txId)) return true;
     const row = typeof dag.getTxRejection === "function" ? dag.getTxRejection(txId) : null;
-    return !!row && row.reason !== TX_REJECTION_REASON.MEMPOOL_FULL && row.reason !== TX_REJECTION_REASON.MEMPOOL_TTL_EXPIRED;
+    return !!row && !OPEN_REASONS.has(row.reason);
   }
 
   /**

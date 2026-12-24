@@ -1626,6 +1626,10 @@ class MemoryStore {
       .filter(c => c.round === round)
       .sort((a, b) => cmpBin(a.author_node_id, b.author_node_id));
   }
+  // One pass over the stored certificates, whatever gap lies between their rounds.
+  *iterateCertsByAuthor(authorNodeId) {
+    yield* [...this._certs.values()].filter(c => c.author_node_id === authorNodeId).sort((a, b) => a.round - b.round);
+  }
   getCertificateByAuthorRound(authorNodeId, round) {
     return [...this._certs.values()].find(c => c.author_node_id === authorNodeId && c.round === round) || null;
   }
@@ -3376,6 +3380,7 @@ class SQLiteStore {
       getAllCertHashes: this.db.prepare("SELECT hash FROM certificates"),
       getCertsByRound: this.db.prepare("SELECT * FROM certificates WHERE round=? ORDER BY author_node_id"),
       getCertsByAuthorRound: this.db.prepare("SELECT * FROM certificates WHERE author_node_id=? AND round=?"),
+      getCertsByAuthor: this.db.prepare("SELECT * FROM certificates WHERE author_node_id=? ORDER BY round ASC"),
       getLatestRound: this.db.prepare("SELECT MAX(round) AS latest FROM certificates"),
       getEarliestCertRound: this.db.prepare("SELECT MIN(round) AS earliest FROM certificates"),
       getCertsFromRound: this.db.prepare("SELECT * FROM certificates WHERE round>=? ORDER BY round ASC, author_node_id ASC"),
@@ -4408,6 +4413,9 @@ class SQLiteStore {
   getAllCertificateHashes() { return this._stmts.getAllCertHashes.all().map(r => r.hash); }
   getCertificatesByRound(round) {
     return this._stmts.getCertsByRound.all(round).map(r => this._parseCert(r));
+  }
+  *iterateCertsByAuthor(authorNodeId) {
+    for (const row of this._stmts.getCertsByAuthor.iterate(authorNodeId)) yield this._parseCert(row);
   }
   getCertificateByAuthorRound(authorNodeId, round) {
     const row = this._stmts.getCertsByAuthorRound.get(authorNodeId, round);
@@ -5646,6 +5654,7 @@ function _buildDagHandle(store, config) {
     getCertificate: (hash) => store.getCertificate(hash),
     getAllCertificateHashes: () => store.getAllCertificateHashes(),
     getCertificatesByRound: (round) => store.getCertificatesByRound(round),
+    iterateCertsByAuthor: (author) => store.iterateCertsByAuthor(author),
     getCertificateByAuthorRound: (author, r) => store.getCertificateByAuthorRound(author, r),
     getLatestRound: () => store.getLatestRound(),
     getEarliestCertRound: () => store.getEarliestCertRound(),

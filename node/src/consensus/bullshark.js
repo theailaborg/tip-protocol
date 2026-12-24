@@ -173,15 +173,17 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
   function _detMeta(key) {
     try { return dag.getConsensusMeta ? dag.getConsensusMeta(key) : null; } catch { return null; }
   }
-  // The last applied anchor, as one value: { wave, anchor, ts }. The three separate keys are kept for a
-  // release that reads only those, and are read when they are ahead (such a release ran in between).
+  // The last applied anchor, as one value: { wave, anchor, ts, old }. The three separate keys are kept for a
+  // release that reads only those. `old` is the wave they held when this was written: with any other wave
+  // than these two such a release ran in between, on or back to a snapshot below, and its keys count.
   const DET_CURSOR_META_KEY = "det_cursor";
   let _detCursorOwed = null;                        // a cursor the store refused
   function _detCursor() {
+    if (_detCursorOwed) return _detCursorOwed;
     const old = { wave: _detMeta("det_last_applied_wave"), anchor: _detMeta("det_last_applied_anchor"), ts: _detMeta("det_last_anchor_ts") };
     let one = null;
     try { one = JSON.parse(_detMeta(DET_CURSOR_META_KEY) || "null"); } catch { one = null; }
-    return one && Number.isSafeInteger(one.wave) && !(Number(old.wave) > one.wave) ? one : old;
+    return one && Number.isSafeInteger(one.wave) && (old.wave === String(one.wave) || old.wave === one.old) ? one : old;
   }
   function _newDetDecider() {
     const W = activationWave();
@@ -325,7 +327,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       // them would leave the anchor applied with the old cursor, and a restart would apply it twice.
       const before = {
         index: _consensusIndex, ts: _lastAnchorTimestamp, round: _lastCommittedRound, pruned: _lastPrunedRotation,
-        swept: _lastSweptCutoff, anchors: _metrics.anchors_committed, txs: _metrics.txs_committed,
+        swept: _lastSweptCutoff, anchors: _metrics.anchors_committed, txs: _metrics.txs_committed, owed: _detCursorOwed,
       };
       let r;
       try {
@@ -345,7 +347,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
         _lastSweptCutoff = before.swept;
         _metrics.anchors_committed = before.anchors;
         _metrics.txs_committed = before.txs;
-        _detCursorOwed = null;
+        _detCursorOwed = before.owed;
         _metrics.det_apply_failures++;
         log.error(`Deterministic commit: applying wave ${a.wave} failed, it is applied without its records: ${err.message}`);
         return;
@@ -369,7 +371,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     _detCursorOwed = { wave, anchor, ts };
     try {
       // First, so the separate keys are never ahead of it.
-      dag.setConsensusMeta(DET_CURSOR_META_KEY, JSON.stringify(_detCursorOwed));
+      dag.setConsensusMeta(DET_CURSOR_META_KEY, JSON.stringify({ ..._detCursorOwed, old: _detMeta("det_last_applied_wave") }));
       _detCursorOwed = null;
       dag.setConsensusMeta("det_last_applied_wave", wave);
       dag.setConsensusMeta("det_last_applied_anchor", anchor);

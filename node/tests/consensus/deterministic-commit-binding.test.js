@@ -355,4 +355,51 @@ describe("the cursor of the last applied anchor", () => {
     const stale = JSON.stringify({ wave: 4, anchor: "x", ts: 1 });
     expect(run({ between: (dag) => dag.setConsensusMeta("det_cursor", stale) })).toEqual(right());
   });
+
+  test("such a release went back to a snapshot below this one's last anchor: the state is there, and so it resumes there", () => {
+    const got = run({ between: (dag) => {
+      const at = dag.getCertificatesByRound(7)[0];
+      for (const [k, v] of [["wave", 3], ["anchor", at.hash]]) dag.setConsensusMeta(`det_last_applied_${k}`, v);
+      dag.setConsensusMeta("det_last_anchor_ts", at.timestamp);
+    } });
+    expect(got.all.map((a) => a.wave).slice(-8)).toEqual([4, 5, 6, 7, 8, 9, 10, 11]);
+  });
+
+  test("refused at a snapshot install: what follows is applied from the snapshot's anchor on", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "5"; process.env[BIND] = "41";
+    const byRound = fullDag(30);
+    const dag = initDAG({ dbPath: ":memory:" });
+    const b = mk(dag);
+    feed(dag, b, byRound, 1, 10);
+    for (let r = 11; r <= 30; r++) for (const c of byRound[r]) dag.saveCertificate(c);
+    const write = dag.setConsensusMeta;
+    dag.setConsensusMeta = () => { throw new Error("refused"); };
+    b.alignToSnapshot(20, 9, T + 19 * 1000);
+    b.resetBftTimeFloor();
+    dag.setConsensusMeta = write;
+    const n = b.detAppliedAnchors().length;
+    b.driveCommit(30);
+    expect(b.detAppliedAnchors().slice(n).map((a) => [a.wave, a.index])[0]).toEqual([10, 10]);
+  });
+
+  test("an anchor that fails after one whose cursor was refused: that cursor is still written", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "5"; process.env[BIND] = "41";
+    const byRound = fullDag(16);
+    for (const c of byRound[12]) c.batch.txs = [{ tx_id: shake256(c.hash), tx_type: "TEST", timestamp: T, data: {} }];
+    const dag = initDAG({ dbPath: ":memory:" });
+    let fail = false;
+    const b = createBullshark({ dag, getNodeIds: () => NODES, onOrderedTxs: (txs) => { if (fail) throw new Error("not applied"); return { committed: txs.length, dropped: 0 }; } });
+    feed(dag, b, byRound, 1, 10);
+    for (let r = 11; r <= 15; r++) for (const c of byRound[r]) dag.saveCertificate(c);
+    const write = dag.setConsensusMeta;
+    dag.setConsensusMeta = (k, ...rest) => { if (/^det_/.test(k)) { fail = true; throw new Error("refused"); } return write(k, ...rest); };
+    b.driveCommit(14);                               // wave 5 applied, its cursor refused, wave 6 fails
+    dag.setConsensusMeta = write;
+    const last = b.detAppliedAnchors().at(-1).wave;
+    expect(b.stats().metrics.det_apply_failures).toBe(1);
+    b.onRoundComplete(byRound[15], 15);
+    expect(JSON.parse(dag.getConsensusMeta("det_cursor")).wave).toBe(last);
+  });
 });

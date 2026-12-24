@@ -852,8 +852,9 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
             // pruned only after attestation at END, so an abort keeps entity_keys
             // intact (wiping them deadlocked recovery, prod 2026-07-10).
             _installProgress = { phase: "syncing", installed: 0, total: snapTotalRows, bytes: totalBytes, percent: 0 };
+            // First: refused, no install has begun. narwhal clears it once this node's removed records are held.
+            dag.setConsensusMeta(REPLAY_DUE_META_KEY, "1");
             dag.setConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY, `in_progress:${Number(header.round)}`);
-            dag.setConsensusMeta(REPLAY_DUE_META_KEY, "1");   // narwhal clears it once this node's removed records are held
             await dag.flushState();
             markerArmed = true;
             _snapServing = true;
