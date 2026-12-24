@@ -94,6 +94,7 @@ const BIGINT_COLUMN_NAMES = new Set([
 const NOTE_CHARS = 2000;
 const ADVISORY_QUEUE_MAX = 10000;        // writes, and
 const ADVISORY_QUEUE_MAX_ROWS = 250_000; // rows of the writes that wait behind the first
+const FIRST_WRITE_TIMEOUT_MS = 30_000;
 const ADVISORY_WRITE_TIMEOUT_MS = 60_000;
 
 // Every table read into memory at boot (see _hydrate).
@@ -818,6 +819,26 @@ class KnexAdapter {
         this._ffPendingSince.shift();
         this._ffLastSettledMs = nowMs();
       });
+  }
+
+  // What a node must not forget once it has said it (a vote, its own batch): written on a queue and
+  // a connection of its own, so a long commit does not hold it back. whenStored(fn) runs fn after it.
+  _writeFirst(table, pkCols, row, onConflict) {
+    if (this._odd.misfit(table, row)) {   // odd_rows is written by the state queue only
+      this._ff(() => this._dbInsert(table, pkCols, row, onConflict));
+      const state = this.flushState();
+      this._firstChain = (this._firstChain || Promise.resolve()).then(() => state);
+      return;
+    }
+    // The first one goes after what the state queue already holds: it may hold an older value of the same row.
+    this._firstChain = (this._firstChain || Promise.resolve(this._ffChain).catch(() => {}))
+      .then(() => this._dbInsertNow(table, pkCols, row, onConflict, (t) => this.knex(t).timeout(FIRST_WRITE_TIMEOUT_MS)))
+      .catch((err) => this._failStop("write failed", err));
+  }
+
+  whenStored(fn) {
+    if (!this._firstChain) return fn();
+    this._firstChain = this._firstChain.then(fn).catch((err) => this.log.error(`KnexAdapter step after a stored write failed: ${err.message}`));
   }
 
   // A lost persistence write means this node rebuilds DIVERGENT state
@@ -2046,8 +2067,10 @@ class KnexAdapter {
   getCommitsInRoundRange(from, to, limit) { return this.mirror.getCommitsInRoundRange(from, to, limit); }
   getLatestConsensusIndex() { return this.mirror.getLatestConsensusIndex(); }
 
-  setConsensusMeta(key, value) {
+  // `first`: see _writeFirst.
+  setConsensusMeta(key, value, first = false) {
     this.mirror.setConsensusMeta(key, value);
+    if (first) return this._writeFirst("consensus_meta", "key", { key, value: String(value) }, "merge");
     this._ff(() => this._dbInsert("consensus_meta", "key", { key, value: String(value) }, "merge"));
   }
 
@@ -2057,9 +2080,11 @@ class KnexAdapter {
 
   // ── Equivocation defense ──────────────────────────────────────────────────
 
-  recordSeenVote(round, author, batchHash) {
+  recordSeenVote(round, author, batchHash, first = false) {
     const isNew = this.mirror.recordSeenVote(round, author, batchHash);
-    if (isNew) {
+    if (isNew && first) {
+      this._writeFirst("votes_seen", ["round", "author"], { round, author, batch_hash: batchHash, local_inserted_at: nowMs() }, "ignore");
+    } else if (isNew) {
       this._ff(() => this._dbInsert("votes_seen", ["round", "author"], { round, author, batch_hash: batchHash, local_inserted_at: nowMs() }, "ignore"));
     }
     return isNew;
@@ -2401,6 +2426,7 @@ class KnexAdapter {
 
   async flushState() {
     this._chainBulkPass();
+    if (this._firstChain) await this._firstChain;
     if (this._ffChain) {
       try { await this._ffChain; } catch { /* per-write errors already logged */ }
     }

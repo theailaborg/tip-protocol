@@ -186,6 +186,15 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   // certificates (or is too far behind) cannot slow every round.
   const PARENT_WAIT_BACKOFF_ROUNDS = 10;
   const _noParentWaitUntil = new Map();             // author → first round it is waited for again
+  // A node outside the committee is waited for as well (its records, and its way into the committee,
+  // are in its certificates), but only this long, so that no such node can hold a round up for more.
+  const OUTSIDER_WAIT_MS = 500;
+  const _outsiderBatchRound = new Map();            // author outside the committee → last round this node signed its batch
+  let _parentWaitSince = 0, _parentWaitLimit = 0;
+  // Certificates that came by gossip, which every node passes on. One that came another way (a
+  // catch-up pull) may be held by no other node, and no peer signs a batch that names it before it has it.
+  const _heardCerts = new Map();                    // hash → round
+  const HEARD_CERTS_MAX = 20_000;
   // From R_b leaving a round drops this node's unsealed batch for good, so a member one round
   // trip from the quorum would never certify; it waits for its own acks (PARENT_WAIT_MS at most).
   let _ownCertWaitTimer = null;
@@ -255,6 +264,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     own_batches_resent: 0,
     // Own batches that waited for a late previous-round certificate.
     batches_waiting_late_parent: 0,
+    parents_passed_on: 0,    // certificates of others published here because only a pull had brought them
     // Rounds this node stayed in for its own batch's acks after the peers' quorum, and waits that ran out.
     rounds_held_for_own_cert: 0,
     own_cert_waits_expired: 0,
@@ -561,10 +571,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       // round certificate is not here yet: a parent set fixed without it
       // would leave its certificate out for good. Each such certificate that
       // arrives re-runs this; the wait runs out after PARENT_WAIT_MS.
-      if (_parentWaitRound !== _currentRound && _lateParentAuthors(_currentRound, parents).length > 0) {
-        _armParentWait();
-        return false;
-      }
+      if (_parentWaitRound !== _currentRound && _waitForLateParents(parents)) return false;
       parentHashes = parents.map(c => c.hash);
     }
 
@@ -607,10 +614,17 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
    * their r - 1 batch (a member that rejoined behind the quorum has no recent
    * certificate yet). A member that crashed or was cut off has neither.
    */
-  function _lateParentAuthors(r, parents) {
+  function _lateParentAuthors(r, parents, outsiders = false) {
     if (r <= 2 || !(CONSENSUS.PARENT_WAIT_MS > 0)) return [];
     const have = new Set(parents.map(c => c.author_node_id));
     const late = [];
+    if (outsiders) {
+      const committee = new Set(_getCommittee(r - 1));
+      for (const [m, last] of _outsiderBatchRound) {
+        if (last === r - 1 && !have.has(m) && !committee.has(m) && !((_noParentWaitUntil.get(m) || 0) > r)) late.push(m);
+      }
+      return late;
+    }
     for (const m of _getCommittee(r - 1)) {
       // Never itself: its own r - 1 certificate missing means it never sealed one.
       if (have.has(m) || m === nodeId) continue;
@@ -622,10 +636,27 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     return late;
   }
 
-  function _armParentWait() {
-    if (_parentWaitTimer) return;
+  /** Whether this round's batch waits for a late parent now. The limit counts from the round's first wait. */
+  function _waitForLateParents(parents) {
+    const limit = _lateParentAuthors(_currentRound, parents).length > 0 ? CONSENSUS.PARENT_WAIT_MS
+      : _lateParentAuthors(_currentRound, parents, true).length > 0 ? Math.min(OUTSIDER_WAIT_MS, CONSENSUS.PARENT_WAIT_MS) : 0;
+    if (limit === 0) return false;
+    if (_parentWaitTimer && _parentWaitLimit === limit) return true;
+    const waited = _parentWaitTimer ? performance.now() - _parentWaitSince : 0;
+    if (!_parentWaitTimer) {
+      _parentWaitSince = performance.now();
+      _metrics.batches_waiting_late_parent++;
+    }
+    clearTimeout(_parentWaitTimer);
+    _parentWaitTimer = null;
+    if (waited >= limit) return false;
+    _parentWaitLimit = limit;
+    _armParentWait(limit - waited);
+    return true;
+  }
+
+  function _armParentWait(ms) {
     const round = _currentRound;
-    _metrics.batches_waiting_late_parent++;
     _parentWaitTimer = setTimeout(() => {
       _parentWaitTimer = null;
       if (!_running || _currentRound !== round) return;
@@ -633,40 +664,46 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       _attempt("note the late parents", () => {
         const parents = _batchParents(round);
         if (!parents) return;
-        for (const m of _lateParentAuthors(round, parents)) _noParentWaitUntil.set(m, round + PARENT_WAIT_BACKOFF_ROUNDS);
+        const late = [..._lateParentAuthors(round, parents), ..._lateParentAuthors(round, parents, true)];
+        for (const m of late) _noParentWaitUntil.set(m, round + PARENT_WAIT_BACKOFF_ROUNDS);
         if (_noParentWaitUntil.size > 4 * Math.max(1, _getCommittee().length)) {
           for (const [m, until] of _noParentWaitUntil) if (until <= round) _noParentWaitUntil.delete(m);
         }
       });
       _tryProduceBatch();
-    }, CONSENSUS.PARENT_WAIT_MS);
+    }, ms);
   }
 
   function _holdForOwnCertificate() {
     if (!parentsBoundAt(_currentRound) || !(CONSENSUS.PARENT_WAIT_MS > 0)) return false;
     if (_myCertificateCreated || !_myBatch || _myBatch.round !== _currentRound) return false;
     if (_noOwnCertWaitUntil > _currentRound) return false;
-    if (!_getCommittee(_currentRound).includes(nodeId)) return false;
     if (_ownCertWaitTimer) return true;
     const round = _currentRound;
     _ownCertWaitRound = round;
     _metrics.rounds_held_for_own_cert++;
     _ownCertWaitTimer = setTimeout(() => {
       _ownCertWaitTimer = null;
-      if (!_running || _currentRound !== round || _myCertificateCreated) return;
-      // Acks that never came back (cut off, or refused): do not slow the next rounds too.
-      _metrics.own_cert_waits_expired++;
-      _noOwnCertWaitUntil = round + PARENT_WAIT_BACKOFF_ROUNDS;
+      if (!_running || _currentRound !== round) return;
+      if (!_myCertificateCreated) {
+        // Acks that never came back (cut off, or refused): do not slow the next rounds too.
+        _metrics.own_cert_waits_expired++;
+        _noOwnCertWaitUntil = round + PARENT_WAIT_BACKOFF_ROUNDS;
+      }
       if (!_attempt("advance", _tryAdvanceRound)) _scheduleRetry();
     }, CONSENSUS.PARENT_WAIT_MS);
     return true;
   }
 
   const OWN_BATCH_META_KEY = "narwhal_own_batch";
+  const _unstoredVotes = new Map();                 // "round|author" → a vote the database refused (busy)
+  let _signedBatch = null;                          // the last own batch that names its parents, stored or not
 
   function _keepOwnBatch(batch) {
+    const bound = Array.isArray(batch.parent_hashes);
+    if (bound) _signedBatch = batch;
     try {
-      if (typeof dag.setConsensusMeta === "function") dag.setConsensusMeta(OWN_BATCH_META_KEY, JSON.stringify(batch));
+      if (typeof dag.setConsensusMeta === "function") dag.setConsensusMeta(OWN_BATCH_META_KEY, JSON.stringify(batch), bound);
     } catch (err) {
       log.warn(`Round ${batch.round}: could not store own batch: ${err.message}`);
     }
@@ -698,6 +735,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
 
   /** This node's stored batch for round r (a check of hash and signature included), or null. */
   function _keptOwnBatch(r) {
+    // A database that refused the write (busy with a snapshot) must not lead to a second batch.
+    if (_signedBatch && _signedBatch.round === r) return _signedBatch;
     let raw = null;
     try { raw = typeof dag.getConsensusMeta === "function" ? dag.getConsensusMeta(OWN_BATCH_META_KEY) : null; } catch { raw = null; }
     if (!raw) return null;
@@ -718,13 +757,16 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       log.info(`Round ${_currentRound}: sending again the batch signed before a restart (${txs.length} txs)`);
     }
 
+    if (parentsBoundAt(batch.round)) _passOnUnheardParents(batch);
     // Broadcast batch on MEMPOOL topic (separate from certificates)
-    try {
-      const batchBuf = encode("Batch", serializeBatch(_myBatch));
-      network.publish(network.TOPICS.MEMPOOL, batchBuf);
-    } catch (err) {
-      log.error(`Round ${_currentRound}: failed to broadcast batch: ${err.message}`);
-    }
+    _onceStored(batch.round, () => {
+      try {
+        const batchBuf = encode("Batch", serializeBatch(batch));
+        network.publish(network.TOPICS.MEMPOOL, batchBuf);
+      } catch (err) {
+        log.error(`Round ${batch.round}: failed to broadcast batch: ${err.message}`);
+      }
+    });
 
     if (txs.length > 0) {
       // Only this branch is operator-relevant (real txs hit a round).
@@ -791,11 +833,36 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     }, CONSENSUS.ROUND_TIMEOUT_MS);
   }
 
+  function _passOnUnheardParents(batch) {
+    for (const [hash, round] of _heardCerts) if (round < batch.round - 1) _heardCerts.delete(hash);
+    for (const hash of batch.parent_hashes || []) {
+      if (_heardCerts.has(hash)) continue;
+      _attempt("pass on a parent", () => {
+        const cert = dag.getCertificate(hash);
+        if (!cert || cert.author_node_id === nodeId) return;
+        const buf = encode("Certificate", serializeCertificate(cert));
+        if (buf.length > CONSENSUS.CERTIFICATE_MAX_BYTES) return;
+        network.publish(network.TOPICS.CERTIFICATES, buf);
+        _heardCerts.set(hash, cert.round);
+        _metrics.parents_passed_on++;
+      });
+    }
+  }
+
+  /**
+   * From the activation, runs step once the batch or vote just written is on disk: what a node has
+   * said and then forgets in a crash, it may say differently after the restart.
+   */
+  function _onceStored(round, step) {
+    if (!parentsBoundAt(round) || typeof dag.whenStored !== "function") return step();
+    dag.whenStored(() => { if (_running) step(); });
+  }
+
   function _rebroadcastOwnBatch() {
     if (!_myBatch) return;
     try {
       const buf = encode("Batch", serializeBatch(_myBatch));
-      network.publish(network.TOPICS.MEMPOOL, buf);
+      _onceStored(_myBatch.round, () => network.publish(network.TOPICS.MEMPOOL, buf));
       log.debug(`Round ${_currentRound}: re-broadcast own batch`);
     } catch (err) {
       log.warn(`Round ${_currentRound}: batch re-broadcast failed: ${err.message}`);
@@ -1100,7 +1167,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // so a crash mid-round can't leave us attesting to two different batches.
     // Peer equivocation (same author broadcasting two batches at same round)
     // is also caught here — we endorse only the first one we saw.
-    const priorVote = dag.getSeenVote(batch.round, batch.author_node_id);
+    const priorVote = dag.getSeenVote(batch.round, batch.author_node_id) || _unstoredVotes.get(`${batch.round}|${batch.author_node_id}`);
     if (priorVote) {
       if (priorVote.batch_hash !== batch.hash) {
         log.error(`EQUIVOCATION detected from ${batch.author_node_id} at round ${batch.round}: ` +
@@ -1190,9 +1257,13 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // a fresh attestation to a potentially different batch — which is the
     // exact fork scenario we're closing.
     try {
-      dag.recordSeenVote(batch.round, batch.author_node_id, batch.hash);
+      dag.recordSeenVote(batch.round, batch.author_node_id, batch.hash, parentsBoundAt(batch.round));
     } catch (err) {
       log.warn(`Round ${batch.round}: failed to persist vote commitment: ${err.message}`);
+      if (parentsBoundAt(batch.round)) {
+        for (const [key, v] of _unstoredVotes) if (v.round < _currentRound - CONSENSUS.VOTES_RETENTION_ROUNDS) _unstoredVotes.delete(key);
+        _unstoredVotes.set(`${batch.round}|${batch.author_node_id}`, { round: batch.round, batch_hash: batch.hash });
+      }
       // Proceed anyway — in-memory dedup is fallback for this message.
     }
 
@@ -1249,6 +1320,11 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       log.debug(`Round ${_currentRound}: ack-filter: ${batch.author_node_id.slice(-8)} is divergent but ${dCount}/${threshold} below threshold — ack proceeds`);
     }
 
+    _onceStored(batch.round, () => _ackPeerBatch(batch));
+  }
+
+  function _ackPeerBatch(batch) {
+    if (parentsBoundAt(batch.round) && !_getCommittee(batch.round).includes(batch.author_node_id)) _outsiderBatchRound.set(batch.author_node_id, batch.round);
     // Send ack — signed_at carries this node's wall-clock at sign time and
     // is bound into the signature scope (BFT Time).
     const ack = createBatchAck(batch.hash, nodeId, nowMs(), privateKey);
@@ -1911,6 +1987,10 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
    * dag.getCertificate() guard in handleIncomingCertificate.
    */
   function _processVerifiedCertificate(cert) {
+    if (parentsBoundAt(cert.round + 1)) {
+      if (_heardCerts.size >= HEARD_CERTS_MAX) _heardCerts.clear();   // forgotten: at most passed on once more
+      _heardCerts.set(cert.hash, cert.round);
+    }
     // From the deterministic-commit activation (judged on the certificate's
     // round) a certificate must name a quorum of previous-round committee
     // parents (#370). The waiter only gets here once every parent is stored,

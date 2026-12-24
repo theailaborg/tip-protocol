@@ -5660,7 +5660,7 @@ function _buildDagHandle(store, config) {
     // appends) the row for `key`. getConsensusMeta returns null when the
     // key is missing — caller decides the fallback (e.g. bullshark falls
     // back to getLatestConsensusIndex() for legacy DBs).
-    setConsensusMeta: (key, value) => store.setConsensusMeta(key, value),
+    setConsensusMeta: (key, value, first) => store.setConsensusMeta(key, value, first),
     getConsensusMeta: (key) => store.getConsensusMeta(key),
     // §14/#49 streaming iterator over all rows in `commits` ordered by
     // round, EXCLUDING the latest (which already rides in SnapshotHeader
@@ -5735,7 +5735,9 @@ function _buildDagHandle(store, config) {
     iterateRotationParticipationForSnapshot: () => store.iterateRotationParticipationForSnapshot(),
 
     // ── Equivocation defense: votes_seen (§1) ────────────────────────────
-    recordSeenVote: (round, author, batchHash) => store.recordSeenVote(round, author, batchHash),
+    recordSeenVote: (round, author, batchHash, first) => store.recordSeenVote(round, author, batchHash, first),
+    // fn runs once every row written with `first` is on disk: at once where a write is, as in SQLite.
+    whenStored: (fn) => (store.whenStored ? store.whenStored(fn) : fn()),
     getSeenVote: (round, author) => store.getSeenVote(round, author),
     pruneVotesSeenBefore: (cutoff) => store.pruneVotesSeenBefore(cutoff),
 

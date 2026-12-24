@@ -16,7 +16,7 @@ const { initCrypto, generateMLDSAKeypair, computeTxId } = require(path.join(SHAR
 const { initDAG } = require(path.join(SRC, "dag"));
 const { createMempool } = require(path.join(SRC, "consensus", "mempool"));
 const { createNarwhal } = require(path.join(SRC, "consensus", "narwhal"));
-const { serializeCertificate, deserializeBatch } = require(path.join(SRC, "consensus", "certificate-codec"));
+const { serializeCertificate, serializeBatchAck, deserializeBatch } = require(path.join(SRC, "consensus", "certificate-codec"));
 const { loadTypes, encode, decode } = require(path.join(SRC, "network", "proto"));
 const { CONSENSUS } = require(path.join(SHARED, "protocol-constants"));
 const { nowMs } = require(path.join(SHARED, "time"));
@@ -41,6 +41,7 @@ const node = (ids) => {
     n.sent++;
     const b = deserializeBatch(decode("Batch", buf));
     n.batches.set(b.round, (n.batches.get(b.round) || new Set()).add(b.hash));
+    n.own = b.hash;
   }, authorizedPeers: () => ({}) };
   const self = kp[ids[0]];
   const mempool = createMempool(dag, {});
@@ -59,6 +60,14 @@ const node = (ids) => {
     n.last = certs.map((c) => c.hash);
     if (stored) for (const c of certs) dag.saveCertificate(c);
     else for (const c of certs) await n.narwhal.handleIncomingCertificate(encode("Certificate", serializeCertificate(c)));
+  };
+  /** A peer's acknowledgment of the node's last batch; the step named fails once the certificate it completes is stored. */
+  n.ackThenFail = (step) => {
+    const save = dag.saveCertificate.bind(dag);
+    jest.spyOn(dag, "saveCertificate").mockImplementation((c) => { save(c); if (c.author_node_id === ids[0]) failing = step; });
+    try { n.narwhal.handleIncomingAck(encode("BatchAck", serializeBatchAck(real.createBatchAck(n.own, ids[1], nowMs(), kp[ids[1]].privateKey)))); } catch { /* the step failed */ }
+    failing = null;
+    return dag.getCertificateByAuthorRound(ids[0], n.narwhal.currentRound());
   };
   n.start = () => { n.narwhal.start(); try { n.narwhal.exitSyncMode(0); } catch { /* not in sync mode */ } };
   return n;
@@ -125,6 +134,21 @@ describe.each(RULES)("%s", (_name, activation) => {
     failing = "getCommittee";
     jest.advanceTimersByTime(20_000);
     failing = null;
+    jest.advanceTimersByTime(5_000);
+    expect(n.narwhal.currentRound()).toBe(2);
+    stop(n);
+  });
+
+  test("a round whose own certificate came late, and whose next step failed, goes on", async () => {
+    if (!activation) return;                                     // the wait for it is part of the activation
+    const n = node(IDS);
+    n.start();
+    jest.advanceTimersByTime(700);
+    await n.peers();
+    jest.advanceTimersByTime(1_900);
+    expect(n.narwhal.currentRound()).toBe(1);
+    expect(n.ackThenFail("getCommittee")).toBeTruthy();
+    expect(n.narwhal.currentRound()).toBe(1);
     jest.advanceTimersByTime(5_000);
     expect(n.narwhal.currentRound()).toBe(2);
     stop(n);
