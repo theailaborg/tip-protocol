@@ -557,6 +557,28 @@ describe("mempool.addLast: what waits for the sake of another node", () => {
     expect(dag.getMempoolTxs()).toEqual([]);
   });
 
+  test("stays last when its batch comes back and after a restart, and waits longer than the rest", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    const open = () => createMempool(dag, { nodeId: "me", maxTxAgeSec: 1 });
+    const score = (id, node) => ({ ...makeTx(id), tx_type: "SCORE_UPDATE", data: { node_id: node } });
+    let mempool = open();
+    mempool.add(makeTx("own"));
+    mempool.addLast(score("other", "you"));
+    const [own, other] = mempool.drain(2);
+    for (const tx of [own, score("mine", "me"), other]) mempool.addFront(tx);
+    expect(mempool.drain(2).map((t) => t.tx_id)).toEqual(["mine", "own"]);
+    for (const tx of [own, other]) mempool.addFront(tx);
+    mempool = open();
+    expect(mempool.drain(2).map((t) => t.tx_id)).toEqual(["own", "other"]);
+    mempool.addFront(own, nowMs() - 5_000);
+    mempool.addFront(other, nowMs() - 5_000);
+    expect(mempool.drain(2).map((t) => t.tx_id)).toEqual(["other"]);
+    mempool.addFront(other, nowMs() - 3_700_000);
+    expect(mempool.drain(2)).toEqual([]);
+    mempool.tombstone("gone");
+    expect(mempool.addLast(score("gone", "you"))).toEqual({ added: false, reason: "tombstoned" });
+  });
+
   test("only so many, and only small ones; this node's own always find room", () => {
     const mempool = createMempool(initDAG({ dbPath: ":memory:" }));
     expect(mempool.addLast(makeTx("large", { blob: "x".repeat(33_000) })).added).toBe(false);

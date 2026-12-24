@@ -30,7 +30,7 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 **Mempool: every record is measured before it goes in a batch** (node-local; no consensus change)
 
 - A record that goes back to the mempool is measured like a new one, and one on disk from before is measured when a batch is made. One larger than a batch may be leaves the mempool with the reason `record_shape_invalid`.
-- A score change that waits for its cause goes back first on the node that signed it. Other nodes keep it too, after their own records, up to 1,000 of them and 32 KB each.
+- A score change that waits for its cause goes back first on the node that signed it. Other nodes keep it too, after their own records, a limited number of small ones.
 
 **One fixed limit on the shape of a record** (API, mempool and worker pool; no consensus change, no activation date)
 
