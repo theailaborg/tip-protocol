@@ -18,6 +18,7 @@ const { createMempool } = require(path.join(SRC, "consensus", "mempool"));
 const { createNarwhal } = require(path.join(SRC, "consensus", "narwhal"));
 const { serializeCertificate, deserializeBatch } = require(path.join(SRC, "consensus", "certificate-codec"));
 const { loadTypes, encode, decode } = require(path.join(SRC, "network", "proto"));
+const { CONSENSUS } = require(path.join(SHARED, "protocol-constants"));
 const { nowMs } = require(path.join(SHARED, "time"));
 const { getActiveCommittee } = require(path.join(SRC, "consensus", "participants"));
 
@@ -26,7 +27,7 @@ const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
 let kp, was;
 beforeAll(async () => { await initCrypto(); await loadTypes(); kp = Object.fromEntries(IDS.map((i) => [i, generateMLDSAKeypair()])); });
 beforeEach(() => { was = process.env[ENV]; jest.useFakeTimers(); });
-afterEach(() => { jest.useRealTimers(); failing = null; if (was === undefined) delete process.env[ENV]; else process.env[ENV] = was; });
+afterEach(() => { jest.restoreAllMocks(); jest.useRealTimers(); failing = null; if (was === undefined) delete process.env[ENV]; else process.env[ENV] = was; });
 
 // One node alone seals and advances by itself; three wait for the others.
 const node = (ids) => {
@@ -48,15 +49,16 @@ const node = (ids) => {
     getNodeKey: (id) => dag.getNode(id)?.public_key || null,
     getCommittee: orFail("getCommittee", (r) => getActiveCommittee(dag, r != null ? r : n.narwhal.currentRound())) });
   n.mempool = mempool;
-  /** The two peers' certificates of the node's round: a quorum without its own. */
-  n.peers = async () => {
+  /** The two peers' certificates of the node's round, a quorum without its own: sent, or found in the store after a catch-up. */
+  n.peers = async (stored) => {
     const r = n.narwhal.currentRound(), [, B, C] = ids, before = n.last || [];
     const certs = [B, C].map((id) => {
       const b = real.createBatch(r, id, [], kp[id].privateKey, before);
       return real.createCertificate(r, id, b, [B, C].map((a) => real.createBatchAck(b.hash, a, nowMs(), kp[a].privateKey)), before, kp[id].privateKey);
     });
     n.last = certs.map((c) => c.hash);
-    for (const c of certs) await n.narwhal.handleIncomingCertificate(encode("Certificate", serializeCertificate(c)));
+    if (stored) for (const c of certs) dag.saveCertificate(c);
+    else for (const c of certs) await n.narwhal.handleIncomingCertificate(encode("Certificate", serializeCertificate(c)));
   };
   n.start = () => { n.narwhal.start(); try { n.narwhal.exitSyncMode(0); } catch { /* not in sync mode */ } };
   return n;
@@ -118,13 +120,32 @@ describe.each(RULES)("%s", (_name, activation) => {
     n.start();
     jest.advanceTimersByTime(700);
     await n.peers();
-    jest.advanceTimersByTime(1_000);
+    jest.advanceTimersByTime(1_900);                             // past the round's timer, before the hold ends
     expect(n.narwhal.currentRound()).toBe(activation ? 1 : 2);   // the hold is part of the activation
     failing = "getCommittee";
     jest.advanceTimersByTime(20_000);
     failing = null;
     jest.advanceTimersByTime(5_000);
     expect(n.narwhal.currentRound()).toBe(2);
+    stop(n);
+  });
+
+  test("a pause between rounds longer than the retry: still one batch a round", async () => {
+    jest.spyOn(CONSENSUS, "BATCH_WAIT_MS", "get").mockReturnValue(3_000);
+    const n = node(IDS);
+    const tx = { tx_type: "REGISTER_CONTENT", timestamp: 1767225600000, prev: [], data: { ctid: "tip://content/pause" } };
+    tx.tx_id = computeTxId(tx);
+    failing = "createBatch";                 // no batch in round 1, so nothing but the pause holds back the next
+    n.start();
+    jest.advanceTimersByTime(3_100);
+    await n.peers(true);
+    jest.advanceTimersByTime(5_000);         // the retry finds them and advances
+    failing = null;
+    jest.advanceTimersByTime(1_500);         // the next retry; the record comes after it, before round 2 begins
+    n.mempool.add(tx);
+    jest.advanceTimersByTime(1_500);
+    expect(n.narwhal.currentRound()).toBe(2);
+    expect(n.batches.has(2)).toBe(true);
     stop(n);
   });
 
