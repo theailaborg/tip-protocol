@@ -29,7 +29,7 @@ const { computeQuorum, parentsBoundAt } = require("./certificate");
 const { buildRotationTx } = require("./rotation-coordinator");
 const { computeStateMerkleRoot, computeTxsMerkleRoot } = require("./state-root");
 const { CONSENSUS } = require("../../../shared/protocol-constants");
-const { shake256, canonicalJson, mldsaSign, mldsaVerify } = require("../../../shared/crypto");
+const { shake256, canonicalJson, mldsaSign, mldsaVerify, verifyTxId } = require("../../../shared/crypto");
 const { nowMs } = require("../../../shared/time");
 const { computeNextRotationCommittee, epochIndexOfTime } = require("./participants");
 const { getLogger } = require("../logger");
@@ -201,7 +201,8 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
    */
   // Settled answers only ("unknown" is asked again once the previous rotation is stored). Lazy: the
   // validators load after consensus in some entry points.
-  const _rotationSigCache = new Map();
+  const _rotationSigCache = new Map();              // by id: only asked for records whose id is that of their content
+  const _isUnderItsId = (tx) => { try { return verifyTxId(tx); } catch { return false; } };
   function _rotationSignatureState(tx) {
     const hit = tx.tx_id ? _rotationSigCache.get(tx.tx_id) : undefined;
     if (hit) return hit;
@@ -234,6 +235,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       walked.push(c);
       for (const tx of (c.batch && c.batch.txs) || []) {
         if (!tx || tx.tx_type !== TX_TYPES.COMMITTEE_ROTATION) continue;
+        if (!_isUnderItsId(tx)) continue;   // never committed, on any node
         const eff = Number(tx.data && tx.data.effective_round);
         if (!Number.isFinite(eff)) return false;
         if (eff > readsUpTo) continue;
@@ -264,7 +266,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       if (voided.has(tx.tx_id)) continue;
       const holders = new Set();
       for (const c of walked) {
-        const here = ((c.batch && c.batch.txs) || []).some(t => t && t.tx_id === tx.tx_id);
+        const here = ((c.batch && c.batch.txs) || []).some(t => t && t.tx_id === tx.tx_id && _isUnderItsId(t));
         if (here || (c.parent_hashes || []).some(h => holders.has(h))) holders.add(c.hash);
       }
       if (!_detDecider.noDirectCommitBefore(eff, (h) => holders.has(h))) return false;

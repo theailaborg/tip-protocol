@@ -37,6 +37,12 @@ const log = getLogger("tip.sync");
 
 const SYNC_PROTOCOL = "/tip/sync/1.0.0";
 
+// A request for certificates by their hashes: what one answer may hold, and how long it may take in all.
+const FETCH_MAX_HASHES = 1000;
+const FETCH_SERVE_BYTES = 16 * 1024 * 1024;
+const FETCH_MAX_BYTES = 2 * FETCH_SERVE_BYTES;
+const FETCH_TIMEOUT_MS = 5000;
+
 /**
  * Create the sync handler.
  *
@@ -173,6 +179,8 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
       return;
     }
 
+    if (request.certHashes && request.certHashes.length > 0) return _serveByHash(stream, remotePeer, request.certHashes);
+
     const fromRound = request.fromRound || 1;
     const latestRound = dag.getLatestRound();
     // A joiner we served a snapshot to now holds everything below fromRound.
@@ -250,6 +258,65 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
       const drainMs = Math.min(SNAPSHOT_SERVE.DRAIN_GRACE_MAX_MS,
         Math.max(SNAPSHOT_SERVE.DRAIN_GRACE_MIN_MS, SNAPSHOT_SERVE.INFLIGHT_BOUND_BYTES / Math.max(rate, 1e-6)));
       _serving.set(remotePeer, nowMs() + drainMs);
+    }
+  }
+
+  /** Answer a request by hash: those of the certificates that are here, up to FETCH_SERVE_BYTES. */
+  async function _serveByHash(stream, remotePeer, hashes) {
+    let certsSent = 0;
+    await _sendFramedResponse(stream, remotePeer, {
+      header: { latestRound: dag.getLatestRound() },
+      certsGenerator: function* () {
+        let left = FETCH_SERVE_BYTES;
+        for (const h of hashes.slice(0, FETCH_MAX_HASHES)) {
+          const cert = dag.getCertificate(bytesToHex(h));
+          if (!cert) continue;
+          left -= encode("Certificate", serializeCertificate(cert)).length;
+          if (left < 0 && certsSent > 0) return;
+          certsSent++;
+          yield cert;
+        }
+      },
+      footer: () => ({ certCount: certsSent }),
+    });
+  }
+
+  /**
+   * Ask a peer for certificates by hash. Returns them encoded and unchecked, as gossip brings them:
+   * the caller hands them to the same handler. Bounded in bytes and in time, whatever the peer does.
+   */
+  async function fetchCertificates(peerId, hashes, fromRound) {
+    let stream = null;
+    let over = false;
+    let timer;
+    const abort = new AbortController();
+    const close = () => { try { if (stream) stream.close(); } catch { /* ignore */ } };
+    const read = async () => {
+      stream = await network.openStream(peerId, SYNC_PROTOCOL, { signal: abort.signal });
+      if (over) return close();
+      await stream.sink([encode("SyncRequest", { fromRound, certHashes: hashes.slice(0, FETCH_MAX_HASHES).map(hexToBytes) })]);
+      const chunks = [];
+      let total = 0;
+      for await (const chunk of stream.source) {
+        if (over) return;
+        const c = chunk.subarray ? chunk.subarray() : chunk;
+        total += c.length;
+        if (total > FETCH_MAX_BYTES) throw new Error(`answer exceeds ${FETCH_MAX_BYTES} bytes`);
+        chunks.push(c);
+      }
+      return parseLengthPrefixedFrames(Buffer.concat(chunks)).slice(1, -1);
+    };
+    const reading = read();
+    reading.catch(() => { /* seen by the race, or too late */ });
+    try {
+      return await Promise.race([reading, new Promise((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`no whole answer in ${FETCH_TIMEOUT_MS} ms`)), FETCH_TIMEOUT_MS);
+      })]) || [];
+    } finally {
+      over = true;
+      clearTimeout(timer);
+      abort.abort();
+      close();
     }
   }
 
@@ -539,6 +606,7 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
     isServingTo,
     registerProtocol,
     syncFromPeer,
+    fetchCertificates,
     onCertificateCommitted,
     onCertsPruned,
     merkleRoot,

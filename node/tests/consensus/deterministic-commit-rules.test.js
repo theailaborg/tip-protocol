@@ -17,7 +17,7 @@
 const path = require("path");
 const SHARED = path.resolve(__dirname, "../../../shared");
 const SRC = path.resolve(__dirname, "../../src");
-const { shake256, canonicalJson, initCrypto, generateMLDSAKeypair, mldsaSign } = require(path.join(SHARED, "crypto"));
+const { shake256, canonicalJson, initCrypto, generateMLDSAKeypair, mldsaSign, computeTxId } = require(path.join(SHARED, "crypto"));
 const { CONSENSUS } = require(path.join(SHARED, "protocol-constants"));
 const { initDAG } = require(path.join(SRC, "dag"));
 const { createBullshark } = require(path.join(SRC, "consensus", "bullshark"));
@@ -385,6 +385,11 @@ function withCommittee(dag) {
   });
   return dag;
 }
+/** The record as it travels: under the id of its content. */
+function rotation(data) {
+  const tx = { tx_type: "COMMITTEE_ROTATION", timestamp: 1_767_225_600_000, prev: [], data };
+  return { ...tx, tx_id: computeTxId(tx) };
+}
 function rotationRecord(effective_round, { rotation_number = 2, signers = NODES.slice(0, 3), keys = KEYS, ...over } = {}) {
   const new_committee = NODES.map(id => ({ node_id: id, public_key: KEYS[id].publicKey }));
   const payload_hash = shake256(canonicalJson({ rotation_number, effective_round, committee: new_committee }));
@@ -405,7 +410,7 @@ describe("past the committee-change window", () => {
       const prev = byRound[r - 1];
       const row = NODES.map(a => {
         const parents = suppressed && a !== leaderPrev ? prev.filter(c => c.author_node_id !== leaderPrev) : prev;
-        const txs = rotationAt === r && a === NODES[1] ? [{ tx_id: "rot", tx_type: "COMMITTEE_ROTATION", data: data || { effective_round: effective } }] : [];
+        const txs = rotationAt === r && a === NODES[1] ? [rotation(data || { effective_round: effective })] : [];
         const c = cert(r, a, parents, undefined, txs);
         certs.set(c.hash, c);
         return c;
@@ -510,7 +515,7 @@ describe("bullshark's gate ignores a rotation record that can never take effect"
     const { b } = makeBullshark(dag);
     const certs = [];
     // Same chain as the window tests: rounds 1 to 11, the record in NODES[1]'s round-7 certificate.
-    const byRound = fullDag(11, { txs: (r, a) => (r === 7 && a === NODES[1] ? [{ tx_id: `rot-${Math.random()}`, tx_type: "COMMITTEE_ROTATION", data }] : []) });
+    const byRound = fullDag(11, { txs: (r, a) => (r === 7 && a === NODES[1] ? [rotation(data)] : []) });
     for (const row of byRound) for (const c of row) { dag.saveCertificate(c); certs.push(c); }
     return b._chainIsRotationFree(certs.find(c => c.round === 11 && c.author_node_id === NODES[1]).hash, 40);
   };
@@ -518,6 +523,22 @@ describe("bullshark's gate ignores a rotation record that can never take effect"
 
   test("control: the next rotation, signed by a quorum of the previous committee, holds it", () => {
     expect(free(rotationRecord(EFF))).toBe(false);
+  });
+
+  test("a copy under its id, seen before it, does not hide it", () => {
+    const real = rotation(rotationRecord(EFF));
+    const copy = { ...real, data: { ...real.data, cosignatures: [] } };
+    const walk = (rows) => {
+      process.env[ENV] = "1";
+      const dag = withCommittee(initDAG({ dbPath: ":memory:" }));
+      const { b } = makeBullshark(dag);
+      const byRound = fullDag(11, { txs: rows });
+      for (const row of byRound) for (const c of row) dag.saveCertificate(c);
+      const top = (round) => byRound.flat().find(c => c.round === round && c.author_node_id === NODES[1]).hash;
+      return [b._chainIsRotationFree(top(5), 40), b._chainIsRotationFree(top(11), 40)];
+    };
+    expect(walk((r, a) => (r === 3 && a === NODES[2] ? [copy] : r === 7 && a === NODES[1] ? [real] : []))).toEqual([true, false]);
+    expect(walk((r, a) => (r === 3 && a === NODES[2] ? [copy] : []))).toEqual([true, true]);
   });
 
   test("signatures by other keys, too few signers, or a payload that is not the signed one do not", () => {
@@ -548,7 +569,7 @@ describe("bullshark's gate ignores a rotation record that can never take effect"
       const suppressed = r % 2 === 0 && w >= 2 && w <= lastSuppressed;
       const prev = byRound[r - 1];
       // Planted in the history the first anchor past the window would commit.
-      const txs = (a) => (r === 2 * lastSuppressed && a === NODES[2] ? [{ tx_id: "forged-rot", tx_type: "COMMITTEE_ROTATION", data: forged }] : []);
+      const txs = (a) => (r === 2 * lastSuppressed && a === NODES[2] ? [rotation(forged)] : []);
       byRound.push(NODES.map(a => cert(r, a, suppressed && a !== leaderPrev ? prev.filter(c => c.author_node_id !== leaderPrev) : prev, undefined, txs(a))));
     }
     feed(dag, b, byRound);
@@ -571,7 +592,7 @@ describe("past the committee-change window, after a restart", () => {
       const stalled = r % 2 === 0 && w >= 2 && w <= lastStalled;
       const prev = byRound[r - 1];
       byRound.push(NODES.map(a => cert(r, a, stalled && a !== leaderPrev ? prev.filter(c => c.author_node_id !== leaderPrev) : prev,
-        undefined, r === 7 && a === NODES[1] ? [{ tx_id: "rot", tx_type: "COMMITTEE_ROTATION", data: { effective_round: eff } }] : [])));
+        undefined, r === 7 && a === NODES[1] ? [rotation({ effective_round: eff })] : [])));
     }
     const dagB = initDAG({ dbPath: ":memory:" });
     const B = makeBullshark(dagB);
@@ -596,6 +617,8 @@ describe("a committee change no wave before its effective round can commit", () 
   const EFF = 5 + 2 * LEAD + 5;
   const LAST_STALLED = Math.floor(EFF / 2) + 3;
   const ROUNDS = 2 * LAST_STALLED + 16;
+  let change = null;
+  const theChange = () => (change = change || rotation(rotationRecord(EFF)));
 
   /** hold: { wave, author, votes }: that member's vote-round certificate (naming the anchor or not) is late: no later certificate names it. */
   function build(hold = null) {
@@ -609,7 +632,7 @@ describe("a committee change no wave before its effective round can commit", () 
       const row = NODES.map(a => {
         const isHeld = hold && r === 2 * hold.wave + 2 && a === hold.author;
         const parents = (stalled && a !== leaderPrev && !(isHeld && hold.votes)) ? prev.filter(c => c.author_node_id !== leaderPrev) : prev;
-        const txs = r === 7 && a === NODES[1] ? [{ tx_id: "rot", tx_type: "COMMITTEE_ROTATION", data: rotationRecord(EFF) }] : [];
+        const txs = r === 7 && a === NODES[1] ? [theChange()] : [];
         return cert(r, a, parents, undefined, txs);
       });
       if (hold && r === 2 * hold.wave + 2) held = row.find(c => c.author_node_id === hold.author);
@@ -627,7 +650,7 @@ describe("a committee change no wave before its effective round can commit", () 
     return { dag, ...node };
   }
   const anchors = (b) => b.detAppliedAnchors().map(a => `${a.wave}|${a.anchor}|${a.index}|${a.time}`);
-  const voidedWith = (groups) => groups.filter(g => g.ids.includes("rot")).map(g => g.voidRotations);
+  const voidedWith = (groups) => groups.filter(g => g.ids.includes(theChange().tx_id)).map(g => g.voidRotations);
 
   test("the change is refused and the rule decides past it on the committee in force (it waited for ever before)", () => {
     jest.useFakeTimers();
@@ -636,7 +659,7 @@ describe("a committee change no wave before its effective round can commit", () 
     const s = b.stats();
     expect(s.deterministic.last_applied_wave).toBeGreaterThan(LAST_STALLED);
     expect(s.metrics.det_rotations_voided).toBe(1);
-    expect(voidedWith(groups)).toEqual([["rot"]]);
+    expect(voidedWith(groups)).toEqual([[theChange().tx_id]]);
   });
 
   test("a certificate that could still vote keeps it waiting; when it votes, the change commits as on a node that had it", () => {
@@ -666,8 +689,8 @@ describe("a committee change no wave before its effective round can commit", () 
     const B = run(byRound);
     expect(A.b.stats().deterministic.last_applied_wave).toBeGreaterThan(LAST_STALLED);
     expect(anchors(A.b)).toEqual(anchors(B.b));
-    expect(voidedWith(A.groups)).toEqual([["rot"]]);
-    expect(voidedWith(B.groups)).toEqual([["rot"]]);
+    expect(voidedWith(A.groups)).toEqual([[theChange().tx_id]]);
+    expect(voidedWith(B.groups)).toEqual([[theChange().tx_id]]);
   });
 
   test("a node that restarts during the stall decides the same anchors and refuses the same change", () => {
@@ -683,7 +706,7 @@ describe("a committee change no wave before its effective round can commit", () 
     feed(dag, A.b, byRound, ROUNDS, 61);
     expect(anchors(A.b)).toEqual(anchors(B.b).slice(-anchors(A.b).length));
     expect(A.b.stats().deterministic.last_applied_wave).toBe(B.b.stats().deterministic.last_applied_wave);
-    expect(voidedWith([...before, ...A.groups])).toEqual([["rot"]]);
+    expect(voidedWith([...before, ...A.groups])).toEqual([[theChange().tx_id]]);
   });
 
   test("a late certificate at a wave whose anchor cannot order the change does not hold it: both nodes refuse it alike", () => {
@@ -696,8 +719,8 @@ describe("a committee change no wave before its effective round can commit", () 
       const B = run(byRound);
       expect({ votes, wave: A.b.stats().deterministic.last_applied_wave > LAST_STALLED }).toEqual({ votes, wave: true });
       expect(anchors(A.b)).toEqual(anchors(B.b));
-      expect(voidedWith(A.groups)).toEqual([["rot"]]);
-      expect(voidedWith(B.groups)).toEqual([["rot"]]);
+      expect(voidedWith(A.groups)).toEqual([[theChange().tx_id]]);
+      expect(voidedWith(B.groups)).toEqual([[theChange().tx_id]]);
     }
   });
 

@@ -355,6 +355,12 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
         bullshark.onCertSaved(cert.hash);
       }
     },
+    // From the node that names them if it is connected here, else from any other.
+    fetchCertificates: (fromNodeId, hashes, fromRound) => {
+      const peers = Object.entries(network && typeof network.authorizedPeers === "function" ? network.authorizedPeers() : {});
+      const [peerId] = peers.find(([, id]) => id === fromNodeId) || peers[Math.floor(Math.random() * peers.length)] || [];
+      return peerId ? syncHandler.fetchCertificates(peerId, hashes, fromRound) : Promise.resolve([]);
+    },
     // Ack-filter — defense layer that denies attestation to peers whose
     // state has diverged from ours. Implemented in AE; threaded here via
     // the deferred ref above. peerJoinState is the sibling getter narwhal

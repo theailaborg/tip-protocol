@@ -41,7 +41,7 @@ const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
 afterEach(() => { delete process.env[ENV]; });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function build({ activationMs = ACTIVE, seed } = {}) {
+function build({ activationMs = ACTIVE, seed, fetchCertificates } = {}) {
   if (activationMs === LEGACY) delete process.env[ENV]; else process.env[ENV] = String(activationMs);
   const kp = { [SELF]: generateMLDSAKeypair(), [B]: generateMLDSAKeypair(), [C]: generateMLDSAKeypair(), [OUT]: generateMLDSAKeypair() };
   const dag = initDAG({ inMemory: true });
@@ -71,6 +71,7 @@ function build({ activationMs = ACTIVE, seed } = {}) {
     getCommittee: (round) => getActiveCommittee(dag, round != null ? round : narwhal.currentRound()),
     onCommit: () => {},
     onCertSaved: () => {},
+    fetchCertificates,
   });
   return { narwhal, dag, kp, mempool, published };
 }
@@ -746,28 +747,6 @@ describe("narwhal: a node outside the committee is waited for, but only shortly"
     expect(ownBatch(fx, r)).toBeTruthy();
     fx.narwhal.stop();
   }, 10000);
-
-  test("a parent only a catch-up pull had brought is passed on before the batch that names it, one time", async () => {
-    const fx = build();
-    const below = seedRound(fx, 1);
-    const pulled = makeCert(fx, 2, OUT, [B, C], below);
-    fx.dag.saveCertificate(pulled);
-    fx.narwhal.start();
-    fx.narwhal.exitSyncMode(1);
-    await sleep(20);
-    const heard = [[B, C], [C, B]].map(([id, other]) => makeCert(fx, 2, id, [id, other], below));
-    for (const c of heard) await fx.narwhal.handleIncomingCertificate(encode("Certificate", serializeCertificate(c)));
-    ackOwn(fx, 2, B);
-    await sleep(CONSENSUS.BATCH_WAIT_MS + 100);
-    const r = fx.narwhal.currentRound();
-    expect(r).toBe(3);
-    const own = fx.dag.getCertificateByAuthorRound(SELF, 2).hash;
-    expect(ownBatch(fx, r).parent_hashes).toContain(pulled.hash);
-    expect(certsOut(fx).filter((c) => c.round === 2).map((c) => c.hash)).toEqual([own, pulled.hash]);
-    const last = (topic) => fx.published.map((m) => m.topic).lastIndexOf(topic);
-    expect(last("tip/certificates")).toBeLessThan(last("tip/mempool"));
-    fx.narwhal.stop();
-  }, 10000);
 });
 
 describe("narwhal: one batch and one vote a round, whatever the database answers", () => {
@@ -776,15 +755,22 @@ describe("narwhal: one batch and one vote a round, whatever the database answers
   const allOwn = (fx, r) => new Set(fx.published.filter((m) => m.topic === "tip/mempool").map((m) => deserializeBatch(decode("Batch", m.buf)))
     .filter((b) => b.author_node_id === SELF && b.round === r).map((b) => b.hash));
 
-  test("a round begun again sends the batch it signed before, though the database never took it", async () => {
+  test("a batch the database refuses is not sent until it is stored, and stays the only one of its round", async () => {
     const fx = build();
-    jest.spyOn(fx.dag, "setConsensusMeta").mockImplementation(busy);
+    const refuse = jest.spyOn(fx.dag, "setConsensusMeta").mockImplementation(busy);
     fx.narwhal.start();
     fx.narwhal.exitSyncMode(999);
     await sleep(50);
     const r = fx.narwhal.currentRound();
     await deliverPreviousRound(fx, r);
-    await sleep(20);
+    await sleep(500);
+    expect(allOwn(fx, r).size).toBe(0);
+    expect(fx.narwhal.stats().metrics.writes_refused).toBeGreaterThan(0);
+    refuse.mockRestore();
+    await sleep(300);
+    expect(allOwn(fx, r).size).toBe(1);
+    expect(JSON.parse(fx.dag.getConsensusMeta("narwhal_own_batch")).hash).toBe([...allOwn(fx, r)][0]);
+    // The round begins again (the certificate could not be stored): the same batch, not one with the new record.
     const save = fx.dag.saveCertificate.bind(fx.dag);
     let once = true;
     jest.spyOn(fx.dag, "saveCertificate").mockImplementation((c) => {
@@ -792,7 +778,7 @@ describe("narwhal: one batch and one vote a round, whatever the database answers
       return save(c);
     });
     const sentBefore = fx.published.length;
-    expect(fx.mempool.add(testTx(41)).added).toBe(true);   // a new batch would carry it
+    expect(fx.mempool.add(testTx(41)).added).toBe(true);
     ackOwn(fx, r, B);
     await sleep(300);
     expect(once).toBe(false);
@@ -801,7 +787,7 @@ describe("narwhal: one batch and one vote a round, whatever the database answers
     fx.narwhal.stop();
   }, 10000);
 
-  test("a vote the database refused still counts: another batch of that author and round is not signed", async () => {
+  test("a vote the database refuses is sent once it is stored, and another batch of that author and round is not signed", async () => {
     const fx = build();
     fx.narwhal.start();
     fx.narwhal.exitSyncMode(999);
@@ -809,13 +795,22 @@ describe("narwhal: one batch and one vote a round, whatever the database answers
     const r = fx.narwhal.currentRound();
     await deliverPreviousRound(fx, r);
     const parents = fx.dag.getCertificatesByRound(r - 1).map((c) => c.hash);
-    jest.spyOn(fx.dag, "recordSeenVote").mockImplementation(busy);
+    const refuse = jest.spyOn(fx.dag, "recordSeenVote").mockImplementation(busy);
     const acks = () => fx.published.filter((m) => m.topic === "tip/consensus").length;
     const none = acks();
-    for (const txs of [[], [testTx(42)]]) fx.narwhal.handleIncomingBatch(encode("Batch", serializeBatch(createBatch(r, B, txs, fx.kp[B].privateKey, parents))));
-    await sleep(20);
-    expect(acks() - none).toBe(1);
+    const batches = [[], [testTx(42)]].map((txs) => createBatch(r, B, txs, fx.kp[B].privateKey, parents));
+    for (const b of batches) fx.narwhal.handleIncomingBatch(encode("Batch", serializeBatch(b)));
+    // A later vote the database would take waits its turn as well.
+    refuse.mockImplementationOnce(busy);
+    await sleep(300);
+    expect(acks() - none).toBe(0);
     expect(fx.narwhal.stats().metrics.equivocation_refused).toBe(1);
+    refuse.mockRestore();
+    fx.narwhal.handleIncomingBatch(encode("Batch", serializeBatch(createBatch(r, C, [], fx.kp[C].privateKey, parents))));
+    expect(acks() - none).toBe(0);
+    await sleep(300);
+    expect(acks() - none).toBe(2);
+    expect(fx.dag.getSeenVote(r, B).batch_hash).toBe(batches[0].hash);
     fx.narwhal.stop();
   }, 10000);
 
@@ -838,4 +833,113 @@ describe("narwhal: one batch and one vote a round, whatever the database answers
     expect(new Set(out())).toEqual(new Set(["tip/consensus", "tip/mempool"]));
     fx.narwhal.stop();
   }, 10000);
+});
+
+describe("narwhal: a parent gossip has not brought is asked of the node that names it", () => {
+  // Round 1 is here; `late` (round 2, by the node outside the committee) is not. B names it in its round-3 batch.
+  async function heldBatch({ fetchCertificates, author = B, deep = false } = {}) {
+    const fx = build({ fetchCertificates: (...a) => fetchCertificates(fx, ...a) });
+    const below = seedRound(fx, 1);
+    fx.below = below;
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(1);
+    await sleep(20);
+    const here = [[B, C], [C, B]].map(([id, other]) => makeCert(fx, 2, id, [id, other], below));
+    for (const c of here) await fx.narwhal.handleIncomingCertificate(encode("Certificate", serializeCertificate(c)));
+    fx.first = makeCert(fx, 1, OUT, [B, C], []);
+    fx.late = makeCert(fx, 2, OUT, [B, C], deep ? [...below, fx.first.hash] : below);
+    const batch = createBatch(3, author, [], fx.kp[author].privateKey, [...here, fx.late].map((c) => c.hash));
+    fx.narwhal.handleIncomingBatch(encode("Batch", serializeBatch(batch)));
+    fx.signed = () => !!fx.dag.getSeenVote(3, author);
+    fx.fetches = () => fx.narwhal.stats().metrics.parent_fetches;
+    return fx;
+  }
+  const wire = (c) => encode("Certificate", serializeCertificate(c));
+
+  test("not at once, then exactly the missing one, from that node, and the batch is signed", async () => {
+    const asked = [];
+    const fx = await heldBatch({ fetchCertificates: async (f, from, hashes, round) => { asked.push([from, hashes, round]); return [wire(f.late)]; } });
+    await sleep(100);
+    expect(asked).toEqual([]);
+    await sleep(400);
+    expect(asked).toEqual([[B, [fx.late.hash], 2]]);
+    expect(fx.signed()).toBe(true);
+    await sleep(500);
+    expect(asked).toHaveLength(1);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("one that came by then is not asked for", async () => {
+    const fx = await heldBatch({ fetchCertificates: async () => { throw new Error("not needed"); } });
+    await fx.narwhal.handleIncomingCertificate(wire(fx.late));
+    await sleep(500);
+    expect([fx.signed(), fx.fetches()]).toEqual([true, 0]);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("a parent that waits for its own parent: that one is asked for next", async () => {
+    const asked = [];
+    const fx = await heldBatch({ deep: true, fetchCertificates: async (f, _from, hashes) => { asked.push(...hashes); return [f.late, f.first].filter((c) => hashes.includes(c.hash)).map(wire); } });
+    await sleep(900);
+    expect(asked).toEqual([fx.late.hash, fx.first.hash]);
+    expect(fx.signed()).toBe(true);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("a node that never sends it is asked a few times and no more; a certificate that is not valid is not taken", async () => {
+    const fx = await heldBatch({ fetchCertificates: async (f, _from, hashes) => {
+      if (f.fetches() % 2) throw new Error("no answer");
+      return [Buffer.from("not a certificate"), wire({ ...f.late, signature: "00" })];
+    } });
+    await sleep(2500);
+    expect(fx.fetches()).toBe(5);
+    expect([fx.signed(), !!fx.dag.getCertificate(fx.late.hash)]).toEqual([false, false]);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("one request a node at a time, and nodes outside the committee share four places", async () => {
+    const open = [];
+    const fx = await heldBatch({ author: OUT, fetchCertificates: (_f, from) => { open.push(from); return new Promise(() => {}); } });
+    const parents = [...fx.dag.getCertificatesByRound(2).map((c) => c.hash), fx.late.hash];
+    const more = Array.from({ length: 6 }, (_, i) => `tip://node/more${i}`);
+    for (const id of more) {
+      const kp = generateMLDSAKeypair();
+      fx.dag.saveNode({ node_id: id, name: id, public_key: kp.publicKey, status: "active", registered_at: 1767225600000 });
+      fx.narwhal.handleIncomingBatch(encode("Batch", serializeBatch(createBatch(3, id, [], kp.privateKey, parents))));
+    }
+    fx.narwhal.handleIncomingBatch(encode("Batch", serializeBatch(createBatch(3, C, [], fx.kp[C].privateKey, parents))));
+    await sleep(1000);
+    expect(open.filter((id) => id !== C)).toEqual([OUT, ...more.slice(0, 3)]);
+    expect(open.filter((id) => id === C)).toHaveLength(1);
+    fx.narwhal.stop();
+  }, 10000);
+});
+
+describe("narwhal: a certificate takes a record off this node's waiting list", () => {
+  const carry = async (fx, tx) => {
+    const below = seedRound(fx, 1);
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(999);
+    await sleep(50);                                // its own batch is made: the record waits for the next one
+    expect(fx.mempool.add(signed).added).toBe(true);
+    const batch = createBatch(2, B, [tx], fx.kp[B].privateKey, below);
+    const cert = createCertificate(2, B, batch, [B, C].map((id) => createBatchAck(batch.hash, id, nowMs(), fx.kp[id].privateKey)), below, fx.kp[B].privateKey);
+    await fx.narwhal.handleIncomingCertificate(encode("Certificate", serializeCertificate(cert)));
+    expect(fx.dag.getCertificate(cert.hash)).toBeTruthy();
+    const waiting = fx.mempool.has(tx.tx_id);
+    fx.narwhal.stop();
+    return waiting;
+  };
+  const signed = { ...testTx(51), signature: "ab" };
+
+  test.each([["the record itself", (t) => t, false], ["a copy with another signature", (t) => ({ ...t, signature: "cd" }), true],
+    ["a copy with other content", (t) => ({ ...t, data: { ...t.data, other: 1 } }), true]])("from the activation: %s", async (_n, make, stays) => {
+    const fx = build();
+    expect(await carry(fx, make(signed))).toBe(stays);
+  });
+
+  test("before it the id alone decides, as it did", async () => {
+    const fx = build({ activationMs: LEGACY });
+    expect(await carry(fx, { ...signed, signature: "cd" })).toBe(false);
+  });
 });
