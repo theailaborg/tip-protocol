@@ -23,6 +23,7 @@ const { nowMs } = require("../../../shared/time");
 const { TX_TYPES, CONTENT_STATUS, VERDICT, TX_REJECTION_REASON, DOMAIN_HEALTHY_EXPIRY_MS, PRESCAN_REVIEW_STATES, REGISTER_CREDIT, ORG_MEMBER_STATUS, KEY_RETIREMENT_GRACE_MS, KEY_RETIREMENT_ACTIVATION_MS, SCORE_CAUSE_CHECK_ACTIVATION_MS, PRESCAN_REVIEW_CAP, ORG_ID_BASIS } = require("../../../shared/constants");
 const { regCreditSums, regCreditRemaining } = require("../reg-credit");
 const { inAnchorDedupActive } = require("./sealed-requeue-gate");
+const { activeAtRound } = require("./deterministic-commit");
 const { createScoreCauseCheck } = require("./score-cause-check");
 const { validateTransaction } = require("../validators/tx-validator");
 const rules = require("../validators/business-rules");
@@ -302,6 +303,9 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
     // today (dupHeld requeue on every node) are already refused by the key-based
     // dedup below, so for them only node-local rejection rows change.
     const seenInAnchor = inAnchorDedupActive(certTimestamp) ? new Set() : null;
+    // From the deterministic-commit activation a record's timestamp is judged by
+    // the anchor's time, like the other commit-time rules.
+    const judgeAt = activeAtRound(round) && certTimestamp > 0 ? certTimestamp : undefined;
 
     // Score-change cause lookups for this batch: accepted siblings, and the
     // first position of every tx so a cause ordered later can be resolved
@@ -362,7 +366,7 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
 
       // Validate structure (schema/field checks). Ordering is the cert DAG's;
       // there is no prev chain to satisfy.
-      const validation = validateTransaction(tx, dag, { skipState: true });
+      const validation = validateTransaction(tx, dag, { skipState: true, now: judgeAt });
       if (!validation.valid) {
         const detail = validation.errors.join("; ");
         log.warn(`Round ${round}: rejected tx ${tx.tx_id.slice(0, 16)} (${tx.tx_type}) , ${detail}`);

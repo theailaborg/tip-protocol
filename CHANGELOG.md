@@ -11,6 +11,11 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+**Commit: a record's timestamp is judged by the anchor's time** (from the deterministic-commit activation, no new activation round)
+
+- The check that a record is not dated more than 60 seconds ahead now uses the committing anchor's time, like the other commit-time rules. Before the activation, and at the API, nothing changes.
+- Tests in `node/tests/consensus/commit-time-judgement.test.js`.
+
 **Node 2.9.30: public content lookup, "is this file, text or page on the record?"** (read path and a node-local index, no consensus change, no activation date)
 
 - `POST /v1/content/lookup` takes, per item, a file's exact SHAKE-256 (`exact`) and/or its tip-content-fingerprint output (`perceptual`) and returns exact matches (`match: "file"` by `media[].media_id`, `"content"` by the whole-record `content_hash`) and near copies (`"near"`, with the per-modality score). Up to 8 items and 10 cards each, retracted records and replies left out. Read-only, no-store, POST so hashes stay out of URLs and logs. Schema in `node/src/schemas/content-lookup.js`.
