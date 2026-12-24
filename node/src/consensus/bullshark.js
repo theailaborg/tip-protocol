@@ -292,8 +292,12 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     _detMissing = null;
     try {
       const decided = _detDecider.advance(voteRound);
-      if (decided.length > 0 || !_detMissing) _detWait = null;
-      else if (!_detWait || _detWait.hash !== _detMissing.hash) _detWait = { ..._detMissing, since: nowMs() };
+      // Every catch-up steps through the vote rounds again, and the first of them need not reach the missing
+      // certificate: the wait keeps its age until something is decided or that certificate is here.
+      if (decided.length > 0) _detWait = null;
+      else if (_detWait && !dag.getCertificate(_detWait.hash)) {
+        if (_detMissing && _detMissing.round < _detWait.round) _detWait = { ..._detMissing, since: _detWait.since };
+      } else _detWait = _detMissing && { ..._detMissing, since: nowMs() };
       for (const a of decided) _detQueue.push(a);
     } catch (err) {
       log.error(`Deterministic commit: decision at round ${voteRound} failed: ${err.message}`);

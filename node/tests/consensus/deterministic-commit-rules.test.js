@@ -49,7 +49,7 @@ function fullDag(rounds, opts = {}) {
   const byRound = [[]];
   for (let r = 1; r <= rounds; r++) {
     const prev = byRound[r - 1];
-    byRound.push(NODES.filter(a => !(opts.skip && opts.skip(r, a))).map(a => cert(r, a, prev,
+    byRound.push(NODES.filter(a => !(opts.skip && opts.skip(r, a))).map(a => cert(r, a, opts.parents ? opts.parents(r, a, prev) : prev,
       opts.ts ? opts.ts(r, a) : undefined, opts.txs ? opts.txs(r, a) : [])));
   }
   return byRound;
@@ -234,13 +234,14 @@ describe("never a commit over a missing certificate", () => {
 describe("a decision that waits for a certificate at or below the last committed round", () => {
   // Round 6's certificate by d never came, and the anchor of round 5 committed without it. Every later
   // certificate names it, and the catch-up asks from round 7: only the gap brings it.
-  function stuck(rounds) {
+  // fewVotes: only d itself names d's certificate of round 7, the next anchor.
+  function stuck(rounds, fewVotes = false) {
     jest.useFakeTimers();
     process.env[ENV] = "1";
     const dag = initDAG({ dbPath: ":memory:" });
     const { b } = makeBullshark(dag);
-    const rows = fullDag(20);
-    const late = rows[6].pop();
+    const rows = fullDag(20, fewVotes ? { parents: (r, a, prev) => (r === 8 && a !== NODES[3] ? prev.filter((p) => p.author_node_id !== NODES[3]) : prev) } : {});
+    const late = rows[6].splice(fewVotes ? 2 : 3, 1)[0];
     feed(dag, b, rows, rounds);
     return { dag, b, rows, late };
   }
@@ -275,6 +276,17 @@ describe("a decision that waits for a certificate at or below the last committed
     expect(b.lastCommittedRound()).toBe(20);
     jest.advanceTimersByTime(4000);
     expect(await bf.tick()).toBeNull();
+  });
+
+  test("the node's own catch-up, which steps through the rounds again, does not start the age over", () => {
+    const { dag, b, late } = stuck(12, true);
+    expect(b.lastCommittedRound()).toBe(6);
+    for (let k = 0; k < 4; k++) { jest.advanceTimersByTime(1000); b.driveCommit(12); }
+    expect(b.parkedAnchorGap()).toEqual({ round: 6, ageMs: 4000 });
+    dag.saveCertificate(late);
+    b.driveCommit(12);
+    expect(b.parkedAnchorGap()).toBeNull();
+    expect(b.lastCommittedRound()).toBe(12);
   });
 
   test("a snapshot install forgets the gap", () => {
