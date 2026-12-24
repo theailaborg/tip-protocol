@@ -690,8 +690,8 @@ describe("certificates asked for by their hashes", () => {
   });
 
   test("a peer that answers without end or not at all is left after five seconds", async () => {
-    const closed = jest.fn();
-    const drip = { sink: async () => { }, close: closed, source: (async function* () { for (;;) { await new Promise((r) => setTimeout(r, 200)); yield Buffer.from([0]); } })() };
+    const closed = jest.fn(), reset = jest.fn();
+    const drip = { sink: async () => { }, close: closed, abort: reset, source: (async function* () { for (;;) { await new Promise((r) => setTimeout(r, 200)); yield Buffer.from([0]); } })() };
     const ours = (openStream) => createSyncHandler({ dag: initDAG({ dbPath: ":memory:" }), network: { handle: () => { }, openStream } });
     jest.useFakeTimers();
     for (const open of [async () => drip, () => new Promise(() => { })]) {
@@ -699,6 +699,11 @@ describe("certificates asked for by their hashes", () => {
       await jest.advanceTimersByTimeAsync(5100);
       expect(await got).toMatch(/no whole answer/);
     }
-    expect(closed).toHaveBeenCalled();
+    expect(reset).toHaveBeenCalledTimes(1);         // tells the sender to stop, a plain close does not
+    expect(closed).not.toHaveBeenCalled();
+    jest.useRealTimers();
+    const whole = { ...drip, source: (async function* () { yield Buffer.concat([encode("SyncResponseHeader", { fromRound: 1 }), encode("SyncResponseFooter", {})].map(frame)); })() };
+    expect(await ours(async () => whole).fetchCertificates("peer", [shake256("a")], 1)).toEqual([]);
+    expect([closed.mock.calls.length, reset.mock.calls.length]).toEqual([1, 1]);
   });
 });

@@ -21,7 +21,7 @@ const NEVER = Number.MAX_SAFE_INTEGER;
 /** Activation round R*, always odd; NEVER when off. Read on every call (tests change the env). */
 function activationRound() {
   const raw = process.env.TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND;
-  let r = (raw != null && raw !== "") ? Number(raw) : DETERMINISTIC_COMMIT_ACTIVATION_ROUND;
+  let r = (raw != null && String(raw).trim() !== "") ? Number(raw) : DETERMINISTIC_COMMIT_ACTIVATION_ROUND;
   if (!Number.isSafeInteger(r) || r < 1) return NEVER;
   if (r >= NEVER) return NEVER;
   if (r % 2 === 0) r += 1;
