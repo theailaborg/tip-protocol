@@ -1628,12 +1628,15 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   function _rehydrateWindowRounds() { return _requeueAfterRounds() * (SEALED_REQUEUE_MAX_ATTEMPTS + 1); }
 
   /**
-   * At start, find this node's own stored certificates from recent rounds whose
-   * txs are not settled and track them again. One indexed lookup per round.
+   * At start and after a snapshot install, find this node's own stored
+   * certificates from recent rounds whose txs are not settled and track them
+   * again. One indexed lookup per round. An install deletes the txs only this
+   * node had committed (its side of a split), so a certificate that looked
+   * settled can be open again, and no other node will propose those txs.
    */
-  function _rehydrateSealedAwaiting() {
+  function _rehydrateSealedAwaiting(windowRounds = _rehydrateWindowRounds()) {
     if (!nodeId || typeof dag.getCertificateByAuthorRound !== "function") return;
-    const from = Math.max(1, _currentRound - _rehydrateWindowRounds());
+    const from = Math.max(1, _currentRound - windowRounds);
     let found = 0;
     try {
       // Up to and including the current round: from the deterministic-commit
@@ -1651,7 +1654,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
         }
       }
     } catch (err) {
-      log.warn(`Sealed recovery: could not read own certificates at start: ${err.message}`);
+      log.warn(`Sealed recovery: could not read own certificates: ${err.message}`);
       return;
     }
     _metrics.sealed_rehydrated += found;
@@ -2215,6 +2218,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     _catchingUpEnteredAt = nowMs();
     _catchUpTarget = Math.max(0, peerCommittedRound || round);
     log.notice(`Snapshot installed at round ${round}; catching up to peer head ${_catchUpTarget}`);
+    // A split can be found long after it began: look back as far as certificates are kept.
+    _rehydrateSealedAwaiting(Math.max(_rehydrateWindowRounds(), Number(CONSENSUS.CERT_RETENTION_MIN_ROUNDS || 0)));
     _resetTailWatch();
     _startWatchdog();
   }
