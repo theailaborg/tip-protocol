@@ -435,6 +435,7 @@ function bullsharkSection(s) {
   const bm = b.metrics || {};
   return [
     gauge("tip_bullshark_last_committed_round", "Last round where an anchor was committed", b.lastCommittedRound),
+    gauge("tip_bullshark_commit_waiting_seconds", "How long the commit has waited for a certificate this node does not have (0 when it waits for none). More than 30 needs a look: rounds go on while nothing is committed.", Math.round((b.commitWaitingMs || 0) / 1000)),
     gauge("tip_bullshark_ordered_certificates", "Certs marked ordered (bounded cache, see ORDERED_HASH_CACHE_SIZE)", b.orderedCertificates),
     gauge("tip_bullshark_consensus_index", "Monotonic commit counter (§15) — advances on every real activity-commit", b.consensusIndex),
     counter("tip_bullshark_anchors_committed_total", "Total anchor certs committed by Bullshark", bm.anchors_committed),

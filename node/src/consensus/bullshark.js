@@ -1835,6 +1835,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
 
     /** Stats for monitoring */
     stats: () => ({
+      commitWaitingMs: parkedAnchorGap()?.ageMs || 0,
       lastCommittedRound: _lastCommittedRound,
       orderedCertificates: _orderedCertHashes.size,
       nodeCount: getNodeIds().length,

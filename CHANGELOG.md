@@ -15,6 +15,7 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - After a short outage a node could be missing one certificate of the round it committed last. Every later certificate names it, the decision waits for it, and the catch-up asks only from the round after. The rounds went on and the commit stood still, with no alarm and nothing to fetch it. In simulation about 1 outage in 70 ended so.
 - The decision now reports the certificate it waits for as a gap (`parkedAnchorGap`), so the back-fill pulls it from a peer after 3 seconds.
+- New metric `tip_bullshark_commit_waiting_seconds`, how long the commit has waited for such a certificate. The halt status does not show this, because the rounds go on. Suggested alerts are in `infra/observability/README.md`.
 - Tests in `node/tests/consensus/deterministic-commit-rules.test.js`.
 
 **Node 2.9.30: public content lookup, "is this file, text or page on the record?"** (read path and a node-local index, no consensus change, no activation date)

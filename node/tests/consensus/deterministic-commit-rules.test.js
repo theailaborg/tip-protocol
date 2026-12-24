@@ -19,11 +19,12 @@ const SHARED = path.resolve(__dirname, "../../../shared");
 const SRC = path.resolve(__dirname, "../../src");
 const { shake256, canonicalJson, initCrypto, generateMLDSAKeypair, mldsaSign } = require(path.join(SHARED, "crypto"));
 const { CONSENSUS } = require(path.join(SHARED, "protocol-constants"));
-const { initDAG } = require(path.join(SRC, "dag"));
+const { initDAG, MemoryStore } = require(path.join(SRC, "dag"));
 const { createBullshark } = require(path.join(SRC, "consensus", "bullshark"));
 const { createShadowDecider } = require(path.join(SRC, "consensus", "shadow-decide"));
 const det = require(path.join(SRC, "consensus", "deterministic-commit"));
 const participants = require(path.join(SRC, "consensus", "participants"));
+const { createMetricsService } = require(path.join(SRC, "services", "metrics-service"));
 
 const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
 afterEach(() => { delete process.env[ENV]; jest.useRealTimers(); });
@@ -246,6 +247,13 @@ describe("a decision that waits for a certificate at or below the last committed
     return { dag, b, rows, late };
   }
 
+  /** What an operator sees for it on /metrics. */
+  function waitingMetric(b) {
+    const consensus = { current: { stats: () => ({ bullshark: b.stats() }) } };
+    const body = createMetricsService({ dag: new MemoryStore(), config: { nodeId: "n1" }, consensus, network: null }).buildBody();
+    return /^tip_bullshark_commit_waiting_seconds(?:\{[^}]*\})? (\S+)$/m.exec(body)?.[1];
+  }
+
   test("reports the gap with its age, and commits on once the certificate is stored", () => {
     const { dag, b, rows, late } = stuck(12);
     expect(b.lastCommittedRound()).toBe(6);
@@ -254,8 +262,10 @@ describe("a decision that waits for a certificate at or below the last committed
     feed(dag, b, rows, 14, 13);                      // still waiting for the same one: the age goes on
     expect(b.lastCommittedRound()).toBe(6);
     expect(b.parkedAnchorGap()).toEqual({ round: 6, ageMs: 4000 });
+    expect(waitingMetric(b)).toBe("4");
     dag.saveCertificate(late);
     expect(b.parkedAnchorGap()).toBeNull();
+    expect(waitingMetric(b)).toBe("0");
     feed(dag, b, rows, 16, 15);
     expect(b.lastCommittedRound()).toBe(16);
     expect(b.parkedAnchorGap()).toBeNull();
