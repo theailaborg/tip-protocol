@@ -147,6 +147,9 @@ function createMempool(dag, options = {}) {
    * Drain up to `limit` txs from the mempool for certificate creation.
    * Removes drained txs from memory and disk. Evicts stale txs first.
    * @param {number} limit  Max txs to drain
+   * @param {(txs: Array<Object>) => void} [store]  Called with the drained txs
+   *   while they are still on disk: a caller that stores them again does it
+   *   here, so a process that dies in between leaves them in one place at least
    * @returns {Array<Object>}  The drained txs
    */
   // 85% of the cert cap: headroom for 2f+1 acks + parent refs + framing
@@ -155,7 +158,7 @@ function createMempool(dag, options = {}) {
   // peers reject the cert, stalling consensus (live halt, 2026-07-04).
   const _batchByteBudget = () => Math.floor(CONSENSUS.CERTIFICATE_MAX_BYTES * 0.85);
 
-  function drain(limit = CONSENSUS.MAX_TXS_PER_CERTIFICATE) {
+  function drain(limit = CONSENSUS.MAX_TXS_PER_CERTIFICATE, store = null) {
     _evictStale();
 
     const byteBudget = _batchByteBudget();
@@ -182,6 +185,8 @@ function createMempool(dag, options = {}) {
     // Remove from memory
     for (const id of drainedIds) _pending.delete(id);
     _counters.drained_total += drained.length;
+
+    if (store && drained.length > 0) store(drained);
 
     // Remove from disk
     if (drainedIds.length > 0 && dag && typeof dag.deleteMempoolTxs === "function") {
