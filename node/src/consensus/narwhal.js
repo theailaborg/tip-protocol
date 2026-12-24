@@ -135,6 +135,12 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   //   ready        — caught up + state-root matches 2f+1; cert production on.
   // External callers transition via markSnapshotInstalled / markCaughtUp.
   let _joinState = "ready";
+  // Records waiting in the mempool do not age while this node cannot batch them.
+  function _setJoinState(state) {
+    _joinState = state;
+    if (state === "ready") { if (typeof mempool.resumeExpiry === "function") mempool.resumeExpiry(); }
+    else if (typeof mempool.pauseExpiry === "function") mempool.pauseExpiry();
+  }
   // Wall-clock when we entered syncing / catching_up. Sticky on repeat
   // entries; cleared on exit. The watchdog and halt detector both read
   // these to bound how long we can sit in a non-ready state.
@@ -2180,7 +2186,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   let _watchdogTimer = null;
 
   function enterSyncMode() {
-    _joinState = "syncing";
+    _setJoinState("syncing");
     if (_syncEnteredAt === 0) _syncEnteredAt = nowMs();
     _catchingUpEnteredAt = 0;
     _catchUpTarget = 0;
@@ -2204,7 +2210,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       if (_roundTimer) { clearTimeout(_roundTimer); _roundTimer = null; }
       log.notice(`Round advanced after snapshot: ${oldRound} → ${_currentRound}`);
     }
-    _joinState = "catching_up";
+    _setJoinState("catching_up");
     _syncEnteredAt = 0;
     _catchingUpEnteredAt = nowMs();
     _catchUpTarget = Math.max(0, peerCommittedRound || round);
@@ -2253,7 +2259,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       if (_roundTimer) { clearTimeout(_roundTimer); _roundTimer = null; }
       log.notice(`Round resynced: ${oldRound} → ${_currentRound} (peer latest: ${peerLatestRound}, dag latest: ${fromDag})`);
     }
-    _joinState = "ready";
+    _setJoinState("ready");
     _syncEnteredAt = 0;
     _catchingUpEnteredAt = 0;
     _catchUpTarget = 0;
@@ -2318,7 +2324,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       return;
     }
     log.warn(`Watchdog: catching_up stalled ${Math.floor(elapsed / 1000)}s (target=${_catchUpTarget}, dag=${dag.getLatestRound()}) — reverting to syncing for fresh snapshot`);
-    _joinState = "syncing";
+    _setJoinState("syncing");
     _catchingUpEnteredAt = 0;
     _catchUpTarget = 0;
     if (_syncEnteredAt === 0) _syncEnteredAt = nowMs();
