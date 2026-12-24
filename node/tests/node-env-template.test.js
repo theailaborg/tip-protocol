@@ -12,7 +12,8 @@
 
 const path = require("path");
 const fs = require("fs");
-const { renderEnvFromExample, productionEnvDefaults } = require(path.resolve(__dirname, "../../scripts/node-env-template"));
+const { spawnSync } = require("child_process");
+const { renderEnvFromExample, productionEnvDefaults, normalizeRegion, newDbPassword } = require(path.resolve(__dirname, "../../scripts/node-env-template"));
 
 const CREDENTIALS = [
   "TIP_CLASSIFIER_KEY",
@@ -94,6 +95,8 @@ describe("productionEnvDefaults", () => {
     expect(prod.TIP_CLASSIFIER_URL).toBe("https://tipclassifier.theailab.org");
     expect(prod.TIP_PRESCAN_CONCURRENCY).toBe("4");
     expect(prod.TIP_RATE_LIMIT_MAX).toBe("1000");
+    expect(prod.TIP_HANDSHAKE_REQUIRE_V2).toBe("true");
+    expect(prod.TIP_P2P_KEY_MODE).toBe("secret");
   });
 
   // 1 serves heuristic verdicts when the classifier is unreachable; the fleet
@@ -144,8 +147,42 @@ describe("productionEnvDefaults", () => {
     warn.mockRestore();
     expect(out).toMatch(/^TIP_CLASSIFIER_FALLBACK=0$/m);
     expect(out).toMatch(/^TIP_RATE_LIMIT_MAX=1000$/m);
+    expect(out).toMatch(/^TIP_HANDSHAKE_REQUIRE_V2=true$/m);
+    expect(out).toMatch(/^TIP_P2P_KEY_MODE=secret$/m);
     expect(out).toMatch(/^TIP_CORS_ORIGINS=https:\/\/theailab\.org,/m);
     expect(out).not.toMatch(/^TIP_CORS_ORIGINS=\*$/m);
+  });
+});
+
+describe("per-node production values", () => {
+  test("region: a two-letter country code, upper-cased; anything else is refused", () => {
+    expect(normalizeRegion("IN")).toBe("IN");
+    expect(normalizeRegion(" in ")).toBe("IN");
+    for (const bad of ["IND", "I", "", null, undefined, "1N", "IN,US"]) expect(normalizeRegion(bad)).toBeNull();
+  });
+
+  test("DB password: 48 hex characters, new on every call", () => {
+    const a = newDbPassword(), b = newDbPassword();
+    expect(a).toMatch(/^[0-9a-f]{48}$/);
+    expect(a).not.toBe(b);
+  });
+
+  // Checked before any key is loaded or any node is called.
+  const run = (...flags) => spawnSync(process.execPath, [path.resolve(__dirname, "../../scripts/register-node.js"), "--dry-run", ...flags], { encoding: "utf8" });
+  test("register-node refuses --production without --region, and a region that is not a country code", () => {
+    const missing = run("--production");
+    expect(missing.status).toBe(1);
+    expect(missing.stdout).toContain("--production needs --region");
+    const bad = run("--region", "IND");
+    expect(bad.status).toBe(1);
+    expect(bad.stdout).toContain("--region IND is not a two-letter country code");
+  });
+
+  test("register-node writes the region and generates the production DB password instead of a placeholder", () => {
+    const src = fs.readFileSync(path.resolve(__dirname, "../../scripts/register-node.js"), "utf8");
+    expect(src).toContain("TIP_REGION: u(region)");
+    expect(src).toMatch(/dbPasswordArg \|\| \(isProduction \? newDbPassword\(\) : "secret"\)/);
+    expect(src).not.toContain("CHANGE_ME_STRONG_DB_PASSWORD");
   });
 });
 
