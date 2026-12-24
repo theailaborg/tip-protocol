@@ -329,7 +329,7 @@ describe("the cursor of the last applied anchor", () => {
     const before = b.detAppliedAnchors();
     b = mk(dag);
     feed(dag, b, byRound, 13 + more, 24);
-    return { all: [...before, ...b.detAppliedAnchors()], lifts: b.stats().metrics.det_index_floor_lifts };
+    return { all: [...before, ...b.detAppliedAnchors()], after: b.detAppliedAnchors().map((a) => a.wave), lifts: b.stats().metrics.det_index_floor_lifts };
   }
   const right = () => run();
 
@@ -362,7 +362,28 @@ describe("the cursor of the last applied anchor", () => {
       for (const [k, v] of [["wave", 3], ["anchor", at.hash]]) dag.setConsensusMeta(`det_last_applied_${k}`, v);
       dag.setConsensusMeta("det_last_anchor_ts", at.timestamp);
     } });
-    expect(got.all.map((a) => a.wave).slice(-8)).toEqual([4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(got.after).toEqual([4, 5, 6, 7, 8, 9, 10, 11]);
+  });
+
+  test("such a release went back to exactly the anchor before this one's last", () => {
+    const got = run({ between: (dag) => {
+      for (const [k, v] of [["wave", 4], ["anchor", dag.getCertificatesByRound(9)[0].hash]]) dag.setConsensusMeta(`det_last_applied_${k}`, v);
+    } });
+    expect(got.after).toEqual([5, 6, 7, 8, 9, 10, 11]);
+  });
+
+  test("a snapshot from before the activation, installed after the rule applied anchors here: they are applied again", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "5"; process.env[BIND] = "41";
+    const byRound = fullDag(24);
+    const dag = initDAG({ dbPath: ":memory:" });
+    let b = mk(dag);
+    feed(dag, b, byRound, 1, 12);
+    expect(b.detAppliedAnchors().at(-1).wave).toBeGreaterThan(2);
+    b.alignToSnapshot(4, 2, T + 3 * 1000);
+    b = mk(dag);
+    feed(dag, b, byRound, 13, 24);
+    expect(b.detAppliedAnchors()[0].wave).toBe(2);
   });
 
   test("refused at a snapshot install: what follows is applied from the snapshot's anchor on", () => {

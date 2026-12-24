@@ -224,7 +224,12 @@ describe("a record of this node that a snapshot repair removed", () => {
       next(n);
       expect(n.narwhal.stats().sealedAwaitingCommit).toBe(0);
       expect(n.dag.getMempoolTxs()).toEqual([]);
-      expect(JSON.parse(n.dag.getConsensusMeta("narwhal_replay"))).toEqual([]);
+      n.narwhal.stop();
+      Object.assign(n, n.boot());
+      n.narwhal.exitSyncMode(60);
+      next(n);
+      expect(n.narwhal.stats().sealedAwaitingCommit).toBe(0);
+      expect(inMempool(n, txs)).toEqual([false, false, false]);
       n.narwhal.stop();
     });
 
@@ -236,13 +241,49 @@ describe("a record of this node that a snapshot repair removed", () => {
       n.narwhal.stop();
     });
 
-    test("one that never settles holds the others for the time its tries take, no longer", () => {
+    test("one that has not left this node holds the others, however long that takes", () => {
       const { txs, n } = setup();
       repair(n);
-      for (let i = 0; i < 119; i++) next(n);
+      for (let i = 0; i < 400; i++) next(n);
       expect(inMempool(n, txs)).toEqual([true, false, false]);
-      for (let i = 0; i < 2; i++) next(n);
-      expect(inMempool(n, txs)).toEqual([true, true, false]);
+      n.narwhal.stop();
+    });
+
+    test("one that expired in the mempool goes back again, and the others wait", () => {
+      const { txs, n } = setup();
+      repair(n);
+      n.mempool.remove([txs[0].tx_id]);
+      n.dag.saveTxRejection({ tx_id: txs[0].tx_id, reason: "mempool_ttl_expired", dropper_node_id: ME });
+      next(n);
+      expect(inMempool(n, txs)).toEqual([true, false, false]);
+      n.narwhal.stop();
+    });
+
+    test("one whose certificates never settle it holds the others for all its tries, no longer", () => {
+      const { txs, n } = setup();
+      repair(n);
+      for (let k = 0; k < 4; k++) {                  // the first time and three more
+        expect(inMempool(n, txs)).toEqual([true, false, false]);
+        n.mempool.drain(250);
+        const round = n.narwhal.currentRound();
+        n.narwhal._noteOwnCertSealed({ hash: `${k}`.repeat(64), round, batch: { txs: [txs[0]] } });
+        next(n);
+        expect(inMempool(n, txs)).toEqual([false, false, false]);
+        next(n, round + 31);
+      }
+      next(n);
+      expect(inMempool(n, txs)).toEqual([false, true, false]);
+      n.narwhal.stop();
+    });
+
+    test("one refused at the commit whose first refusal was only that it had no room: the next one goes back", () => {
+      const { txs, n } = setup();
+      n.dag.saveTxRejection({ tx_id: txs[0].tx_id, reason: "mempool_full", dropper_node_id: ME });
+      repair(n);
+      n.mempool.drain(250);
+      n.mempool.tombstone(txs[0].tx_id);
+      next(n);
+      expect(inMempool(n, txs)).toEqual([false, true, false]);
       n.narwhal.stop();
     });
 
@@ -356,7 +397,7 @@ describe("a record of this node that a snapshot repair removed", () => {
       n.mempool.add(other);
       repair(n);
       expect(inMempool(n, txs)).toEqual([false, false, false]);
-      expect(n.narwhal.stats().sealedAwaitingCommit).toBe(3);
+      expect(n.narwhal.stats().sealedAwaitingCommit).toBe(2);
       n.mempool.remove([other.tx_id]);
       next(n);
       expect(inMempool(n, txs)).toEqual([true, false, false]);
@@ -404,7 +445,7 @@ describe("a record of this node that a snapshot repair removed", () => {
       const { txs, n } = setup({ on: "sqlite" });
       repair(n);
       expect(n.mempool.drain(250).map((t) => t.tx_id)).toEqual([txs[0].tx_id]);
-      n.saveMine(61, [txs[0]]);
+      n.narwhal._noteOwnCertSealed(n.saveMine(61, [txs[0]]));
       createBullshark({ dag: n.dag, getNodeIds: () => [A, ME], onOrderedTxs: () => ({}), proposer: { nodeId: ME } })._recordUnorderedBeforePrune(12);
       expect(n.dag.getTxRejection(txs[0].tx_id).reason).toBe("sealed_never_committed");
       next(n);
@@ -471,6 +512,25 @@ describe("a record of this node that a snapshot repair removed", () => {
       } finally { n.narwhal.stop(); jest.useRealTimers(); }
     });
 
+    test.each([["with room", 10], ["without", 1]])("one put back whose batch got no certificate is on disk again before the next batch (mempool %s)", (_what, maxSize) => {
+      const { txs, n } = setup({ on: "sqlite", maxSize });
+      jest.useFakeTimers();
+      try {
+        n.narwhal.enterSyncMode();
+        n.dag.pruneTransactionsExcept(new Set());
+        n.narwhal.markSnapshotInstalled(60, 60);
+        n.narwhal.exitSyncMode(60);
+        n.narwhal._checkSealedAwaiting();
+        jest.advanceTimersByTime(5);                 // round 61: it leaves in this node's batch
+        expect(n.mempool.has(txs[0].tx_id)).toBe(false);
+        n.dag.deleteMempoolTxs([txs[0].tx_id]);
+        n.mempool.add(revocation("fills the mempool"));
+        n.narwhal.enterSyncMode();
+        n.narwhal.exitSyncMode(61);                  // on without a certificate
+        expect(n.dag.getMempoolTxs().map((t) => t.tx_id)).toContain(txs[0].tx_id);
+      } finally { n.narwhal.stop(); jest.useRealTimers(); }
+    });
+
     test("the same for a stored batch after a stop right after the install", () => {
       const { txs, n } = setup({ on: "sqlite" });
       const later = revocation("in my stored batch");
@@ -481,6 +541,93 @@ describe("a record of this node that a snapshot repair removed", () => {
       Object.assign(n, n.boot());
       expect(inMempool(n, [...txs, later])).toEqual([false, false, false, false]);
       expect(n.narwhal.stats().sealedAwaitingCommit).toBe(4);
+      n.narwhal.stop();
+    });
+
+    test.each(["stored own batch", "newer certificate"])("a stop while the first is only in the %s and its old certificate is gone: the next one waits for it", (where) => {
+      const { txs, n } = setup({ on: "sqlite" });
+      repair(n);
+      n.mempool.drain(250);
+      if (where === "newer certificate") n.saveMine(61, [txs[0]]);
+      else n.dag.setConsensusMeta("narwhal_own_batch", JSON.stringify({ round: 61, txs: [txs[0]] }));
+      n.narwhal.stop();
+      n.dag.pruneCertificatesBefore(11);
+      Object.assign(n, n.boot());
+      n.narwhal.exitSyncMode(61);
+      next(n, 63);
+      expect(inMempool(n, txs)).toEqual([where === "stored own batch", false, false]);
+      n.dag.addTx(txs[0]); n.mempool.remove([txs[0].tx_id]);
+      next(n);
+      expect(inMempool(n, txs)).toEqual([false, true, false]);
+      n.narwhal.stop();
+    });
+
+    test("the write of an own batch, refused at first, goes through after an install held its record: it stays on disk", () => {
+      const env = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND", was = process.env[env];
+      process.env[env] = "61";
+      const { n } = setup({ on: "sqlite" });
+      jest.useFakeTimers();
+      try {
+        const own = revocation("in my batch");
+        n.saveMine(60, []);
+        n.mempool.add(own);
+        const write = n.dag.setConsensusMeta;
+        let refused = true;
+        n.dag.setConsensusMeta = (k, v) => { if (refused && k === "narwhal_own_batch") throw new Error("busy"); return write(k, v); };
+        n.narwhal.enterSyncMode();
+        n.narwhal.exitSyncMode(60);
+        jest.advanceTimersByTime(10);
+        expect(n.mempool.has(own.tx_id)).toBe(false);
+        repair(n);
+        refused = false;
+        jest.advanceTimersByTime(250);
+        expect(n.dag.getConsensusMeta("narwhal_own_batch")).toContain(own.tx_id);
+        expect(n.dag.getMempoolTx(own.tx_id)).not.toBeNull();
+      } finally {
+        n.narwhal.stop();
+        jest.useRealTimers();
+        if (was === undefined) delete process.env[env]; else process.env[env] = was;
+      }
+    });
+
+    test("one the mempool refuses for what it is: its row leaves the disk, the next one goes back", () => {
+      const { txs, n } = setup({ on: "sqlite" });
+      n.mempool.tombstone(txs[0].tx_id);
+      repair(n);
+      next(n);
+      expect(inMempool(n, txs)).toEqual([false, true, false]);
+      expect(n.dag.getMempoolTx(txs[0].tx_id)).toBeNull();
+      n.narwhal.stop();
+    });
+
+    test("a full mempool goes behind them in parts of one batch each", () => {
+      const { n } = setup();
+      for (let i = 0; i < 300; i++) n.mempool.add(revocation(`waiting ${i}`));
+      repair(n);
+      expect(n.narwhal.stats().sealedAwaitingCommit).toBe(2 + 2);
+      n.narwhal.stop();
+    });
+
+    test.each(["memory", "sqlite"])("a record in an old and a new certificate has the old one's turn (%s)", (on) => {
+      const { txs, n } = setup({ on });
+      n.saveMine(59, [txs[0]]);
+      repair(n, [], 100);
+      expect(inMempool(n, txs)).toEqual([true, false, false]);
+      n.narwhal.stop();
+    });
+
+    test("a held record the store refuses: the next start holds it again", () => {
+      const { n } = setup({ on: "sqlite" });
+      const save = n.dag.saveMempoolTx;
+      n.dag.saveMempoolTx = () => { throw new Error("busy"); };
+      n.dag.setConsensusMeta("narwhal_replay_due", "1");
+      repair(n);
+      expect(n.dag.getConsensusMeta("narwhal_replay_due")).toBe("1");
+      n.dag.saveMempoolTx = save;
+      n.narwhal.stop();
+      Object.assign(n, n.boot());
+      expect(n.dag.getConsensusMeta("narwhal_replay_due")).toBe("");
+      expect(n.dag.getMempoolTxs()).toHaveLength(3);
       n.narwhal.stop();
     });
 
@@ -495,6 +642,20 @@ describe("a record of this node that a snapshot repair removed", () => {
       for (const t of txs) { expect(inMempool(n, [t, later])).toEqual([true, false]); n.dag.addTx(t); n.mempool.remove([t.tx_id]); next(n); }
       next(n, 60 + 62);
       expect(n.mempool.has(later.tx_id)).toBe(true);
+      n.narwhal.stop();
+    });
+
+    test("a second install removes one that was back, and its first certificate is gone: it keeps its turn", () => {
+      const { txs, n } = setup({ on: "sqlite" });
+      repair(n);
+      for (const [i, t] of txs.entries()) { n.mempool.drain(250); n.saveMine(61 + i, [t]); n.dag.addTx(t); next(n); }
+      expect(n.narwhal.stats().sealedAwaitingCommit).toBe(0);
+      n.narwhal.stop();
+      Object.assign(n, n.boot());
+      n.narwhal.exitSyncMode(63);
+      n.dag.pruneCertificatesBefore(11);
+      repair(n, [], 100);
+      expect(inMempool(n, txs)).toEqual([true, false, false]);
       n.narwhal.stop();
     });
 
