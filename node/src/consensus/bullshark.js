@@ -174,8 +174,8 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     try { return dag.getConsensusMeta ? dag.getConsensusMeta(key) : null; } catch { return null; }
   }
   // The last applied anchor, as one value: { wave, anchor, ts, old }. The three separate keys are kept for a
-  // release that reads only those. `old` is the wave they held when this was written: with any other wave
-  // than these two such a release ran in between, on or back to a snapshot below, and its keys count.
+  // release that reads only those. `old` is the wave they held before, until they are written too: with any
+  // other wave than these two such a release ran in between, on or back to a snapshot below, and its keys count.
   const DET_CURSOR_META_KEY = "det_cursor";
   let _detCursorOwed = null;                        // a cursor the store refused
   function _detCursor() {
@@ -376,6 +376,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       dag.setConsensusMeta("det_last_applied_wave", wave);
       dag.setConsensusMeta("det_last_applied_anchor", anchor);
       dag.setConsensusMeta("det_last_anchor_ts", ts);
+      dag.setConsensusMeta(DET_CURSOR_META_KEY, JSON.stringify({ wave, anchor, ts }));   // all agree: `old` is over
     } catch (err) { log.warn(`Deterministic commit: cursor write failed: ${err.message}`); }
   }
 
@@ -1828,7 +1829,9 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
           } catch { /* best effort */ }
         } else if (dag.setConsensusMeta) {
           // Before the rule a restart resumes from the snapshot's anchor (none stored: the full ordered
-          // set), never from this node's last anchor before the snapshot.
+          // set), never from this node's last anchor before the snapshot. The rule has applied nothing in the
+          // snapshot's history, so what it applied here before counts no more.
+          if (_detCursor().wave) _saveDetCursor("", "", "");
           try {
             const anchor = _anchorAt(boundaryRound);
             dag.setConsensusMeta("det_prev_anchor", anchor ? anchor.hash : "");

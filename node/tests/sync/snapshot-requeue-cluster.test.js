@@ -58,7 +58,7 @@ const stateKeys = (dag) => {
 };
 const has = (n) => [!!n.dag.getIdentity(X), !!n.dag.isRevoked(X)];
 
-test("one node's identity and its revocation, removed by an install, are on every node again", async () => {
+test.each([[null, 0], ["mempool", 130], ["certificates", 200]])("one node's identity and its revocation, removed by an install, are on every node again (its %s messages lost for %i rounds)", async (topic, rounds) => {
   cluster = createInProcessCluster({ nodeCount: 4 });
   const vp = generateMLDSAKeypair();
   for (const n of cluster.nodes) n.dag.saveVP({ vp_id: VP, name: "vp1", jurisdiction: "US", jurisdiction_tier: "green", public_key: vp.publicKey, status: "active", registered_at: 1767225600000 });
@@ -83,7 +83,13 @@ test("one node's identity and its revocation, removed by an install, are on ever
   n0.narwhal.markSnapshotInstalled(at, at);
   n0.narwhal.exitSyncMode(at);
 
-  await cluster.tickRounds(90);
+  if (rounds) cluster.setTransform(0, (t, buf) => (t === topic ? null : buf));
+  await cluster.tickRounds(rounds);
+  if (rounds) {
+    expect(cluster.nodes.slice(1).map(has)).toEqual(cluster.nodes.slice(1).map(() => [false, false]));
+    cluster.setTransform(0, null);
+  }
+  await cluster.tickRounds(120);
   expect(cluster.nodes.map(has)).toEqual(cluster.nodes.map(() => [true, true]));
   expect(new Set(cluster.nodes.map((n) => computeStateMerkleRoot(n.dag))).size).toBe(1);
   expect(n0.narwhal.stats().sealedAwaitingCommit).toBe(0);

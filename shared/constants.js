@@ -934,6 +934,14 @@ const TX_REJECTION_REASON = Object.freeze({
   TX_DECODE_FAILED: "tx_decode_failed",
 });
 
+// Dropped without the record itself being judged: it can still commit, and a judgment later takes the row's place.
+const TX_REJECTION_UNJUDGED = new Set([
+  TX_REJECTION_REASON.MEMPOOL_FULL, TX_REJECTION_REASON.MEMPOOL_TTL_EXPIRED,
+  TX_REJECTION_REASON.BATCH_BEYOND_HORIZON, TX_REJECTION_REASON.BATCH_SIG_INVALID,
+  TX_REJECTION_REASON.BATCH_AUTHOR_UNREGISTERED, TX_REJECTION_REASON.BATCH_EQUIVOCATION,
+  TX_REJECTION_REASON.BATCH_DECODE_FAILED, TX_REJECTION_REASON.SEALED_NEVER_COMMITTED,
+]);
+
 // ─── Media size limits (node-local; TIP_MAX_*_BYTES env overrides) ───────────
 // Operator storage policy, not protocol: media bytes live only on the receiving
 // node and never enter consensus, so nodes may differ. Genesis content_limits
@@ -1585,6 +1593,7 @@ module.exports = {
   DISPUTE_EPISODE_TX_TYPES,
   DISPUTE_EVENT_PRIORITY,
   TX_REJECTION_REASON,
+  TX_REJECTION_UNJUDGED,
   OWNER_HEAD_STALE_MAX_RETRIES,
   PENDING_OWNER_HEAD_TTL_MS,
   SCORE_DISPLAY,
