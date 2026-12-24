@@ -140,4 +140,34 @@ describe("narwhal: own uncommitted certificates survive a restart", () => {
     expect(restarted.narwhal.stats().sealedAwaitingCommit).toBe(1);
     restarted.narwhal.stop();
   });
+
+  test("after the activation the join cap can start it on its own last certificate's round: that one is tracked too", () => {
+    const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
+    process.env[ENV] = "1";
+    try {
+      const fx = build();
+      const bound = (round, author, txs, parents) => {
+        const batch = createBatch(round, author, txs, fx.kp[author].privateKey, parents);
+        const acks = [author, author === SELF ? B : SELF].map((id) => createBatchAck(batch.hash, id, nowMs(), fx.kp[id].privateKey));
+        return createCertificate(round, author, batch, acks, parents, fx.kp[author].privateKey);
+      };
+      // Rounds 1 to 3 hold a quorum (2 of 3); round 4 only this node's certificate, with an
+      // open tx, sealed just before its process stopped (no later certificate names it).
+      let prev = [];
+      for (let r = 1; r <= 3; r++) {
+        const cs = [SELF, B].map((a) => bound(r, a, [], prev.map((c) => c.hash)));
+        cs.forEach((c) => fx.dag.saveCertificate(c));
+        prev = cs;
+      }
+      fx.dag.saveCertificate(bound(4, SELF, [testTx(20)], prev.map((c) => c.hash)));
+
+      const restarted = build({ kp: fx.kp, dag: fx.dag });
+      restarted.narwhal.start();
+      expect(restarted.narwhal.currentRound()).toBe(4);   // the join cap: round 4 has no quorum
+      expect(restarted.narwhal.stats().sealedAwaitingCommit).toBe(1);
+      restarted.narwhal.stop();
+    } finally {
+      delete process.env[ENV];
+    }
+  });
 });

@@ -382,6 +382,7 @@ const _sc = () => get().score;
 const CONSENSUS = {
   get ROUND_TIMEOUT_MS() { return LC.ROUND_TIMEOUT_MS; },
   get BATCH_WAIT_MS() { return LC.BATCH_WAIT_MS; },
+  get PARENT_WAIT_MS() { return LC.PARENT_WAIT_MS; },
   get CONSENSUS_SUMMARY_INTERVAL_MS() { return LC.CONSENSUS_SUMMARY_INTERVAL_MS; },
   get VOTES_RETENTION_ROUNDS() { return _c().votes_retention_rounds ?? 5; },
   get MAX_TXS_PER_CERTIFICATE() { return _c().max_txs_per_certificate; },

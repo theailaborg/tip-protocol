@@ -48,7 +48,7 @@ const committee = () => nodes.map(n => n.nodeId).sort();
 
 function makeCert(round, { authorIdx = 0, ackers = [0, 1, 2, 3], parents = [] } = {}) {
   const author = nodes[authorIdx];
-  const batch = createBatch(round, author.nodeId, [], author.privateKey);
+  const batch = createBatch(round, author.nodeId, [], author.privateKey, parents);
   const t0 = 1_800_000_000_000 + round * 1000;
   const acks = ackers.map((i, k) => createBatchAck(batch.hash, nodes[i].nodeId, t0 + k, nodes[i].privateKey));
   return createCertificate(round, author.nodeId, batch, acks, parents, author.privateKey);
@@ -130,7 +130,47 @@ describe("cert gate", () => {
     const cert = makeCert(8);
     g.noteVerifiedBatch(cert.batch);
     expect((await g.verify(cert)).valid).toBe(true);
-    expect(calls).toEqual([{ quorum: 4, opts: { batchVerified: true }, keys: 4 }]);
+    expect(calls).toEqual([{ quorum: 4, opts: { batchVerified: true, parentsBound: false }, keys: 4 }]);
+  });
+});
+
+describe("cert gate: only committee members' acks count, from the binding round", () => {
+  const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
+  afterEach(() => { delete process.env[ENV]; });
+  // Committee gate0..gate3 (quorum 3); gate4 and gate5 are registered but not members.
+  const members = () => nodes.slice(0, 4).map(n => n.nodeId).sort();
+  const memberGate = (extra = {}) => gate({ getCommittee: () => members(), ...extra });
+
+  test("a certificate carrying an outsider's ack is refused", async () => {
+    process.env[ENV] = "1";
+    const res = await memberGate().verify(makeCert(11, { ackers: [0, 1, 4] }));
+    expect(res.valid).toBe(false);
+    expect(res.error).toMatch(/not in the round 11 committee/);
+  });
+
+  test("two certificates for one round and author, acked by disjoint signers: only the committee's passes", async () => {
+    process.env[ENV] = "1";
+    const g = memberGate();
+    const one = makeCert(11, { ackers: [0, 1, 2], parents: ["p1", "p2", "p3"] });
+    const two = makeCert(11, { ackers: [0, 4, 5], parents: ["p1", "p2", "p4"] });
+    expect(one.hash).not.toBe(two.hash);
+    expect((await g.verify(one)).valid).toBe(true);
+    expect((await g.verify(two)).valid).toBe(false);
+  });
+
+  test("before the activation an outsider's ack still counts (old rule unchanged)", async () => {
+    const res = await memberGate().verify(makeCert(11, { ackers: [0, 1, 4] }));
+    expect(res.valid).toBe(true);
+  });
+
+  test("the crypto pool gets the committee only from the binding round", async () => {
+    const seen = [];
+    const pool = { verifyCert: async (cert, keys, quorum, opts) => { seen.push(opts.committee); return { valid: true }; } };
+    await memberGate({ cryptoPool: pool }).verify(makeCert(11));
+    process.env[ENV] = "1";
+    await memberGate({ cryptoPool: pool }).verify(makeCert(13));
+    expect(seen[0]).toBeUndefined();
+    expect(seen[1]).toEqual(members());
   });
 });
 

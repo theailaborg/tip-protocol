@@ -149,7 +149,7 @@ describe.each(STORES)("snapshot install replaces the joiner's history (%s)", (_n
 });
 
 describe("snapshot install hands the network's anchor count to consensus", () => {
-  test("the post-install hook receives the peer's committed round and consensus index", async () => {
+  test("the post-install hook receives the peer's committed round, consensus index and anchor time (none before the activation)", async () => {
     const fx = buildCommittedDag({ committeeSize: 2, seedTxs: 1 });
     const head = fx.sourceDag.getLatestCommit();
     const calls = [];
@@ -158,6 +158,38 @@ describe("snapshot install hands the network's anchor count to consensus", () =>
       chunkSize: 64,
       destOptions: { onSnapshotInstalled: (...args) => calls.push(args) },
     });
-    expect(calls).toEqual([[head.round, head.consensus_index]]);
+    expect(calls).toEqual([[head.round, head.consensus_index, 0]]);
+  });
+
+  // A serving node under the deterministic rule: its frontier and anchor count are the snapshot's, and its last anchor was lifted.
+  const serving = (head, anchorTs) => ({
+    lastCommittedRound: () => head.round,
+    stats: () => ({ consensusIndex: head.consensus_index }),
+    detLastAnchorTime: () => anchorTs,
+  });
+
+  test("under the deterministic rule the header carries the server's last anchor time to the hook", async () => {
+    const fx = buildCommittedDag({ committeeSize: 2, seedTxs: 1 });
+    const head = fx.sourceDag.getLatestCommit();
+    const served = Number(head.cert_timestamp) + 5000;
+    const calls = [];
+    await attemptInstall(fx.sourceDag, initDAG({ dbPath: ":memory:" }), {
+      chunkSize: 64,
+      sourceOptions: { bullshark: serving(head, served) },
+      destOptions: { onSnapshotInstalled: (...args) => calls.push(args) },
+    });
+    expect(calls).toEqual([[head.round, head.consensus_index, served]]);
+  });
+
+  test("a header anchor time older than the snapshot's own anchor time is refused", async () => {
+    const fx = buildCommittedDag({ committeeSize: 2, seedTxs: 1 });
+    const head = fx.sourceDag.getLatestCommit();
+    const calls = [];
+    await attemptInstall(fx.sourceDag, initDAG({ dbPath: ":memory:" }), {
+      chunkSize: 64,
+      sourceOptions: { bullshark: serving(head, Number(head.cert_timestamp) - 1) },
+      destOptions: { onSnapshotInstalled: (...args) => calls.push(args) },
+    }).catch(() => null);
+    expect(calls).toEqual([]);
   });
 });

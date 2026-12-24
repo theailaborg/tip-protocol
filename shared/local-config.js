@@ -21,6 +21,12 @@ const LOCAL_CONFIG = Object.freeze({
   // Timing
   ROUND_TIMEOUT_MS:                    _num("TIP_ROUND_TIMEOUT_MS",                    2000),
   BATCH_WAIT_MS:                       _num("TIP_BATCH_WAIT_MS",                       500),
+  // From the deterministic-commit activation a batch names its parents when it
+  // is made. It waits up to this long for the previous-round certificate of a
+  // committee member that is still producing (its certificate two rounds back
+  // is stored), so a node a little behind is not left out of every parent
+  // set. Liveness only: the parents travel in the batch and its certificate.
+  PARENT_WAIT_MS:                      _num("TIP_PARENT_WAIT_MS",                      2000),
   CONSENSUS_SUMMARY_INTERVAL_MS:       _num("TIP_CONSENSUS_SUMMARY_INTERVAL_MS",       60000),
   ANTI_ENTROPY_INTERVAL_MS:            _num("TIP_ANTI_ENTROPY_INTERVAL_MS",            4000),
   // 2s was a LAN assumption: a probe reply rides the peer's egress queue, tens of seconds on a bloated link.

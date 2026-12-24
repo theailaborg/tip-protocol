@@ -337,6 +337,25 @@ describe("bullshark rotation proposer (time-based epoch boundary)", () => {
     expect(tx.data.effective_round).toBe(5002);
   });
 
+  test("no rotation is proposed within 2 x LEAD rounds before the deterministic-commit activation", () => {
+    const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
+    const proposed = (activation) => {
+      process.env[ENV] = String(activation);
+      try {
+        const fx = _setup();
+        _driveAnchorCommit(fx.dag, fx.bullshark, {
+          proposeRound: 3, voteRound: 4, leader: FOUNDING.node_id,
+          voteAuthors: [FOUNDING.node_id], anchorTs: NEXT_EPOCH_TS(3),
+        });
+        return fx.submittedTxs.map((t) => t.data.effective_round);
+      } finally {
+        delete process.env[ENV];
+      }
+    };
+    expect(proposed(4 + 2 * LEAD - 1)).toEqual([]);
+    expect(proposed(4 + 2 * LEAD + 1)).toEqual([4 + LEAD]);
+  });
+
   test("does NOT fire when proposer config is omitted (test/legacy mode)", () => {
     const fx = _setup({ withProposer: false });
     _driveAnchorCommit(fx.dag, fx.bullshark, {

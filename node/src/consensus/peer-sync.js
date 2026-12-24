@@ -15,6 +15,7 @@
 
 const { CONSENSUS } = require("../../../shared/protocol-constants");
 const { getLogger } = require("../logger");
+const { activeAtRound } = require("./deterministic-commit");
 
 const log = getLogger("tip.consensus");
 
@@ -317,6 +318,11 @@ async function onPeerAuthorized(peerId, tipNodeId, deps) {
       // itself; its resume commits these rounds in order.
       if (typeof bullshark.orderingPaused === "function" && bullshark.orderingPaused()) {
         log.info(`Sync: snapshot install in flight, rounds ${result.fromRound}-${result.toRound} are left to its resume`);
+      } else if (activeAtRound(result.toRound) && typeof bullshark.driveCommit === "function") {
+        // Under the deterministic commit rule synced certificates commit only
+        // through the rule, anchor by anchor, as on every other node. A
+        // round-by-round replay would apply them outside the committed order.
+        bullshark.driveCommit(result.toRound);
       } else {
         const committed = replaySyncedTxs(dag, commitHandler, result.fromRound, result.toRound);
         if (committed > 0) log.info(`Replayed ${committed} transactions from synced certificates`);
@@ -355,7 +361,12 @@ async function onPeerAuthorized(peerId, tipNodeId, deps) {
       // bootstrap); genesis-vs-established does not (counter caught up, state never
       // installed). Can't confirm: stay syncing, AE triggers the resync.
       if (peerRoot !== null && selfRoot === peerRoot) {
-        const targetRound = result.peerLatestRound || effectiveSnapRound || 0;
+        const reported = result.peerLatestRound || effectiveSnapRound || 0;
+        // From the activation the node rejoins at the rounds it imported and checked: a peer's
+        // reported round past its stored certificates would leave it waiting for parents there.
+        const targetRound = activeAtRound(reported + 1)
+          ? Math.max(result.toRound || 0, effectiveSnapRound || 0)
+          : reported;
         narwhal.exitSyncMode(targetRound);
       } else {
         log.warn(

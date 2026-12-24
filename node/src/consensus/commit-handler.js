@@ -280,6 +280,7 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
    */
   function commitOrderedTxs(orderedTxs, round, opts = {}) {
     const { certTimestamp = 0 } = opts;
+    const voidRotations = new Set(opts.voidRotations || []);
     // Phase 1: Validate all txs BEFORE writing anything.
     //
     // `validated` is also passed to the business-rule guard so first-wins
@@ -348,6 +349,16 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
 
       // Skip if already in DAG
       if (dag.getTx(tx.tx_id)) continue;
+
+      // The commit rule decided this anchor past the record's effective round on the committee in force.
+      if (tx.tx_type === TX_TYPES.COMMITTEE_ROTATION && voidRotations.has(tx.tx_id)) {
+        const detail = `committee rotation ${tx.data?.rotation_number} not decided before its effective round ${tx.data?.effective_round}`;
+        log.warn(`Round ${round}: rejected tx ${tx.tx_id.slice(0, 16)} (${tx.tx_type}): ${detail}`);
+        _persistRejection(tx, TX_REJECTION_REASON.REVALIDATION_FAILED, detail, { round });
+        _tombstone(tx.tx_id);
+        dropped++;
+        continue;
+      }
 
       // Validate structure (schema/field checks). Ordering is the cert DAG's;
       // there is no prev chain to satisfy.

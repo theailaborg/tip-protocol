@@ -196,6 +196,34 @@ function runNode(all, seed) {
   return d;
 }
 
+describe("a decision that throws", () => {
+  test("is reported to onError on every attempt, counted, and decides nothing", () => {
+    const seen = [];
+    const d = createShadowDecider({
+      getCertificate: () => null,
+      getCertificateByAuthorRound: () => null,
+      getCertificatesByRound: () => [],
+      committeeAt: () => { throw new Error("committee read failed"); },
+      onError: (err, round) => seen.push([err.message, round]),
+    });
+    expect(d.advance(4)).toEqual([]);
+    expect(d.advance(6)).toEqual([]);
+    expect(seen).toEqual([["committee read failed", 4], ["committee read failed", 6]]);
+    expect(d.stats().shadow_errors).toBe(2);
+  });
+
+  test("a failing onError does not escape the decider", () => {
+    const d = createShadowDecider({
+      getCertificate: () => null,
+      getCertificateByAuthorRound: () => null,
+      getCertificatesByRound: () => [],
+      committeeAt: () => { throw new Error("committee read failed"); },
+      onError: () => { throw new Error("logger down"); },
+    });
+    expect(() => d.advance(4)).not.toThrow();
+  });
+});
+
 describe("determinism: arrival order never changes a decision", () => {
   test.each(Array.from({ length: 60 }, (_, i) => i + 1))("seed %i: two nodes decide every shared wave alike", (seed) => {
     const all = randomDag(seed, 40);

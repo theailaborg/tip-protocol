@@ -606,4 +606,24 @@ describe("commit-handler — COMMITTEE_ROTATION (§4 + #34)", () => {
       }
     });
   });
+
+  describe("refused by the commit rule", () => {
+    test("a rotation listed in voidRotations is refused with its reason; unlisted, the same record commits", () => {
+      const { dag, handler, prevCommittee, prevKeys, dbPath } = _setup();
+      try {
+        const tx = _buildRotationTx({ rotation_number: 1, effective_round: 300, new_committee: prevCommittee.slice(0, 3), prevCommittee, prevKeys });
+        const { TX_REJECTION_REASON } = require(path.join(SHARED, "constants"));
+        expect(handler.commitOrderedTxs([tx], 100, { voidRotations: [tx.tx_id] })).toMatchObject({ committed: 0, dropped: 1 });
+        expect(dag.getCommitteeRotation(1)).toBeNull();
+        expect(dag.getTxRejection(tx.tx_id)).toMatchObject({ reason: TX_REJECTION_REASON.REVALIDATION_FAILED });
+        expect(dag.getTxRejection(tx.tx_id).reason_detail).toContain("not decided before its effective round 300");
+        const other = _buildRotationTx({ rotation_number: 1, effective_round: 302, new_committee: prevCommittee.slice(0, 3), prevCommittee, prevKeys });
+        expect(handler.commitOrderedTxs([other], 100, { voidRotations: [tx.tx_id] }).committed).toBe(1);
+        expect(dag.getCommitteeRotation(1).effective_round).toBe(302);
+        dag.close();
+      } finally {
+        _cleanup(dbPath);
+      }
+    });
+  });
 });
