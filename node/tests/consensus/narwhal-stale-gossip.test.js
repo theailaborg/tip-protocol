@@ -94,6 +94,25 @@ describe("isStaleGossip", () => {
     narwhal.stop();
   });
 
+  test("a message over the field limit is not forwarded, and not decoded", () => {
+    const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
+    const saved = process.env[ENV];
+    process.env[ENV] = "1";
+    try {
+      const { narwhal } = setup(100);
+      const many = (n) => Array(n).fill({});
+      const batch = (n) => ({ round: 100, authorNodeId: PEER, txs: many(n) });
+      const at = { round: 100, authorNodeId: PEER };
+      for (const [n, over] of [[100001, true], [10, false]]) {
+        expect(narwhal.isStaleGossip(TOPICS.MEMPOOL, encode("Batch", batch(n)))).toBe(over);
+        expect(narwhal.isStaleGossip(TOPICS.CERTIFICATES, encode("Certificate", { ...at, batch: batch(n) }))).toBe(over);
+      }
+      narwhal.stop();
+    } finally {
+      if (saved === undefined) delete process.env[ENV]; else process.env[ENV] = saved;
+    }
+  });
+
   test("other topics, and a stopped node, call nothing stale", () => {
     const { narwhal } = setup(100);
     expect(narwhal.isStaleGossip(TOPICS.CONSENSUS, batchBytes(1))).toBe(false);
