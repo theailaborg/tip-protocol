@@ -158,6 +158,14 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
   let _detPrevIndex = 0;
   let _detDecider = null;
   let _detLastAppliedWave = -1;
+  // The decision waits for a certificate this node never got: { hash, round, since }, the lowest one.
+  // The catch-up asks from the round after the last committed one, so one missing at that round or
+  // below was never asked for, and the commit stood still while the rounds went on.
+  let _detWait = null;
+  let _detMissing = null;                    // the same, of the step under way
+  function _noteDetMissing(hash, round) {
+    if (!_detMissing || round < _detMissing.round || (round === _detMissing.round && hash < _detMissing.hash)) _detMissing = { hash, round };
+  }
   function _detMeta(key) {
     try { return dag.getConsensusMeta ? dag.getConsensusMeta(key) : null; } catch { return null; }
   }
@@ -185,6 +193,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       // commits no committee change (else the rule would wait forever).
       canDecide: (w) => canDecideWave(w, _lastCommittedRound),
       extendWindow: (anchorHash, w) => _chainIsRotationFree(anchorHash, w),
+      onMissing: _noteDetMissing,
     });
   }
 
@@ -248,7 +257,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       for (const h of c.parent_hashes || []) {
         if (seen.has(h) || _orderedCertHashes.has(h)) continue;
         const p = dag.getCertificate(h);
-        if (!p) return false;
+        if (!p) { _noteDetMissing(h, c.round - 1); return false; }
         stack.push(p);
       }
     }
@@ -280,8 +289,12 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     if (_pendingAnchorCommit && !_pendingAnchorCommit.det) return;
     if (!_detDecider) _detDecider = _newDetDecider();
     if (!_detDecider) return;
+    _detMissing = null;
     try {
-      for (const a of _detDecider.advance(voteRound)) _detQueue.push(a);
+      const decided = _detDecider.advance(voteRound);
+      if (decided.length > 0 || !_detMissing) _detWait = null;
+      else if (!_detWait || _detWait.hash !== _detMissing.hash) _detWait = { ..._detMissing, since: nowMs() };
+      for (const a of decided) _detQueue.push(a);
     } catch (err) {
       log.error(`Deterministic commit: decision at round ${voteRound} failed: ${err.message}`);
       return;
@@ -350,6 +363,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
   function _resetDet() {
     _detQueue.length = 0;
     _detDecider = null;
+    _detWait = null;
   }
 
   // Bullshark counters — cumulative over process lifetime.
@@ -1591,8 +1605,14 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     return true;
   }
 
-  /** The parked anchor's gap: { round, ageMs } (lowest round a missing parent can be at), or null. */
+  /**
+   * The gap the commit waits on, a parked anchor's or that of a decision not yet made:
+   * { round, ageMs } (lowest round a missing parent can be at), or null.
+   */
   function parkedAnchorGap() {
+    if (!_pendingAnchorCommit && _detWait && !dag.getCertificate(_detWait.hash)) {
+      return { round: _detWait.round, ageMs: nowMs() - _detWait.since };
+    }
     if (!_pendingAnchorCommit || !Number.isFinite(_pendingAnchorCommit.missingMinRound)) return null;
     return { round: _pendingAnchorCommit.missingMinRound, ageMs: nowMs() - (_pendingAnchorCommit.parkedAt || nowMs()) };
   }

@@ -11,6 +11,12 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+**Deterministic commit: a node whose commit waited for a certificate at or below its last committed round asks for it** (no rule, message or activation change)
+
+- After a short outage a node could be missing one certificate of the round it committed last. Every later certificate names it, the decision waits for it, and the catch-up asks only from the round after. The rounds went on and the commit stood still, with no alarm and nothing to fetch it. In simulation about 1 outage in 70 ended so.
+- The decision now reports the certificate it waits for as a gap (`parkedAnchorGap`), so the back-fill pulls it from a peer after 3 seconds.
+- Tests in `node/tests/consensus/deterministic-commit-rules.test.js`.
+
 **Node 2.9.30: public content lookup, "is this file, text or page on the record?"** (read path and a node-local index, no consensus change, no activation date)
 
 - `POST /v1/content/lookup` takes, per item, a file's exact SHAKE-256 (`exact`) and/or its tip-content-fingerprint output (`perceptual`) and returns exact matches (`match: "file"` by `media[].media_id`, `"content"` by the whole-record `content_hash`) and near copies (`"near"`, with the per-modality score). Up to 8 items and 10 cards each, retracted records and replies left out. Read-only, no-store, POST so hashes stay out of URLs and logs. Schema in `node/src/schemas/content-lookup.js`.

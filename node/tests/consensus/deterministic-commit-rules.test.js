@@ -231,6 +231,60 @@ describe("never a commit over a missing certificate", () => {
   });
 });
 
+describe("a decision that waits for a certificate at or below the last committed round", () => {
+  // Round 6's certificate by d never came, and the anchor of round 5 committed without it. Every later
+  // certificate names it, and the catch-up asks from round 7: only the gap brings it.
+  function stuck(rounds) {
+    jest.useFakeTimers();
+    process.env[ENV] = "1";
+    const dag = initDAG({ dbPath: ":memory:" });
+    const { b } = makeBullshark(dag);
+    const rows = fullDag(20);
+    const late = rows[6].pop();
+    feed(dag, b, rows, rounds);
+    return { dag, b, rows, late };
+  }
+
+  test("reports the gap with its age, and commits on once the certificate is stored", () => {
+    const { dag, b, rows, late } = stuck(12);
+    expect(b.lastCommittedRound()).toBe(6);
+    expect(b.stats().deterministic.queued).toBe(0);
+    jest.advanceTimersByTime(4000);
+    feed(dag, b, rows, 14, 13);                      // still waiting for the same one: the age goes on
+    expect(b.lastCommittedRound()).toBe(6);
+    expect(b.parkedAnchorGap()).toEqual({ round: 6, ageMs: 4000 });
+    dag.saveCertificate(late);
+    expect(b.parkedAnchorGap()).toBeNull();
+    feed(dag, b, rows, 16, 15);
+    expect(b.lastCommittedRound()).toBe(16);
+    expect(b.parkedAnchorGap()).toBeNull();
+  });
+
+  test("the back-fill fetches it, and a decision that waits for nothing reports no gap", async () => {
+    const { dag, b, rows, late } = stuck(12);
+    jest.advanceTimersByTime(4000);
+    const { createBackfill } = require(path.join(SRC, "consensus", "backfill"));
+    const asked = [];
+    const bf = createBackfill({
+      narwhal: {}, bullshark: b, log: { info() { }, warn() { } }, peers: () => ["peer"], afterMs: 3000,
+      syncFromPeer: async (_p, { fromRound }) => { asked.push(fromRound); if (fromRound <= late.round) dag.saveCertificate(late); return { imported: 1 }; },
+    });
+    await bf.tick();
+    expect(asked).toEqual([5]);
+    feed(dag, b, rows, 20, 13);
+    expect(b.lastCommittedRound()).toBe(20);
+    jest.advanceTimersByTime(4000);
+    expect(await bf.tick()).toBeNull();
+  });
+
+  test("a snapshot install forgets the gap", () => {
+    const { b } = stuck(12);
+    expect(b.parkedAnchorGap()).not.toBeNull();
+    b.alignToSnapshot(12, 6);
+    expect(b.parkedAnchorGap()).toBeNull();
+  });
+});
+
 describe("an anchor needs a parent quorum", () => {
   test("an anchor naming fewer than Q previous-round committee parents is skipped, not committed", () => {
     jest.useFakeTimers();
