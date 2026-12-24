@@ -16,6 +16,7 @@
 const { CONSENSUS } = require("../../../shared/protocol-constants");
 const { getLogger } = require("../logger");
 const { activeAtRound } = require("./deterministic-commit");
+const { peerHoldsOurHistory, withinCatchUpTolerance } = require("./held-history");
 
 const log = getLogger("tip.consensus");
 
@@ -261,8 +262,12 @@ async function onPeerAuthorized(peerId, tipNodeId, deps) {
     // ── Phase 1: cert pull from what we hold. One cheap request; a snapshot only
     // when the peer no longer has our tail (snapshot_required below). A restart
     // used to re-download 45MB although the peer still held the missing rounds.
+    // Under the deterministic commit rule the last two rounds we stored are asked for again: other
+    // nodes' certificates of them often came after we stopped, and an anchor whose history names one
+    // would wait for it. (Before that rule the replay below has to start after what we hold.)
     const dagTail = typeof dag.getLatestRound === "function" ? Number(dag.getLatestRound() || 0) : 0;
-    const fromRound = dagTail > 0 ? dagTail + 1 : undefined;
+    const lookBack = !resumingCatchUp && activeAtRound(bullshark.orderingBaseRound?.()) ? 2 : 0;
+    const fromRound = dagTail > 0 ? Math.max(1, dagTail + 1 - lookBack) : undefined;
     let result = await syncWithRetry(peerId, syncHandler, { fromRound });
     let snapRound = 0;
     let effectiveSnapRound = 0;
@@ -350,17 +355,25 @@ async function onPeerAuthorized(peerId, tipNodeId, deps) {
     // state must NEVER be ready.
     if (typeof narwhal.joinState === "function" && narwhal.joinState() === "syncing") {
       const selfRoot = (() => { try { return dag.getLatestCommit?.()?.state_merkle_root || ""; } catch { return ""; } })();
+      const committed = typeof bullshark.lastCommittedRound === "function" ? Number(bullshark.lastCommittedRound() || 0) : 0;
+      const liveRoot = (() => { try { return String(dag.stateRoot?.() || ""); } catch { return ""; } })();
       let peerRoot = null;   // null = could not confirm the peer's root
+      let held = false;      // the peer had our state at our round: we are behind it, not different
+      let left = 0;          // rounds the peer is ahead
       if (typeof deps.queryPeerStatus === "function") {
         try {
-          const st = await deps.queryPeerStatus(peerId);
-          if (st) peerRoot = st.state_merkle_root || st.stateMerkleRoot || "";
+          const st = await deps.queryPeerStatus(peerId, { atRound: committed });
+          if (st) {
+            peerRoot = st.state_merkle_root || st.stateMerkleRoot || "";
+            held = peerHoldsOurHistory(st, committed, liveRoot, bullshark.orderingBaseRound?.());
+            left = Number(st.committed_round || 0) - committed;
+          }
         } catch { /* leave null → don't promote */ }
       }
       // Promote only on a CONFIRMED state-root match. Both-genesis matches (fresh
       // bootstrap); genesis-vs-established does not (counter caught up, state never
       // installed). Can't confirm: stay syncing, AE triggers the resync.
-      if (peerRoot !== null && selfRoot === peerRoot) {
+      if (peerRoot !== null && (selfRoot === peerRoot || (held && withinCatchUpTolerance(left)))) {
         const reported = result.peerLatestRound || effectiveSnapRound || 0;
         // From the activation the node rejoins at the rounds it imported and checked: a peer's
         // reported round past its stored certificates would leave it waiting for parents there.
@@ -368,6 +381,8 @@ async function onPeerAuthorized(peerId, tipNodeId, deps) {
           ? Math.max(result.toRound || 0, effectiveSnapRound || 0)
           : reported;
         narwhal.exitSyncMode(targetRound);
+      } else if (held) {
+        log.info(`Sync: ${peerId.slice(0, 12)} had our state at round ${committed} and is ${left} rounds ahead, staying in syncing for the rest of its certificates`);
       } else {
         log.warn(
           `Sync: cert-synced from ${peerId.slice(0, 12)} but state ${peerRoot === null ? "unconfirmed" : "diverges"} ` +

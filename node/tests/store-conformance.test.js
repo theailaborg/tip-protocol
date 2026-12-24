@@ -702,6 +702,17 @@ describe.each(STORES)("store contract: %s", (storeName, makeDag, caps) => {
     expect(dag.getConsensusMeta(`k-${storeName}`)).toBe("v2");
   });
 
+  test("getCommitAtOrBefore returns the last commit at or before a round", async () => {
+    const dag = await makeDag();
+    for (const r of [1060, 1052, 1056]) dag.saveCommit(commitRec(r, { anchor_cert_hash: `a-${r}`, consensus_index: r }));
+
+    expect(dag.getCommitAtOrBefore(1052).round).toBe(1052);
+    expect(dag.getCommitAtOrBefore(1055).round).toBe(1052);
+    expect(dag.getCommitAtOrBefore(1059).round).toBe(1056);
+    expect(dag.getCommitAtOrBefore(9999).round).toBe(1060);
+    expect(dag.getCommitAtOrBefore(0)).toBeNull();
+  });
+
   test("votes_seen is first-wins per (round, author) — equivocation defense", async () => {
     const dag = await makeDag();
     expect(dag.recordSeenVote(7, "node-a", "batch-1")).toBe(true);
