@@ -672,6 +672,33 @@ describe("narwhal: from the binding round a node waits for its own certificate b
     fx.narwhal.stop();
   }, 10000);
 
+  test("the round's quorum comes while a late parent is waited for: this node still has its batch in the round", async () => {
+    const fx = build();
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(999);
+    await sleep(50);
+    const r = fx.narwhal.currentRound();
+    let below = [B, SELF].map((id) => { const c = makeCert(fx, r - 2, id, [B, SELF], []); fx.dag.saveCertificate(c); return c.hash; });
+    fx.dag.recordSeenVote(r - 1, C, "c-batch-of-r-1");              // C is there, its certificate of r - 1 never comes
+    fx.dag.saveCertificate(makeCert(fx, r - 1, SELF, [SELF, B], below));
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r - 1, B, [B, SELF], below));
+    await sleep(50);
+    expect(ownBatch(fx, r)).toBeNull();
+    below = [B, SELF].map((id) => fx.dag.getCertificateByAuthorRound(id, r - 1).hash);
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r, B, [B, C], below));
+    await sleep(20);
+    expect(ownBatch(fx, r)).toBeNull();                             // no quorum yet: it goes on waiting
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r, C, [C, B], below));
+    await sleep(20);
+    expect(fx.narwhal.currentRound()).toBe(r);
+    expect([...ownBatch(fx, r).parent_hashes].sort()).toEqual([...below].sort());
+    ackOwn(fx, r, B);
+    await sleep(20);
+    expect(fx.dag.getCertificateByAuthorRound(SELF, r)).toBeTruthy();
+    expect(fx.narwhal.currentRound()).toBe(r + 1);
+    fx.narwhal.stop();
+  }, 10000);
+
   test("before the activation the peers' quorum moves the round at once (old rule unchanged)", async () => {
     const fx = build({ activationMs: LEGACY });
     const r = await peersCertifyFirst(fx);

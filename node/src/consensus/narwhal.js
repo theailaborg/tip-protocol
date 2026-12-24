@@ -2332,6 +2332,15 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
 
     const quorum = _getQuorum();
     if (_roundQuorumCount() < quorum) return;
+    if (_parentWaitTimer && !_myBatch) {
+      // The round is decided: a longer wait for a late parent would only leave this node without a batch in it.
+      const round = _currentRound;
+      clearTimeout(_parentWaitTimer);
+      _parentWaitTimer = null;
+      _parentWaitRound = round;
+      _tryProduceBatch();
+      if (_currentRound !== round) return;   // that sealed it and advanced
+    }
     if (_holdForOwnCertificate()) return;
     if (_ownCertWaitTimer) { clearTimeout(_ownCertWaitTimer); _ownCertWaitTimer = null; }
 

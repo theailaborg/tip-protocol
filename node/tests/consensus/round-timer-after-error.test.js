@@ -155,21 +155,24 @@ describe.each(RULES)("%s", (_name, activation) => {
   });
 
   test("a pause between rounds longer than the retry: still one batch a round", async () => {
-    jest.spyOn(CONSENSUS, "BATCH_WAIT_MS", "get").mockReturnValue(3_000);
+    let pause = 500;
+    jest.spyOn(CONSENSUS, "BATCH_WAIT_MS", "get").mockImplementation(() => pause);
     const n = node(IDS);
     const tx = { tx_type: "REGISTER_CONTENT", timestamp: 1767225600000, prev: [], data: { ctid: "tip://content/pause" } };
     tx.tx_id = computeTxId(tx);
     failing = "createBatch";                 // no batch in round 1, so nothing but the pause holds back the next
     n.start();
-    jest.advanceTimersByTime(3_100);
+    jest.advanceTimersByTime(600);
+    pause = 30_000;
     await n.peers(true);
-    jest.advanceTimersByTime(2_000);         // the retry finds them and advances
-    failing = null;
-    jest.advanceTimersByTime(1_500);         // the next retry; the record comes after it, before round 2 begins
-    n.mempool.add(tx);
-    jest.advanceTimersByTime(1_500);
+    for (let t = 0; t < 10_000 && n.narwhal.currentRound() < 2; t += 100) jest.advanceTimersByTime(100);
     expect(n.narwhal.currentRound()).toBe(2);
-    expect(n.batches.has(2)).toBe(true);
+    failing = null;
+    jest.advanceTimersByTime(25_000);        // retries, all inside the pause
+    if (!activation) expect(n.batches.has(2)).toBe(false);   // from it, a batch may leave early and is kept
+    n.mempool.add(tx);
+    jest.advanceTimersByTime(6_000);         // round 2 begins
+    expect(n.batches.get(2)?.size).toBe(1);
     stop(n);
   });
 
