@@ -233,12 +233,14 @@ function createMempool(dag, options = {}) {
    * Remove specific tx_ids from the mempool (memory + disk).
    * Used when txs are committed via a certificate from another node.
    * @param {Array<string>} txIds
+   * @param {(id: string, held: Object) => boolean} [goes]  A waiting tx it says no to stays
    * @returns {number}  Count of removed txs
    */
-  function remove(txIds) {
+  function remove(txIds, goes = null) {
     let removed = 0;
     const toDelete = [];
     for (const id of txIds) {
+      if (goes && _pending.has(id) && !goes(id, _pending.get(id).tx)) continue;
       if (_pending.delete(id)) {
         removed++;
         toDelete.push(id);

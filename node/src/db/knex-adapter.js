@@ -94,8 +94,8 @@ const BIGINT_COLUMN_NAMES = new Set([
 const NOTE_CHARS = 2000;
 const ADVISORY_QUEUE_MAX = 10000;        // writes, and
 const ADVISORY_QUEUE_MAX_ROWS = 250_000; // rows of the writes that wait behind the first
-const FIRST_WRITE_TIMEOUT_MS = 30_000;
 const ADVISORY_WRITE_TIMEOUT_MS = 60_000;
+const LOG_ROWS_MAX = 200;   // rows in one statement: a parameter for each value, and databases limit those
 
 // Every table read into memory at boot (see _hydrate).
 const HYDRATED_TABLES = [
@@ -330,6 +330,9 @@ class KnexAdapter {
     this._advisoryDepth = 0;
     this._advisoryRows = 0;
     this._ffPendingSince = [];
+    this._logPendingSince = [];
+    this._logLastSettledMs = 0;
+    this._logGroup = null;      // writes of the log that have not begun
     this._ffLastSettledMs = nowMs();
     this._parityLastOkMs = 0;
     this._parityMismatchSince = 0;   // first time a still-unresolved mismatch was seen
@@ -367,10 +370,12 @@ class KnexAdapter {
 
   persistenceStats() {
     const now = nowMs();
+    // One queue that goes on must not hide that the other hangs.
+    const logSettledAgeMs = this._logPendingSince.length ? now - Math.max(this._logPendingSince[0], this._logLastSettledMs) : 0;
     return {
-      queue_depth: this._ffPendingSince.length,
-      oldest_pending_ms: this._ffPendingSince.length ? now - this._ffPendingSince[0] : 0,
-      last_settled_age_ms: now - this._ffLastSettledMs,
+      queue_depth: this._ffPendingSince.length + this._logPendingSince.length,
+      oldest_pending_ms: Math.max(0, ...[this._ffPendingSince, this._logPendingSince].filter((q) => q.length > 0).map((q) => now - q[0])),
+      last_settled_age_ms: Math.max(now - this._ffLastSettledMs, logSettledAgeMs),
       parity_last_ok_age_ms: this._parityLastOkMs ? now - this._parityLastOkMs : -1,
     };
   }
@@ -821,24 +826,80 @@ class KnexAdapter {
       });
   }
 
-  // What a node must not forget once it has said it (a vote, its own batch): written on a queue and
-  // a connection of its own, so a long commit does not hold it back. whenStored(fn) runs fn after it.
-  _writeFirst(table, pkCols, row, onConflict) {
-    if (this._odd.misfit(table, row)) {   // odd_rows is written by the state queue only
-      this._ff(() => this._dbInsert(table, pkCols, row, onConflict));
+  // The log of the rounds, in the order things happened: what a node must not forget once it has said it (its votes,
+  // its own batch) and what that builds on (certificates, waiting records). It has a queue and a connection of its own,
+  // so a long commit does not hold it back. It starts with the first vote or batch that asks for it; until then these
+  // rows go through the state queue. The disk is always a state the node was in: a commit waits for the log before it.
+  _logTail() {
+    let tail = this._logChain || Promise.resolve(this._ffChain).catch(() => {});
+    if (this._logBehind && !this._txBuffer) {   // the last of its rows went through the state queue
+      this._logBehind = false;
+      this._logGroup = null;
       const state = this.flushState();
-      this._firstChain = (this._firstChain || Promise.resolve()).then(() => state);
-      return;
+      tail = tail.then(() => state);
     }
-    // The first one goes after what the state queue already holds: it may hold an older value of the same row.
-    this._firstChain = (this._firstChain || Promise.resolve(this._ffChain).catch(() => {}))
-      .then(() => this._dbInsertNow(table, pkCols, row, onConflict, (t) => this.knex(t).timeout(FIRST_WRITE_TIMEOUT_MS)))
-      .catch((err) => this._failStop("write failed", err));
+    return tail;
   }
 
+  // Writes that wait for their turn go together, in one transaction, and new rows of one table in one statement.
+  // Within it only the order of the writes to one table matters.
+  _logWrite(table, write) {
+    this._logPendingSince.push(nowMs());
+    const tail = this._logTail();
+    const waiting = this._logGroup;
+    if (waiting) {
+      waiting.size++;
+      const before = waiting.writes.findLast((w) => w.table === table);
+      if (write.rows && before && before.rows && before.rows.length < LOG_ROWS_MAX) before.rows.push(...write.rows);
+      else waiting.writes.push({ table, ...write });
+      return;
+    }
+    const group = this._logGroup = { size: 1, writes: [{ table, ...write }] };
+    const run = async (db) => {
+      const k = (t) => db(t).timeout(DB_WRITE_STALL_FAIL_STOP_MS);
+      for (const w of group.writes) await (w.run ? w.run(k) : this._dbInsertRows(w.table, w.rows, k));
+    };
+    this._logChain = tail
+      .then(() => {
+        if (this._logGroup === group) this._logGroup = null;
+        return group.writes.length === 1 ? run(this.knex) : this.knex.transaction(run);
+      })
+      .catch((err) => this._failStop("write failed", err))
+      .finally(() => {
+        this._logPendingSince.splice(0, group.size);
+        this._logLastSettledMs = nowMs();
+      });
+  }
+
+  /** New rows, one there already left as it is; in one statement where the database can. */
+  async _dbInsertRows(table, rows, k) {
+    if (!this._noOnConflict) return this._dbInsertNow(table, [], rows, "ignore", k);
+    for (const row of rows) await this._dbInsertNow(table, [], row, "ignore", k);
+  }
+
+  /** A row of the log. `start`: a vote or an own batch from the activation, which the log begins with. */
+  _logInsert(table, pkCols, row, onConflict, start = false) {
+    // odd_rows, transactions and bulk installs belong to the state queue: the log goes on after it.
+    const direct = !this._odd.misfit(table, row) && (start || (this._logChain && !this._txBuffer && !this._bulkInstall));
+    if (direct) return this._logWrite(table, onConflict === "ignore" ? { rows: [row] } : { run: (k) => this._dbInsertNow(table, pkCols, row, onConflict, k) });
+    this._ff(() => this._dbInsert(table, pkCols, row, onConflict));
+    if (this._logChain || start) this._logBehind = true;
+  }
+
+  /** Rows of the log that go, by id: never ahead of the write that made them. */
+  _logDrop(table, col, ids) {
+    if (this._logChain && !this._txBuffer && !this._bulkInstall && !this._odd.has(table)) {
+      return this._logWrite(table, { run: (k) => this._dropByIds(table, col, ids, k) });
+    }
+    const log = this._txBuffer ? null : this._logChain;   // a transaction waits for the log itself
+    this._ffOp(async () => { if (log) await log; return this._dropByIds(table, col, ids); });
+    if (log) this._logBehind = true;
+  }
+
+  /** Runs fn once everything the log holds now is on disk. */
   whenStored(fn) {
-    if (!this._firstChain) return fn();
-    this._firstChain = this._firstChain.then(fn).catch((err) => this.log.error(`KnexAdapter step after a stored write failed: ${err.message}`));
+    if (!this._logChain && !this._logBehind) return fn();
+    this._logChain = this._logTail().then(fn).catch((err) => this.log.error(`KnexAdapter step after a stored write failed: ${err.message}`));
   }
 
   // A lost persistence write means this node rebuilds DIVERGENT state
@@ -947,12 +1008,12 @@ class KnexAdapter {
     if (!this._odd.misfit(table, where)) await this._k(table).where(where).del();
   }
 
-  async _dropByIds(table, col, ids) {
+  async _dropByIds(table, col, ids, k = (t) => this._k(t)) {
     const set = new Set(ids);
     const sql = ids.filter((id) => !this._odd.misfit(table, { [col]: id }));
-    await this._odd.removeWhere((t) => this._k(t), table, (r) => set.has(r[col]));
+    await this._odd.removeWhere(k, table, (r) => set.has(r[col]));
     for (let i = 0; i < sql.length; i += SNAPSHOT_BULK_CHUNK_ROWS) {
-      await this._k(table).whereIn(col, sql.slice(i, i + SNAPSHOT_BULK_CHUNK_ROWS)).del();
+      await k(table).whereIn(col, sql.slice(i, i + SNAPSHOT_BULK_CHUNK_ROWS)).del();
     }
   }
 
@@ -1995,7 +2056,7 @@ class KnexAdapter {
       timestamp: Number(cert.timestamp || 0),
       local_inserted_at: nowMs(),
     };
-    this._ff(() => this._dbInsert("certificates", "hash", row, "ignore"));
+    this._logInsert("certificates", "hash", row, "ignore");
   }
 
   getCertificate(hash) { return this.mirror.getCertificate(hash); }
@@ -2067,10 +2128,10 @@ class KnexAdapter {
   getCommitsInRoundRange(from, to, limit) { return this.mirror.getCommitsInRoundRange(from, to, limit); }
   getLatestConsensusIndex() { return this.mirror.getLatestConsensusIndex(); }
 
-  // `first`: see _writeFirst.
+  // `first`: a value of the log (see _logTail).
   setConsensusMeta(key, value, first = false) {
     this.mirror.setConsensusMeta(key, value);
-    if (first) return this._writeFirst("consensus_meta", "key", { key, value: String(value) }, "merge");
+    if (first) return this._logInsert("consensus_meta", "key", { key, value: String(value) }, "merge", true);
     this._ff(() => this._dbInsert("consensus_meta", "key", { key, value: String(value) }, "merge"));
   }
 
@@ -2082,11 +2143,7 @@ class KnexAdapter {
 
   recordSeenVote(round, author, batchHash, first = false) {
     const isNew = this.mirror.recordSeenVote(round, author, batchHash);
-    if (isNew && first) {
-      this._writeFirst("votes_seen", ["round", "author"], { round, author, batch_hash: batchHash, local_inserted_at: nowMs() }, "ignore");
-    } else if (isNew) {
-      this._ff(() => this._dbInsert("votes_seen", ["round", "author"], { round, author, batch_hash: batchHash, local_inserted_at: nowMs() }, "ignore"));
-    }
+    if (isNew) this._logInsert("votes_seen", ["round", "author"], { round, author, batch_hash: batchHash, local_inserted_at: nowMs() }, "ignore", first);
     return isNew;
   }
 
@@ -2102,12 +2159,12 @@ class KnexAdapter {
 
   saveMempoolTx(tx) {
     this.mirror.saveMempoolTx(tx);
-    this._ff(() => this._dbInsert("mempool", "tx_id", {
+    this._logInsert("mempool", "tx_id", {
       tx_id: tx.tx_id,
       tx_data: JSON.stringify(tx),
       subject_tip_id: subjectTipId(tx) || null,
       received_at: nowMs(),
-    }, "ignore"));
+    }, "ignore");
   }
 
   getMempoolTx(txId) { return this.mirror.getMempoolTx(txId); }
@@ -2116,7 +2173,7 @@ class KnexAdapter {
 
   deleteMempoolTx(txId) {
     this.mirror.deleteMempoolTx(txId);
-    this._ffOp(() => this._dropRow("mempool", { tx_id: txId }));
+    this._logDrop("mempool", "tx_id", [txId]);
   }
 
   pruneSupersededContentTxs() {
@@ -2150,7 +2207,7 @@ class KnexAdapter {
   deleteMempoolTxs(txIds) {
     this.mirror.deleteMempoolTxs(txIds);
     if (txIds.length > 0) {
-      this._ffOp(() => this._dropByIds("mempool", "tx_id", txIds));
+      this._logDrop("mempool", "tx_id", txIds);
     }
   }
 
@@ -2219,8 +2276,10 @@ class KnexAdapter {
     // A synchronous throw above propagates here (buffer discarded, nothing
     // flushed) — all-or-nothing, matching the SQLite path.
     if (buffer.length > 0) {
+      const log = this._logChain;   // what this commit builds on is stored before it
       this._ffPendingSince.push(nowMs());
       this._ffChain = (this._ffChain || Promise.resolve())
+        .then(() => log)
         .then(() => this.knex.transaction(async (trx) => {
           const prevTrx = this._activeTrx;
           this._activeTrx = trx;
@@ -2426,9 +2485,11 @@ class KnexAdapter {
 
   async flushState() {
     this._chainBulkPass();
-    if (this._firstChain) await this._firstChain;
-    if (this._ffChain) {
-      try { await this._ffChain; } catch { /* per-write errors already logged */ }
+    // Both as they are now: a later commit may wait for the log, and the log for this.
+    const log = this._logChain, state = this._ffChain;
+    if (log) await log;
+    if (state) {
+      try { await state; } catch { /* per-write errors already logged */ }
     }
   }
 

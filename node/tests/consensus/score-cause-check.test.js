@@ -553,3 +553,25 @@ describe("commit handler", () => {
     expect(fx.dag.getTx(suB.tx_id)).toBeFalsy();
   });
 });
+
+describe("from the records round a score change is judged on the record it names, not on a copy under its id", () => {
+  const ACT = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND", REC = "TIP_DETERMINISTIC_COMMIT_RECORDS_ROUND";
+  beforeEach(() => { process.env[ACT] = "101"; jest.spyOn(Date, "now").mockReturnValue(CERT + 1000); });
+  afterEach(() => { jest.restoreAllMocks(); delete process.env[ACT]; delete process.env[REC]; });
+
+  test.each([[["wrong", "copy", "verdict"]], [["copy", "wrong", "verdict"]], [["copy", "due", "verdict"]], [["due", "copy", "verdict"]], [["due", "verdict", "copy"]]])("%j", (order) => {
+    const outcome = (names) => {
+      const fx = _fx();
+      const verdict = _adj(fx, { verdict: VERDICT.DISMISSED, author_score_delta: 0, match_count: 2, mismatch_count: 0 });
+      const copy = { ...verdict, data: { ...verdict.data, verdict: VERDICT.UPHELD, author_score_delta: -500 }, signature: "00" };
+      const wrong = _su(fx, { tipId: AUTHOR, delta: -500, reason: `Author penalty: UPHELD on ${CTID}`, related: verdict.tx_id, nodeIndex: 1 });
+      const due = _su(fx, { tipId: AUTHOR, delta: DISPUTE.VINDICATION_BONUS, reason: `Dispute vindication on ${CTID}`, related: verdict.tx_id });
+      const all = { verdict, copy, wrong, due };
+      fx.handler.commitOrderedTxs(names.map((n) => all[n]), 201, { certTimestamp: CERT });
+      return { verdict: !!fx.dag.getTx(verdict.tx_id), wrong: !!fx.dag.getTx(wrong.tx_id), due: !!fx.dag.getTx(due.tx_id) };
+    };
+    const got = outcome(order);
+    expect(got).toEqual({ verdict: true, wrong: false, due: order.includes("due") });
+    expect(got).toEqual(outcome(order.filter((n) => n !== "copy")));
+  });
+});

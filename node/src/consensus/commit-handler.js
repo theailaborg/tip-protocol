@@ -311,6 +311,12 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
     const isGenuine = (tx) => {
       try { return verifyTxId(tx) && _verifyTxSignature(tx); } catch { return false; }
     };
+    // The same answer for a copy a score change names as its cause: only the record itself can be one.
+    const genuineAt = new Map();
+    const isGenuineAt = (i) => {
+      if (!genuineAt.has(i)) genuineAt.set(i, isGenuine(orderedTxs[i]));
+      return genuineAt.get(i);
+    };
     const passOver = (tx, why) => {
       dropped++;
       _metrics.copies_passed_over++;
@@ -324,8 +330,8 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
       : undefined;
 
     // Score-change cause lookups for this batch: accepted siblings, and the
-    // first position of every tx so a cause ordered later can be resolved
-    // once phase 1 is done.
+    // positions of every tx so a cause ordered later can be resolved once
+    // phase 1 is done.
     const validatedIds = new Set();
     let orderIndex = null;
     const scoreCtx = {
@@ -338,9 +344,13 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         if (validatedIds.has(id)) return { tx: validated.find(t => t.tx_id === id), state: "accepted" };
         if (!orderIndex) {
           orderIndex = new Map();
-          orderedTxs.forEach((t, i) => { if (t && t.tx_id && !orderIndex.has(t.tx_id)) orderIndex.set(t.tx_id, i); });
+          orderedTxs.forEach((t, i) => {
+            if (!t || !t.tx_id) return;
+            if (!orderIndex.has(t.tx_id)) orderIndex.set(t.tx_id, [i]);
+            else if (recordsBound) orderIndex.get(t.tx_id).push(i);
+          });
         }
-        const at = orderIndex.get(id);
+        const at = (orderIndex.get(id) || []).find((i) => !recordsBound || isGenuineAt(i));
         if (at !== undefined && at > scoreCtx.position) return { tx: orderedTxs[at], state: "later" };
         // Earlier in this batch but not accepted: refused, unless it was held
         // as an in-batch duplicate that may still commit later.

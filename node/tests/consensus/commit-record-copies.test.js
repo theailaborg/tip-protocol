@@ -95,3 +95,52 @@ test("it starts at the records round", () => {
     expect(n.dag.getTxRejection(tx.tx_id)).toBeTruthy();   // as released
   } finally { delete process.env[det.RECORDS_ENV]; }
 });
+
+test("what a node had verified before, and restarts between anchors, make no difference", () => {
+  const { createVerifiedMarks } = require(path.join(SRC, "consensus", "verified-marks"));
+  const { rng } = require("../helpers/det-scenarios");
+  const REC = "TIP_DETERMINISTIC_COMMIT_RECORDS_ROUND";
+  const recBefore = process.env[REC];
+  const ids = [1, 2, 3].map((i) => `tip://node/aaaaaaaaaaaaaaa${i}`);
+  const keys = [kp, stranger, generateMLDSAKeypair()];
+  let passed = 0;
+  try {
+    for (let seed = 1; seed <= 40; seed++) {
+      process.env[REC] = seed % 2 ? "101" : "107";
+      const r = rng(seed);
+      const pick = (list) => list[Math.floor(r() * list.length)];
+      const make = (marked) => {
+        const dag = initDAG({ dbPath: ":memory:" });
+        ids.forEach((id, i) => dag.saveNode({ node_id: id, name: id, public_key: keys[i].publicKey, status: "active", registered_at: 1_767_225_600_000 }));
+        const n = { dag };
+        n.start = () => {
+          n.marks = marked ? createVerifiedMarks({ dag, cap: 100 }) : null;
+          n.handler = createCommitHandler({ dag, mempool: createMempool({ dag }), scoring: initScoring(dag), config: { nodeId: ids[0] },
+            isLocallyVerified: marked ? (_id, tx, round) => n.marks.consume(tx, round) : undefined });
+        };
+        n.start();
+        return n;
+      };
+      const A = make(true), B = make(false);
+      const pool = Array.from({ length: 5 }, (_, k) => {
+        const i = Math.floor(r() * 3);
+        const body = { tx_type: TX_TYPES.NODE_ENDPOINT_UPDATED, timestamp: T + (r() < 0.2 ? 90_000 : k), prev: [], data: { node_id: ids[i], api_endpoint: `https://n${k}.example.com` } };
+        body.tx_id = computeTxId(body);
+        const tx = signTransaction(body, keys[i].privateKey);
+        if (r() < 0.7) A.marks.mark(tx.tx_id, A.marks.resolve(tx).inputs);
+        return tx;
+      });
+      const variant = (tx) => pick([(t) => t, (t) => t, (t) => ({ ...t, signature: pick(pool).signature }), (t) => ({ ...t, data: pick(pool).data }),
+        (t) => ({ ...pick(pool), tx_id: t.tx_id }), (t) => ({ ...t, timestamp: t.timestamp + 1 }), (t) => ({ ...t, prev: ["zz"] }), (t) => ({ ...t, tx_type: "SCORE_UPDATE" })])(tx);
+      for (let round = 101; round <= 111; round += 2) {
+        const txs = Array.from({ length: Math.floor(r() * 7) }, () => variant(pick(pool)));
+        if (r() < 0.3) A.start();
+        for (const n of [A, B]) n.handler.commitOrderedTxs(JSON.parse(JSON.stringify(txs)), round, { certTimestamp: T + round * 700 });
+      }
+      passed += B.handler.metrics().copies_passed_over;
+      const view = (n) => [n.dag.stateRoot(), pool.map((t) => [n.dag.getTx(t.tx_id) || null, n.dag.getTxRejection(t.tx_id)?.reason_detail || null])];
+      expect({ seed, view: view(A) }).toEqual({ seed, view: view(B) });
+    }
+  } finally { if (recBefore === undefined) delete process.env[REC]; else process.env[REC] = recBefore; }
+  expect(passed).toBeGreaterThan(20);
+});
