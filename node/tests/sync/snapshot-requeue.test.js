@@ -157,11 +157,13 @@ describe("a record of this node that a snapshot repair removed", () => {
     const fx = buildCommittedDag({ committeeSize: 2, seedTxs: 3 });
     const tx = revocation("real-install");
     const n = node({ txs: [tx], on: "sqlite" });
+    const due = [], write = n.dag.setConsensusMeta;
+    n.dag.setConsensusMeta = (k, v, ...rest) => { if (k === "narwhal_replay_due") due.push(v); return write(k, v, ...rest); };
     n.narwhal.enterSyncMode();
     await attemptInstall(fx.sourceDag, n.dag, { chunkSize: 4096, destOptions: { narwhal: n.narwhal } });
     expect(n.dag.getTx(tx.tx_id)).toBeNull();
     expect(n.narwhal.joinState()).toBe("catching_up");
-    expect(n.dag.getConsensusMeta("narwhal_replay_due")).toBe("");   // set by the install, cleared once it looked
+    expect(due).toEqual(["1", ""]);                 // set before the install's first row, cleared once this node looked
     n.narwhal.exitSyncMode(60);
     n.narwhal._checkSealedAwaiting();
     expect(n.mempool.has(tx.tx_id)).toBe(true);
@@ -309,6 +311,16 @@ describe("a record of this node that a snapshot repair removed", () => {
       repair(n, txs.map((t) => t.tx_id));
       expect(n.narwhal.stats().sealedAwaitingCommit).toBe(0);
       expect(JSON.parse(n.dag.getConsensusMeta("narwhal_replay"))).toEqual([]);
+      n.narwhal.stop();
+    });
+
+    test("a second install after a held record's certificate was dropped: it still goes back, in its turn", () => {
+      const { txs, n } = setup();
+      repair(n);
+      const stored = n.dag.getCertificateByAuthorRound;
+      n.dag.getCertificateByAuthorRound = (a, r) => (r === 15 ? null : stored(a, r));
+      repair(n);
+      for (const t of txs) { expect(n.mempool.has(t.tx_id)).toBe(true); n.dag.addTx(t); n.mempool.remove([t.tx_id]); next(n); }
       n.narwhal.stop();
     });
 
