@@ -16,10 +16,53 @@ const { nowMs } = require("../../../shared/time");
 
 const { shake256, mldsaSign, mldsaVerify, computeTxId } = require("../../../shared/crypto");
 const { getLogger } = require("../logger");
+const { bindingActiveAtRound } = require("./deterministic-commit");
 
 const log = getLogger("tip.certificate");
 
 // ─── Batch ───────────────────────────────────────────────────────────────────
+
+/**
+ * From the deterministic-commit activation round R* (judged on the batch's
+ * round) a batch carries the parent certificates its certificate will name,
+ * and its hash covers them. An ack signs the batch hash, so one quorum of
+ * acks validates exactly one parent set, and an acker that signs one batch
+ * per (round, author) (votes_seen) can never help build two certificates
+ * with different parents for one (round, author). Before R* nothing changes:
+ * the hash input and the batch object are byte for byte main's.
+ *
+ * "R*" in this file is the binding round (deterministic-commit.js
+ * bindingRound): R* itself unless TIP_DETERMINISTIC_COMMIT_BINDING_ROUND
+ * sets a later one.
+ */
+function parentsBoundAt(round) {
+  return bindingActiveAtRound(round);
+}
+
+function _txIdsOf(txs) {
+  return (txs || []).filter(t => t && t.tx_id).map(t => t.tx_id).sort().join(",");
+}
+
+/** Digest of a parent set: order-free, duplicates kept (they are refused elsewhere). */
+function parentsDigest(parentHashes) {
+  return shake256(`parents:${[...(parentHashes || [])].sort().join(",")}`);
+}
+
+/**
+ * The batch hash. Unbound (before R*): `batch:${round}:${author}:${txIds}`.
+ * Bound (from R*): `batchp:${round}:${author}:${txIds}:${parentsDigest}:${createdAt}`;
+ * the distinct prefix keeps the two inputs apart.
+ */
+function batchHashOf(round, authorNodeId, txs, parentHashes, bound = parentsBoundAt(round), createdAt) {
+  if (!bound) return shake256(`batch:${round}:${authorNodeId}:${_txIdsOf(txs)}`);
+  return shake256(`batchp:${round}:${authorNodeId}:${_txIdsOf(txs)}:${parentsDigest(parentHashes)}:${createdAt}`);
+}
+
+// From R* a certificate is named by its batch alone, whose hash covers the parents and the
+// time: any quorum of acks proves the same certificate, never a second one.
+function certHashOf(round, authorNodeId, batchHash) {
+  return shake256(`certb:${round}:${authorNodeId}:${batchHash}`);
+}
 
 /**
  * Create a batch from pending txs for the current round.
@@ -27,9 +70,13 @@ const log = getLogger("tip.certificate");
  * @param {string} authorNodeId    This node's registered ID
  * @param {Array}  txs             Transactions from the mempool
  * @param {string} privateKey      Node's ML-DSA-65 private key (hex)
- * @returns {{ round, author_node_id, txs, hash, signature }}
+ * @param {string[]} [parentHashes]  From R*: the parents its certificate will
+ *   name (required then, ignored before)
+ * @param {number} [createdAt]  From R*: the batch's time (integer ms), which
+ *   becomes its certificate's time
+ * @returns {{ round, author_node_id, txs, hash, signature, parent_hashes?, created_at? }}
  */
-function createBatch(round, authorNodeId, txs, privateKey) {
+function createBatch(round, authorNodeId, txs, privateKey, parentHashes, createdAt = nowMs()) {
   const batch = {
     round,
     author_node_id: authorNodeId,
@@ -38,9 +85,20 @@ function createBatch(round, authorNodeId, txs, privateKey) {
     signature: null,
   };
 
-  // Hash: SHAKE-256(round + author + sorted tx_ids)
-  const txIds = txs.filter(t => t && t.tx_id).map(t => t.tx_id).sort().join(",");
-  batch.hash = shake256(`batch:${round}:${authorNodeId}:${txIds}`);
+  if (parentsBoundAt(round)) {
+    if (!Array.isArray(parentHashes)) {
+      throw new Error(`createBatch: round ${round} is at or past the activation, the batch must carry its parents`);
+    }
+    if (!Number.isSafeInteger(createdAt) || createdAt <= 0) {
+      throw new Error(`createBatch: round ${round} batch time must be a positive integer ms, got ${createdAt}`);
+    }
+    batch.parent_hashes = [...parentHashes].sort();
+    batch.created_at = createdAt;
+    batch.hash = batchHashOf(round, authorNodeId, txs, batch.parent_hashes, true, createdAt);
+  } else {
+    // Hash: SHAKE-256(round + author + sorted tx_ids)
+    batch.hash = batchHashOf(round, authorNodeId, txs, null, false);
+  }
 
   // Sign the hash with node's private key
   batch.signature = mldsaSign(batch.hash, privateKey);
@@ -52,21 +110,14 @@ function createBatch(round, authorNodeId, txs, privateKey) {
  * Verify a batch's integrity and signature.
  * @param {Object} batch       The batch to verify
  * @param {string} publicKey   Author node's ML-DSA-65 public key from registry
+ * @param {Object} [opts]
+ * @param {string[]} [opts.parentHashes]  From R*: the parent set the hash must
+ *   cover (a certificate's parent_hashes); default the batch's own.
  * @returns {{ valid: boolean, error?: string }}
  */
-function verifyBatch(batch, publicKey) {
-  if (!batch || !batch.hash || !batch.signature) {
-    return { valid: false, error: "Batch missing hash or signature" };
-  }
-
-  // Recompute hash
-  const txIds = (batch.txs || []).filter(t => t && t.tx_id).map(t => t.tx_id).sort().join(",");
-  const expectedHash = shake256(`batch:${batch.round}:${batch.author_node_id}:${txIds}`);
-
-  if (expectedHash !== batch.hash) {
-    log.warn(`Batch hash mismatch debug — expected: ${expectedHash.slice(0, 16)}, got: ${batch.hash.slice(0, 16)}, input: "batch:${batch.round}:${batch.author_node_id}:${txIds}"`);
-    return { valid: false, error: "Batch hash mismatch" };
-  }
+function verifyBatch(batch, publicKey, opts = {}) {
+  const h = _verifyBatchHash(batch, opts);
+  if (!h.valid) return h;
 
   // Verify signature
   if (!mldsaVerify(batch.hash, batch.signature, publicKey)) {
@@ -76,12 +127,24 @@ function verifyBatch(batch, publicKey) {
   return { valid: true };
 }
 
-function _verifyBatchHash(batch) {
+function _verifyBatchHash(batch, { parentHashes, bound, createdAt } = {}) {
   if (!batch || !batch.hash || !batch.signature) {
     return { valid: false, error: "Batch missing hash or signature" };
   }
-  const txIds = (batch.txs || []).filter(t => t && t.tx_id).map(t => t.tx_id).sort().join(",");
-  if (shake256(`batch:${batch.round}:${batch.author_node_id}:${txIds}`) !== batch.hash) {
+  const isBound = bound !== undefined ? bound === true : parentsBoundAt(batch.round);
+  let expectedHash;
+  if (isBound) {
+    // An empty list does not travel (protobuf): absent means none.
+    const parents = parentHashes !== undefined ? parentHashes : (batch.parent_hashes || []);
+    if (!Array.isArray(parents)) return { valid: false, error: "Batch parents are not a list" };
+    const t = createdAt !== undefined ? createdAt : batch.created_at;
+    if (!Number.isSafeInteger(t) || t <= 0) return { valid: false, error: "Batch time must be a positive integer ms" };
+    expectedHash = batchHashOf(batch.round, batch.author_node_id, batch.txs, parents, true, t);
+  } else {
+    expectedHash = batchHashOf(batch.round, batch.author_node_id, batch.txs, null, false);
+  }
+  if (expectedHash !== batch.hash) {
+    log.warn(`Batch hash mismatch debug: expected: ${expectedHash.slice(0, 16)}, got: ${String(batch.hash).slice(0, 16)}, round ${batch.round}, author ${batch.author_node_id}${isBound ? ", parents bound" : ""}`);
     return { valid: false, error: "Batch hash mismatch" };
   }
   return { valid: true };
@@ -187,6 +250,28 @@ function computeMedianTimestamp(values) {
  * @returns {Object} Certificate
  */
 function createCertificate(round, authorNodeId, batch, acknowledgments, parentHashes, privateKey) {
+  // From R* the certificate names exactly the parents and the time its batch hash
+  // covers: the acks signed those and no others.
+  if (parentsBoundAt(round)) {
+    if (batchHashOf(round, authorNodeId, batch.txs, parentHashes, true, batch.created_at) !== batch.hash) {
+      throw new Error(`createCertificate: round ${round} parents or time differ from the ones the batch signed`);
+    }
+    // The certificate carries the parents and the time once; its batch travels
+    // without them, the same object on the author and on every receiver.
+    const { parent_hashes: _bound, created_at: createdAt, ...bare } = batch;
+    const cert = {
+      round,
+      author_node_id: authorNodeId,
+      batch: bare,
+      acknowledgments,
+      parent_hashes: parentHashes,
+      timestamp: createdAt,
+      hash: certHashOf(round, authorNodeId, bare.hash),
+      signature: null,
+    };
+    cert.signature = mldsaSign(cert.hash, privateKey);
+    return cert;
+  }
   // BFT Time — `cert.timestamp` is the median of acker wall-clocks at sign
   // time. Pure deterministic compute from the acks themselves, so any
   // receiver can recompute and verify it. No bump for monotonicity here —
@@ -226,9 +311,11 @@ function createCertificate(round, authorNodeId, batch, acknowledgments, parentHa
  * @param {boolean}  [opts.batchVerified]  The batch signature was already
  *   checked by this node on arrival; recompute the batch hash but skip the
  *   second signature check.
+ * @param {string[]} [opts.committee]  The committee of the certificate's
+ *   round: every acker must be in it (set from the binding round).
  * @returns {{ valid: boolean, error?: string }}
  */
-function verifyCertificate(cert, getNodeKey, quorum, { batchVerified = false } = {}) {
+function verifyCertificate(cert, getNodeKey, quorum, { batchVerified = false, parentsBound, committee } = {}) {
   if (!cert || !cert.hash || !cert.signature || !cert.batch) {
     return { valid: false, error: "Certificate missing required fields" };
   }
@@ -236,18 +323,25 @@ function verifyCertificate(cert, getNodeKey, quorum, { batchVerified = false } =
     return { valid: false, error: `Certificate timestamp must be a positive integer ms, got ${cert.timestamp}` };
   }
 
-  // Verify certificate hash (includes timestamp — tampering with the
-  // timestamp invalidates the hash and gets caught here before any
-  // downstream code trusts it).
-  const sortedParents = [...(cert.parent_hashes || [])].sort().join(",");
-  const sortedAckers = (cert.acknowledgments || []).map(a => a.acker_node_id).sort().join(",");
-  const expectedHash = shake256(
-    `cert:${cert.round}:${cert.author_node_id}:${cert.batch.hash}:${sortedParents}:${sortedAckers}:${cert.timestamp}`
-  );
-  if (expectedHash !== cert.hash) {
-    log.warn(`Cert hash mismatch debug — expected: ${expectedHash.slice(0, 16)}, got: ${cert.hash.slice(0, 16)}`);
-    log.warn(`  input: "cert:${cert.round}:${cert.author_node_id}:${cert.batch?.hash}:${sortedParents}:${sortedAckers}:${cert.timestamp}"`);
-    return { valid: false, error: "Certificate hash mismatch" };
+  const bound = parentsBound !== undefined ? parentsBound === true : parentsBoundAt(cert.round);
+  if (bound) {
+    if (certHashOf(cert.round, cert.author_node_id, cert.batch.hash) !== cert.hash) {
+      return { valid: false, error: "Certificate hash mismatch" };
+    }
+  } else {
+    // Verify certificate hash (includes timestamp: tampering with the
+    // timestamp invalidates the hash and gets caught here before any
+    // downstream code trusts it).
+    const sortedParents = [...(cert.parent_hashes || [])].sort().join(",");
+    const sortedAckers = (cert.acknowledgments || []).map(a => a.acker_node_id).sort().join(",");
+    const expectedHash = shake256(
+      `cert:${cert.round}:${cert.author_node_id}:${cert.batch.hash}:${sortedParents}:${sortedAckers}:${cert.timestamp}`
+    );
+    if (expectedHash !== cert.hash) {
+      log.warn(`Cert hash mismatch debug: expected ${expectedHash.slice(0, 16)}, got ${cert.hash.slice(0, 16)}`);
+      log.warn(`  input: "cert:${cert.round}:${cert.author_node_id}:${cert.batch?.hash}:${sortedParents}:${sortedAckers}:${cert.timestamp}"`);
+      return { valid: false, error: "Certificate hash mismatch" };
+    }
   }
 
   // Verify author signature
@@ -259,9 +353,25 @@ function verifyCertificate(cert, getNodeKey, quorum, { batchVerified = false } =
     return { valid: false, error: "Certificate signature invalid" };
   }
 
+  // From R* the batch hash covers the parent set and the time, recomputed here
+  // from the certificate's own parent_hashes and timestamp: a certificate whose
+  // parents or time differ from the ones its acks signed fails the batch hash.
+  // The round and author of the batch must be the certificate's (the bound
+  // rule is judged on them). Before R* the batch hash is main's whatever round
+  // the batch claims.
+  let hashOpts = { bound: false };
+  if (bound) {
+    if (cert.batch.round !== cert.round || cert.batch.author_node_id !== cert.author_node_id) {
+      return { valid: false, error: "Batch round or author differs from the certificate's" };
+    }
+    const ph = cert.parent_hashes || [];
+    if (new Set(ph).size !== ph.length) return { valid: false, error: "Certificate names a parent twice" };
+    hashOpts = { parentHashes: ph, bound: true, createdAt: cert.timestamp };
+  }
+
   // Verify batch (signature skipped only when this node already checked this
   // exact batch on arrival; the hash is always recomputed).
-  const batchResult = batchVerified ? _verifyBatchHash(cert.batch) : verifyBatch(cert.batch, authorKey);
+  const batchResult = batchVerified ? _verifyBatchHash(cert.batch, hashOpts) : verifyBatch(cert.batch, authorKey, hashOpts);
   if (!batchResult.valid) {
     return { valid: false, error: `Batch invalid: ${batchResult.error}` };
   }
@@ -272,12 +382,18 @@ function verifyCertificate(cert, getNodeKey, quorum, { batchVerified = false } =
     return { valid: false, error: `Insufficient acks: ${acks.length} < ${quorum}` };
   }
 
+  // Sealing already keeps only committee acks; counting an outsider's would let two
+  // certificates for one round and author each reach a quorum from disjoint signers.
+  const members = Array.isArray(committee) ? new Set(committee) : null;
   const seenAckers = new Set();
   for (const ack of acks) {
     if (seenAckers.has(ack.acker_node_id)) {
       return { valid: false, error: `Duplicate ack from ${ack.acker_node_id}` };
     }
     seenAckers.add(ack.acker_node_id);
+    if (members && !members.has(ack.acker_node_id)) {
+      return { valid: false, error: `Acker ${ack.acker_node_id} is not in the round ${cert.round} committee` };
+    }
 
     const ackerKey = getNodeKey(ack.acker_node_id);
     if (!ackerKey) {
@@ -298,7 +414,7 @@ function verifyCertificate(cert, getNodeKey, quorum, { batchVerified = false } =
   // cryptographically bound to each acker's signature (via the ack hash
   // payload). One byzantine acker is tolerated (median rejects outliers);
   // f byzantine ackers cannot move the median past the honest middle.
-  const expectedTimestamp = computeMedianTimestamp(acks.map(a => a.signed_at));
+  const expectedTimestamp = bound ? cert.timestamp : computeMedianTimestamp(acks.map(a => a.signed_at));
   if (cert.timestamp !== expectedTimestamp) {
     return {
       valid: false,
@@ -352,6 +468,10 @@ function bftHaltThreshold(committeeSize) {
 }
 
 module.exports = {
+  parentsBoundAt,
+  parentsDigest,
+  batchHashOf,
+  certHashOf,
   createBatch,
   verifyBatch,
   createBatchAck,

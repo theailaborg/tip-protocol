@@ -23,7 +23,10 @@ function _run(msg) {
     if (msg.type === "verifyCert") {
       const map = msg.pubkeyMap || {};
       const getKey = (id) => map[id] || null;
-      const result = verifyCertificate(msg.cert, getKey, msg.quorum, { batchVerified: msg.batchVerified === true });
+      const opts = { batchVerified: msg.batchVerified === true };
+      if (msg.parentsBound !== undefined) opts.parentsBound = msg.parentsBound === true;
+      if (Array.isArray(msg.committee)) opts.committee = msg.committee;
+      const result = verifyCertificate(msg.cert, getKey, msg.quorum, opts);
       parentPort.postMessage({ id: msg.id, result });
       return;
     }

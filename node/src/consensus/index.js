@@ -24,6 +24,7 @@ const { createRotationCoordinator } = require("./rotation-coordinator");
 const { createCommitHandler } = require("./commit-handler");
 const { createSyncHandler } = require("../sync/sync-handler");
 const { createCertGate } = require("./cert-gate");
+const { parentQuorumRefusal } = require("./parent-quorum");
 const { createBackfill } = require("./backfill");
 const { createCryptoPool } = require("../lib/crypto-pool");
 const { collectTxSignatureInputs } = require("../schemas/_common");
@@ -206,6 +207,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
     preVerifyTxs: (txs) => _preVerifyIncomingTxs(txs),
     onCertSyncRequest: (peerId, fromRound) => { if (snapshotHandlerForRetention) snapshotHandlerForRetention.advanceCertPin(peerId, fromRound); },
     verifyCert: (cert) => certGate.verify(cert),
+    admitCert: (cert) => _admitCert(cert),
   });
 
   // ── Create snapshot handler (§14 state-snapshot fast-sync) ─────────────────
@@ -248,8 +250,8 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
     // use it as the canonical wall-clock for derived state, audit logs,
     // and post-round verdict triggers (Commit 3). Threaded through `opts`
     // so additional flags can be added without breaking call sites.
-    onOrderedTxs: (orderedTxs, round, certTimestamp) => {
-      const result = commitHandler.commitOrderedTxs(orderedTxs, round, { certTimestamp });
+    onOrderedTxs: (orderedTxs, round, certTimestamp, opts = {}) => {
+      const result = commitHandler.commitOrderedTxs(orderedTxs, round, { certTimestamp, voidRotations: opts.voidRotations });
       log.info(`Bullshark round ${round}: ${result.committed} committed, ${result.dropped} dropped`);
       // #73: surface accept/drop counts so bullshark can gate `saveCommit`
       // on actual state-change presence — a rotation-only round where the
@@ -316,6 +318,12 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
     getCommittee,
     getNodeKey: (nId) => getNodeKey(dag, nId),
     cryptoPool,
+  });
+  // The parent-quorum rule gossip applies (narwhal), applied on the pulled
+  // paths too, from the deterministic-commit activation round.
+  const _admitCert = (cert) => parentQuorumRefusal(cert, {
+    getCertificate: (h) => dag.getCertificate(h),
+    committeeAt: getCommittee,
   });
 
   // Pre-verify gossip-batch txs on the pool at arrival (a round before commit),
@@ -387,16 +395,17 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
   const snapshotHandler = createSnapshotHandler({
     dag, network, isAuthorizedPeer, bullshark, narwhal,
     verifyCert: (cert) => certGate.verify(cert),
+    admitCert: (cert) => _admitCert(cert),
     // Called synchronously inside snapshot-handler, right after narwhal.markSnapshotInstalled,
     // so alignToSnapshot + resetBftTimeFloor fire before any anti-entropy tick can
     // re-detect a stale deferred commit or BFT-time violation (SI-2 / CI-1). The boundary is
     // max(peerCommittedRound, snapshotRound): the frontier moves to it, down as well as up.
-    onSnapshotInstalled: (boundaryRound, consensusIndex) => {
+    onSnapshotInstalled: (boundaryRound, consensusIndex, lastAnchorTs) => {
       if (bullshark) {
         // Exact, not only forward: commits made past the snapshot must be redone, and new ones
         // numbered from the network's anchor count (a lower local count collides on UNIQUE(consensus_index)).
         if (typeof bullshark.alignToSnapshot === "function") {
-          bullshark.alignToSnapshot(boundaryRound || 0, consensusIndex || 0);
+          bullshark.alignToSnapshot(boundaryRound || 0, consensusIndex || 0, lastAnchorTs || 0);
         } else if (typeof bullshark.cancelPendingCommit === "function") {
           bullshark.cancelPendingCommit(boundaryRound || 0);
         }

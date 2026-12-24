@@ -63,6 +63,19 @@ async function main() {
   verifyGenesisVPSignature();
   const config = loadConfig();
 
+  // The deterministic-commit rounds must be usable: a mistyped activation would read as off, and
+  // a binding round read as the activation would judge stored certificates by the bound hash.
+  {
+    const dc = require("./consensus/deterministic-commit");
+    const activationProblem = dc.checkActivationConfig();
+    if (activationProblem) throw new Error(`Deterministic commit: ${activationProblem}`);
+    const bindingProblem = dc.checkBindingConfig();
+    if (bindingProblem) throw new Error(`Deterministic commit: ${bindingProblem}`);
+    if (dc.bindingRound() !== dc.activationRound()) {
+      log.notice(`Deterministic commit: activation round ${dc.activationRound()}, parents bound from round ${dc.bindingRound()}`);
+    }
+  }
+
   // Load or generate node signing keypair
   if (config.nodePrivateKey && config.nodePublicKey) {
     log.info("Node signing keys loaded from environment");

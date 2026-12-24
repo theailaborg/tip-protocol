@@ -31,6 +31,11 @@
 
 "use strict";
 
+// Lazy: consensus modules load after the validators in some entry points.
+function _detActiveAtRound(r) { return require("../consensus/deterministic-commit").activeAtRound(r); }
+function _detActivationRound() { return require("../consensus/deterministic-commit").activationRound(); }
+function _rotationLead() { return require("../../../shared/protocol-constants").CONSENSUS.ROTATION_ACTIVATION_LEAD_ROUNDS; }
+
 const {
   TX_TYPES, ORIGIN, CONTENT_STATUS, DISPUTE_REASON, PRESCAN_TIERS, PRESCAN_REVIEW_STATES,
   TIP_ID_TYPES, ADJUDICATION_PERSONAL_ONLY_ACTIVATION_MS, EMAIL_PRIVATE_ACTIVATION_MS, EMAIL_SEALS_REQUIRED_ACTIVATION_MS,
@@ -857,6 +862,13 @@ function canCommitteeRotation(dag, { rotation_number, effective_round, new_commi
   if (latest && effective_round <= latest.effective_round) {
     return fail(409, `effective_round ${effective_round} not > prev rotation's ${latest.effective_round}`);
   }
+  // No rotation takes effect around the deterministic-commit activation R*: one proposed in the
+  // 2 x LEAD rounds before it could commit under either rule. Judged on the record alone.
+  const detActivation = _detActivationRound();
+  if (Number.isSafeInteger(detActivation) && detActivation < Number.MAX_SAFE_INTEGER
+    && effective_round >= detActivation - _rotationLead() && effective_round < detActivation + 2 * _rotationLead()) {
+    return fail(409, `effective_round ${effective_round} falls in the rotation hold around the deterministic-commit activation round ${detActivation}`);
+  }
   // Future-activation gate: a rotation must commit BEFORE its activation
   // round so every node applies it to committee_history ahead of time. A
   // late commit is rejected identically everywhere (commitRound is the
@@ -864,6 +876,14 @@ function canCommitteeRotation(dag, { rotation_number, effective_round, new_commi
   // fresh activation; a committee can never flip retroactively.
   if (typeof commitRound === "number" && commitRound > 0 && effective_round <= commitRound) {
     return fail(409, `effective_round ${effective_round} not beyond commit round ${commitRound}`);
+  }
+  // From the deterministic-commit activation a rotation must take effect at
+  // least ROTATION_ACTIVATION_LEAD_ROUNDS after the anchor that commits it, so
+  // a node deciding a wave has always applied the rotation in force there
+  // (the decider waits until it has applied anchors that far back).
+  if (typeof commitRound === "number" && commitRound > 0 && _detActiveAtRound(commitRound)
+    && effective_round < commitRound + _rotationLead()) {
+    return fail(409, `effective_round ${effective_round} is less than ${_rotationLead()} rounds after commit round ${commitRound}`);
   }
 
   // Cryptographic — ≥ 2f+1 sigs from PREVIOUS committee endorsing the
@@ -874,9 +894,19 @@ function canCommitteeRotation(dag, { rotation_number, effective_round, new_commi
     return ok();
   }
 
+  return _rotationSignatures(dag, { rotation_number, effective_round, new_committee, payload_hash, cosignatures },
+    { shake256, canonicalJson, mldsaVerify }).result;
+}
+
+/**
+ * The signature part of canCommitteeRotation, on its own: state "signed" (a correct payload hash and
+ * a quorum of valid signatures from the stored previous committee), "unknown" (the previous rotation
+ * is not stored here) or "unsigned" (it can never take effect). Independent of the commit round.
+ */
+function _rotationSignatures(dag, { rotation_number, effective_round, new_committee, payload_hash, cosignatures }, { shake256, canonicalJson, mldsaVerify }) {
   const prev = dag.getCommitteeRotation(rotation_number - 1);
   if (!prev || !Array.isArray(prev.committee) || prev.committee.length === 0) {
-    return fail(409, `previous rotation ${rotation_number - 1} not found or empty`);
+    return { state: "unknown", result: fail(409, `previous rotation ${rotation_number - 1} not found or empty`) };
   }
 
   // Recompute payload_hash from the canonical claim — catches tampering
@@ -885,11 +915,11 @@ function canCommitteeRotation(dag, { rotation_number, effective_round, new_commi
     rotation_number, effective_round, committee: new_committee,
   }));
   if (payload_hash !== expectedHash) {
-    return fail(400, "payload_hash does not match canonical(rotation_number, effective_round, new_committee)");
+    return { state: "unsigned", result: fail(400, "payload_hash does not match canonical(rotation_number, effective_round, new_committee)") };
   }
 
   if (!Array.isArray(cosignatures) || cosignatures.length === 0) {
-    return fail(400, "cosignatures must be a non-empty array");
+    return { state: "unsigned", result: fail(400, "cosignatures must be a non-empty array") };
   }
 
   // Pubkey lookup from previous rotation's committee — NOT from peer-
@@ -924,9 +954,20 @@ function canCommitteeRotation(dag, { rotation_number, effective_round, new_commi
   const prevSize = prev.committee.length;
   const quorum = computeQuorum(prevSize);
   if (validSigs < quorum) {
-    return fail(403, `insufficient sigs: ${validSigs}/${prevSize} from previous committee, need ${quorum}`);
+    return { state: "unsigned", result: fail(403, `insufficient sigs: ${validSigs}/${prevSize} from previous committee, need ${quorum}`) };
   }
-  return ok();
+  return { state: "signed", result: ok() };
+}
+
+/** Whether a COMMITTEE_ROTATION record can ever take effect: "signed", "unsigned" or "unknown". */
+function rotationSignatureState(dag, data, crypto) {
+  const d = data || {};
+  if (!Number.isInteger(d.rotation_number) || d.rotation_number < 1 || !Array.isArray(d.new_committee)) return "unsigned";
+  try {
+    return _rotationSignatures(dag, d, crypto).state;
+  } catch {
+    return "unknown";
+  }
 }
 
 module.exports = {
@@ -956,4 +997,5 @@ module.exports = {
   canRevoke,
   canBindDomain,
   canCommitteeRotation,
+  rotationSignatureState,
 };

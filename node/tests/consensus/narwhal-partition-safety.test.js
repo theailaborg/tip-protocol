@@ -56,6 +56,15 @@ const PEER_B_ID = "tip://node/peerB";
 const PEER_C_ID = "tip://node/peerC";
 const PEER_D_ID = "tip://node/peerD";
 
+function _seedRoundWithParents(dag, nodeId, round, parentAuthors) {
+  dag.saveCertificate({
+    hash: shake256(`seed-cert-${nodeId}-${round}`), round, author_node_id: nodeId,
+    signature: "00",
+    batch: { txs: [], hash: shake256(`seed-batch-${nodeId}-${round}`) },
+    parent_hashes: parentAuthors.map((a) => shake256(`seed-cert-${a}-${round - 1}`)), acknowledgments: [],
+  });
+}
+
 function _seedProvenCertHistory(dag, nodeId, fromRound, toRound) {
   for (let r = fromRound; r <= toRound; r++) {
     const certHash = shake256(`seed-cert-${nodeId}-${r}`);
@@ -177,6 +186,9 @@ describe("narwhal — 4-node partition halts both halves (no split-brain)", () =
     // self's cert seals because acks (3) ≥ quorum (3). Confirms the prior
     // test's "no advance" outcome is from missing acks, not a harness bug.
     const fx = build4NodeNarwhal({ currentRound: 1000 });
+    // Round 999's certs, as any node that reached round 1000 holds them (seal needs a parent quorum).
+    // Each names parents at 998, as real certificates do (998 itself not stored, as below a snapshot cut).
+    for (const id of [SELF_ID, PEER_B_ID, PEER_C_ID, PEER_D_ID]) _seedRoundWithParents(fx.dag, id, 999, [SELF_ID, PEER_B_ID, PEER_C_ID, PEER_D_ID]);
 
     fx.narwhal.start();
     fx.narwhal.exitSyncMode(999);

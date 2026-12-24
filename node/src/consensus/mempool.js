@@ -147,6 +147,9 @@ function createMempool(dag, options = {}) {
    * Drain up to `limit` txs from the mempool for certificate creation.
    * Removes drained txs from memory and disk. Evicts stale txs first.
    * @param {number} limit  Max txs to drain
+   * @param {(txs: Array<Object>) => void} [store]  Called with the drained txs
+   *   while they are still on disk: a caller that stores them again does it
+   *   here, so a process that dies in between leaves them in one place at least
    * @returns {Array<Object>}  The drained txs
    */
   // 85% of the cert cap: headroom for 2f+1 acks + parent refs + framing
@@ -155,7 +158,7 @@ function createMempool(dag, options = {}) {
   // peers reject the cert, stalling consensus (live halt, 2026-07-04).
   const _batchByteBudget = () => Math.floor(CONSENSUS.CERTIFICATE_MAX_BYTES * 0.85);
 
-  function drain(limit = CONSENSUS.MAX_TXS_PER_CERTIFICATE) {
+  function drain(limit = CONSENSUS.MAX_TXS_PER_CERTIFICATE, store = null) {
     _evictStale();
 
     const byteBudget = _batchByteBudget();
@@ -182,6 +185,8 @@ function createMempool(dag, options = {}) {
     // Remove from memory
     for (const id of drainedIds) _pending.delete(id);
     _counters.drained_total += drained.length;
+
+    if (store && drained.length > 0) store(drained);
 
     // Remove from disk
     if (drainedIds.length > 0 && dag && typeof dag.deleteMempoolTxs === "function") {
@@ -283,7 +288,21 @@ function createMempool(dag, options = {}) {
     return _tombstones.has(txId);
   }
 
+  // A syncing node cannot batch, so the age of what it holds stops counting
+  // until it is ready again; otherwise a long snapshot install drops them.
+  let _expiryPausedAt = 0;
+  function pauseExpiry() {
+    if (!_expiryPausedAt) _expiryPausedAt = nowMs();
+  }
+  function resumeExpiry() {
+    if (!_expiryPausedAt) return;
+    const now = nowMs();
+    for (const entry of _pending.values()) entry.receivedAt += now - Math.max(entry.receivedAt, _expiryPausedAt);
+    _expiryPausedAt = 0;
+  }
+
   function _evictStale() {
+    if (_expiryPausedAt) return;
     const cutoff = nowMs() - (maxTxAgeSec * 1000);
     for (const [txId, at] of _tombstones) {
       if (at < cutoff) _tombstones.delete(txId);
@@ -424,7 +443,7 @@ function createMempool(dag, options = {}) {
     return null;
   }
 
-  return { add, addFront, drain, remove, has, getAll, size, clear, stats, onTxAdded, peekRotationTx, tombstone, isTombstoned };
+  return { add, addFront, drain, remove, has, getAll, size, clear, stats, onTxAdded, peekRotationTx, tombstone, isTombstoned, pauseExpiry, resumeExpiry };
 }
 
 module.exports = { createMempool };

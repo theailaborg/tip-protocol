@@ -74,14 +74,16 @@ function createCryptoPool({ size, enabled = true } = {}) {
 
   // Sync-verifies inline when disabled or when a worker dropped the task, so a
   // pool failure can never stall consensus.
-  function verifyCert(cert, pubkeyMap, quorum, { batchVerified = false } = {}) {
+  function verifyCert(cert, pubkeyMap, quorum, { batchVerified = false, parentsBound, committee } = {}) {
     const opts = { batchVerified: batchVerified === true };
+    if (parentsBound !== undefined) opts.parentsBound = parentsBound === true;
+    if (Array.isArray(committee)) opts.committee = committee;
     if (N === 0) return Promise.resolve(_syncVerify(cert, pubkeyMap, quorum, opts));
     const id = nextId++;
     const w = workers[rr++ % N];
     return new Promise((resolve) => {
       pending.set(id, { resolve });
-      w.postMessage({ id, type: "verifyCert", cert, pubkeyMap, quorum, batchVerified: opts.batchVerified });
+      w.postMessage({ id, type: "verifyCert", cert, pubkeyMap, quorum, batchVerified: opts.batchVerified, parentsBound: opts.parentsBound, committee: opts.committee });
     }).then((result) => result || _syncVerify(cert, pubkeyMap, quorum, opts));
   }
 

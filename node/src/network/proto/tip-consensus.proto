@@ -37,6 +37,14 @@ message Batch {
   repeated Transaction txs = 3;
   bytes signature = 4;          // author's ML-DSA-65 signature over (round + txs)
   bytes hash = 5;               // SHAKE-256 hash of this batch
+  // From the deterministic-commit activation round: the parent certificates
+  // (round - 1) the batch's certificate will name. The hash covers them, so an
+  // ack binds one parent set. Empty (not sent) before it, and inside a
+  // Certificate, which carries parent_hashes itself.
+  repeated bytes parent_hashes = 6;
+  // From the same round: the author's time (integer ms), covered by the hash;
+  // it becomes the certificate's timestamp. Not sent inside a Certificate.
+  int64 created_at = 7;
 }
 
 /**
@@ -72,13 +80,9 @@ message Certificate {
   repeated bytes parent_hashes = 5;     // hashes of parent certificates (round - 1)
   bytes signature = 6;                  // author's ML-DSA-65 signature over certificate
   bytes hash = 7;                       // SHAKE-256 hash of this certificate
-  // BFT Time — canonical wall-clock for this round.
-  // Computed by the cert author at assembly time:
-  //   timestamp = max(median(acks.signed_at), prev_cert.timestamp + 1)
-  // and validated by every receiver as:
-  //   timestamp ∈ [prev_cert.timestamp + 1, prev_cert.timestamp + max_round_duration_ms]
-  // Round 1 floors against `bft_time_genesis_ms` instead of prev_cert.
-  // The hash input includes `timestamp`, so tampering invalidates cert.hash.
+  // Before the deterministic-commit activation: the median of the acks' signed_at,
+  // covered by the certificate hash. From it: the batch's created_at, which the
+  // acks signed through the batch hash. Anchor times only move forward (Bullshark).
   int64 timestamp = 8;
 }
 
@@ -519,6 +523,12 @@ message SnapshotHeader {
   // show a real install percentage (installed / total_rows) instead of only a
   // running byte counter. Advisory/display-only , not hashed, not signed.
   uint64 total_rows = 18;
+
+  // From the deterministic-commit activation: the serving node's last applied
+  // anchor time (lifted past the previous anchor's) at peer_committed_round.
+  // An empty anchor writes no commit row, so the joiner cannot rebuild it; its
+  // next anchor is lifted past this value, as on every other node. 0 before.
+  int64 peer_last_anchor_ts = 19;
 }
 
 /**

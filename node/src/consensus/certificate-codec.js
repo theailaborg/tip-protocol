@@ -55,8 +55,10 @@ function _toInt(v) {
 
 // ─── Batch ───────────────────────────────────────────────────────────────────
 
-function serializeBatch(batch) {
-  return {
+// `standalone` false: the batch inside a Certificate (the certificate carries the
+// parents and the time). A batch without them serializes exactly as before.
+function serializeBatch(batch, { standalone = true } = {}) {
+  const msg = {
     round: batch.round,
     authorNodeId: batch.author_node_id,
     txs: (batch.txs || []).map(tx => ({
@@ -70,11 +72,18 @@ function serializeBatch(batch) {
     signature: hexToBytes(batch.signature),
     hash: hexToBytes(batch.hash),
   };
+  if (standalone && Array.isArray(batch.parent_hashes) && batch.parent_hashes.length > 0) {
+    msg.parentHashes = batch.parent_hashes.map(h => hexToBytes(h));
+  }
+  if (standalone && Number.isSafeInteger(batch.created_at) && batch.created_at > 0) {
+    msg.createdAt = batch.created_at;
+  }
+  return msg;
 }
 
 function deserializeBatch(msg) {
   if (!msg) return { round: 0, author_node_id: "", txs: [], signature: null, hash: null };
-  return {
+  const batch = {
     round: msg.round || 0,
     author_node_id: msg.authorNodeId || "",
     txs: (msg.txs || []).map(tx => ({
@@ -88,6 +97,14 @@ function deserializeBatch(msg) {
     signature: bytesToHex(msg.signature),
     hash: bytesToHex(msg.hash),
   };
+  // Only a batch that carries parents gets the field (a batch before the
+  // activation keeps main's shape).
+  if (Array.isArray(msg.parentHashes) && msg.parentHashes.length > 0) {
+    batch.parent_hashes = msg.parentHashes.map(h => bytesToHex(h));
+  }
+  const createdAt = _toInt(msg.createdAt);
+  if (createdAt > 0) batch.created_at = createdAt;
+  return batch;
 }
 
 // ─── BatchAck ────────────────────────────────────────────────────────────────
@@ -112,11 +129,19 @@ function deserializeBatchAck(msg) {
 
 // ─── Certificate ─────────────────────────────────────────────────────────────
 
+// A certificate's batch never carries parents or a time of its own: they would
+// be second, unchecked copies beside cert.parent_hashes and cert.timestamp.
+function _bareBatch(batch) {
+  if (batch && "parent_hashes" in batch) delete batch.parent_hashes;
+  if (batch && "created_at" in batch) delete batch.created_at;
+  return batch;
+}
+
 function serializeCertificate(cert) {
   return {
     round: cert.round,
     authorNodeId: cert.author_node_id,
-    batch: serializeBatch(cert.batch),
+    batch: serializeBatch(cert.batch, { standalone: false }),
     acknowledgments: (cert.acknowledgments || []).map(serializeBatchAck),
     parentHashes: (cert.parent_hashes || []).map(h => hexToBytes(h)),
     signature: hexToBytes(cert.signature),
@@ -141,7 +166,7 @@ function deserializeCertificate(msg) {
   return {
     round: msg.round || 0,
     author_node_id: msg.authorNodeId || "",
-    batch: deserializeBatch(msg.batch),
+    batch: _bareBatch(deserializeBatch(msg.batch)),
     acknowledgments: (msg.acknowledgments || []).map(deserializeBatchAck),
     parent_hashes: (msg.parentHashes || []).map(h => bytesToHex(h)).filter(Boolean),
     signature: bytesToHex(msg.signature),
