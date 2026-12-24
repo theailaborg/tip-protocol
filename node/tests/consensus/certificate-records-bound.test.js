@@ -120,8 +120,7 @@ describe("what a record in such a batch must be", () => {
     "has no valid time": [0, -1, 1.5, "1", null, 2 ** 53].map((v) => (t) => ({ ...t, timestamp: v })),
     "has no valid prev list": [(t) => ({ ...t, prev: "p" }), (t) => ({ ...t, prev: [1] }), (t) => ({ ...t, prev: ["\ud83d"] })],
     "has no valid signature form": [(t) => ({ ...t, signature: "zz" }), (t) => ({ ...t, signature: "abc" })],
-    "profile_url holds a character that cannot be stored": [(t) => ({ ...t, data: { profile_url: "a\u0000" } })],
-    "handle is longer than 255 characters": [(t) => ({ ...t, data: { handle: "h".repeat(256) } })],
+    "nests deeper than 64 levels": [(t) => ({ ...t, data: JSON.parse(`{"d":`.repeat(100) + "1" + "}".repeat(100)) })],
   };
   test.each(Object.entries(CASES))("%s", (why, changes) => {
     expect(recordProblem(ok())).toBeNull();
@@ -142,6 +141,7 @@ describe("an honest batch always passes", () => {
     "an undefined value in the data": rec(3, { data: { a: undefined, b: 1 } }),
     "numbers as JSON writes them": rec(4, { data: { a: -0, b: 1e21, c: 0.1 + 0.2, 10: 1, 9: 2 } }),
     "no signature": rec(5, { signature: null }),
+    "text no column can hold": rec(7, { data: { profile_url: "a\u0000", handle: "h".repeat(900), creator_name: "\ud83d", content_type_hint: 5 } }),
     "data keys in another order": rec(6, { data: { z: 1, a: { y: 1, b: 2 } } }),
   };
   test.each(Object.entries(ODD))("on the wire and in the database: %s", (_name, tx) => {

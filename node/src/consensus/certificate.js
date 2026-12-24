@@ -17,7 +17,7 @@ const { nowMs } = require("../../../shared/time");
 const { shake256, mldsaSign, mldsaVerify, computeTxId } = require("../../../shared/crypto");
 const { getLogger } = require("../logger");
 const { hexToBytes } = require("../network/proto");
-const { recordShapeProblem } = require("../lib/record-shape");
+const { valueProblem } = require("../lib/record-shape");
 const { isPlain } = require("../lib/db-text");
 const { bindingActiveAtRound, recordsBoundAtRound } = require("./deterministic-commit");
 
@@ -166,7 +166,8 @@ function recordProblem(t) {
   if (t.prev && !(Array.isArray(t.prev) && t.prev.every(p => typeof p === "string" && isPlain(p)))) return "has no valid prev list";
   // It travels as bytes: text that is not whole hex would arrive as something else.
   if (t.signature != null && !(typeof t.signature === "string" && t.signature.length % 2 === 0 && /^[0-9a-f]*$/i.test(t.signature))) return "has no valid signature form";
-  return recordShapeProblem(t);
+  // Not the limits of a database column: those differ between releases, and this rule may not.
+  return valueProblem(t);
 }
 
 function _verifyBatchHash(batch, { parentHashes, bound, createdAt, records } = {}) {
