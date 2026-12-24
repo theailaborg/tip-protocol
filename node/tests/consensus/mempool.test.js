@@ -539,3 +539,27 @@ describe("a record no batch can carry", () => {
     expect(dag.getMempoolTxs()).toHaveLength(0);
   });
 });
+
+describe("records on disk while they are elsewhere", () => {
+  const stored = (dag) => dag.getMempoolTxs().map((t) => t.tx_id).sort();
+  test("a drain whose batch is not stored leaves them on disk until forget()", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    const mempool = createMempool(dag);
+    for (const id of ["a", "b"]) mempool.add(makeTx(id));
+    expect(ids(mempool.drain(10, () => false, () => null))).toEqual(["a", "b"]);
+    expect([mempool.size(), stored(dag)]).toEqual([0, ["a", "b"]]);
+    mempool.addFront(makeTx("b"), nowMs());
+    mempool.forget(["a", "b"]);
+    expect(stored(dag)).toEqual(["b"]);           // it waits here again
+    expect(ids(mempool.drain(10, () => undefined, () => null))).toEqual(["b"]);
+    expect(stored(dag)).toEqual([]);
+  });
+
+  test("takeOut takes those the caller says yes to, and only from memory", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    const mempool = createMempool(dag);
+    for (const id of ["a", "b"]) mempool.add(makeTx(id));
+    expect(ids(mempool.takeOut(["a", "b", "c"], (id, held) => held.tx_id === id && id !== "b"))).toEqual(["a"]);
+    expect([mempool.has("a"), mempool.has("b"), stored(dag)]).toEqual([false, true, ["a", "b"]]);
+  });
+});

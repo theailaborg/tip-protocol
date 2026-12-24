@@ -26,7 +26,8 @@ const { initDAG } = require(path.join(SRC, "dag"));
 const { createMempool } = require(path.join(SRC, "consensus", "mempool"));
 const { createNarwhal } = require(path.join(SRC, "consensus", "narwhal"));
 const { createBatch, createBatchAck, createCertificate } = require(path.join(SRC, "consensus", "certificate"));
-const { loadTypes } = require(path.join(SRC, "network", "proto"));
+const { serializeCertificate } = require(path.join(SRC, "consensus", "certificate-codec"));
+const { loadTypes, encode } = require(path.join(SRC, "network", "proto"));
 const { getActiveCommittee } = require(path.join(SRC, "consensus", "participants"));
 
 const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
@@ -41,6 +42,7 @@ beforeEach(() => { process.env[GATE] = "0"; });
 afterEach(() => { delete process.env[ENV]; });
 
 const A = "tip://node/a", B = "tip://node/b", C = "tip://node/c";
+const D = "tip://node/d";   // registered, not in the committee
 
 function makeTx(tag) {
   const body = {
@@ -56,10 +58,10 @@ function makeTx(tag) {
  * by A at 5). ownChain: C also certifies rounds 7 to 10, each naming its own
  * previous certificate, and neither A nor B names any of them.
  */
-function setup(top = 8, { ownChain = false } = {}) {
-  const kp = { [A]: generateMLDSAKeypair(), [B]: generateMLDSAKeypair(), [C]: generateMLDSAKeypair() };
+function setup(top = 8, { ownChain = false, before = null } = {}) {
+  const kp = { [A]: generateMLDSAKeypair(), [B]: generateMLDSAKeypair(), [C]: generateMLDSAKeypair(), [D]: generateMLDSAKeypair() };
   const dag = initDAG({ inMemory: true });
-  for (const id of [A, B, C]) dag.saveNode({ node_id: id, name: id, public_key: kp[id].publicKey, status: "active", registered_at: 1767225600000 });
+  for (const id of [A, B, C, D]) dag.saveNode({ node_id: id, name: id, public_key: kp[id].publicKey, status: "active", registered_at: 1767225600000 });
   dag.saveCommitteeRotation({
     rotation_number: 1, effective_round: 1,
     committee: [A, B, C].map((id) => ({ node_id: id, public_key: kp[id].publicKey })),
@@ -89,7 +91,7 @@ function setup(top = 8, { ownChain = false } = {}) {
     byRound[r] = row;
     prev = [row[A], row[B]];
   }
-  const mempool = createMempool({ dag });
+  const mempool = createMempool(dag);
   const narwhal = createNarwhal({
     dag, mempool,
     network: { TOPICS: { MEMPOOL: "m", CERTIFICATES: "c", CONSENSUS: "x" }, publish: () => { }, authorizedPeers: () => ({}) },
@@ -99,9 +101,17 @@ function setup(top = 8, { ownChain = false } = {}) {
     getCommittee: (r) => getActiveCommittee(dag, r != null ? r : 1),
     onCommit: () => { }, onCertSaved: () => { },
   });
+  if (before) before(mempool);
   narwhal.start();
   narwhal.exitSyncMode(0);
-  return { dag, mempool, narwhal, byRound };
+  // D's certificate of round 4 with these records; nobody names it.
+  const fromD = (txs) => {
+    const hashes = [byRound[3][A].hash, byRound[3][B].hash];
+    const b = createBatch(4, D, txs, kp[D].privateKey, hashes);
+    const c = createCertificate(4, D, b, [A, B].map((id) => createBatchAck(b.hash, id, nowMs(), kp[id].privateKey)), hashes, kp[D].privateKey);
+    return narwhal.handleIncomingCertificate(encode("Certificate", serializeCertificate(c))).then(() => expect(dag.getCertificate(c.hash)).toBeTruthy());
+  };
+  return { dag, mempool, narwhal, byRound, fromD };
 }
 
 const track = (narwhal, cert, tx) => narwhal._noteOwnCertSealed({ hash: cert.hash, round: cert.round, batch: { txs: [tx] } });
@@ -207,5 +217,60 @@ describe("own certificate no other member reaches (from the binding round)", () 
     expect(m.sealed_unreachable_txs_requeued).toBe(64);
     expect(m.sealed_unreachable_budget_spent).toBe(1);
     narwhal.stop();
+  });
+});
+
+describe("a record waiting here that a peer's certificate holds (from the binding round)", () => {
+  beforeEach(() => { process.env[ENV] = "1"; });
+  const waits = ({ dag, mempool }, tx) => [mempool.has(tx.tx_id), !!dag.getMempoolTx(tx.tx_id)];
+
+  test("waits here again when nobody reaches that certificate, and is on disk all along", async () => {
+    const fx = setup();
+    const tx = makeTx("peer");
+    expect(fx.mempool.add(tx).added).toBe(true);
+    await fx.fromD([tx]);
+    expect(waits(fx, tx)).toEqual([false, true]);
+    expect(createMempool(fx.dag).has(tx.tx_id)).toBe(true);   // as after a restart
+    fx.narwhal._checkSealedAwaiting();
+    expect(waits(fx, tx)).toEqual([true, true]);
+    expect(fx.narwhal.stats().sealedAwaitingCommit).toBe(0);
+    fx.narwhal.stop();
+  });
+
+  test("leaves the disk once it is committed, and only then", async () => {
+    const fx = setup();
+    const tx = makeTx("peer-done"), other = makeTx("peer-other");
+    for (const t of [tx, other]) fx.mempool.add(t);
+    process.env[GATE] = String(nowMs() + 24 * 60 * 60 * 1000);   // nothing is put back yet
+    await fx.fromD([tx, other]);
+    fx.dag.addTx(tx);
+    fx.narwhal._checkSealedAwaiting();
+    expect(waits(fx, tx)).toEqual([false, true]);
+    fx.dag.addTx(other);
+    fx.narwhal._checkSealedAwaiting();
+    expect([waits(fx, tx), waits(fx, other)]).toEqual([[false, false], [false, false]]);
+    expect(fx.narwhal.stats().sealedAwaitingCommit).toBe(0);
+    fx.narwhal.stop();
+  });
+
+  test("only what waited here is followed", async () => {
+    const fx = setup();
+    const tx = { ...makeTx("copy"), signature: "aa" };
+    fx.mempool.add(tx);
+    await fx.fromD([{ ...tx, signature: "bb" }, makeTx("unknown")]);
+    expect(waits(fx, tx)).toEqual([true, true]);
+    expect(fx.narwhal.stats().sealedAwaitingCommit).toBe(0);
+    fx.narwhal.stop();
+  });
+
+  test("one committed before a restart does not wait again", () => {
+    const tx = makeTx("restart"), open = makeTx("restart-open");
+    const fx = setup(8, { before: (mempool) => { mempool.add(tx); mempool.add(open); } });
+    fx.narwhal.stop();
+    fx.dag.addTx(tx);
+    fx.narwhal.start();
+    expect(waits(fx, tx)).toEqual([false, false]);
+    expect(open && fx.dag.getMempoolTx(open.tx_id) ? true : fx.dag.getConsensusMeta("narwhal_own_batch").includes(open.tx_id)).toBe(true);
+    fx.narwhal.stop();
   });
 });

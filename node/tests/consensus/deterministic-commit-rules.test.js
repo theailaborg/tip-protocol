@@ -621,7 +621,7 @@ describe("a committee change no wave before its effective round can commit", () 
   const theChange = () => (change = change || rotation(rotationRecord(EFF)));
 
   /** hold: { wave, author, votes }: that member's vote-round certificate (naming the anchor or not) is late: no later certificate names it. */
-  function build(hold = null) {
+  function build(hold = null, ride = (r, a) => (r === 7 && a === NODES[1] ? [theChange()] : [])) {
     const byRound = [[]];
     let held = null;
     for (let r = 1; r <= ROUNDS; r++) {
@@ -632,8 +632,7 @@ describe("a committee change no wave before its effective round can commit", () 
       const row = NODES.map(a => {
         const isHeld = hold && r === 2 * hold.wave + 2 && a === hold.author;
         const parents = (stalled && a !== leaderPrev && !(isHeld && hold.votes)) ? prev.filter(c => c.author_node_id !== leaderPrev) : prev;
-        const txs = r === 7 && a === NODES[1] ? [theChange()] : [];
-        return cert(r, a, parents, undefined, txs);
+        return cert(r, a, parents, undefined, ride(r, a));
       });
       if (hold && r === 2 * hold.wave + 2) held = row.find(c => c.author_node_id === hold.author);
       byRound.push(row);
@@ -676,6 +675,20 @@ describe("a committee change no wave before its effective round can commit", () 
     expect(anchors(A.b)).toEqual(anchors(B.b));
     expect(voidedWith(A.groups)).toEqual([[]]);
     expect(voidedWith(B.groups)).toEqual([[]]);
+  });
+
+  test("a copy under its id in an earlier certificate does not keep it waiting", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "5";
+    // The late certificate votes for wave 7, before the change rides (round 21): only the copy is below that anchor.
+    const copy = { ...theChange(), data: { ...theChange().data, cosignatures: [] } };
+    const applied = (withCopy) => {
+      const { byRound, held } = build({ wave: 7, author: NODES[2], votes: true }, (r, a) => (a !== NODES[1] ? [] : r === 21 ? [theChange()] : r === 7 && withCopy ? [copy] : []));
+      const { b } = run(byRound, held);
+      return [b.stats().deterministic.last_applied_wave, b.stats().metrics.det_rotations_voided];
+    };
+    expect(applied(false)[0]).toBeGreaterThan(LAST_STALLED);
+    expect(applied(true)).toEqual(applied(false));
   });
 
   test("when the late certificate does not vote, both nodes refuse the change and apply the same anchors", () => {

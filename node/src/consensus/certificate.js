@@ -16,7 +16,7 @@ const { nowMs } = require("../../../shared/time");
 
 const { shake256, mldsaSign, mldsaVerify, computeTxId } = require("../../../shared/crypto");
 const { getLogger } = require("../logger");
-const { hexToBytes } = require("../network/proto");
+const { hexToBytes, countFields } = require("../network/proto");
 const { valueProblem } = require("../lib/record-shape");
 const { isPlain } = require("../lib/db-text");
 const { bindingActiveAtRound, recordsBoundAtRound } = require("./deterministic-commit");
@@ -170,6 +170,29 @@ function recordProblem(t) {
   return valueProblem(t);
 }
 
+// From the records round: what a batch may hold, counted as fields on the wire (a record has 7 at most besides its
+// prev list). This node's own batches have 250 records. Every node must judge it alike, so it is not a setting.
+const BATCH_FIELDS_MAX = 50000;
+// The same for a whole message, read before it is decoded: a batch within its limit, its acks and its parents pass.
+const MESSAGE_FIELDS_MAX = 2 * BATCH_FIELDS_MAX;
+// Rounds after the records round from which an older batch or certificate is held to it too.
+const OLD_ROUNDS = 100;
+
+/**
+ * Why a batch or certificate is refused before it is decoded, or null.
+ * @param {"Batch"|"Certificate"} typeName
+ * @param {number} [currentRound]
+ */
+function messageProblem(typeName, data, currentRound = 0) {
+  if (!data || data.length <= 2 * MESSAGE_FIELDS_MAX) return null;   // a field takes two bytes at least
+  const old = recordsBoundAtRound(currentRound - OLD_ROUNDS);
+  let n;
+  try { n = countFields(typeName, data, old ? MESSAGE_FIELDS_MAX : Infinity); } catch (err) { return `cannot be read: ${err.message}`; }
+  if (n.fields <= MESSAGE_FIELDS_MAX) return null;
+  if (!old && !recordsBoundAtRound(n.first)) return null;
+  return `holds more than ${MESSAGE_FIELDS_MAX} fields`;
+}
+
 function _verifyBatchHash(batch, { parentHashes, bound, createdAt, records } = {}) {
   if (!batch || !batch.hash || !batch.signature) {
     return { valid: false, error: "Batch missing hash or signature" };
@@ -184,9 +207,12 @@ function _verifyBatchHash(batch, { parentHashes, bound, createdAt, records } = {
     if (!Number.isSafeInteger(t) || t <= 0) return { valid: false, error: "Batch time must be a positive integer ms" };
     const whole = records !== undefined ? records === true : recordsBoundAtRound(batch.round);
     if (whole) {
+      let fields = 0;
       for (const x of batch.txs || []) {
         const problem = recordProblem(x);
         if (problem) return { valid: false, error: `Batch record ${problem}` };
+        fields += 7 + (x.prev || []).length;
+        if (fields > BATCH_FIELDS_MAX) return { valid: false, error: "Batch holds too many records" };
       }
     }
     try {
@@ -529,6 +555,7 @@ module.exports = {
   batchHashOf,
   certHashOf,
   recordProblem,
+  messageProblem,
   createBatch,
   verifyBatch,
   createBatchAck,

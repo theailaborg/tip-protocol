@@ -113,6 +113,43 @@ function encode(typeName, payload) {
 }
 
 /**
+ * How many fields a message holds, those of the messages inside it included, and its field 1 (the round of a batch or
+ * certificate). Read without building objects: a message of empty entries takes a hundred times its size in memory.
+ * Throws where decode() would, on a message that cannot be read.
+ * @param {string} typeName
+ * @param {Buffer|Uint8Array} buffer
+ * @param {number} [enough]  Stops once it has counted more than this
+ * @returns {{ fields: number, first: number }}
+ */
+function countFields(typeName, buffer, enough = Infinity) {
+  const r = protobuf.Reader.create(buffer);
+  let fields = 0;
+  let first = 0;
+  const walk = (type, end, top) => {
+    while (r.pos < end) {
+      if (fields > enough) return;
+      const tag = r.uint32();
+      const id = tag >>> 3;
+      const wire = tag & 7;
+      fields++;
+      const inner = wire === 2 && type.fieldsById[id] && type.fieldsById[id].resolve().resolvedType;
+      if (inner && inner.fieldsById) {
+        const to = r.uint32() + r.pos;
+        if (to > end) throw new RangeError("index out of range");
+        walk(inner, to, false);
+      } else if (top && id === 1 && wire === 0) {
+        first = Number(r.uint64());
+      } else {
+        r.skipType(wire);
+      }
+    }
+    if (r.pos !== end) throw new RangeError("index out of range");
+  };
+  walk(getTypes()[typeName], r.len, true);
+  return { fields, first };
+}
+
+/**
  * Decode a Buffer to a plain JS object.
  * @param {string} typeName  e.g. "Certificate"
  * @param {Buffer|Uint8Array} buffer
@@ -166,4 +203,4 @@ function bytesToUtf8(b) {
   return Buffer.from(b).toString();
 }
 
-module.exports = { loadTypes, getTypes, encode, decode, bytesToHex, hexToBytes, bytesToUtf8 };
+module.exports = { loadTypes, getTypes, encode, decode, countFields, bytesToHex, hexToBytes, bytesToUtf8 };

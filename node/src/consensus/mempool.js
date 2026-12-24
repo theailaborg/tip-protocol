@@ -171,7 +171,8 @@ function createMempool(dag, options = {}) {
    * @param {(txs: Array<Object>) => void} [store]  Called with the drained txs
    *   while they are still on disk: a caller that stores them again does it
    *   here, so a process that dies in between leaves them in one place at least.
-   *   If it throws, they stay in the mempool, in their order.
+   *   If it throws, they stay in the mempool, in their order. If it returns false
+   *   they stay on disk only, until the caller stored them and calls forget().
    * @param {(tx: Object) => string|null} [problemOf]  A tx it names a problem
    *   for could not be in a batch that peers accept: it is taken out for good
    * @returns {Array<Object>}  The drained txs
@@ -209,14 +210,14 @@ function createMempool(dag, options = {}) {
       if (!_take(txId, entry)) break;
     }
 
-    if (store && drained.length > 0) store(drained);
+    const stored = !(store && drained.length > 0) || store(drained) !== false;
 
     // Remove from memory
     for (const id of drainedIds) _pending.delete(id);
     _counters.drained_total += drained.length;
 
     // Remove from disk
-    if (drainedIds.length > 0 && dag && typeof dag.deleteMempoolTxs === "function") {
+    if (stored && drainedIds.length > 0 && dag && typeof dag.deleteMempoolTxs === "function") {
       try { dag.deleteMempoolTxs(drainedIds); } catch (err) {
         log.warn(`Mempool disk cleanup failed: ${err.message}`);
       }
@@ -252,6 +253,31 @@ function createMempool(dag, options = {}) {
       }
     }
     return removed;
+  }
+
+  /**
+   * Like remove(), but they stay on disk until forget(): a restart has them waiting again.
+   * @returns {Array<Object>}  The txs taken out
+   */
+  function takeOut(txIds, goes = null) {
+    const out = [];
+    for (const id of txIds) {
+      const held = _pending.get(id);
+      if (!held || (goes && !goes(id, held.tx))) continue;
+      _pending.delete(id);
+      out.push(held.tx);
+    }
+    return out;
+  }
+
+  /** Take txs off the disk, except those that wait here (again). */
+  function forget(txIds) {
+    const ids = txIds.filter((id) => !_pending.has(id));
+    if (ids.length > 0 && dag && typeof dag.deleteMempoolTxs === "function") {
+      try { dag.deleteMempoolTxs(ids); } catch (err) {
+        log.warn(`Mempool disk remove failed: ${err.message}`);
+      }
+    }
   }
 
   /**
@@ -458,7 +484,7 @@ function createMempool(dag, options = {}) {
     return null;
   }
 
-  return { add, addFront, drain, remove, has, getAll, size, clear, stats, onTxAdded, peekRotationTx, tombstone, isTombstoned };
+  return { add, addFront, drain, remove, takeOut, forget, has, getAll, size, clear, stats, onTxAdded, peekRotationTx, tombstone, isTombstoned };
 }
 
 module.exports = { createMempool };

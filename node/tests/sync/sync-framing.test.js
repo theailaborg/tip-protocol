@@ -668,6 +668,27 @@ describe("certificates asked for by their hashes", () => {
     expect(round).toBe(7);
   });
 
+  test("an answer of more frames than certificates asked for is not read", async () => {
+    const answer = (n) => async (server) => {
+      await server.sink([frame(encode("SyncResponseHeader", { fromRound: 1 })), ...Array(n).fill(frame(encode("Certificate", serializeCertificate(fakeCert(7))))), frame(encode("SyncResponseFooter", { certCount: n }))]);
+    };
+    expect(await peers({ serve: answer(2) }).fetch([shake256("a"), shake256("b")])).toHaveLength(2);
+    await expect(peers({ serve: answer(3) }).fetch([shake256("a"), shake256("b")])).rejects.toThrow(/more than 4 frames/);
+  });
+
+  test("a catch-up answer of frames too small to be certificates is not read", async () => {
+    const pull = async (n) => {
+      const { client, server } = createStreamPair();
+      const ours = createSyncHandler({ dag: initDAG({ dbPath: ":memory:" }), network: { handle: () => { }, openStream: async () => client } });
+      const empty = frame(Buffer.alloc(0));
+      const sent = server.sink([frame(encode("SyncResponseHeader", { fromRound: 1, latestRound: 9 })), Buffer.concat(Array(n).fill(empty)), frame(encode("SyncResponseFooter", { certCount: n }))]);
+      const [got] = await Promise.all([ours.syncFromPeer("peer", { fromRound: 1 }), sent]);
+      return got.peerLatestRound;                 // 0: the answer was dropped whole
+    };
+    expect(await pull(900)).toBe(9);
+    expect(await pull(1100)).toBe(0);
+  });
+
   test("a peer that answers without end or not at all is left after five seconds", async () => {
     const closed = jest.fn();
     const drip = { sink: async () => { }, close: closed, source: (async function* () { for (;;) { await new Promise((r) => setTimeout(r, 200)); yield Buffer.from([0]); } })() };
