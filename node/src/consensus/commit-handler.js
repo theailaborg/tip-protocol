@@ -277,6 +277,8 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
    *                                     through unused — Commit 3 will use it as the trigger
    *                                     clock for post-round verdict logic and clean-record
    *                                     bonus eligibility, replacing scheduler-driven nowMs().
+   * @param {number}  [opts.recordsTime] Newest certificate time among the certificates that carry
+   *                                     these records (deterministic rule only)
    * @returns {{ committed: number, dropped: number }}
    */
   function commitOrderedTxs(orderedTxs, round, opts = {}) {
@@ -304,8 +306,11 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
     // dedup below, so for them only node-local rejection rows change.
     const seenInAnchor = inAnchorDedupActive(certTimestamp) ? new Set() : null;
     // From the deterministic-commit activation a record's timestamp is judged by
-    // the anchor's time, like the other commit-time rules.
-    const judgeAt = activeAtRound(round) && certTimestamp > 0 ? certTimestamp : undefined;
+    // the anchor's time, or by the newest certificate that carries one of these
+    // records where that is later (an anchor's author may have a slow clock).
+    const judgeAt = activeAtRound(round) && certTimestamp > 0
+      ? Math.max(certTimestamp, Number.isSafeInteger(opts.recordsTime) ? opts.recordsTime : 0)
+      : undefined;
 
     // Score-change cause lookups for this batch: accepted siblings, and the
     // first position of every tx so a cause ordered later can be resolved
@@ -378,7 +383,7 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
 
       // Consume-once skip: this node already verified these exact bytes at
       // its API (tx_id is content-addressed); gossip/trigger txs never match.
-      const _preVerified = typeof isLocallyVerified === "function" && isLocallyVerified(tx.tx_id);
+      const _preVerified = typeof isLocallyVerified === "function" && isLocallyVerified(tx.tx_id, tx, round);
       if (!_preVerified && !_verifyTxSignature(tx)) {
         log.warn(`Round ${round}: rejected tx ${tx.tx_id.slice(0, 16)} (${tx.tx_type}) — signature failed`);
         _persistRejection(tx, TX_REJECTION_REASON.REVALIDATION_FAILED, "signature failed", { round });

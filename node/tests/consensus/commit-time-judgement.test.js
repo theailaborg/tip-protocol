@@ -13,11 +13,12 @@ const path = require("path");
 const SHARED = path.resolve(__dirname, "../../../shared");
 const SRC = path.resolve(__dirname, "../../src");
 
-const { initCrypto, generateMLDSAKeypair, signTransaction, computeTxId } = require(path.join(SHARED, "crypto"));
+const { initCrypto, generateMLDSAKeypair, signTransaction, computeTxId, shake256 } = require(path.join(SHARED, "crypto"));
 const { TX_TYPES } = require(path.join(SHARED, "constants"));
 const { initDAG } = require(path.join(SRC, "dag"));
 const { initScoring } = require(path.join(SRC, "scoring"));
 const { createCommitHandler } = require(path.join(SRC, "consensus", "commit-handler"));
+const { createBullshark } = require(path.join(SRC, "consensus", "bullshark"));
 const { validateTransaction } = require(path.join(SRC, "validators", "tx-validator"));
 
 const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
@@ -63,6 +64,53 @@ describe("a record's timestamp at commit", () => {
     const out = clocks.map((c) => commitOn(c, timestamp, ACTIVATION, ANCHOR));
     expect(out.map((o) => o.committed)).toEqual(clocks.map(() => expected));
     expect(new Set(out.map((o) => o.root)).size).toBe(1);
+  });
+
+  // A 10 minute halt, then a record made on a node whose clock is right, then an anchor by an
+  // author whose clock is `slow` behind. The anchor's own time is far before the record's.
+  test.each([[0], [90_000], [3_600_000]])("an anchor author's clock %i ms slow does not refuse a record", (slow) => {
+    process.env[ENV] = "9";
+    const NODES = ["a", "b", "c", "d"].map((x) => `tip://node/${x}`), T = ANCHOR, HALT = 600_000;
+    const when = (r) => T + r * 1000 + (r >= 12 ? HALT : 0);
+    jest.spyOn(Date, "now").mockReturnValue(when(20));
+    const rec = record(when(12) - 100), rounds = [[]];
+    for (let r = 1; r <= 20; r++) {
+      rounds.push(NODES.map((a) => ({
+        hash: shake256(`c:${r}:${a}`), round: r, author_node_id: a, parent_hashes: rounds[r - 1].map((p) => p.hash),
+        timestamp: when(r) - (a === NODES[2] && r >= 12 ? slow : 0), signature: "00", acknowledgments: [],
+        batch: { hash: shake256(`b:${r}:${a}`), txs: r === 12 && a === NODES[1] ? [rec] : [] },
+      })));
+    }
+    const dag = initDAG({ dbPath: ":memory:" });
+    dag.saveNode({ node_id: NODE_ID, name: "n1", public_key: kp.publicKey, status: "active", registered_at: 1_767_225_600_000 });
+    const handler = createCommitHandler({ dag, scoring: initScoring(dag), config: { nodeId: NODE_ID } });
+    const seen = [];
+    const b = createBullshark({
+      dag, getNodeIds: () => NODES,
+      onOrderedTxs: (txs, round, certTimestamp, opts) => {
+        const x = handler.commitOrderedTxs(txs, round, { certTimestamp, ...opts });
+        seen.push({ aheadOfAnchor: rec.timestamp - certTimestamp, recordsTime: opts.recordsTime, committed: x.committed });
+        return x;
+      },
+    });
+    for (let r = 1; r <= 20; r++) {
+      for (const c of rounds[r]) dag.saveCertificate(c);
+      if (r % 2 === 0) b.onRoundComplete(rounds[r], r);
+    }
+    expect(seen).toEqual([{ aheadOfAnchor: expect.any(Number), recordsTime: when(12), committed: 1 }]);
+    if (slow) expect(seen[0].aheadOfAnchor).toBeGreaterThan(60_000);
+  });
+
+  test("a record past both the anchor's time and its own certificate's is refused", () => {
+    const dagRun = (ts, recordsTime) => {
+      jest.spyOn(Date, "now").mockReturnValue(ANCHOR + HOUR);
+      const dag = initDAG({ dbPath: ":memory:" });
+      dag.saveNode({ node_id: NODE_ID, name: "n1", public_key: kp.publicKey, status: "active", registered_at: 1_767_225_600_000 });
+      return createCommitHandler({ dag, scoring: initScoring(dag), config: { nodeId: NODE_ID } })
+        .commitOrderedTxs([record(ts)], ACTIVATION, { certTimestamp: ANCHOR, recordsTime }).committed;
+    };
+    expect(dagRun(ANCHOR + 90_000 + 60_000, ANCHOR + 90_000)).toBe(1);
+    expect(dagRun(ANCHOR + 90_000 + 60_001, ANCHOR + 90_000)).toBe(0);
   });
 
   test("before the activation this node's clock decides, as before", () => {

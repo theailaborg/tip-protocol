@@ -13,8 +13,10 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 **Commit: a record's timestamp is judged by the anchor's time** (from the deterministic-commit activation, no new activation round)
 
-- The check that a record is not dated more than 60 seconds ahead now uses the committing anchor's time, like the other commit-time rules. Before the activation, and at the API, nothing changes.
-- Tests in `node/tests/consensus/commit-time-judgement.test.js`.
+- The check that a record is not dated more than 60 seconds ahead now uses the committing anchor's time, or the time of the newest certificate that carries one of the records where that is later. Before the activation, and at the API, nothing changes.
+- From the activation the note that a record's signature was already verified counts only for the signatures and keys it covers (`node/src/consensus/verified-marks.js`); anything else gets the full check at commit.
+- The last anchor's time before the activation is kept for a restart and sent in a snapshot, so the first anchors under the rule get the same times on every node.
+- Tests in `node/tests/consensus/commit-time-judgement.test.js`, `verified-marks.test.js` and `deterministic-commit-rules.test.js`.
 
 **Node 2.9.30: public content lookup, "is this file, text or page on the record?"** (read path and a node-local index, no consensus change, no activation date)
 
