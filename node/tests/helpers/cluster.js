@@ -284,7 +284,7 @@ function makeNode(nodeId, kp, registered, committeeIds, bus, rejections, mods = 
   };
   const scoring = initScoring(dag, config);
   const mempool = createMempool(dag, { nodeId });
-  const commitHandler = createCommitHandler({ dag, scoring, config, nodeId });
+  const commitHandler = createCommitHandler({ dag, scoring, config, mempool, nodeId });
   const committee = [...committeeIds].sort();
   let narwhal = null;
   const getCommittee = opts.committee === "rotation"

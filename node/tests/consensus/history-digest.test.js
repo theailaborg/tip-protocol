@@ -106,8 +106,9 @@ describe("scripts/compare-history.js", () => {
   const servers = [];
   afterAll(() => { for (const s of servers) s.close(); });
 
-  function serve(dag) {
+  function serve(dag, before) {
     const a = express();
+    if (before) a.use(before);
     // Wrap answers as the node does: { ok, status, data }.
     a.use((req, res, next) => {
       const json = res.json.bind(res);
@@ -145,5 +146,41 @@ describe("scripts/compare-history.js", () => {
     expect(drift.code).toBe(4);
     expect(drift.out).toMatch(/SAME: all 2 nodes applied the same 6 commits/);
     expect(drift.out).toMatch(/consensus_index\) differ between nodes from round 10/);
+  }, 20000);
+
+  test("comparing no commits is not SAME: a node without commits, or an empty range", async () => {
+    const a = await serve(dagWith([2, 4, 6]));
+    const empty = await serve(dagWith([]));
+    for (const args of [[a, empty], ["--from", "100", "--to", "200", a, a]]) {
+      const r = await run(args);
+      expect(r.code).toBe(1);
+      expect(r.out).toMatch(/NOTHING COMPARED/);
+      expect(r.out).not.toMatch(/SAME/);
+    }
+  }, 20000);
+
+  test("a --from or --to that is not a round number is refused", async () => {
+    const a = await serve(dagWith([2, 4, 6]));
+    const b = await serve(dagWith([2, 4, 6], { 4: { state_merkle_root: "forked" } }));
+    for (const bad of [["--from", "1,000"], ["--from", "-1"], ["--to", "4.5"], ["--to"]]) {
+      const r = await run([a, b, ...bad]);
+      expect(r.code).toBe(2);
+      expect(r.out).toMatch(/usage/);
+    }
+  }, 20000);
+
+  test("a read that fails during the search ends the run and names no round", async () => {
+    const rounds = Array.from({ length: 32 }, (_, i) => 2 * (i + 1));
+    const forked = { 50: { state_merkle_root: "forked" } };
+    let calls = 0;
+    const a = await serve(dagWith(rounds), (req, res, next) => (++calls === 4 ? res.status(429).json({}) : next()));
+    const b = await serve(dagWith(rounds, forked));
+    const r = await run([a, b]);
+    expect(r.code).toBe(1);
+    expect(r.out).toMatch(/HTTP 429 \(while looking for the first difference\)/);
+    expect(r.out).not.toMatch(/DIFFERENT/);
+    const again = await run([a, b]);
+    expect(again.code).toBe(3);
+    expect(again.out).toMatch(/applied history differs is at round 50/);
   }, 20000);
 });

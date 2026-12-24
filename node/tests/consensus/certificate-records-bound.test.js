@@ -19,7 +19,7 @@ const SRC = path.resolve(__dirname, "../../src");
 const { initCrypto, generateMLDSAKeypair, computeTxId } = require(path.join(SHARED, "crypto"));
 const { loadTypes, encode, decode } = require(path.join(SRC, "network", "proto"));
 const { serializeCertificate, deserializeCertificate, serializeBatch, deserializeBatch } = require(path.join(SRC, "consensus", "certificate-codec"));
-const { createBatch, verifyBatch, createBatchAck, createCertificate, verifyCertificate, recordProblem } = require(path.join(SRC, "consensus", "certificate"));
+const { createBatch, verifyBatch, createBatchAck, createCertificate, verifyCertificate, recordProblem, BATCH_BYTES_MAX } = require(path.join(SRC, "consensus", "certificate"));
 const { createCertGate } = require(path.join(SRC, "consensus", "cert-gate"));
 const { createCryptoPool } = require(path.join(SRC, "lib", "crypto-pool"));
 const { initDAG } = require(path.join(SRC, "dag"));
@@ -64,6 +64,38 @@ const CHANGES = {
   "a record without an id more": (t) => { t.push({ ...t[0], tx_id: "" }); },
   "no data object": (t) => { t[0].data = null; },
 };
+
+describe("the size of a batch's records", () => {
+  const { CERTIFICATE_MAX_BYTES } = require(path.join(SHARED, "protocol-constants")).CONSENSUS;
+  const judged = (round, txs) => verifyBatch(createBatch(round, NODES[0], txs, keys[0].privateKey, ["x"], T), keys[0].publicKey);
+  const sized = (bytes) => { const base = JSON.stringify(rec(1, { data: { s: "" } })).length; return rec(1, { data: { s: "a".repeat(bytes - base) } }); };
+  test("is counted as written again by a receiver, and leaves room for the acks", () => {
+    expect(judged(11, [sized(BATCH_BYTES_MAX)])).toEqual({ valid: true });
+    expect(judged(11, [sized(BATCH_BYTES_MAX + 1)]).error).toMatch(/too large/);
+    expect(judged(11, [sized(1_000_000), sized(1_000_000)]).error).toMatch(/too large/);
+    expect(judged(5, [sized(CERTIFICATE_MAX_BYTES)])).toEqual({ valid: true });       // before the activation nothing changes
+    expect(BATCH_BYTES_MAX).toBeLessThan(CERTIFICATE_MAX_BYTES * 0.9);
+  });
+
+  test("is judged alike by the worker threads", async () => {
+    const pool = createCryptoPool({ size: 1 });
+    try {
+      const by = (c) => pool.verifyCert(c, Object.fromEntries(NODES.map((id) => [id, keyOf(id)])), 3, { parentsBound: true, recordsBound: true, committee: NODES });
+      expect(await by(certOf(11, [rec(1), sized(1_000_000)]))).toEqual({ valid: true });
+      expect((await by(certOf(11, [sized(1_000_000), sized(1_000_000)]))).error).toMatch(/too large/);
+    } finally { pool.shutdown(); }
+  });
+
+  test("a full batch of this node is always within it", () => {
+    const { createMempool } = require(path.join(SRC, "consensus", "mempool"));
+    const mempool = createMempool(null, {});
+    for (let i = 0; i < 400; i++) { const t = rec(i, { data: { i, s: "é".repeat(2000) } }); delete t.prev; expect(mempool.add(t).added).toBe(true); }
+    const txs = mempool.drain(500, null, recordProblem);
+    expect(txs.length).toBeLessThan(400);
+    const got = deserializeBatch(decode("Batch", encode("Batch", serializeBatch(createBatch(11, NODES[0], txs, keys[0].privateKey, ["aa"], T)))));
+    expect(verifyBatch(got, keys[0].publicKey)).toEqual({ valid: true });
+  });
+});
 
 describe("a certificate's hash stands for one list of records", () => {
   test.each(Object.entries(CHANGES))("refused: %s", (_name, change) => {
@@ -190,9 +222,17 @@ describe("when it starts", () => {
       expect(det.checkRecordsConfig()).toContain(why);
       expect(det.recordsRound()).toBe(15);
     }
-    delete process.env[ACT]; delete process.env[BIND]; process.env[REC] = "21";
-    expect(det.checkRecordsConfig()).toContain("no deterministic-commit activation round");
-    expect(det.recordsRound()).toBe(det.NEVER);
+    delete process.env[ACT]; delete process.env[BIND]; delete process.env[REC];
+    const constants = path.join(SHARED, "constants");
+    expect(det.recordsRound()).toBe(require(constants).DETERMINISTIC_COMMIT_ACTIVATION_ROUND);
+    process.env[REC] = "21";
+    jest.isolateModules(() => {                    // a release with no activation
+      jest.doMock(constants, () => ({ ...jest.requireActual(constants), DETERMINISTIC_COMMIT_ACTIVATION_ROUND: Number.MAX_SAFE_INTEGER }));
+      const off = require(path.join(SRC, "consensus", "deterministic-commit"));
+      expect(off.checkRecordsConfig()).toContain("no deterministic-commit activation round");
+      expect(off.recordsRound()).toBe(off.NEVER);
+    });
+    jest.dontMock(constants);
   });
 });
 

@@ -79,7 +79,7 @@ The layout is in SPEC section 14b. While a file uploads, its segments, table and
 The operator sets up each bucket or container once. The gateway never does it.
 
 1. One bucket or container per place, in its own cloud account, with versioning on. For the 7-day lock, create the S3 bucket with Object Lock enabled, or enable version-level immutability on the Azure container.
-2. A lifecycle rule that aborts incomplete multipart uploads after 1 day (S3), and one that removes noncurrent versions after the lock has passed (S3 and Azure). Records are rewritten on every change, so their old versions pile up without it.
+2. A lifecycle rule that aborts incomplete multipart uploads after 1 day (S3), and one that removes noncurrent versions (S3 and Azure). S3: 8 days after they become noncurrent. Azure: Data protection, "Delete versions after" 1 day, with blob soft delete at 7 days. Azure's default, "Keep all versions", keeps every deleted file for good, because soft delete does not cover the version a delete leaves behind. The two together must stay under `STORAGE_BACKUP_DAYS` (lib/erase.js), which a deletion certificate waits for. Records are rewritten on every change, so their old versions pile up without the rule.
 3. Give the gateway only get, put, delete and list on its prefix. No permission to change the lock, the lifecycle or the bucket.
 4. Cool tiers have minimum storage times (Azure Cool 30 days, Cold 90 days; S3 Standard-IA 30 days, Glacier Instant Retrieval 90 days). A file deleted earlier is billed to that minimum, after the 7-day purge delay.
 5. A completed upload is written to the bucket inside the `complete` request, so very large files (tens of GB) need a proxy timeout long enough for that upload.

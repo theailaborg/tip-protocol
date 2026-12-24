@@ -28,7 +28,9 @@
  *   --db-host postgres           DB host (default: postgres)
  *   --db-port 5432               DB port (default: 5432)
  *   --db-password ...            DB password (default: secret, the local-compose value;
- *                                --production leaves a CHANGE_ME placeholder)
+ *                                --production generates a random one)
+ *   --region IN                  ISO 3166-1 alpha-2 code of where the node runs
+ *                                (TIP_REGION); required with --production
  *   --public-url https://...     Public URL of the new node (default: http://localhost:<port>)
  *   --api-endpoint https://...   Endpoint the node announces on chain (default: unset)
  *   --classifier-url https://... Classifier base URL (default: the .env.example value)
@@ -88,7 +90,7 @@ const {
   signBody,
 } = require("../shared/crypto");
 
-const { renderEnvFromExample, productionEnvDefaults } = require("./node-env-template");
+const { renderEnvFromExample, productionEnvDefaults, normalizeRegion, newDbPassword } = require("./node-env-template");
 const { loadVpBackup } = require("./genesis-backups");
 const { writePartnerReadme } = require("./partner-readme");
 const { collectFoundingPeers } = require("./founding-peers");
@@ -138,6 +140,8 @@ const vpFile = getArg("--vp-file", null);
 const apiPort = parseInt(getArg("--port", "4100"), 10);   // API port for the new node
 const p2pPort = parseInt(getArg("--p2p-port", String(apiPort + 1)), 10);   // libp2p port; convention is API+1
 const publicIpArg = getArg("--public-ip", null);          // override for prod / cloud deployments
+const regionArg = getArg("--region", null);
+const region = normalizeRegion(regionArg);
 const dbNameOverride = getArg("--db-name", null);         // per-node DB name (optional)
 const dbUserOverride = getArg("--db-user", null);         // per-node DB user (optional; needed for Oracle)
 const forceHalted = args.includes("--force");              // allow registration against a halted node
@@ -160,9 +164,10 @@ const dryRun = args.includes("--dry-run");
 
 // A dev default that reaches a production env is worse than an obvious blank:
 // 127.0.0.1 silently drops the node out of the mesh and "secret" is a live
-// credential. Under --production these become placeholders that fail loudly.
+// credential. Under --production the IP becomes a placeholder that fails loudly
+// and the DB password a fresh random one for this node alone.
 const publicIp = publicIpArg || (isProduction ? "CHANGE_ME_PUBLIC_IP" : "127.0.0.1");
-const dbPassword = dbPasswordArg || (isProduction ? "CHANGE_ME_STRONG_DB_PASSWORD" : "secret");
+const dbPassword = dbPasswordArg || (isProduction ? newDbPassword() : "secret");
 // CONSENSUS GATE. Unset falls back to a constant that a fleet whose operator
 // already pinned a real activation is NOT running, and a mismatch forks. Read
 // it off a node already in the network rather than guessing.
@@ -229,6 +234,16 @@ async function main() {
   console.log();
   console.log(`${T.bold}  TIP Protocol — Register New Node${T.reset}`);
   console.log();
+
+  // The example's TIP_REGION=US is right only for a US node.
+  if (regionArg !== null && !region) {
+    fail(`--region ${regionArg} is not a two-letter country code (ISO 3166-1 alpha-2), e.g. IN`);
+    process.exit(1);
+  }
+  if (isProduction && !region) {
+    fail("--production needs --region, the two-letter country code of where the node runs, e.g. --region IN");
+    process.exit(1);
+  }
 
   // 1. Load the founding VP keypair (signs the council_signature). Defaults to
   // genesis-data/backups, which on a dev machine is the LOCAL/TEST VP: mainnet
@@ -414,6 +429,7 @@ async function main() {
   // federation-wide and container-path policy), then explicit flags, which win.
   const envContent = renderEnvFromExample({
     TIP_NODE_ID: result.node_id,
+    TIP_REGION: u(region),
     PORT: apiPort,
     TIP_P2P_PORT: p2pPort,
     TIP_PUBLIC_IP: publicIp,

@@ -32,7 +32,7 @@ ok "vault containers removed. The node was not touched"
 
 # --purge: delete only the folders this kit made, after checking each is not the node's.
 dirs=""
-for d in place audit keylog witness; do [ -d "${VAULT_DATA_ROOT:-/nonexistent}/$d" ] && dirs="$dirs $VAULT_DATA_ROOT/$d"; done
+for d in place audit keylog witness backup keylog-backup; do [ -d "${VAULT_DATA_ROOT:-/nonexistent}/$d" ] && dirs="$dirs $VAULT_DATA_ROOT/$d"; done
 case "${VAULT_COPY2_DATA_ROOT:-}" in ''|*'<'*) ;; *) [ -d "$VAULT_COPY2_DATA_ROOT" ] && dirs="$dirs $VAULT_COPY2_DATA_ROOT" ;; esac
 [ -n "$dirs" ] || { info "no vault data folders found"; exit 0; }
 for d in $dirs; do

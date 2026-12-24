@@ -48,6 +48,7 @@ const proposeRoundOf = (w) => 2 * w + 1;
  * @param {Function} opts.getCertificatesByRound  (round) => cert[]
  * @param {Function} opts.committeeAt             (round) => sorted node ids
  * @param {number}   [opts.decisionsKept]
+ * @param {Function} [opts.onError]               (err, uptoVoteRound) => void, a decision that threw
  */
 function createShadowDecider({
   getCertificate, getCertificateByAuthorRound, getCertificatesByRound, committeeAt,
@@ -69,6 +70,7 @@ function createShadowDecider({
   // canDecide's window when nothing inside it can commit, instead of waiting
   // for ever. { voidRotations: [txId] }: it does once those records are refused.
   extendWindow = null,
+  onError = null,
   // (hash, round) for each parent a wait is for; round is the one it can be at.
   onMissing = null,
 }) {
@@ -301,6 +303,7 @@ function createShadowDecider({
       if (r === "none" && topWave < lastWave && typeof extendWindow === "function") scan(lastWave, extendWindow);
     } catch (err) {
       _metrics.shadow_errors++;
+      if (onError) { try { onError(err, uptoVoteRound); } catch { /* ignore */ } }
     }
     return out;
   }

@@ -154,6 +154,13 @@ const SNAPSHOT_SERVE = Object.freeze({
 // A peer behind a bloated link pings us in bunches (49s gaps seen at 1mbit).
 const HEARTBEAT_INBOUND_SILENCE_MS = 120_000;
 
+// A commit-rule decision that throws is retried every round; one log line per interval.
+const DECIDER_ERROR_LOG_INTERVAL_MS = 60_000;
+
+// A stored certificate this many rounds below ours is not forwarded again: an author's
+// resend of a recent one still helps a peer that missed it; older copies are backlog.
+const GOSSIP_STALE_CERT_ROUNDS = 50;
+
 // #132: 1-byte kind tag as each frame's first body byte routes frames as they
 // stream. Doubles as a format discriminator (a raw-protobuf frame starts 0x08),
 // so a version-mixed pair fails cleanly; a mismatch cannot fork the chain.
@@ -1381,7 +1388,7 @@ const BACKFILL_SLOW_MS = 30000;
 // committee, and numbers anchors by wave. A round, not a time: rounds are
 // carried in certificates, so every node crosses it at the same point. Set at
 // release to a round reached after every node runs the release; never means off.
-const DETERMINISTIC_COMMIT_ACTIVATION_ROUND = Number.MAX_SAFE_INTEGER;
+const DETERMINISTIC_COMMIT_ACTIVATION_ROUND = 32365237;   // mainnet: never before 2026-12-31 00:00 UTC, about 2027-01-01 08:30 UTC
 // From the same round an acker signs a batch only if the batch's time is at most this far
 // ahead of its own clock. No lower bound: a resent or late batch keeps its time, and anchor
 // time never moves back.
@@ -1521,6 +1528,8 @@ module.exports = {
   SNAPSHOT_REQUEST,
   SNAPSHOT_SERVE,
   HEARTBEAT_INBOUND_SILENCE_MS,
+  DECIDER_ERROR_LOG_INTERVAL_MS,
+  GOSSIP_STALE_CERT_ROUNDS,
   SNAPSHOT_FRAME_KIND,
   SNAPSHOT_INSTALL_MARKER_KEY,
   SNAPSHOT_INSTALL_BATCH_ROWS,

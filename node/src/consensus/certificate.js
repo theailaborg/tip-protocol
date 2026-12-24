@@ -163,7 +163,7 @@ function recordProblem(t) {
   // A sender always writes a data object; any other form would read as one in the digest.
   if (!t.data || typeof t.data !== "object" || Array.isArray(t.data)) return "has no data object";
   if (!Number.isSafeInteger(t.timestamp) || t.timestamp <= 0) return "has no valid time";
-  if (t.prev && !(Array.isArray(t.prev) && t.prev.every(p => typeof p === "string" && isPlain(p)))) return "has no valid prev list";
+  if (t.prev && !(Array.isArray(t.prev) && t.prev.length <= PREV_MAX && t.prev.every(p => typeof p === "string" && isPlain(p)))) return "has no valid prev list";
   // It travels as bytes: text that is not whole hex would arrive as something else.
   if (t.signature != null && !(typeof t.signature === "string" && t.signature.length % 2 === 0 && /^[0-9a-f]*$/i.test(t.signature))) return "has no valid signature form";
   // Not the limits of a database column: those differ between releases, and this rule may not.
@@ -173,6 +173,12 @@ function recordProblem(t) {
 // From the records round: what a batch may hold, counted as fields on the wire (a record has 7 at most besides its
 // prev list). This node's own batches have 250 records. Every node must judge it alike, so it is not a setting.
 const BATCH_FIELDS_MAX = 50000;
+// Entries of a record's prev list: no node has ever written more than two.
+const PREV_MAX = 16;
+// Size of a batch's records once written as JSON again, which can be more than what arrived. A node stops filling its own
+// at 100,000 less (mempool.js), which covers what decoding adds to a record; the acks fit between this and a certificate's
+// 2 MB. A fixed number, not the genesis value: the worker threads that check certificates (lib/crypto-worker.js) have no genesis.
+const BATCH_BYTES_MAX = 1_885_000;
 // The same for a whole message, read before it is decoded: a batch within its limit, its acks and its parents pass.
 const MESSAGE_FIELDS_MAX = 2 * BATCH_FIELDS_MAX;
 // Rounds after the records round from which an older batch or certificate is held to it too.
@@ -208,11 +214,14 @@ function _verifyBatchHash(batch, { parentHashes, bound, createdAt, records } = {
     const whole = records !== undefined ? records === true : recordsBoundAtRound(batch.round);
     if (whole) {
       let fields = 0;
+      let bytes = 0;
       for (const x of batch.txs || []) {
         const problem = recordProblem(x);
         if (problem) return { valid: false, error: `Batch record ${problem}` };
         fields += 7 + (x.prev || []).length;
         if (fields > BATCH_FIELDS_MAX) return { valid: false, error: "Batch holds too many records" };
+        bytes += Buffer.byteLength(JSON.stringify(x));
+        if (bytes > BATCH_BYTES_MAX) return { valid: false, error: "Batch records are too large" };
       }
     }
     try {
@@ -556,6 +565,7 @@ module.exports = {
   certHashOf,
   recordProblem,
   messageProblem,
+  BATCH_BYTES_MAX,
   createBatch,
   verifyBatch,
   createBatchAck,

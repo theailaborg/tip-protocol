@@ -279,7 +279,7 @@ describe.each(DATABASES)("%s", (name, make) => {
     expect(began).toBe(1);
   });
 
-  test("a statement holds at most 200 rows, and no more once it has 4 MB", async () => {
+  test("a statement holds at most 200 rows, and at most 4 MB", async () => {
     st.recordSeenVote(1, "n", "h1", true);
     await stored();
     const sizes = [];
@@ -288,7 +288,7 @@ describe.each(DATABASES)("%s", (name, make) => {
     for (let i = 1; i <= 5; i++) st.saveMempoolTx({ ...waiting(i), data: { x: "y".repeat(1_500_000) } });
     for (let i = 2; i <= 451; i++) st.recordSeenVote(i, "n", `h${i}`, true);
     await stored();
-    expect(sizes.filter(([t]) => t === "mempool").map(([, n]) => n)).toEqual([3, 2]);
+    expect(sizes.filter(([t]) => t === "mempool").map(([, n]) => n)).toEqual([2, 2, 1]);
     expect(sizes.filter(([t]) => t === "votes_seen").map(([, n]) => n)).toEqual([200, 200, 50]);
     expect((await rounds()).waiting).toHaveLength(5);
   });
@@ -374,6 +374,89 @@ describe.each(DATABASES)("%s", (name, make) => {
     await stored();
     expect((await onDisk()).votes).toContain("2|n|h2");
     release();
+  });
+
+  test("a record dropped again while its commit is on its way holds up nothing", async () => {
+    if (name === "SQLite") return;              // one connection there
+    st.recordSeenVote(1, "n", "h1", true);
+    for (const i of [1, 2]) st.saveMempoolTx(waiting(i));
+    await st.flushState();
+    let release;
+    st.runInTransaction(() => { st.deleteMempoolTxs(["t1"]); st._ff(() => new Promise((r) => { release = r; })); });
+    st.deleteMempoolTxs(["t1", "t2"]);
+    st.deleteMempoolTxs(["t1"]);
+    st.recordSeenVote(2, "n", "h2", true);
+    await stored();
+    expect((await onDisk()).votes).toContain("2|n|h2");
+    expect((await rounds()).waiting).toEqual(["t1"]);
+    release();
+    await st.flushState();
+    expect((await rounds()).waiting).toEqual([]);
+    // It comes back while such a commit is on its way, and goes again.
+    st.saveMempoolTx(waiting(1));
+    st.runInTransaction(() => { st.deleteMempoolTxs(["t1"]); st._ff(() => new Promise((r) => setTimeout(r, 100))); });
+    st.saveMempoolTx(waiting(1));
+    st.deleteMempoolTxs(["t1"]);
+    await st.flushState();
+    expect((await rounds()).waiting).toEqual([]);
+  });
+
+  test("a record that a commit drops and takes again, or whose drop was undone, can be dropped after it", async () => {
+    st.recordSeenVote(1, "n", "h1", true);
+    for (const i of [1, 2]) st.saveMempoolTx(waiting(i));
+    await st.flushState();
+    const slow = () => st._ff(() => new Promise((r) => setTimeout(r, 100)));
+    st.runInTransaction(() => {
+      slow();
+      st.deleteMempoolTxs(["t1"]);
+      st.saveMempoolTx(waiting(1));
+      expect(() => st.runInTransaction(() => { st.deleteMempoolTxs(["t2"]); throw new Error("undone"); })).toThrow("undone");
+    });
+    st.deleteMempoolTxs(["t1", "t2"]);
+    await st.flushState();
+    expect((await rounds()).waiting).toEqual([]);
+    expect(st._dropping.size).toBe(0);
+  });
+
+  test("a drop undone in a commit leaves its earlier drops noted, and a row that came back through the state queue goes again", async () => {
+    st.recordSeenVote(1, "n", "h1", true);
+    st.saveMempoolTx(waiting(1));
+    await st.flushState();
+    const slow = () => st._ff(() => new Promise((r) => setTimeout(r, 100)));
+    st.runInTransaction(() => {
+      slow();
+      st.deleteMempoolTxs(["t1"]);
+      expect(() => st.runInTransaction(() => { throw new Error("undone"); })).toThrow("undone");
+    });
+    expect([...st._dropping.keys()]).toEqual(["mempool|t1"]);
+    st.saveMempoolTx(waiting(1));
+    await st.flushState();
+    expect((await rounds()).waiting).toEqual(["t1"]);
+
+    st.runInTransaction(() => { slow(); st.deleteMempoolTxs(["t1"]); });
+    st.runInTransaction(() => { st.saveMempoolTx(waiting(1)); });
+    st.deleteMempoolTxs(["t1"]);
+    await st.flushState();
+    expect((await rounds()).waiting).toEqual([]);
+  });
+
+  test.each(["certificates", "votes"])("what the rounds wrote before a prune is there for it (%s)", async (which) => {
+    if (name === "SQLite") return;              // one connection there
+    st.recordSeenVote(1, "n", "h1", true);
+    await st.flushState();
+    const insert = st._dbInsertRows.bind(st);
+    jest.spyOn(st, "_dbInsertRows").mockImplementation(async (...a) => { await new Promise((r) => setTimeout(r, 150)); return insert(...a); });
+    st.saveCertificate(cert(5));
+    st.recordSeenVote(5, "n", "h5", true);
+    if (which === "votes") st.pruneVotesSeenBefore(8); else st.pruneCertificatesBefore(8);
+    await st.flushState();
+    expect(which === "votes" ? (await onDisk()).votes : (await rounds()).certs).toEqual([]);
+  });
+
+  test("a state queue with nothing in it is not stuck, however long ago its last write was", () => {
+    st._ffLastSettledMs -= 3_600_000;
+    st._logLastSettledMs -= 3_600_000;
+    expect(st.persistenceStats().last_settled_age_ms).toBe(0);
   });
 
   test("a vote during a bulk install waits for the rows buffered before it", async () => {

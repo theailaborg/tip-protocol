@@ -45,7 +45,11 @@ export const CTX = Object.freeze({
   billingStanding: "tip-vault-billing-standing-v1",
   billingDelete: "tip-vault-billing-delete-v1",
   serviceDelete: "tip-vault-service-delete-v1",
+  payerDelete: "tip-vault-payer-delete-v1",
   deletionReceipt: "tip-vault-deletion-receipt-v1",
+  vaultErase: "tip-vault-erase-v1",
+  accountErase: "tip-vault-account-erase-v1",
+  erasureCertificate: "tip-vault-erasure-certificate-v1",
 });
 
 const enc = new TextEncoder();

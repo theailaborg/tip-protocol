@@ -750,6 +750,7 @@ describe("narwhal: a node outside the committee is waited for, but only shortly"
 });
 
 describe("narwhal: one batch and one vote a round, whatever the database answers", () => {
+  const { CONSENSUS } = require(path.join(SHARED, "protocol-constants"));
   afterEach(() => jest.restoreAllMocks());
   const busy = () => { throw new Error("database is locked"); };
   const allOwn = (fx, r) => new Set(fx.published.filter((m) => m.topic === "tip/mempool").map((m) => deserializeBatch(decode("Batch", m.buf)))
@@ -827,6 +828,95 @@ describe("narwhal: one batch and one vote a round, whatever the database answers
     expect(fx.dag.getMempoolTx(tx.tx_id)).toBeFalsy();
     fx.narwhal.stop();
   }, 10000);
+
+  test("records of a refused batch stay stored as waiting when its round begins again", async () => {
+    const fx = build({ disk: true });
+    const refuse = jest.spyOn(fx.dag, "setConsensusMeta").mockImplementation(busy);
+    const tx = testTx(45);
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(999);
+    await sleep(50);
+    expect(fx.mempool.add(tx).added).toBe(true);
+    const r = fx.narwhal.currentRound();
+    await deliverPreviousRound(fx, r);
+    await sleep(100);
+    fx.narwhal.enterSyncMode();
+    fx.narwhal.exitSyncMode(r - 1);
+    await sleep(100);
+    expect(fx.mempool.has(tx.tx_id)).toBe(false);
+    expect(fx.dag.getMempoolTx(tx.tx_id)).toBeTruthy();
+    refuse.mockRestore();
+    await sleep(400);
+    expect(JSON.parse(fx.dag.getConsensusMeta("narwhal_own_batch")).txs.map((t) => t.tx_id)).toEqual([tx.tx_id]);
+    expect(fx.dag.getMempoolTx(tx.tx_id)).toBeFalsy();
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("a refused batch tried again later does not take the place of a newer one, and is not sent", async () => {
+    const fx = build({ disk: true });
+    const store = fx.dag.setConsensusMeta.bind(fx.dag);
+    let refused = null;                                    // the round whose batch the database refuses
+    const refuse = jest.spyOn(fx.dag, "setConsensusMeta").mockImplementation((k, v, ...rest) => {
+      if (k === "narwhal_own_batch" && refused !== 0) { const b = JSON.parse(v); refused = refused || b.round; if (b.round === refused) busy(); }
+      return store(k, v, ...rest);
+    });
+    const tx = testTx(46);
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(999);
+    await sleep(50);
+    expect(fx.mempool.add(tx).added).toBe(true);
+    const r = fx.narwhal.currentRound();
+    await deliverPreviousRound(fx, r);
+    await sleep(50);
+    expect(refused).toBe(r);
+    const prev = fx.dag.getCertificatesByRound(r - 1).map((c) => c.hash);
+    for (const [id, acker] of [[B, C], [C, B]]) await fx.narwhal.handleIncomingCertificate(peerCert(fx, r, id, [id, acker], prev));
+    for (let i = 0; i < 100 && JSON.parse(fx.dag.getConsensusMeta("narwhal_own_batch") || "{}").round !== r + 1; i++) await sleep(50);
+    refused = 0;                                           // from here on it takes everything
+    await sleep(500);
+    const kept = JSON.parse(fx.dag.getConsensusMeta("narwhal_own_batch"));
+    expect([kept.round, kept.txs.map((t) => t.tx_id)]).toEqual([r + 1, [tx.tx_id]]);
+    expect([allOwn(fx, r).size, allOwn(fx, r + 1).size]).toEqual([0, 1]);
+    refuse.mockRestore();
+    fx.narwhal.stop();
+  }, 15000);
+
+  test("a batch that a newer one replaced is not sent again either, and its records stay stored until the newer one is", async () => {
+    const fx = build({ disk: true });
+    const refuse = jest.spyOn(fx.dag, "setConsensusMeta").mockImplementation(busy);
+    const tx = testTx(50);
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(999);
+    await sleep(50);
+    expect(fx.mempool.add(tx).added).toBe(true);
+    const r = fx.narwhal.currentRound();
+    await deliverPreviousRound(fx, r);
+    await sleep(CONSENSUS.ROUND_TIMEOUT_MS + 500);          // asked to send it again meanwhile
+    const prev = fx.dag.getCertificatesByRound(r - 1).map((c) => c.hash);
+    for (const [id, acker] of [[B, C], [C, B]]) await fx.narwhal.handleIncomingCertificate(peerCert(fx, r, id, [id, acker], prev));
+    for (let i = 0; i < 100 && fx.mempool.has(tx.tx_id) === false && fx.narwhal.currentRound() === r; i++) await sleep(50);
+    await sleep(CONSENSUS.BATCH_WAIT_MS + 700);
+    expect(fx.mempool.has(tx.tx_id)).toBe(false);           // in the batch of r + 1, not stored either
+    expect(fx.dag.getMempoolTx(tx.tx_id)).toBeTruthy();
+    refuse.mockRestore();
+    await sleep(500);
+    expect(JSON.parse(fx.dag.getConsensusMeta("narwhal_own_batch")).round).toBe(r + 1);
+    expect(fx.dag.getMempoolTx(tx.tx_id)).toBeFalsy();
+    expect([allOwn(fx, r).size, allOwn(fx, r + 1).size]).toEqual([0, 1]);
+    fx.narwhal.stop();
+  }, 15000);
+
+  test("a record accepted after a mempool once had no room for it still waits after a restart", async () => {
+    const fx = build({ disk: true });
+    for (const [i, reason] of [[47, "mempool_full"], [48, "mempool_ttl_expired"], [49, "revalidation_failed"]]) {
+      fx.dag.saveTxRejection({ tx_id: testTx(i).tx_id, reason, dropper_node_id: SELF, tx_type: "REGISTER_CONTENT", tx_data: testTx(i) });
+      expect(fx.mempool.add(testTx(i)).added).toBe(true);
+    }
+    fx.narwhal.enterSyncMode();
+    fx.narwhal.start();
+    expect([47, 48, 49].map((i) => fx.mempool.has(testTx(i).tx_id))).toEqual([true, true, false]);
+    fx.narwhal.stop();
+  });
 
   test("a vote the database refuses is sent once it is stored, and another batch of that author and round is not signed", async () => {
     const fx = build();

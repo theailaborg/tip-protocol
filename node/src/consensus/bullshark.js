@@ -33,7 +33,7 @@ const { shake256, canonicalJson, mldsaSign, mldsaVerify, verifyTxId } = require(
 const { nowMs } = require("../../../shared/time");
 const { computeNextRotationCommittee, epochIndexOfTime } = require("./participants");
 const { getLogger } = require("../logger");
-const { TX_REJECTION_REASON, TX_TYPES } = require("../../../shared/constants");
+const { TX_REJECTION_REASON, TX_TYPES, DECIDER_ERROR_LOG_INTERVAL_MS } = require("../../../shared/constants");
 const { createRejectionSink } = require("./tx-rejection-sink");
 const { createShadowDecider, waveOfRound } = require("./shadow-decide");
 const { activeAtRound, activationWave, canDecideWave, bindingWave, bindingRound, recordsRound } = require("./deterministic-commit");
@@ -91,11 +91,23 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
   // it never orders, writes or sends. TIP_SHADOW_DECIDE=0 turns it off.
   const _shadowOn = process.env.TIP_SHADOW_DECIDE !== "0";
   let _shadow = null;
+  function _deciderErrorLog(level, label) {
+    let lastAt = 0;
+    let skipped = 0;
+    return function logDeciderError(err, voteRound) {
+      const t = nowMs();
+      if (t - lastAt < DECIDER_ERROR_LOG_INTERVAL_MS) { skipped++; return; }
+      log[level](`${label}: decision up to round ${voteRound} failed${skipped ? ` (${skipped} more since the last report)` : ""}: ${err && err.message}`);
+      lastAt = t;
+      skipped = 0;
+    };
+  }
   const _newShadow = () => (_shadowOn ? createShadowDecider({
     getCertificate: (h) => dag.getCertificate(h),
     getCertificateByAuthorRound: (a, r) => dag.getCertificateByAuthorRound(a, r),
     getCertificatesByRound: (r) => dag.getCertificatesByRound(r),
     committeeAt: (r) => getNodeIds(r),
+    onError: _deciderErrorLog("warn", "Shadow rule"),
   }) : null);
   _shadow = _newShadow();
   const _liveByWave = new Map();          // wave -> anchor hash this rule committed
@@ -193,6 +205,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       // commits no committee change (else the rule would wait forever).
       canDecide: (w) => canDecideWave(w, _lastCommittedRound),
       extendWindow: (anchorHash, w) => _chainIsRotationFree(anchorHash, w),
+      onError: _deciderErrorLog("error", "Deterministic commit"),
       onMissing: _noteDetMissing,
     });
   }
@@ -474,7 +487,8 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
    *   - before the rule applied an anchor, the history of the last anchor
    *     the old rule applied, and the committed round its vote round (also
    *     marking every stored certificate at or below it, as a restart did
-   *     before, left those certificates' records unapplied on that node).
+   *     before, left those certificates' records unapplied on that node);
+   *   - with no anchor at all yet, nothing is ordered.
    * With no activation set (the release default) this does nothing.
    */
   function _initDeterministicCursor() {
@@ -494,7 +508,20 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
         raiseFloor(Number(meta("det_prev_anchor_ts")));
         anchorHash = meta("det_prev_anchor");
         resumeRound = Number(meta("det_prev_anchor_round"));
+        if (anchorHash === null && _consensusIndex === 0 && !(dag.getLatestCommit && dag.getLatestCommit())) {
+          // This chain has had no anchor yet: every stored certificate is still to be ordered.
+          _orderedCertHashes.clear();
+          _lastCommittedRound = 0;
+          return;
+        }
         if (!anchorHash || !Number.isSafeInteger(resumeRound)) return;
+        // A later commit row is a later anchor: the node stopped before it noted that one, or
+        // another release applied it.
+        const last = dag.getLatestCommit ? dag.getLatestCommit() : null;
+        if (last && last.anchor_cert_hash && Number(last.round) > resumeRound) {
+          anchorHash = last.anchor_cert_hash;
+          resumeRound = Number(last.round);
+        }
       }
     } catch { return; }
     const anchor = dag.getCertificate(anchorHash);

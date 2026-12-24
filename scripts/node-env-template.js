@@ -13,6 +13,7 @@
 
 "use strict";
 
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 
@@ -111,6 +112,10 @@ function productionEnvDefaults({ credentialsFileName } = {}) {
     TIP_CLASSIFIER_FALLBACK: "0",
     TIP_PRESCAN_CONCURRENCY: "4",
     TIP_RATE_LIMIT_MAX: "1000",
+    // The fleet refuses the v1 handshake and keeps a random network key; the
+    // example's false / derived are for a node joining an older network.
+    TIP_HANDSHAKE_REQUIRE_V2: "true",
+    TIP_P2P_KEY_MODE: "secret",
     TIP_DATA_DIR: PRODUCTION_PATHS.TIP_DATA_DIR,
     TIP_DB_PATH: PRODUCTION_PATHS.TIP_DB_PATH,
     ...(credentialsFileName
@@ -119,9 +124,22 @@ function productionEnvDefaults({ credentialsFileName } = {}) {
   };
 }
 
+/** TIP_REGION value: an ISO 3166-1 alpha-2 code, upper-cased; null when `v` is not one. */
+function normalizeRegion(v) {
+  const s = String(v ?? "").trim().toUpperCase();
+  return /^[A-Z]{2}$/.test(s) ? s : null;
+}
+
+/** A fresh database password for one production node (shared by nothing, filled in by nobody). */
+function newDbPassword() {
+  return crypto.randomBytes(24).toString("hex");
+}
+
 module.exports = {
   renderEnvFromExample,
   productionEnvDefaults,
+  normalizeRegion,
+  newDbPassword,
   FEDERATION_CORS_ORIGINS,
   FEDERATION_CLASSIFIER_URL,
   PRODUCTION_PATHS,

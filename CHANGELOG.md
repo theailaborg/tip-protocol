@@ -35,10 +35,31 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - From the activation a node that lacks a parent a peer's batch names asks that peer for it after 200 ms: `SyncRequest` has a new field `cert_hashes`, an answer holds at most 16 MB, and there is one request a peer at a time (`tip_narwhal_parent_fetches_total`).
 - From the binding round a node that accepted a record follows it to its commit also when it is in a peer's certificate. If nobody reaches that certificate, the record waits on this node again.
 - From the records round a batch holds at most 50,000 fields (about 7,000 records; a node puts at most 250 in one), and a larger batch or certificate is refused before it is decoded (`tip_narwhal_messages_unreadable_total`).
+- From the records round a batch's records hold at most 1,885,000 bytes as JSON and a record names at most 16 earlier ones.
 - An answer to a request for certificates is read up to the number of frames that can hold certificates.
 - From the records round a copy of a record whose id or signature is wrong is passed over at commit and changes nothing for the record itself (`tip_commit_copies_passed_over_total`), for a score change that names it, for a committee change, or for the same record waiting on its owner's node.
 - Once an activation round is set, a node that restarts or joins by snapshot takes up the last anchor's time also where that anchor carried no records, so it judges the next anchors as a node that ran throughout.
+- A restart before the rule's first anchor goes on from the last commit row when that is later than the noted anchor. A chain that has had no anchor yet starts with the first one.
 - Tests in `node/tests/consensus/commit-time-judgement.test.js`, `verified-marks.test.js`, `certificate-records-bound.test.js` and `deterministic-commit-rules.test.js`.
+
+**Node 2.10.0: deterministic commit rule, switched on at round R* (32,365,237)** (commit rule change, gated on a DAG round; every node must run this release before R*)
+
+- From R* every node commits the same anchors in the same order from the certificates alone. Today's rule commits an anchor when a quorum of vote certificates has arrived at the moment a node checks, so nodes could commit different anchors and group records differently. The new rule decides each wave only from a complete view: a missing certificate means wait, never a timeout decision.
+- A wave's anchor commits directly with V = n - Q + 1 distinct committee votes (3 of 6, 3 of 7; Bullshark's f + 1 when n = 3f + 1); earlier anchors commit oldest first when a later anchor's history reaches them.
+- From R*: one certificate per (round, author), named by its batch; acks count only from committee members; a batch names a quorum of previous-round committee parents; a node never jumps to a round it cannot seal in. A committee change that no anchor able to order it can commit before it takes effect is refused instead of holding the rule.
+- A far committee member keeps its round until its own batch is sealed (at most `PARENT_WAIT_MS`), so its certificates are referenced instead of skipped.
+- Restart and snapshot install resume from the rule's last applied anchor; an anchor apply is one transaction.
+- `DETERMINISTIC_COMMIT_ACTIVATION_ROUND` in `shared/constants.js` is 32,365,237. `TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND` and `TIP_DETERMINISTIC_COMMIT_BINDING_ROUND` override it on an isolated test network only.
+- Before R* nothing changes: a read-only shadow of the rule has run on mainnet since 2.9.23, and its decisions were the same on all 8 nodes (December 24, 4,047 waves).
+
+### Fixed
+
+**Records a node accepted are no longer lost when it restarts under load** (mempool and own batch, both before and after R*)
+
+- The records in a node's own uncertified batch are stored with it and go back to its mempool after a restart; settled or sealed records are not put back.
+- A node's mempool expiry pauses while it is syncing or catching up, so records it accepted do not age out during a long snapshot install.
+
+### Added
 
 **Node 2.9.30: public content lookup, "is this file, text or page on the record?"** (read path and a node-local index, no consensus change, no activation date)
 
@@ -56,6 +77,11 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+**Mempool: every record is measured before it goes in a batch** (node-local; no consensus change)
+
+- A record that goes back to the mempool is measured like a new one, and one on disk from before is measured when a batch is made. One larger than a batch may be leaves the mempool with the reason `record_shape_invalid`.
+- A score change that waits for its cause goes back first on the node that signed it. Other nodes keep it too, after their own records, a limited number of small ones.
+
 **Stored records read back exactly as they were, on every database** (node-local storage, API and mempool; no consensus change, no migration)
 
 - A row its table cannot hold as it is (a longer text, a character the database refuses, another type) is kept whole in a new node-local table, `odd_rows`, and read back from there, so memory, disk and the state root agree after a restart. What a column holds is read from the database at boot (`node/src/db/odd-rows.js`). Ordinary rows are stored as before.
@@ -68,7 +94,22 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Rejection notes are cut and cleaned to fit their columns.
 - A fingerprint envelope is unpacked once, after the signature check, to at most 64 MB (413 `fingerprints_too_large`). A declared mime type is at most 128 characters.
 
+**Late gossip that consensus drops as stale is no longer forwarded** (network path only, no consensus change, no activation date)
+
+- A batch older than the stale horizon (`VOTES_RETENTION_ROUNDS`), or a certificate the node already stores from `GOSSIP_STALE_CERT_ROUNDS` (50) or more rounds below its own, is ignored at the gossip check instead of being forwarded to every peer and dropped afterwards. A copy that arrives after gossipsub's 2-minute seen window counted as new, so a slow link draining its queue re-flooded old batches through the whole network: every node got busier, and the one with the least headroom stopped.
+- Such a batch is no longer signature-checked either. Its seen mark stays, so later copies are dropped as duplicates.
+- New counter `tip_network_gossip_stale_ignored_total`.
+
 ### Changed
+
+**A production node env from `register-node.js` matches the fleet** (scripts only; no consensus,
+schema or node change)
+- `--production` now writes `TIP_HANDSHAKE_REQUIRE_V2=true` and `TIP_P2P_KEY_MODE=secret`, as
+  every mainnet node runs, instead of the `.env.example` defaults meant for an older network.
+- New `--region XX` (ISO 3166-1 alpha-2, written to `TIP_REGION`), required with `--production`:
+  the example's `US` was right only for a US node.
+- `--production` generates a random 48-character `DB_PASSWORD` for the node instead of a
+  `CHANGE_ME` placeholder the operator had to replace. `TIP_PUBLIC_IP` stays a placeholder.
 
 **Indian organizations register with their PAN; a company's identity stays its CIN** (scripts only; no
 consensus, schema or node change)
@@ -101,6 +142,14 @@ consensus, schema or node change)
 - The billing service holds an allowed upload's size and any top-up credits until the node records the file. The node now calls `POST /api/media-quota/release` (`media-quota-client.release`) when an upload ends without a record: a signed abort of an uploading session, a failed finalize, an expired session in `cleanupExpired`, a document refused for its pages after the size check, or any other failure in init after an allowed size check.
 - The call names when the upload began (`started_at_ms`), so a newer upload of the same file keeps its own hold. It runs only after the upload's signature or upload pass is verified, is never awaited, never throws into the caller, and an older billing service (404) or an unreachable one just lets the hold lapse after 25 hours.
 - `402 media_quota_exceeded` details also carry `pending_bytes`, the room held by uploads in progress.
+
+### Fixed
+
+**A stalled cert-tail sync no longer freezes the link to that peer** (network path only, no consensus change, no activation date)
+
+- A sync serve whose reader stops reading now ends after `SYNC_TOTAL_TIMEOUT_MS` (30 s) without a frame taken, aborts its stream and stops counting the peer as served. Before, `sink()` could wait for ever, and while it did the transport rebuild ("failing while a sync is in flight, not rebuilding") and the heartbeat eviction both stood down for that peer, so a weak link stayed dead until a restart. Seen on mainnet between two partner nodes for 2.5 hours.
+- A serve that ends without delivering (stalled or reset by the reader) leaves no drain grace; a delivered one keeps it. Two serves to the same peer are counted separately, so one ending does not clear the other.
+- A requester that gives up (stall or oversized reply) now resets the stream instead of closing it: yamux's close never tells the sender to stop, the reset does.
 
 ### Changed
 
