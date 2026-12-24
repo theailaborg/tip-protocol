@@ -699,6 +699,75 @@ describe("narwhal: from the binding round a node waits for its own certificate b
     fx.narwhal.stop();
   }, 10000);
 
+  // This node and B certified r - 1's parents; C is there, its certificate of r - 1 never comes, so a batch of r waits for it.
+  async function lateParentAhead(fx) {
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(999);
+    await sleep(50);
+    const r = fx.narwhal.currentRound();
+    const below = [B, SELF].map((id) => { const c = makeCert(fx, r - 2, id, [B, SELF], []); fx.dag.saveCertificate(c); return c.hash; });
+    fx.dag.recordSeenVote(r - 1, C, "c-batch-of-r-1");
+    fx.dag.saveCertificate(makeCert(fx, r - 1, SELF, [SELF, B], below));
+    const late = makeCert(fx, r - 1, B, [B, SELF], below);
+    const parents = [late.hash, fx.dag.getCertificateByAuthorRound(SELF, r - 1).hash];
+    return { r, late, parents };
+  }
+
+  test("the round's quorum is here before the parents are: no wait for a late parent, the batch goes out at once", async () => {
+    const fx = build();
+    const { r, late, parents } = await lateParentAhead(fx);
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r, B, [B, C], parents));
+    await fx.narwhal.handleIncomingCertificate(peerCert(fx, r, C, [C, B], parents));
+    expect(ownBatch(fx, r)).toBeNull();                             // both wait for B's certificate of r - 1
+    await fx.narwhal.handleIncomingCertificate(encode("Certificate", serializeCertificate(late)));
+    await sleep(20);
+    expect([...ownBatch(fx, r).parent_hashes].sort()).toEqual([...parents].sort());
+    ackOwn(fx, r, B);
+    await sleep(20);
+    expect(fx.dag.getCertificateByAuthorRound(SELF, r)).toBeTruthy();
+    expect(fx.narwhal.currentRound()).toBe(r + 1);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("the next round's quorum is here before this node enters it: after the pause its batch goes out, with no wait for a late parent", async () => {
+    // Six members, a quorum of 4: B, C, D and E go on without this node; F is there and its certificate of r never comes.
+    const D = "tip://node/peerD", E = "tip://node/peerE", F = "tip://node/peerF", four = [B, C, D, E];
+    const fx = build({ seed: ({ dag, kp }) => {
+      for (const id of [D, E, F]) { kp[id] = generateMLDSAKeypair(); dag.saveNode({ node_id: id, name: id, public_key: kp[id].publicKey, status: "active", registered_at: 1767225600000 }); }
+      dag.saveCommitteeRotation({
+        rotation_number: 2, effective_round: 2, committee: [SELF, ...four, F].map((id) => ({ node_id: id, public_key: kp[id].publicKey })),
+        prev_rotation: 1, signer_node_ids: [], signatures: [], payload_hash: "six-members", committed_at: 1767225600000,
+      });
+    } });
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(999);
+    await sleep(50);
+    const r = fx.narwhal.currentRound();
+    const store = (round, ids, parents) => ids.map((id) => { const c = makeCert(fx, round, id, four, parents); fx.dag.saveCertificate(c); return c.hash; });
+    const send = async (round, ids, parents) => {
+      const certs = ids.map((id) => makeCert(fx, round, id, four, parents));
+      for (const c of certs) await fx.narwhal.handleIncomingCertificate(encode("Certificate", serializeCertificate(c)));
+      return certs.map((c) => c.hash);
+    };
+    const below = await send(r - 1, [...four, F], store(r - 2, [SELF, ...four, F], []));
+    await sleep(2100);                                              // its own certificate of r - 1 is not there: no wait is left
+    expect(ownBatch(fx, r)).toBeTruthy();
+    fx.dag.recordSeenVote(r, F, "f-batch-of-r");
+    const at = await send(r, four, below);
+    expect(fx.narwhal.currentRound()).toBe(r);                      // held for its own certificate
+    await send(r + 1, four, at);
+    for (const id of [B, C, D]) ackOwn(fx, r, id);
+    await sleep(20);
+    expect(fx.narwhal.currentRound()).toBe(r + 1);
+    expect(ownBatch(fx, r + 1)).toBeNull();
+    const { batches_waiting_late_parent } = fx.narwhal.stats().metrics;
+    await sleep(CONSENSUS.BATCH_WAIT_MS + 150);
+    expect(fx.narwhal.currentRound()).toBe(r + 1);
+    expect(ownBatch(fx, r + 1)).toBeTruthy();
+    expect(fx.narwhal.stats().metrics.batches_waiting_late_parent).toBe(batches_waiting_late_parent);
+    fx.narwhal.stop();
+  }, 15000);
+
   test("before the activation the peers' quorum moves the round at once (old rule unchanged)", async () => {
     const fx = build({ activationMs: LEGACY });
     const r = await peersCertifyFirst(fx);
