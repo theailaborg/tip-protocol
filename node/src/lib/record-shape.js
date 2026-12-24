@@ -66,10 +66,22 @@ function recordShapeProblem(tx) {
   return null;
 }
 
+// A number past the largest a machine holds needs three digits of exponent, or a long run of digits.
+const MAYBE_TOO_LARGE = /[eE]\+?\d{3}|\d{100}/;
+
+/**
+ * JSON.parse for what a peer sent. A number too large to hold reads as null, which is what
+ * it becomes once written as JSON again: every node holds the same, first hand or passed on.
+ */
+function parsePeerJson(text) {
+  if (!MAYBE_TOO_LARGE.test(text)) return JSON.parse(text);
+  return JSON.parse(text, (_key, v) => (v === Infinity || v === -Infinity ? null : v));
+}
+
 /** Express middleware, right after the JSON parser. */
 function bodyShape(req, _res, next) {
   const problem = valueProblem(req.body, MAX_BODY_NESTING);
   next(problem ? { status: 400, code: "body_shape_invalid", error: `Request body ${problem}` } : undefined);
 }
 
-module.exports = { MAX_NESTING, MAX_BODY_NESTING, valueProblem, textProblem, recordShapeProblem, bodyShape };
+module.exports = { MAX_NESTING, MAX_BODY_NESTING, valueProblem, textProblem, recordShapeProblem, parsePeerJson, bodyShape };

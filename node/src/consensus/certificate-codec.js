@@ -39,6 +39,7 @@
 "use strict";
 
 const { bytesToHex, hexToBytes, bytesToUtf8 } = require("../network/proto");
+const { parsePeerJson } = require("../lib/record-shape");
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -91,7 +92,7 @@ function deserializeBatch(msg) {
       tx_type: tx.txType || "",
       timestamp: tx.timestamp || "",
       prev: tx.prev || [],
-      data: tx.data?.length ? (() => { try { return JSON.parse(bytesToUtf8(tx.data)); } catch { return {}; } })() : {},
+      data: tx.data?.length ? (() => { try { return parsePeerJson(bytesToUtf8(tx.data)) || {}; } catch { return {}; } })() : {},
       signature: bytesToHex(tx.signature),
     })),
     signature: bytesToHex(msg.signature),
