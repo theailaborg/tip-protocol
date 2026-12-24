@@ -50,6 +50,15 @@ describe("what a peer sent", () => {
     expect(() => parsePeerJson("{")).toThrow();
   });
 
+  test("how deep a value nests does not matter, with or without such a number", () => {
+    const deep = (n) => `${'{"d":'.repeat(300_000)}${n}${"}".repeat(300_000)}`;
+    for (const [n, want] of [["1", 1], ["1e999", null]]) {
+      let v = parsePeerJson(deep(n));
+      while (v !== null && typeof v === "object") v = v.d;
+      expect(v).toBe(want);
+    }
+  });
+
   test("a batch reads the same first hand and passed on", async () => {
     await loadTypes();
     const data = ['{"tier":1e999,"n":[-1e999]}', "null", "0", '""', "false", "{", "[1]", "7", '{"a":"\\ud83d"}'];
