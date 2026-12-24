@@ -49,6 +49,7 @@ const {
 } = require("../../../shared/constants");
 const { NETWORK } = require("../../../shared/protocol-constants");
 const { nowMs } = require("../../../shared/time");
+const { parsePeerJson } = require("../lib/record-shape");
 const { computeQuorum } = require("../consensus/certificate");
 const { computeStateMerkleRoot, computeStateMerkleRootPerTable, createStateRootBuilder } = require("../consensus/state-root");
 const { canonicalPk } = require("../dag");
@@ -237,7 +238,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
       return "inconsistent";
     }
     dag.setConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY, "");
-    if (typeof dag.flush === "function") await dag.flush();
+    if (typeof dag.flushState === "function") await dag.flushState();
     log.notice(
       `Snapshot: stale install marker cleared , state root matches attested commit ${latest.round} ` +
       `(${selfRoot.slice(0, 12)}...), no re-install needed`
@@ -283,7 +284,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
     if (!row.canonicalJson) throw new Error(`malformed ${frameType}`);
     const canonical = bytesToUtf8(row.canonicalJson);
     rootBuilder.addRow(canonical);
-    try { return JSON.parse(canonical); }
+    try { return parsePeerJson(canonical); }
     catch (err) { throw new Error(`${label} canonical_json parse failed: ${err.message}`); }
   }
 
@@ -789,7 +790,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
         if (batch.length === 0) return;
         const thunks = batch; batch = [];
         dag.runInTransaction(() => { for (const w of thunks) w(); });
-        await dag.flush();
+        await dag.flushState();
         anyRowLanded = true;
       };
       const enqueue = (w) => { batch.push(w); };
@@ -852,7 +853,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
             // intact (wiping them deadlocked recovery, prod 2026-07-10).
             _installProgress = { phase: "syncing", installed: 0, total: snapTotalRows, bytes: totalBytes, percent: 0 };
             dag.setConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY, `in_progress:${Number(header.round)}`);
-            await dag.flush();
+            await dag.flushState();
             markerArmed = true;
             _snapServing = true;
             // Route DB writes through per-table batchInsert with per-row
@@ -867,7 +868,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
             if (!table || !row.canonicalJson) throw new Error("malformed SnapshotStateRow");
             const canonical = bytesToUtf8(row.canonicalJson);
             let parsed;
-            try { parsed = JSON.parse(canonical); }
+            try { parsed = parsePeerJson(canonical); }
             catch (err) { throw new Error(`row canonical_json parse failed: ${err.message}`); }
             // GH #60: collect the CURRENTLY-ACTIVE node key (valid_to_ts null)
             // so the ack-quorum check can resolve each signer to a pubkey.
@@ -944,7 +945,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
             if (row.table !== "rotation_participation") {
               throw new Error(`rp phase: expected table=rotation_participation, got "${row.table}"`);
             }
-            try { rpRows.push(JSON.parse(bytesToUtf8(row.canonicalJson))); }
+            try { rpRows.push(parsePeerJson(bytesToUtf8(row.canonicalJson))); }
             catch (err) { throw new Error(`rp row canonical_json parse failed: ${err.message}`); }
             seen.rp++;
             break;
@@ -1011,7 +1012,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
                 chainPubkeysAtRound = _buildPubkeyLookup(verifiedRotations, Number(header.round));
                 // Install now (post chain-of-trust, before certs/rp).
                 dag.runInTransaction(() => { _installRotationRows(rotationRows, header); });
-                await dag.flush();
+                await dag.flushState();
                 break;
               }
               case K.CERT: {
@@ -1023,7 +1024,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
               case K.RP: {
                 if (Number(pe.count) !== seen.rp) throw new Error(`rp phase count mismatch: trailer=${pe.count} seen=${seen.rp}`);
                 dag.runInTransaction(() => { _installRpRows(rpRows); });
-                await dag.flush();
+                await dag.flushState();
                 break;
               }
               default:
@@ -1171,7 +1172,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
       // else an unattested stream could destroy honest auth material.
       const prunedRows = dag.pruneCanonicalStateExcept(streamedPks);
       if (prunedRows.length > 0) {
-        await dag.flush();
+        await dag.flushState();
         log.notice(`Snapshot: reconcile pruned ${prunedRows.length} stale local row(s) absent from the snapshot`);
       }
       const streamedRotations = new Set(rotationRows.map(r => Number(r.rotation_number)));
@@ -1199,7 +1200,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
       if (typeof dag.pruneSupersededContentTxs === "function") {
         const dupes = dag.pruneSupersededContentTxs();
         if (dupes.length > 0) {
-          await dag.flush();
+          await dag.flushState();
           log.notice(`Snapshot: pruned ${dupes.length} superseded content tx row(s) from history`);
         }
       }
@@ -1220,9 +1221,9 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
       // header commit is durable) is the instant the install becomes a
       // trusted checkpoint , before this, a crash stays in syncing and resyncs.
       dag.runInTransaction(() => { _installHeaderCommitRow(header); });
-      await dag.flush();
+      await dag.flushState();
       dag.setConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY, "");
-      await dag.flush();
+      await dag.flushState();
       _snapServing = false;
 
       const installed = {
@@ -1311,7 +1312,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
         if (markerArmed && !anyRowLanded) {
           try {
             dag.setConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY, "");
-            if (typeof dag.flush === "function") await dag.flush();
+            if (typeof dag.flushState === "function") await dag.flushState();
             log.warn(`Snapshot: aborted from ${peerId.slice(0, 12)} before any row landed, install marker cleared`);
           } catch { /* the marker path resolves it on the next AE tick */ }
         }

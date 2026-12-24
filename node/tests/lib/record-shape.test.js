@@ -14,7 +14,7 @@ const request = require("supertest");
 const SRC = path.resolve(__dirname, "../../src");
 const SHARED = path.resolve(__dirname, "../../../shared");
 const { initCrypto, generateMLDSAKeypair, shake256 } = require(path.join(SHARED, "crypto"));
-const { MAX_NESTING, MAX_BODY_NESTING, valueProblem, recordShapeProblem } = require(path.join(SRC, "lib", "record-shape"));
+const { MAX_NESTING, MAX_BODY_NESTING, valueProblem, recordShapeProblem, parsePeerJson } = require(path.join(SRC, "lib", "record-shape"));
 const { initDAG } = require(path.join(SRC, "dag"));
 const { initScoring } = require(path.join(SRC, "scoring"));
 const { createApp } = require(path.join(SRC, "api"));
@@ -31,6 +31,35 @@ test("only numbers JSON can write back pass, wherever they are", () => {
   expect(valueProblem(JSON.parse('{"a":[1,-0,1e308,null,"1e400",true]}'))).toBeNull();
   for (const s of ["1e400", "[1,-1e400]", '{"a":{"b":[{"c":1e400}]}}']) expect(valueProblem(JSON.parse(s))).toContain("not finite");
   for (const v of [undefined, null, "", 0, {}, []]) expect(valueProblem(v)).toBeNull();
+});
+
+describe("what a peer sent", () => {
+  const { loadTypes, encode, decode } = require(path.join(SRC, "network", "proto"));
+  const { serializeBatch, deserializeBatch } = require(path.join(SRC, "consensus", "certificate-codec"));
+  const NINES = "9".repeat(400);
+
+  test.each(["1e999", "-1e999", "1E+999", "0.001e400", "1e00000999", NINES, `-${NINES}`, `1${"0".repeat(250)}e99`])("a number too large to hold reads as null: %s", (n) => {
+    expect(JSON.parse(`[${n}]`)[0] ** 2).toBe(Infinity);
+    expect(parsePeerJson(`{"a":[${n},{"b":${n}}]}`)).toEqual({ a: [null, { b: null }] });
+  });
+
+  test("everything else reads as JSON.parse reads it", () => {
+    for (const t of ["1e308", "-1e-999", "1e-400", `"${NINES}"`, '"1e999"', '{"__proto__":{"a":1},"b":1e300}', "[]", "null", "0.1"]) {
+      expect(JSON.stringify(parsePeerJson(t))).toBe(JSON.stringify(JSON.parse(t)));
+    }
+    expect(() => parsePeerJson("{")).toThrow();
+  });
+
+  test("a batch reads the same first hand and passed on", async () => {
+    await loadTypes();
+    const data = ['{"tier":1e999,"n":[-1e999]}', "null", "0", '""', "false", "{", "[1]", "7", '{"a":"\\ud83d"}'];
+    const wire = { round: 1, authorNodeId: "n", signature: Buffer.from("aa", "hex"), hash: Buffer.from("bb", "hex"),
+      txs: data.map((d, i) => ({ txId: `t${i}`, txType: "X", timestamp: 1, prev: [], data: Buffer.from(d), signature: Buffer.from("cc", "hex") })) };
+    const first = deserializeBatch(decode("Batch", encode("Batch", wire)));
+    const passedOn = deserializeBatch(decode("Batch", encode("Batch", serializeBatch(first))));
+    expect(passedOn).toEqual(first);
+    expect(first.txs[0].data).toEqual({ tier: null, n: [null] });
+  });
 });
 
 test("the API answers 400 before any handler, on both body parsers", async () => {

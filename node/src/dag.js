@@ -5823,6 +5823,8 @@ function _buildDagHandle(store, config) {
     runInTransaction: (fn) => store.runInTransaction(fn),
 
     flush: () => store.flush(),
+    /** The state only, without the queue of the search index. */
+    flushState: () => (store.flushState ? store.flushState() : store.flush()),
     close: () => store.close(),
   };
 
