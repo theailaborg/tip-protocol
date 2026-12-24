@@ -430,10 +430,28 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     return _running && _joinState === "ready" && !_byzantineForkHalt;
   }
 
-  // Whatever fails in here, the round goes on: every caller sets or keeps a
-  // timer after it, and the next one tries again.
-  function _tryProduceBatch() {
-    try { _produceBatch(); } catch (err) { log.error(`Round ${_currentRound}: could not produce a batch: ${err.message}`); }
+  // Whatever fails in a step, the round goes on: a timer follows it and tries
+  // again. False when it failed.
+  function _attempt(what, step) {
+    try { step(); return true; } catch (err) { log.error(`Round ${_currentRound}: could not ${what}: ${err.message}`); return false; }
+  }
+
+  function _tryProduceBatch() { return _attempt("produce a batch", _produceBatch); }
+
+  /**
+   * What the round and retry timers do: a batch where this round has none (one
+   * held back for a parent quorum, or one that failed), then seal and advance.
+   * True while the round still needs a timer.
+   */
+  function _driveRound() {
+    // Not when this round is about to begin: before the activation beginning it cuts another batch.
+    if (!_nextRoundTimer || parentsBoundAt(_currentRound)) _tryProduceBatch();
+    _attempt("acknowledge its batch", _ackOwnBatch);
+    _attempt("seal its batch", _tryCreateCertificate);
+    if (!_attempt("advance", _tryAdvanceRound)) return true;
+    let short = true;
+    _attempt("count its certificates", () => { short = _roundQuorumCount() < _getQuorum(); });
+    return short;
   }
 
   function _beginRound() {
@@ -455,16 +473,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
         _roundTimer = null;
         if (!_running) return;
 
-        // A batch held back for a parent quorum goes out once it is there.
-        if (parentsBoundAt(_currentRound)) _tryProduceBatch();
-        if (!_myCertificateCreated) {
-          log.debug(`Round ${_currentRound}: timeout, attempting certificate with ${(_batchAcks.get(_myBatch?.hash) || []).length} acks`);
-          _tryCreateCertificate();
-        }
-        _tryAdvanceRound();
-
         // If still stuck, enter the retry loop.
-        if (_running && _roundQuorumCount() < _getQuorum()) {
+        if (_driveRound() && _running) {
           _retryCount++;
           _scheduleRetry();
         }
@@ -621,13 +631,14 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       _parentWaitTimer = null;
       if (!_running || _currentRound !== round) return;
       _parentWaitRound = round;
-      const parents = _batchParents(round);
-      if (parents) {
+      _attempt("note the late parents", () => {
+        const parents = _batchParents(round);
+        if (!parents) return;
         for (const m of _lateParentAuthors(round, parents)) _noParentWaitUntil.set(m, round + PARENT_WAIT_BACKOFF_ROUNDS);
         if (_noParentWaitUntil.size > 4 * Math.max(1, _getCommittee().length)) {
           for (const [m, until] of _noParentWaitUntil) if (until <= round) _noParentWaitUntil.delete(m);
         }
-      }
+      });
       _tryProduceBatch();
     }, CONSENSUS.PARENT_WAIT_MS);
   }
@@ -647,7 +658,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       // Acks that never came back (cut off, or refused): do not slow the next rounds too.
       _metrics.own_cert_waits_expired++;
       _noOwnCertWaitUntil = round + PARENT_WAIT_BACKOFF_ROUNDS;
-      _tryAdvanceRound();
+      if (!_attempt("advance", _tryAdvanceRound)) _scheduleRetry();
     }, CONSENSUS.PARENT_WAIT_MS);
     return true;
   }
@@ -724,14 +735,18 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     }
     _metrics.batches_created++;
 
-    // Self-ack our own batch. signed_at is bound into the ack signature
-    // (BFT Time) — every ack from every node carries the acker's wall-clock
-    // at sign time. The cert author later derives cert.timestamp as the
-    // median of all 2f+1 signed_at values.
-    _recordAck(_myBatch.hash, createBatchAck(_myBatch.hash, nodeId, nowMs(), privateKey));
-
+    _ackOwnBatch();
     _tryCreateCertificate();
     return true;
+  }
+
+  // Self-ack our own batch. signed_at is bound into the ack signature
+  // (BFT Time) — every ack from every node carries the acker's wall-clock
+  // at sign time. The cert author later derives cert.timestamp as the
+  // median of all 2f+1 signed_at values.
+  function _ackOwnBatch() {
+    if (!_myBatch || (_batchAcks.get(_myBatch.hash) || []).some(a => a.acker_node_id === nodeId)) return;
+    _recordAck(_myBatch.hash, createBatchAck(_myBatch.hash, nodeId, nowMs(), privateKey));
   }
 
   /**
@@ -772,13 +787,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
         log.debug(`Round ${_currentRound}: DAG cert reconcile failed: ${err.message}`);
       }
 
-      if (parentsBoundAt(_currentRound)) _tryProduceBatch();
-      _tryCreateCertificate();
-      _tryAdvanceRound();
       // Keep retrying if still stuck
-      if (_running && _roundQuorumCount() < _getQuorum()) {
-        _scheduleRetry();
-      }
+      if (_driveRound() && _running) _scheduleRetry();
     }, CONSENSUS.ROUND_TIMEOUT_MS);
   }
 
@@ -839,8 +849,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   function _requeueTxs(txs) {
     let requeued = 0;
     for (let k = txs.length - 1; k >= 0; k--) {
-      const r = mempool.addFront(txs[k], nowMs());
-      if (r && r.added) requeued++;
+      _attempt("put a record back in the mempool", () => { if (mempool.addFront(txs[k], nowMs())?.added) requeued++; });
     }
     return requeued;
   }
