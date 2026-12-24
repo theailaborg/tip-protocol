@@ -361,7 +361,21 @@ function createMempool(dag, options = {}) {
     return _tombstones.has(txId);
   }
 
+  // A syncing node cannot batch, so the age of what it holds stops counting
+  // until it is ready again; otherwise a long snapshot install drops them.
+  let _expiryPausedAt = 0;
+  function pauseExpiry() {
+    if (!_expiryPausedAt) _expiryPausedAt = nowMs();
+  }
+  function resumeExpiry() {
+    if (!_expiryPausedAt) return;
+    const now = nowMs();
+    for (const entry of _pending.values()) entry.receivedAt += now - Math.max(entry.receivedAt, _expiryPausedAt);
+    _expiryPausedAt = 0;
+  }
+
   function _evictStale() {
+    if (_expiryPausedAt) return;
     const cutoff = nowMs() - (maxTxAgeSec * 1000);
     for (const [txId, at] of _tombstones) {
       if (at < cutoff) _tombstones.delete(txId);
@@ -535,7 +549,7 @@ function createMempool(dag, options = {}) {
     return null;
   }
 
-  return { add, addFront, addLast, drain, remove, takeOut, forget, has, getAll, size, clear, stats, onTxAdded, peekRotationTx, tombstone, isTombstoned };
+  return { add, addFront, addLast, drain, remove, takeOut, forget, has, getAll, size, clear, stats, onTxAdded, peekRotationTx, tombstone, isTombstoned, pauseExpiry, resumeExpiry };
 }
 
 module.exports = { createMempool };

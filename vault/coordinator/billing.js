@@ -24,6 +24,25 @@ const HTTPError = (status, message, extra = {}) => Object.assign(new Error(messa
 
 export { sha256hex, signStd, verifyStd };
 
+// VP's intake rules for one ledger entry (VP server/vault_billing.py _check_entry), so no entry
+// this service writes can ever be refused there and stall the usage push. Returns the name of
+// the first field VP would refuse, or null. ENTRY_SOURCES is the sources this service writes, a
+// subset of those VP accepts (VP's list may hold more, unused here).
+export const OBJ_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+export const ENTRY_SOURCES = new Set(["register", "census", "history-delete", "tombstone", "billing-delete", "trash", "payer-delete"]);
+const intOk = (x, lo = 0, hi = 2 ** 53 - 1) => Number.isSafeInteger(x) && x >= lo && x <= hi;
+export function vpEntryProblem(e, nowMs, replayWindowMs = 10 * 60e3) {
+  if (!e || typeof e !== "object") return "entry is not an object";
+  if (!intOk(e.seq, 1)) return "seq";
+  if (!intOk(e.at_ms, 1_700_000_000_000, nowMs + replayWindowMs)) return "at_ms";
+  if (!TIP_ID_RE.test(String(e.tip_id ?? ""))) return "tip_id";
+  if (!OBJ_ID_RE.test(String(e.object_id ?? ""))) return "object_id";
+  if (e.kind !== "add" && e.kind !== "remove") return "kind";
+  if (!intOk(e.bytes)) return "bytes";
+  if (e.source != null && !ENTRY_SOURCES.has(e.source)) return "source";
+  return null;
+}
+
 // The size a file is billed at: the plaintext size the creator's receipt declares (`plain_len`)
 // when it fits the padded size, else the smallest plaintext size that pads to it (Padme).
 export function billedBytes(rb) {
@@ -79,7 +98,20 @@ export async function createBilling({ dir, now = () => Date.now(), signer, log =
       if (index.has(keyOf(object_id, kind))) return null;
       const add = index.get(keyOf(object_id, "add"));
       if (kind === "remove" && !add) return null;
-      const row = { seq: entries.length + 1, at_ms: kind === "remove" ? Math.max(at_ms, add.at_ms) : at_ms, tip_id: kind === "remove" ? add.tip_id : tip_id, object_id, kind, bytes: kind === "remove" ? add.bytes : bytes, source, plain_len_declared: kind === "remove" ? add.plain_len_declared : !!plain_len_declared };
+      // A date in a month already sent to VP moves out of it (never past now: only months already
+      // over are sent, but a forced send may name this one), so a month VP holds a statement for
+      // never changes. An add moves to the start of the month after the last one sent. A remove
+      // moves to the last millisecond of that sent month: it changes no peak of that month (the
+      // file was counted to its end), and it is before the next month starts, so the next month
+      // never bills a file that was gone (VP's peak() counts a remove at exactly the month's
+      // start inside that month). Due removals are made before a month is sent (beforeSend),
+      // so this is a last resort.
+      const sentEnd = Math.min(Object.keys(push.months_sent).sort().map((m) => monthBounds(m)[1]).pop() ?? 0, now());
+      const real = kind === "remove" ? Math.max(at_ms, add.at_ms) : at_ms;
+      const at = real >= sentEnd ? real : kind === "remove" ? Math.max(sentEnd - 1, add.at_ms) : sentEnd;
+      const row = { seq: entries.length + 1, at_ms: at, tip_id: kind === "remove" ? add.tip_id : tip_id, object_id, kind, bytes: kind === "remove" ? add.bytes : bytes, source, plain_len_declared: kind === "remove" ? add.plain_len_declared : !!plain_len_declared };
+      const why = vpEntryProblem(row, now());
+      if (why) { log("usage entry refused before writing", why, object_id); throw HTTPError(500, `A usage entry would be refused by VP (${why}).`); }
       await appendFile(ledgerFile, JSON.stringify(row) + "\n");
       entries.push(row); index.set(keyOf(object_id, kind), row);
       return row;
@@ -95,6 +127,11 @@ export async function createBilling({ dir, now = () => Date.now(), signer, log =
     return { t: "tip-vault-usage-month", tip_id: tip, month, start_bytes: p.start_bytes, peak_bytes: p.peak_bytes, peak_at: p.peak_at, end_bytes: p.end_bytes, to_seq: entries.length };
   }
   function storedNow(tip) { return peak(entries.filter((e) => e.tip_id === tip), now() + 1, now() + 2).end_bytes; }
+  // Whether a billing id has an add and no remove yet.
+  const addOf = (id) => index.get(keyOf(id, "add")) ?? null;
+  const live = (id) => index.has(keyOf(id, "add")) && !index.has(keyOf(id, "remove"));
+  // The adds billed to an account that have no remove yet: the files it pays for now.
+  function liveAdds(tip) { return entries.filter((e) => e.tip_id === tip && e.kind === "add" && !index.has(keyOf(e.object_id, "remove"))); }
 
   // ---------- pushing to VP
   const pushFile = join(dir, "usage-push.json");
@@ -113,6 +150,9 @@ export async function createBilling({ dir, now = () => Date.now(), signer, log =
     if (!usage?.url || !usage?.token) return { ok: false, skipped: "usage push is not configured" };
     const retries = usage.retries ?? 3, retryMs = usage.retryMs ?? 2000;
     let months = forced ?? dueMonths(), sent = 0, attempts = 0;
+    // Removals that fell due before the end of a month about to be sent are made first, so they
+    // are dated in their real month (Trash expiry, for one).
+    if (months.length && cfg.beforeSend) { try { await cfg.beforeSend(Math.max(...months.map((m) => monthBounds(m)[1]))); } catch (e) { log("before month send", e?.message); } }
     for (let loop = 0; loop < 1000; loop++) {
       const batch = entries.slice(push.cursor, push.cursor + MAX_BATCH);
       if (!batch.length && (!months.length || push.cursor < 1)) return { ok: true, cursor: push.cursor, sent };
@@ -131,6 +171,9 @@ export async function createBilling({ dir, now = () => Date.now(), signer, log =
         months = []; sent += batch.length; attempts = 0; await writeJson(pushFile, push); continue;
       }
       if (r.status === 409 && Number.isSafeInteger(out.cursor) && out.cursor >= 0 && attempts++ < retries) {
+        // VP holds entries this ledger does not: these records are older than what was sent (a
+        // restore without VP's list, RUNBOOK). Skipping ahead would lose entries, so nothing is sent.
+        if (out.cursor > entries.length) { log("usage push stopped: VP holds entries this ledger does not", out.cursor, entries.length); return { ok: false, status: 409, error: "ledger behind VP", cursor: push.cursor, sent }; }
         // VP's cursor: resend from there (a gap) or sign again (issued too long ago).
         push.cursor = Math.min(out.cursor, entries.length); await writeJson(pushFile, push); continue;
       }
@@ -149,7 +192,8 @@ export async function createBilling({ dir, now = () => Date.now(), signer, log =
     if (!billingPubs().length) throw HTTPError(503, "Billing is not configured on this audit service.");
     const b = stmt?.body;
     if (!b || b.t !== "tip-vault-standing" || !TIP_ID_RE.test(b.tip_id ?? "") || !STATES.includes(b.state) || !Number.isSafeInteger(b.seq) || b.seq < 0 || !Number.isSafeInteger(b.since)
-      || (b.hold_ends != null && !Number.isSafeInteger(b.hold_ends)) || (b.cap_bytes != null && (!Number.isSafeInteger(b.cap_bytes) || b.cap_bytes < 0))) throw HTTPError(400, "That is not a standing statement.");
+      || (b.hold_ends != null && !Number.isSafeInteger(b.hold_ends)) || (b.cap_bytes != null && (!Number.isSafeInteger(b.cap_bytes) || b.cap_bytes < 0))
+      || (b.node_org != null && !TIP_ID_RE.test(b.node_org))) throw HTTPError(400, "That is not a standing statement.");
     if (!verifyStd(stmt, billingPubs(), CTX.billingStanding)) throw HTTPError(401, "The standing statement is not signed by VP's billing key.");
     if (b.since > now() + 5 * 60e3) throw HTTPError(400, "The standing statement is dated in the future.");
     if (READ_ONLY.has(b.state) && b.state.startsWith("hold") && b.hold_ends == null) throw HTTPError(400, "A hold needs its end date.");
@@ -165,21 +209,28 @@ export async function createBilling({ dir, now = () => Date.now(), signer, log =
   }
   const standingOf = (tip) => standing[tip]?.latest?.body ?? null;
   const isHeld = (tip) => { const s = standingOf(tip); return !!s && READ_ONLY.has(s.state); };
+  // The organization whose managed node includes this account's storage, as VP signed it, or null.
+  const nodeOrgOf = (tip) => standingOf(tip)?.node_org ?? null;
+  const nodeAccounts = (org) => Object.keys(standing).filter((t) => standing[t].latest.body.node_org === org);
   const heldAccounts = () => Object.keys(standing).filter(isHeld);
 
   // ---------- allowance (SPEC section 16): what a place lets an account store.
   const closedTestBytes = cfg.closedTestBytes ?? 10 * 2 ** 30;
   const paidCapBytes = cfg.paidSafetyCapBytes ?? 2 ** 40;
+  // A cap VP signed may go above the safety cap (a managed node includes up to 4 TB), never above this.
+  const signedCapMax = Math.max(paidCapBytes, cfg.signedCapMaxBytes ?? 16 * 2 ** 40);
   const allowanceTtl = cfg.allowanceTtlMs ?? 7 * DAY;
   function allowanceOf(tip) {
     const s = standingOf(tip);
     if (s && READ_ONLY.has(s.state)) return { plan: "hold", read_only: true, max_bytes: paidCapBytes, standing_seq: s.seq, hold_ends: s.hold_ends ?? null };
-    if (s && FULL_ACCESS.has(s.state)) return { plan: "paid", read_only: false, max_bytes: Math.min(s.cap_bytes ?? paidCapBytes, paidCapBytes), standing_seq: s.seq, hold_ends: null };
+    if (s && FULL_ACCESS.has(s.state)) return { plan: "paid", read_only: false, max_bytes: Math.min(s.cap_bytes ?? paidCapBytes, signedCapMax), standing_seq: s.seq, hold_ends: null };
     return { plan: "closed-test", read_only: false, max_bytes: closedTestBytes, standing_seq: s?.seq ?? null, hold_ends: null };
   }
-  function allowanceStatement(tip) {
-    const a = allowanceOf(tip), t = now();
-    return { t: "tip-vault-allowance", v: 1, tip_id: tip, ...a, issued_at: t, expires_at: t + allowanceTtl };
+  // place: the storage place it goes to. A place hears which organization's node an account stores
+  // on only when that node is its own. Without a place it is the account's own copy.
+  function allowanceStatement(tip, place = null) {
+    const a = allowanceOf(tip), t = now(), mine = nodeOrgOf(tip), org = !place || place.node_org === mine ? mine : null;
+    return { t: "tip-vault-allowance", v: 1, tip_id: tip, ...a, ...(org ? { node_org: org } : {}), issued_at: t, expires_at: t + allowanceTtl };
   }
 
   // ---------- deletion orders from VP
@@ -205,8 +256,8 @@ export async function createBilling({ dir, now = () => Date.now(), signer, log =
   }
 
   return {
-    record, hasAdd, entries: () => entries, get cursor() { return push.cursor; }, monthStatement, storedNow, pushUsage, dueMonths,
-    acceptStanding, standingOf, isHeld, heldAccounts, standingRecord: (tip) => standing[tip] ?? null, allowanceOf, allowanceStatement,
+    record, hasAdd, addOf, live, liveAdds, entries: () => entries, get cursor() { return push.cursor; }, monthStatement, storedNow, pushUsage, dueMonths,
+    acceptStanding, standingOf, nodeOrgOf, nodeAccounts, isHeld, heldAccounts, standingRecord: (tip) => standing[tip] ?? null, allowanceOf, allowanceStatement,
     checkOrder, orders, saveOrders,
   };
 }

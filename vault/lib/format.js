@@ -18,6 +18,9 @@ export function padme(L) {
   return Math.ceil(L / unit) * unit;
 }
 
+// What a place counts for each file beyond its stored bytes (record, history, index), shared by
+// places (server/store-fs.js) and the audit service's room checks (SPEC section 16).
+export const OBJECT_OVERHEAD = 96 * 1024;
 export function plan(plainLen) {
   if (!Number.isSafeInteger(plainLen) || plainLen < 0 || plainLen > MAX_PLAINTEXT) throw new Error("bad length");
   const seg = plainLen > LARGE_FROM ? SEG_LARGE : SEG_SMALL;

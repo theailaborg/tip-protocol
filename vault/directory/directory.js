@@ -2,7 +2,8 @@
 // signed checkpoints that outside witnesses cosign only when the log grew append-only.
 // Kept off-chain in v1; nothing here touches TIP consensus.
 import http from "node:http";
-import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
+import { mkdir, readFile, open, rename } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { leafHash, mth, inclusionProof, consistencyProof, verifyConsistency } from "../lib/translog.js";
 import { checkpoint as CKPT, witnessSig as WIT, library as LIB } from "../lib/signed.js";
@@ -10,13 +11,19 @@ import { verifyVaultKeyEntry, verifyDeviceCert } from "../lib/keys.js";
 import { parseCertHeader, verifyRequestSig, MAX_SKEW_MS } from "../lib/request.js";
 import { b64, unb64, canon, te, parseStrict, equal } from "../lib/util.js";
 import { keyRing, asRing, makeRotation, learnKeys } from "../lib/rotation.js";
+import { createLogBackups } from "./backup.js";
 
 const HTTPError = (s, m) => Object.assign(new Error(m), { status: s });
 
 export async function createDirectory(cfg) {
   await mkdir(cfg.dataDir, { recursive: true });
   const f = join(cfg.dataDir, "log.json");
-  let st; try { st = JSON.parse(await readFile(f, "utf8")); } catch { st = { entries: [], checkpoints: [] }; }
+  let st; try { st = JSON.parse(await readFile(f, "utf8")); } catch (e) {
+    // Only a new log may start empty. In place of one that was lost, it would split its history.
+    if (e.code !== "ENOENT") throw new Error("The key log's file log.json cannot be read, so it does not start. Restore it from a backup.");
+    if (cfg.backup?.pub && existsSync(join(cfg.backup.dir, "made.json"))) throw new Error("The key log made backups before, but its file log.json is missing, so it does not start. Restore it from a backup.");
+    st = { entries: [], checkpoints: [] };
+  }
   let leaves = await Promise.all(st.entries.map((e) => leafHash(canon(e))));
   // Entries indexed by TIP-ID, and proofs cached, so reads stay cheap as the log grows
   // (security review round 2, M9).
@@ -27,15 +34,19 @@ export async function createDirectory(cfg) {
   const inclCache = new Map();
   async function inclusion(i) { const k = i + ":" + leaves.length; let p = inclCache.get(k); if (!p) { p = (await inclusionProof(leaves, i)).map(b64); inclCache.set(k, p); if (inclCache.size > 20000) inclCache.delete(inclCache.keys().next().value); } return p; }
   const TIP_ID_RE = /^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/;
-  const save = async () => { await writeFile(f + ".tmp", JSON.stringify(st)); await rename(f + ".tmp", f); };
+  const log = cfg.log ?? (() => {});
+  const save = async () => { const h = await open(f + ".tmp", "w", 0o600); try { await h.writeFile(JSON.stringify(st)); await h.sync(); } finally { await h.close(); } await rename(f + ".tmp", f); };
+  // One change at a time, from the checks against the log to its checkpoint. Lookups of identities
+  // stay outside, so a slow one holds up nobody else.
+  let queue = Promise.resolve(); const serial = (fn) => { const r = queue.then(() => fn()); queue = r.catch(() => {}); return r; };
   const now = cfg.now ?? (() => Date.now());
   // Signing keys (SPEC section 8a). The log's own key ring, and the audit service's, whose
   // rotations the log records. Both kept in log.json.
   let logSk = cfg.logSk;
-  const logRing = keyRing("keylog", st.log_keys ?? cfg.logKeys ?? cfg.logPub ?? []); await logRing.ready;
+  let logRing = keyRing("keylog", st.log_keys ?? cfg.logKeys ?? cfg.logPub ?? []); await logRing.ready;
   let logPub = st.log_keys ? logRing.current : (cfg.logPub ?? null);
   if (cfg.nextLog && logRing.keys.some((k) => equal(k.pub, cfg.nextLog.pub))) { logSk = cfg.nextLog.sk; logPub = cfg.nextLog.pub; }
-  const auditRing = st.audit_keys ? keyRing("audit", st.audit_keys) : (cfg.auditKeys || cfg.auditPub) ? asRing("audit", cfg.auditKeys ?? cfg.auditPub) : null;
+  let auditRing = st.audit_keys ? keyRing("audit", st.audit_keys) : (cfg.auditKeys || cfg.auditPub) ? asRing("audit", cfg.auditKeys ?? cfg.auditPub) : null;
   if (auditRing) await auditRing.ready;
   const keepKeys = () => { if (logRing.keys.length) st.log_keys = logRing.toJSON(); if (auditRing) st.audit_keys = auditRing.toJSON(); };
   // Rotations of the log's key, with inclusion proofs against `size` leaves, for witnesses and
@@ -45,22 +56,43 @@ export async function createDirectory(cfg) {
     const snap = leaves.slice(0, size);
     return Promise.all(idx.map(async (i) => ({ index: i, entry: st.entries[i], proof: (await inclusionProof(snap, i)).map(b64) })));
   }
+  // Encrypted backups (SPEC section 25a), off unless a restore key is set.
+  const backups = cfg.backup?.pub ? createLogBackups({ state: () => st, root: (n) => mth(leaves.slice(0, n)), outDir: cfg.backup.dir, keyFiles: cfg.backup.keyFiles, signer: () => ({ sk: logSk }), backupPub: cfg.backup.pub, everyMs: cfg.backup.everyMs, now, log, ...(cfg.backup.timers ?? {}) }) : null;
   async function view() { const l = await fresh(); return l ? { ...l, rotations: await rotationItems("keylog", l.checkpoint.body.size) } : l; }
 
   async function latest() { return st.checkpoints[st.checkpoints.length - 1] ?? null; }
-  async function append(entry) {
-    st.entries.push(entry); leaves.push(await leafHash(canon(entry))); indexEntry(entry, st.entries.length - 1);
-    const size = leaves.length, root = b64(await mth(leaves));
-    const prev = await latest();
+  // rings: the key rings as they are once this entry is in, for an entry that rotates a key.
+  async function append(entry, rings = {}) {
+    if (restoring()) throw HTTPError(503, RESTORING);
+    const leaf = await leafHash(canon(entry)), size = leaves.length + 1;
+    const lr = rings.log ?? logRing, ar = rings.audit ?? auditRing;
+    if (backups) await backups.entry({ index: size - 1, entry, root: b64(await mth([...leaves, leaf])), log_keys: lr.keys.length ? lr.toJSON() : undefined, audit_keys: ar?.toJSON() });
+    st.entries.push(entry); leaves.push(leaf); indexEntry(entry, size - 1); logRing = lr; auditRing = ar;
+    // On this disk before a witness sees it: a witness never forgets a size it cosigned.
+    keepKeys(); await save();
+    return { index: size - 1, ...(await publish()) };
+  }
+  // Signs the tree as it is now and asks every witness. need: publish only if all of them cosign.
+  async function publish({ need = false } = {}) {
+    const snapshot = leaves.slice(), size = snapshot.length, root = b64(await mth(snapshot));
     const ck = CKPT.sign({ t: "tip-vault-checkpoint", v: 1, size, root, at: now() }, logSk);
-    const snapshot = leaves.slice(0, size);
     const getProof = async (m) => (await consistencyProof(snapshot, m, size)).map(b64);
     const rotations = await rotationItems("keylog", size);
     const cosigs = [];
-    for (const w of cfg.witnesses ?? []) { try { const c = await w.cosign({ checkpoint: ck, getProof, rotations }); if (c) cosigs.push(c); } catch {} }
-    st.checkpoints.push({ checkpoint: ck, cosigs });
-    keepKeys(); await save();
-    return { index: size - 1, checkpoint: ck, cosigs };
+    for (const w of cfg.witnesses ?? []) { try { const c = await w.cosign({ checkpoint: ck, getProof, rotations }); if (c) cosigs.push(c); } catch (e) { if (need) throw e; } }
+    st.checkpoints.push({ checkpoint: ck, cosigs }); if (need) delete st.restored;
+    await save();
+    return { checkpoint: ck, cosigs };
+  }
+  // After a restore this log answers nobody until every witness cosigned it, which they do only
+  // when it continues the last tree they saw. If one saw more, an entry is missing here, and a new
+  // entry in its place would split the log in two.
+  const RESTORING = "The key log was restored and is checking with its witnesses. Try again soon.";
+  const restoring = () => !!st.restored; let rejoinTimer = null;
+  async function rejoin() {
+    try { await publish({ need: true }); log("restored key log cosigned by every witness", leaves.length); }
+    catch (e) { log("restored key log not cosigned, so it stays closed:", e?.message); }
+    return !restoring();
   }
   // Re-sign the same tree now and then, so clients can tell a live log from one that stopped
   // publishing (they refuse checkpoints older than a week).
@@ -69,9 +101,9 @@ export async function createDirectory(cfg) {
     const l = await latest(); const refreshMs = cfg.refreshMs ?? 6 * 3600 * 1000;
     if (!l || now() - l.checkpoint.body.at < refreshMs || !leaves.length) return l;
     if (!reissuing) reissuing = (async () => {
-      const size = leaves.length, root = b64(await mth(leaves));
+      const snapshot = leaves.slice(), size = snapshot.length, root = b64(await mth(snapshot));
       const ck = CKPT.sign({ t: "tip-vault-checkpoint", v: 1, size, root, at: now() }, logSk);
-      const snapshot = leaves.slice(0, size); const getProof = async (m) => (await consistencyProof(snapshot, m, size)).map(b64);
+      const getProof = async (m) => (await consistencyProof(snapshot, m, size)).map(b64);
       const rotations = await rotationItems("keylog", size);
       const cosigs = []; for (const w of cfg.witnesses ?? []) { try { const c = await w.cosign({ checkpoint: ck, getProof, rotations }); if (c) cosigs.push(c); } catch {} }
       // An unwitnessed re-sign would replace a good witnessed checkpoint; keep the old one.
@@ -110,6 +142,9 @@ export async function createDirectory(cfg) {
       // up never runs out of writes (and the other way round).
       const isRead = req.method === "GET";
       rateLimit((req.socket.remoteAddress ?? "") + (isRead ? "|read" : "|write"), isRead ? (cfg.getPerMinute ?? 1200) : (cfg.postPerMinute ?? 60));
+      if (req.method === "GET" && url.pathname === "/v1/dir/health") return send(200, { ok: !restoring(), restoring: restoring(), backup: backups?.status() ?? "off" });
+      // A witness still gets its proof while the log is closed after a restore.
+      if (restoring() && url.pathname !== "/v1/dir/consistency") throw HTTPError(503, RESTORING);
       if (req.method === "GET" && url.pathname === "/v1/dir/checkpoint") return send(200, (await view()) ?? { checkpoint: null, cosigs: [], rotations: [] });
       // Key rotations of the audit service or the log, each with an inclusion proof.
       if (req.method === "GET" && url.pathname === "/v1/dir/rotations") {
@@ -155,6 +190,7 @@ export async function createDirectory(cfg) {
         // that was later rotated out cannot block the owner (round 2, low).
         // An entry signed by the identity key itself is always taken (never blocked by the cap),
         // so the owner can always replace entries a stolen device session made (review B, CR-B-4).
+        return send(200, await serial(async () => {
         const mine = (byTip.get("vault-key|" + entry.body.tip_id) ?? []).map((i) => st.entries[i]);
         if (entry.cert && mine.length >= (cfg.maxKeysPerTip ?? 64)) throw HTTPError(429, "This TIP-ID has published too many vault keys.");
         if (!entry.cert && mine.length >= (cfg.maxKeysPerTip ?? 64) * 4) throw HTTPError(429, "This TIP-ID has published too many vault keys.");
@@ -162,26 +198,31 @@ export async function createDirectory(cfg) {
         // Versions go up one at a time, so nobody can jump to a version the owner can never pass.
         const top = current.reduce((m, e) => Math.max(m, e.entry.body.version), 0);
         if (ver !== top + 1) throw HTTPError(409, `The next vault key version for this TIP-ID is ${top + 1}.`);
-        return send(200, await append({ kind: "vault-key", entry }));
+        return append({ kind: "vault-key", entry });
+        }));
       }
       // The audit service records a rotation of its signing key. Checked on its own signatures
       // against the audit keys this log knows (configured, then every rotation it recorded).
       if (req.method === "POST" && url.pathname === "/v1/dir/rotation") {
         if (!auditRing) throw HTTPError(503, "This key log does not know the audit service's key.");
         let rotation; try { ({ rotation } = parseStrict(body)); } catch { throw HTTPError(400, "Bad JSON."); }
-        let added; try { added = await auditRing.apply(rotation, now()); } catch (e) { throw HTTPError(400, "Rotation refused: " + e.message + "."); }
-        if (!added) { const i = (byTip.get("rotation|audit") ?? []).find((j) => st.entries[j].rotation.body.new_pub === rotation?.body?.new_pub); return send(200, { duplicate: true, ...(i != null ? await proveIndex(i) : {}) }); }
-        return send(200, await append({ kind: "rotation", rotation }));
+        return send(200, await serial(async () => {
+        const ring = auditRing.clone(); let added; try { added = await ring.apply(rotation, now()); } catch (e) { throw HTTPError(400, "Rotation refused: " + e.message + "."); }
+        if (!added) { const i = (byTip.get("rotation|audit") ?? []).find((j) => st.entries[j].rotation.body.new_pub === rotation?.body?.new_pub); return { duplicate: true, ...(i != null ? await proveIndex(i) : {}) }; }
+        return append({ kind: "rotation", rotation }, { audit: ring });
+        }));
       }
       if (req.method === "POST" && url.pathname === "/v1/dir/library") {
         const a = await ownerAuth(req, url.pathname, body);
         let state; try { ({ state } = parseStrict(body)); } catch { throw HTTPError(400, "Bad JSON."); }
         if (!LIB.verify(state, a.devicePub) || state.body.owner !== a.tipId) throw HTTPError(400, "Library state refused.");
+        return send(200, await serial(async () => {
         const libIdx = byTip.get("library|" + a.tipId) ?? [];
         if (libIdx.length >= (cfg.maxLibraryPerTip ?? 5000)) throw HTTPError(429, "Too many library states for this TIP-ID.");
         const prev = libIdx.length ? st.entries[libIdx[libIdx.length - 1]] : null;
         if (prev && state.body.counter <= prev.state.body.counter) throw HTTPError(409, "Library counter must go up.");
-        return send(200, await append({ kind: "library", state, cert: a.cert }));
+        return append({ kind: "library", state, cert: a.cert });
+        }));
       }
       throw HTTPError(404, "Not found.");
     } catch (e) { send(e.status ?? 500, { error: e.status ? e.message : "Directory error." }); if (!e.status && !cfg.quiet) console.error(e); }
@@ -190,16 +231,24 @@ export async function createDirectory(cfg) {
   await new Promise((r) => server.listen(cfg.port ?? 0, cfg.host ?? "127.0.0.1", r));
   // Rotate the log's own key: the rotation is appended (and witnessed) under the old key, then
   // the new key signs every checkpoint after it.
-  async function rotateKey({ newSk, newPub, overlapMs = cfg.rotationOverlapMs ?? 7 * 86400e3 }) {
+  // With backups on, storage must hold the new key before it signs anything.
+  const rotateKey = (o) => serial(async () => {
+    const { newSk, newPub, overlapMs = cfg.rotationOverlapMs ?? 7 * 86400e3 } = o;
     if (!logPub) throw new Error("The key log needs its public key (logPub) to rotate.");
+    if (backups) await backups.fullStored();
     const rotation = await makeRotation({ service: "keylog", oldSk: logSk, oldPub: logPub, newSk, newPub, at: now(), overlapMs });
-    await logRing.apply(rotation, now());
-    const r = await append({ kind: "rotation", rotation });
+    const ring = logRing.clone(); await ring.apply(rotation, now());
+    const r = await append({ kind: "rotation", rotation }, { log: ring });
     logSk = newSk; logPub = newPub; keepKeys(); await save();
     return { rotation, ...r };
-  }
-  if (cfg.nextLog && !equal(logPub ?? new Uint8Array(0), cfg.nextLog.pub)) await rotateKey({ newSk: cfg.nextLog.sk, newPub: cfg.nextLog.pub });
-  return { server, port: server.address().port, append, latest, fresh, view, rotateKey, logRing, auditRing, get size() { return leaves.length; }, close: () => new Promise((r) => server.close(r)) };
+  });
+  // A rotation that only lacks its backup waits for the next start; the old key goes on signing.
+  const rotateIfDue = async () => { if (cfg.nextLog && !equal(logPub ?? new Uint8Array(0), cfg.nextLog.pub)) await rotateKey({ newSk: cfg.nextLog.sk, newPub: cfg.nextLog.pub }).catch((e) => { if (e.status !== 503) throw e; log("key rotation put off", e.message); }); };
+  // Stopped between saving an entry and its checkpoint: publish it now.
+  if (!restoring() && leaves.length > ((await latest())?.checkpoint.body.size ?? 0)) await serial(publish);
+  if (restoring() && !(await serial(rejoin))) { rejoinTimer = setInterval(() => serial(rejoin).then((ok) => { if (ok) { clearInterval(rejoinTimer); return rotateIfDue(); } }).catch((e) => log("after a restore", e?.message)), cfg.rejoinMs ?? 60e3); rejoinTimer.unref?.(); }
+  if (!restoring()) await rotateIfDue();
+  return { server, port: server.address().port, append, latest, fresh, view, rotateKey, backups, get restoring() { return restoring(); }, get logRing() { return logRing; }, get auditRing() { return auditRing; }, get size() { return leaves.length; }, async close() { clearInterval(rejoinTimer); await backups?.close(); await new Promise((r) => server.close(r)); } };
 }
 
 // An outside witness: cosigns a checkpoint only if it extends the last one it cosigned.
@@ -245,6 +294,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const { createIdentityResolver } = await import("../server/identity.js");
   const { remoteWitness } = await import("./remote-witness.js");
   const env = process.env; const k = JSON.parse(readFileSync(env.VAULT_LOG_KEY_FILE, "utf8"));
-  const d = await createDirectory({ dataDir: env.VAULT_DATA_DIR ?? "./keylog", logSk: unb64(k.sig_sk), logPub: k.sig_pub ? unb64(k.sig_pub) : undefined, auditPub: env.VAULT_AUDIT_PUB ? unb64(env.VAULT_AUDIT_PUB) : undefined, nextLog: env.VAULT_LOG_NEXT_KEY_FILE ? (() => { const n = JSON.parse(readFileSync(env.VAULT_LOG_NEXT_KEY_FILE, "utf8")); return { sk: unb64(n.sig_sk), pub: unb64(n.sig_pub) }; })() : undefined, identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), witnesses: (env.VAULT_WITNESS_URLS ?? "").split(",").filter(Boolean).map((u) => remoteWitness(u)), port: Number(env.VAULT_PORT ?? 7680), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN });
+  const d = await createDirectory({ dataDir: env.VAULT_DATA_DIR ?? "./keylog", logSk: unb64(k.sig_sk), logPub: k.sig_pub ? unb64(k.sig_pub) : undefined, auditPub: env.VAULT_AUDIT_PUB ? unb64(env.VAULT_AUDIT_PUB) : undefined, nextLog: env.VAULT_LOG_NEXT_KEY_FILE ? (() => { const n = JSON.parse(readFileSync(env.VAULT_LOG_NEXT_KEY_FILE, "utf8")); return { sk: unb64(n.sig_sk), pub: unb64(n.sig_pub) }; })() : undefined, identity: createIdentityResolver({ baseUrl: env.VAULT_IDENTITY_URL }), witnesses: (env.VAULT_WITNESS_URLS ?? "").split(",").filter(Boolean).map((u) => remoteWitness(u)), port: Number(env.VAULT_PORT ?? 7680), host: env.VAULT_HOST ?? "0.0.0.0", corsOrigin: env.VAULT_CORS_ORIGIN, log: (...a) => console.log("[vault key log]", ...a),
+    backup: env.VAULT_BACKUP_PUB ? { pub: unb64(env.VAULT_BACKUP_PUB), dir: env.VAULT_BACKUP_DIR ?? "/backup", everyMs: Number(env.VAULT_BACKUP_EVERY_HOURS || 24) * 3600e3, keyFiles: { "vault-log-key.json": env.VAULT_LOG_KEY_FILE, "vault-log-next-key.json": env.VAULT_LOG_NEXT_KEY_FILE } } : undefined });
   console.log(`[vault key log] listening on ${d.port}`);
 }

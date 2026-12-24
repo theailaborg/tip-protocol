@@ -88,7 +88,7 @@ for s in $SERVICES; do
   case "$s" in
     vault-place|vault-place-2) m="${VAULT_PLACE_MEM:-512m}"; c="${VAULT_PLACE_CPUS:-0.5}" ;;
     vault-audit) m="${VAULT_CONTROL_MEM:-512m}"; c="${VAULT_CONTROL_CPUS:-0.5}" ;;
-    vault-keylog|vault-witness) m="${VAULT_SMALL_MEM:-256m}"; c="${VAULT_SMALL_CPUS:-0.25}" ;;
+    vault-keylog|vault-witness|vault-backup) m="${VAULT_SMALL_MEM:-256m}"; c="${VAULT_SMALL_CPUS:-0.25}" ;;
     vault-tunnel) m=128m; c=0.25 ;;
     *) continue ;;
   esac

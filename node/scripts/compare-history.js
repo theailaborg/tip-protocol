@@ -51,7 +51,9 @@ async function firstDifference(urls, from, to, key) {
   while (hi > lo) {
     const mid = Math.floor((lo + hi) / 2);
     const res = await digestAll(urls, lo, mid);
-    const same = res.every(r => !r.error && !r.truncated) && new Set(res.map(r => r[key])).size === 1;
+    // A failed read is not a difference: taken as one, it would name the wrong round.
+    for (const [i, r] of res.entries()) if (r.error) throw new Error(`${urls[i]}: ${r.error} (while looking for the first difference)`);
+    const same = res.every(r => !r.truncated) && new Set(res.map(r => r[key])).size === 1;
     if (same) lo = mid + 1; else hi = mid;
   }
   return lo;
@@ -59,7 +61,8 @@ async function firstDifference(urls, from, to, key) {
 
 async function main() {
   const { from, to: toArg, urls } = parseArgs(process.argv.slice(2));
-  if (urls.length < 2) {
+  const badRound = (n) => !Number.isSafeInteger(n) || n < 0;
+  if (urls.length < 2 || badRound(from) || (toArg !== null && badRound(toArg))) {
     console.error("usage: compare-history.js [--from R] [--to R] <node-url> <node-url> [...]");
     process.exit(2);
   }
@@ -99,6 +102,11 @@ async function main() {
     }
     rows += res[0].count;
     start = end + 1;
+  }
+  // Nothing compared is not agreement (a node with no commits yet, or an empty range).
+  if (rows === 0) {
+    console.error(`NOTHING COMPARED: no commit rows in rounds ${from}..${to}`);
+    process.exit(1);
   }
   console.log(`SAME: all ${urls.length} nodes applied the same ${rows} commits (anchors, leaders, state and transaction roots) in rounds ${from}..${to}`);
   if (firstIndexDrift !== null) {

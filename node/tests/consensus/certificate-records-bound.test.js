@@ -222,9 +222,17 @@ describe("when it starts", () => {
       expect(det.checkRecordsConfig()).toContain(why);
       expect(det.recordsRound()).toBe(15);
     }
-    delete process.env[ACT]; delete process.env[BIND]; process.env[REC] = "21";
-    expect(det.checkRecordsConfig()).toContain("no deterministic-commit activation round");
-    expect(det.recordsRound()).toBe(det.NEVER);
+    delete process.env[ACT]; delete process.env[BIND]; delete process.env[REC];
+    const constants = path.join(SHARED, "constants");
+    expect(det.recordsRound()).toBe(require(constants).DETERMINISTIC_COMMIT_ACTIVATION_ROUND);
+    process.env[REC] = "21";
+    jest.isolateModules(() => {                    // a release with no activation
+      jest.doMock(constants, () => ({ ...jest.requireActual(constants), DETERMINISTIC_COMMIT_ACTIVATION_ROUND: Number.MAX_SAFE_INTEGER }));
+      const off = require(path.join(SRC, "consensus", "deterministic-commit"));
+      expect(off.checkRecordsConfig()).toContain("no deterministic-commit activation round");
+      expect(off.recordsRound()).toBe(off.NEVER);
+    });
+    jest.dontMock(constants);
   });
 });
 

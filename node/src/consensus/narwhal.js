@@ -30,7 +30,7 @@ const { nowMs } = require("../../../shared/time");
 const { safeSetInterval } = require("../safe-timer");
 
 const { CONSENSUS } = require("../../../shared/protocol-constants");
-const { SNAPSHOT_INSTALL_MARKER_KEY, BATCH_TX_SOFT_CAP, BATCH_TIME_MAX_AHEAD_MS, TX_REJECTION_REASON } = require("../../../shared/constants");
+const { SNAPSHOT_INSTALL_MARKER_KEY, BATCH_TX_SOFT_CAP, BATCH_TIME_MAX_AHEAD_MS, GOSSIP_STALE_CERT_ROUNDS, TX_REJECTION_REASON } = require("../../../shared/constants");
 const { requeueActive } = require("./sealed-requeue-gate");
 const {
   createBatch, verifyBatch,
@@ -138,6 +138,12 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   //   ready        — caught up + state-root matches 2f+1; cert production on.
   // External callers transition via markSnapshotInstalled / markCaughtUp.
   let _joinState = "ready";
+  // Records waiting in the mempool do not age while this node cannot batch them.
+  function _setJoinState(state) {
+    _joinState = state;
+    if (state === "ready") { if (typeof mempool.resumeExpiry === "function") mempool.resumeExpiry(); }
+    else if (typeof mempool.pauseExpiry === "function") mempool.pauseExpiry();
+  }
   // Wall-clock when we entered syncing / catching_up. Sticky on repeat
   // entries; cleared on exit. The watchdog and halt detector both read
   // these to bound how long we can sit in a non-ready state.
@@ -736,14 +742,22 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       if (step) dag.whenStored(() => { if (_running) _attempt("go on after a stored write", step); });
     }
   }
+  // Round of the stored own batch (undefined: not known), so a batch attempt for
+  // another round skips reading back and parsing up to 2 MB.
+  let _keptRound;
   let _signedBatch = null;                          // the last own batch that names its parents, stored or not
 
   function _keepOwnBatch(batch) {
     const bound = Array.isArray(batch.parent_hashes);
     if (bound) _signedBatch = batch;
     // Tried again later: not over a newer batch, which may be stored and sent by then.
-    const write = () => { if ((!bound || _signedBatch === batch) && typeof dag.setConsensusMeta === "function") dag.setConsensusMeta(OWN_BATCH_META_KEY, JSON.stringify(batch), bound); };
+    const write = () => {
+      if ((bound && _signedBatch !== batch) || typeof dag.setConsensusMeta !== "function") return;
+      dag.setConsensusMeta(OWN_BATCH_META_KEY, JSON.stringify(batch), bound);
+      _keptRound = batch.round;
+    };
     try { write(); return true; } catch (err) {
+      _keptRound = undefined;
       log.warn(`Round ${batch.round}: could not store own batch: ${err.message}`);
       // Its txs stay in the stored mempool until it is stored.
       if (bound) _storeInTurn({ write, batch, step: () => { if (_signedBatch === batch) mempool.forget((batch.txs || []).map((t) => t.tx_id)); } });
@@ -762,6 +776,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     try {
       const raw = typeof dag.getConsensusMeta === "function" ? dag.getConsensusMeta(OWN_BATCH_META_KEY) : null;
       kept = raw ? JSON.parse(raw) : null;
+      _keptRound = kept && Number.isSafeInteger(kept.round) ? kept.round : null;
     } catch (err) {
       log.warn(`Own batch could not be read at start: ${err.message}`);
       return;
@@ -779,11 +794,13 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   function _keptOwnBatch(r) {
     // A database that refused the write (busy with a snapshot) must not lead to a second batch.
     if (_signedBatch && _signedBatch.round === r) return _signedBatch;
+    if (_keptRound !== undefined && _keptRound !== r) return null;
     let raw = null;
-    try { raw = typeof dag.getConsensusMeta === "function" ? dag.getConsensusMeta(OWN_BATCH_META_KEY) : null; } catch { raw = null; }
-    if (!raw) return null;
+    try { raw = typeof dag.getConsensusMeta === "function" ? dag.getConsensusMeta(OWN_BATCH_META_KEY) : null; } catch { return null; }
+    if (!raw) { _keptRound = null; return null; }
     let b = null;
     try { b = JSON.parse(raw); } catch { return null; }
+    _keptRound = b && Number.isSafeInteger(b.round) ? b.round : null;
     if (!b || b.round !== r || b.author_node_id !== nodeId || !Array.isArray(b.parent_hashes)) return null;
     const key = getNodeKey(nodeId);
     if (!key || !verifyBatch(b, key).valid) return null;
@@ -1058,6 +1075,26 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   }
 
   // ── Batch handling ──────────────────────────────────────────────────────
+
+  /**
+   * True for a gossip message this node drops anyway, so the network does not
+   * forward it: a batch past the stale horizon (as handleIncomingBatch rejects it),
+   * or a certificate already stored from GOSSIP_STALE_CERT_ROUNDS or more below.
+   */
+  function isStaleGossip(topic, data) {
+    if (!_running) return false;
+    if (topic === network.TOPICS.MEMPOOL) {
+      if (messageProblem("Batch", data, _currentRound)) return false;   // refused by its handler, before it is decoded
+      const batch = deserializeBatch(decode("Batch", data));
+      return batch.round < _currentRound - CONSENSUS.VOTES_RETENTION_ROUNDS;
+    }
+    if (topic === network.TOPICS.CERTIFICATES) {
+      if (messageProblem("Certificate", data, _currentRound)) return false;   // refused by its handler, before it is decoded
+      const cert = deserializeCertificate(decode("Certificate", data));
+      return cert.round <= _currentRound - GOSSIP_STALE_CERT_ROUNDS && !!dag.getCertificate(cert.hash);
+    }
+    return false;
+  }
 
   /**
    * Handle an incoming batch from a peer (via MEMPOOL topic).
@@ -2388,7 +2425,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   let _watchdogTimer = null;
 
   function enterSyncMode() {
-    _joinState = "syncing";
+    _setJoinState("syncing");
     if (_syncEnteredAt === 0) _syncEnteredAt = nowMs();
     _catchingUpEnteredAt = 0;
     _catchUpTarget = 0;
@@ -2412,7 +2449,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       if (_roundTimer) { clearTimeout(_roundTimer); _roundTimer = null; }
       log.notice(`Round advanced after snapshot: ${oldRound} → ${_currentRound}`);
     }
-    _joinState = "catching_up";
+    _setJoinState("catching_up");
     _syncEnteredAt = 0;
     _catchingUpEnteredAt = nowMs();
     _catchUpTarget = Math.max(0, peerCommittedRound || round);
@@ -2461,7 +2498,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       if (_roundTimer) { clearTimeout(_roundTimer); _roundTimer = null; }
       log.notice(`Round resynced: ${oldRound} → ${_currentRound} (peer latest: ${peerLatestRound}, dag latest: ${fromDag})`);
     }
-    _joinState = "ready";
+    _setJoinState("ready");
     _syncEnteredAt = 0;
     _catchingUpEnteredAt = 0;
     _catchUpTarget = 0;
@@ -2526,7 +2563,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       return;
     }
     log.warn(`Watchdog: catching_up stalled ${Math.floor(elapsed / 1000)}s (target=${_catchUpTarget}, dag=${dag.getLatestRound()}) — reverting to syncing for fresh snapshot`);
-    _joinState = "syncing";
+    _setJoinState("syncing");
     _catchingUpEnteredAt = 0;
     _catchUpTarget = 0;
     if (_syncEnteredAt === 0) _syncEnteredAt = nowMs();
@@ -2568,6 +2605,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       } catch { return null; }
     },
     handleIncomingCertificate,
+    isStaleGossip,
     lastRoundAdvanceAt: () => _lastRoundAdvanceAt,
 
     /**

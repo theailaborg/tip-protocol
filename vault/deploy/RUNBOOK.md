@@ -9,7 +9,7 @@ The node always comes first. Every rule below exists so the vault can be turned 
 | File | What it does |
 |---|---|
 | `docker-compose.node-place.yml` | The place (copy 1) and copy 2 (profile `copy2`), with hard limits and hardening |
-| `docker-compose.node-control.yml` | The audit service, the key log, and a witness for test networks (profile `witness`) |
+| `docker-compose.node-control.yml` | The audit service, the key log, a witness for test networks (profile `witness`), and the sender of encrypted backups (profile `backup`) |
 | `docker-compose.node-tunnel.yml` | Example cloudflared sidecar, so Cloudflare reaches the services with no open port |
 | `cloudflared/` | Placeholder token file and a locally managed tunnel example. No real ids or secrets |
 | `env.example` | Every setting, with placeholders. `install.sh` copies it to `.env` (mode 600, never committed) |
@@ -18,7 +18,7 @@ The node always comes first. Every rule below exists so the vault can be turned 
 | `switch-copy2.sh` | `on`, `off` or `status` for copy 2, on this machine and in the audit service's operations switch. Off keeps the data |
 | `pause.sh` | The lever for a slow node. Stops, throttles or resumes the vault only |
 | `uninstall.sh` | Removes the vault containers only. `--purge` deletes vault data after a typed phrase |
-| `disk-alert.sh` | Disk warnings at 70% and critical at 85%, for the vault disk and the node's disks |
+| `disk-alert.sh` | Disk warnings at 70% and critical at 85%, for the vault disk and the node's disks, and a warning when a backup of the audit service or the key log is late |
 | `monitoring/vault-disk-alerts.rules.yml` | Prometheus rules for the same lines, plus the node's own disk metric |
 | `test/local-test.sh` | The full test on a developer machine with Docker. Never on a node machine |
 
@@ -40,6 +40,7 @@ The node always comes first. Every rule below exists so the vault can be turned 
 7. Node.js is told to keep its heap at about 60% of the memory cap, so it cleans up before it reaches the cap.
 8. The vault also has its own upload brake (`server/brake.js`). It pauses uploads when its disk falls under 10% free, its event loop lags, or its memory passes about 80% of the container's memory cap, which it reads from its own cgroup (about 410 MB at the 512 MB cap). There is no brake setting in `.env`; change `VAULT_PLACE_MEM` and the brake follows. That brake is for the vault's own health. The 30% rule for the node's disk is enforced by `install.sh` and watched by `disk-alert.sh`.
 9. Each place has a storage budget (`VAULT_PLACE_BUDGET_BYTES`, and `VAULT_COPY2_PLACE_BUDGET_BYTES` for copy 2). Past it the place refuses new files and new copies, and the audit service puts them elsewhere; changes and deletions always work. For a place on the local disk `install.sh` sets it once to `VAULT_DISK_BUDGET`; when you change the disk budget later, change this one too. For a place on S3 or Azure it must be set, and it counts what the place keeps in the bucket. The place's health check shows `storage.used_bytes` and `storage.budget_bytes`.
+10. A place can start small and grow with use. Set `VAULT_PLACE_BUDGET_START_BYTES` (for example 50000000000, which is 50 GB). When the files would fill 80% of the current budget it doubles, up to `VAULT_PLACE_BUDGET_BYTES`, before any upload is refused. Each step is one line in the log ("storage budget grew") and the health check shows it as `storage.budget_now_bytes`. On S3 and Azure nothing is bought ahead in either case, because a bucket is billed by what is in it.
 
 Change any cap in `.env`, then run `./install.sh` again.
 
@@ -99,6 +100,16 @@ Step 8. Copy 2, when wanted. Set the `VAULT_COPY2_*` values (its own place id, t
 
 Step 9. Run `./preflight.sh` and keep the output with the change record.
 
+## A place on an organization's own node
+
+An organization with a managed node can have its vault storage on that node. Install the place as above, with these differences.
+
+1. Set `VAULT_NODE_ORG` to the organization's TIP-ID. The place then keeps files only for the organization, its team and the guests it lets in. The organization chooses its guests in its vault, VP signs who stores there, and the audit service passes that on, so there is no list to keep on this machine.
+2. Give it a bucket of its own, `VAULT_PLACE_BUDGET_BYTES` a little above what the contract includes (files are padded, so 5% more), and `VAULT_PLACE_BUDGET_START_BYTES=50000000000`.
+3. In the audit service's `places.json`, add the place with `"node_org"` set to the same TIP-ID. Other accounts are never sent there.
+4. In VP's vault settings (`TIP_VAULT_CONFIG`), add the place with the same `node_org` and `"restricted": true`. The vault page shows it only to people who store there.
+5. Upgrade the audit service and VP before the first such place goes in. An older audit service does not pass the organization on, and the place then refuses everyone.
+
 ## Upgrade
 
 1. Check the node first. It must be healthy with its peers, and no node upgrade may be running on this machine.
@@ -106,6 +117,7 @@ Step 9. Run `./preflight.sh` and keep the output with the change record.
 3. Set `VAULT_IMAGE` in `.env` to the new version, for example `tip-vault:0.2.0`.
 4. Run `./install.sh`. It tags the image it replaces as `tip-vault:rollback`, builds, recreates only the vault services, waits for health and runs preflight.
 5. Upgrade one machine at a time, the same way the node is upgraded, and watch the node's round timing for 10 minutes after each one.
+6. Shared folder editors (SPEC section 19): upgrade BOTH places to 0.9.0 or later (health lists `payer-ticket`) before switching `VAULT_FOLDER_EDITORS` on. A file an editor adds is billed to the folder's owner and is placed, and copied a second time, only at places that list `payer-ticket`: with one upgraded place such files keep a single copy (their status does not say "protected") until the other is upgraded; with none, editors cannot add files at all. The owners' own files are not affected.
 
 ## Rollback
 
@@ -113,7 +125,9 @@ Step 9. Run `./preflight.sh` and keep the output with the change record.
 2. Set `VAULT_IMAGE=tip-vault:rollback` in `.env`, or the exact older tag.
 3. Run `./install.sh --skip-build`.
 4. A place rolled back below 0.8.0 keeps any uploads from request links (SPEC section 22) in quarantine but can no longer serve, sweep or delete them, and the audit service stops sending uploads there. Upgrade it again within 14 days so they are served or swept; meanwhile they count toward nothing the owner pays for.
-5. If the upgrade changed the stored data format, the release notes say so and say how to roll back. Never roll back over such a change without them.
+5. The audit service rolled back below the shared folder editors release (SPEC section 19): first set `VAULT_FOLDER_EDITORS=off` and restart it, wait at least 26 hours (every payer upload ticket and its upload window has ended), then check that no payer upload is still waiting to go into its folder. Either read `payer_pending` in `curl -s http://127.0.0.1:7670/v1/coord/health` (it must be 0), or run `docker exec tip-vault-audit node -e "const { DatabaseSync } = require('node:sqlite'); const d = new DatabaseSync('/data/audit.db', { readOnly: true }); console.log(d.prepare('SELECT count(*) AS n FROM objects WHERE pending_payer IS NOT NULL AND tombstoned = 0').get().n)"`, which must print 0. Roll back only then; an older release would bill nobody for a file still waiting.
+6. A place rolled back below 0.9.0 still holds files an editor added to someone's shared folder (SPEC section 19) and deletes none of them; the audit service's ledger is unchanged, so nothing is billed twice. That place counts them toward the editor again (its own allowance check only), refuses their later history changes (the `payer` change, the owner's Trash), which the audit service keeps and retries (the copy shows as behind), cannot delete them for the folder owner's deletion order, and is sent no new such files or copies. Upgrade it again before a deletion order for a folder owner is carried out.
+7. If the upgrade changed the stored data format, the release notes say so and say how to roll back. Never roll back over such a change without them.
 
 ## If the node slows down
 
@@ -135,6 +149,8 @@ The vault comes off first, and the node is never restarted to make room for the 
 | CRITICAL vault disk, 85% | Close to the vault's own brake at 90% | Add space now. Uploads pause by themselves at 90% |
 | WARNING node disk, 70% | The node's disk is filling, whoever filled it | Find what grew (`du`). If the vault shares this disk, stop new uploads to this place |
 | CRITICAL node disk, 85% | The node is at risk | Run `./pause.sh` now, then free space. The node's needs come before the vault's |
+| WARNING audit backup is late | No backup of the audit service reached storage for about 38 hours | Read `docker logs tip-vault-backup` and `docker logs tip-vault-audit`. The storage pass may have ended |
+| WARNING keylog backup is late | No full backup of the key log for about 38 hours, or the last new entry was refused | Act now, new vaults cannot finish setup. Read `docker logs tip-vault-keylog` and `docker logs tip-vault-backup` |
 | Report stale | `disk-alert.sh` has not reported for 30 minutes | Check the cron entry in `/etc/cron.d/tip-vault-disk` |
 
 ## Restore drill
@@ -159,6 +175,68 @@ Step 4. Switch off the audit service and the key log for the drill. Open the tes
 Step 5. Write the date in `restore_tested` in `places.json`, then restart the audit service (`docker restart tip-vault-audit`).
 
 Step 6. Remove the test machine's copy with `./uninstall.sh --purge` there.
+
+## Backups of the audit service
+
+SPEC section 25 says what a backup holds. These steps set it up.
+
+Step 1. On your own computer, never on a server, run `node scripts/keygen.js --out <private folder> backup`. It prints the public key. Keep the private file in two safe places that are not servers. Without it no backup can ever be opened.
+
+Step 2. Create an Azure container for backups only, in another cloud account from the audit service. Set a rule that deletes blobs 21 days after creation, and a time-based retention of 14 days so nobody can delete one earlier. Versions and soft delete, where on, must end within 35 days in total.
+
+Step 3. Make a container SAS with the permission Create only, HTTPS only, for one year. Put a reminder in the calendar a month before it ends. The sender also says so in its log for the last 30 days.
+
+Step 4. In `.env` set `VAULT_BACKUP_PUB` and `VAULT_BACKUP_URL`, and add `backup` to `COMPOSE_PROFILES`. Run `./install.sh`, which makes the folder `backup` in `VAULT_DATA_ROOT`.
+
+Step 5. After two minutes `docker logs tip-vault-audit` says `backup made`, and after five more `docker logs tip-vault-backup` says `backup sent`. Download that backup to your own computer and run the check below. A backup that was never opened is not a backup.
+
+Check one, every quarter and after every change to this service. It writes nothing but a temporary copy, which it removes.
+
+```
+node scripts/audit-restore.js --check --key <restore key> --audit-pub <VAULT_AUDIT_PUB> --in <backup>
+```
+
+After an audit key rotation, wait for the next backup before you retire the old key.
+
+These steps restore it when the audit service's data is lost.
+
+Step 1. Make sure the old audit service is stopped and stays stopped. Two running at once would sign two different histories.
+
+Step 2. Export VP's billing entries as one JSON object a line, with `seq`, `at_ms`, `tip_id`, `object_id`, `kind`, `bytes` and `plain_len_declared`. Export every entry of this audit service, not only the newest.
+
+Step 3. On a computer you trust, run `node scripts/audit-restore.js --out <new folder> --vp-ledger <export> --key <restore key> --audit-pub <VAULT_AUDIT_PUB> --in <newest backup>`. It refuses a folder that holds anything.
+
+Step 4. Copy `data` to `VAULT_DATA_ROOT/audit`, owned by user 10100. Copy the key files in `secrets` to the secrets folder only if they were lost too. Then remove the readable copy from your computer.
+
+Step 5. Start the service. It asks the places about every file before it answers, so the first start takes longer with many files. The log ends with `after a restore`, the number of files compared, and how many are still to try. It also names every file whose history does not check out. Look at each of those by hand.
+
+Step 6. Tell people what is missing. Folders, renames, links and comments made after the backup are gone, files stored after it are not in anyone's list, and anyone who asked to delete their vault after it must ask again.
+
+## Backups of the key log
+
+SPEC section 25a says how they work. They use the same restore key, storage and sender as the audit service, and the same two settings switch both on. Three things differ.
+
+1. While they are on, people can publish a sharing key only while the sender reaches the storage. A stopped `tip-vault-backup` container means new vaults cannot finish setup. Reading keys goes on. The storage pass ending has the same effect, so renew it a month early.
+2. The storage must keep every file for at least two full backups. The 21 days of the audit service are plenty.
+3. Check it with the whole folder, not one file. Download every file whose name starts with `keylog`.
+
+```
+node scripts/keylog-restore.js --check --key <restore key> --log-pub <VAULT_LOG_PUB> --in <folder>
+```
+
+These steps restore it when the key log's data is lost.
+
+Step 1. Make sure the old key log is stopped and stays stopped. Never start one with an empty folder in its place, because it would begin a second history. It refuses when it can tell.
+
+Step 2. Download every file whose name starts with `keylog` into one folder on a computer you trust. The newest ones matter most. If a key log ran with an empty folder after the loss, leave out the files made since then.
+
+Step 3. Run `node scripts/keylog-restore.js --out <new folder> --key <restore key> --log-pub <VAULT_LOG_PUB> --in <folder>`. When it says an entry is missing, look for that file in the storage again.
+
+Step 4. Copy `data/log.json` to `VAULT_DATA_ROOT/keylog`, owned by user 10100, and the key files in `secrets` to the secrets folder only if they were lost too. Then remove the readable copy from your computer.
+
+Step 5. Start it. The log says `restored key log cosigned by every witness` and opens. If it says `stays closed`, read the reason. `log went backwards` means an entry is still missing, so go back to step 2. When a witness does not answer, start the witness. The key log tries again every minute.
+
+Never delete the `restored` mark in `log.json`, and never reset a witness, to make it open. Every person who saw the newer log would refuse it from then on.
 
 ## Remove the vault
 

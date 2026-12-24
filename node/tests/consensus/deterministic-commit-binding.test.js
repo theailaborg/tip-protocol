@@ -42,13 +42,24 @@ describe("the binding round", () => {
     expect(det.bindingActiveAtRound(21)).toBe(true);
   });
 
-  test("no activation: never, whatever the binding setting", () => {
-    expect(det.bindingRound()).toBe(det.NEVER);
-    expect(det.bindingWave()).toBe(Infinity);
-    expect(det.bindingActiveAtRound(10 ** 12)).toBe(false);
-    process.env[BIND] = "41";
-    expect(det.bindingRound()).toBe(det.NEVER);
-    expect(det.checkBindingConfig()).toMatch(/no deterministic-commit activation/);
+  test("unset: the release's activation round", () => {
+    const { DETERMINISTIC_COMMIT_ACTIVATION_ROUND: R } = require(path.join(SHARED, "constants"));
+    expect(det.bindingRound()).toBe(R);
+    expect(det.bindingWave()).toBe((R - 1) / 2);
+    expect(det.checkBindingConfig()).toBeNull();
+  });
+
+  test("a release with no activation: never, whatever the binding setting", () => {
+    jest.isolateModules(() => {
+      jest.doMock(path.join(SHARED, "constants"), () => ({ ...jest.requireActual(path.join(SHARED, "constants")), DETERMINISTIC_COMMIT_ACTIVATION_ROUND: Number.MAX_SAFE_INTEGER }));
+      const off = require(path.join(SRC, "consensus", "deterministic-commit"));
+      expect(off.bindingRound()).toBe(off.NEVER);
+      expect(off.bindingWave()).toBe(Infinity);
+      expect(off.bindingActiveAtRound(10 ** 12)).toBe(false);
+      process.env[BIND] = "41";
+      expect(off.bindingRound()).toBe(off.NEVER);
+      expect(off.checkBindingConfig()).toMatch(/no deterministic-commit activation/);
+    });
   });
 
   test("a later round is taken, an even one made odd as the activation is", () => {
