@@ -12,7 +12,7 @@
 
 const path = require("path");
 const SRC = path.resolve(__dirname, "../../src");
-const { createRegisteredAuthors, createGossipValidator } = require(path.join(SRC, "network", "gossip-trust"));
+const { createRegisteredAuthors, createGossipValidator, withStaleFilter } = require(path.join(SRC, "network", "gossip-trust"));
 
 const pid = (s) => ({ toString: () => s });
 
@@ -114,6 +114,44 @@ describe("registered authors", () => {
     const ra = createRegisteredAuthors({ derivePeerId: async (id) => id });
     await ra.start();
     expect(ra.hasNow("anything")).toBe(true);
+  });
+});
+
+describe("stale filter", () => {
+  const authorized = new Set(["neighbor"]);
+  const authors = { hasNow: () => true, has: async () => true };
+  const msg = { from: pid("author"), seq: 9, topic: "tip/mempool", data: new Uint8Array([1]) };
+  function make(ps, check, stale = []) {
+    const inner = createGossipValidator({ isAuthorizedSource: (p) => authorized.has(p), authors, pubsub: ps });
+    return withStaleFilter(inner, { getStaleCheck: () => check, onStale: (t) => stale.push(t) });
+  }
+
+  test("an accepted message consensus calls stale is ignored, counted, and keeps its seen mark", async () => {
+    const ps = fakePubsub();
+    ps.seenCache.entries.set("author:9", 1);
+    const stale = [];
+    const asked = [];
+    const v = make(ps, (topic, data) => { asked.push([topic, data]); return true; }, stale);
+    expect(await v(pid("neighbor"), msg)).toBe("ignore");
+    expect(asked).toEqual([["tip/mempool", msg.data]]);
+    expect(stale).toEqual(["tip/mempool"]);
+    expect(ps.seenCache.entries.has("author:9")).toBe(true);   // later copies stay duplicates
+  });
+
+  test("a fresh message is accepted", async () => {
+    expect(await make(fakePubsub(), () => false)(pid("neighbor"), msg)).toBe("accept");
+  });
+
+  test("a message the trust check ignores is not asked about", async () => {
+    const asked = [];
+    const v = make(fakePubsub(), () => { asked.push(1); return true; });
+    expect(await v(pid("stranger"), msg)).toBe("ignore");
+    expect(asked).toEqual([]);
+  });
+
+  test("before consensus sets a check, and when the check throws, the message is accepted as before", async () => {
+    expect(await make(fakePubsub(), null)(pid("neighbor"), msg)).toBe("accept");
+    expect(await make(fakePubsub(), () => { throw new Error("cannot decode"); })(pid("neighbor"), msg)).toBe("accept");
   });
 });
 
