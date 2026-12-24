@@ -2117,6 +2117,7 @@ class KnexAdapter {
 
   getCertificate(hash) { return this.mirror.getCertificate(hash); }
   getCertificatesByRound(round) { return this.mirror.getCertificatesByRound(round); }
+  *iterateCertsByAuthor(a) { yield* this.mirror.iterateCertsByAuthor(a); }
   getCertificateByAuthorRound(a, r) { return this.mirror.getCertificateByAuthorRound(a, r); }
   getLatestRound() { return this.mirror.getLatestRound(); }
   getEarliestCertRound() { return this.mirror.getEarliestCertRound(); }

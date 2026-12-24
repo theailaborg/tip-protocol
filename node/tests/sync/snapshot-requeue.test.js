@@ -87,7 +87,7 @@ function node({ round = 10, at = 60, txs, author = ME, on = "memory", more = [],
   narwhal.exitSyncMode(at);
   narwhal._checkSealedAwaiting();
   expect(narwhal.stats().sealedAwaitingCommit).toBe(0);   // it looked settled
-  return { dag, mempool, narwhal, cert, boot };
+  return { dag, mempool, narwhal, cert, boot, saveMine: (r, list) => save(r, ME, list) };
 }
 
 /** What an install does to this node's history: everything the peer does not have goes. */
@@ -141,6 +141,33 @@ describe("a record of this node that a snapshot repair removed", () => {
     const n = node({ round: 10, at: 2000, txs: [tx] });
     repair(n, [], 2000);
     expect(n.mempool.has(tx.tx_id)).toBe(true);
+    n.narwhal.stop();
+  });
+
+  test.each([["never committed", false], ["committed here only", true]])("away for more rounds than certificates are kept: a record %s goes back", (_what, committed) => {
+    const tx = revocation("away");
+    const n = node({ txs: [tx], on: "sqlite" });
+    if (!committed) {
+      n.narwhal.stop();
+      n.dag.pruneTransactionsExcept(new Set());
+      Object.assign(n, n.boot());
+      expect(n.narwhal.stats().sealedAwaitingCommit).toBe(1);
+    }
+    repair(n, [], 60 + 100000);
+    expect(n.mempool.has(tx.tx_id)).toBe(true);
+    n.narwhal.stop();
+  });
+
+  test("the note for the next start is refused: no install has begun, the node goes on", async () => {
+    const fx = buildCommittedDag({ committeeSize: 2, seedTxs: 3 });
+    const n = node({ txs: [revocation("noted")], on: "sqlite" });
+    const write = n.dag.setConsensusMeta;
+    n.dag.setConsensusMeta = (k, v, ...rest) => { if (k === "narwhal_replay_due" && v === "1") throw new Error("busy"); return write(k, v, ...rest); };
+    n.narwhal.enterSyncMode();
+    await attemptInstall(fx.sourceDag, n.dag, { chunkSize: 4096, destOptions: { narwhal: n.narwhal } }).catch(() => { });
+    n.dag.setConsensusMeta = write;
+    n.narwhal.exitSyncMode(60);
+    expect(n.narwhal.joinState()).toBe("ready");
     n.narwhal.stop();
   });
 
@@ -212,9 +239,9 @@ describe("a record of this node that a snapshot repair removed", () => {
     test("one that never settles holds the others for the time its tries take, no longer", () => {
       const { txs, n } = setup();
       repair(n);
-      next(n, 60 + 119);
+      for (let i = 0; i < 119; i++) next(n);
       expect(inMempool(n, txs)).toEqual([true, false, false]);
-      next(n, 60 + 125);
+      for (let i = 0; i < 2; i++) next(n);
       expect(inMempool(n, txs)).toEqual([true, true, false]);
       n.narwhal.stop();
     });
@@ -317,8 +344,7 @@ describe("a record of this node that a snapshot repair removed", () => {
     test("a second install after a held record's certificate was dropped: it still goes back, in its turn", () => {
       const { txs, n } = setup();
       repair(n);
-      const stored = n.dag.getCertificateByAuthorRound;
-      n.dag.getCertificateByAuthorRound = (a, r) => (r === 15 ? null : stored(a, r));
+      n.dag.pruneCertificatesBefore(16);
       repair(n);
       for (const t of txs) { expect(n.mempool.has(t.tx_id)).toBe(true); n.dag.addTx(t); n.mempool.remove([t.tx_id]); next(n); }
       n.narwhal.stop();
@@ -334,6 +360,154 @@ describe("a record of this node that a snapshot repair removed", () => {
       n.mempool.remove([other.tx_id]);
       next(n);
       expect(inMempool(n, txs)).toEqual([true, false, false]);
+      n.narwhal.stop();
+    });
+
+    test("rounds this node could not propose in do not count: being carried over 200 of them, before and after a restart", () => {
+      const { txs, n } = setup({ on: "sqlite" });
+      repair(n);
+      next(n, 60 + 200);
+      expect(inMempool(n, txs)).toEqual([true, false, false]);
+      n.narwhal.stop();
+      Object.assign(n, n.boot());
+      next(n, 60 + 500);
+      expect(inMempool(n, txs)).toEqual([true, false, false]);
+      n.narwhal.stop();
+    });
+
+    test("nothing goes back while this node only follows the others", () => {
+      const { txs, n } = setup();
+      n.narwhal.enterSyncMode();
+      n.dag.pruneTransactionsExcept(new Set());
+      n.narwhal.markSnapshotInstalled(60, 60);
+      for (let i = 0; i < 200; i++) n.narwhal._checkSealedAwaiting();
+      expect(inMempool(n, txs)).toEqual([false, false, false]);
+      n.narwhal.exitSyncMode(60);
+      n.narwhal._checkSealedAwaiting();
+      expect(inMempool(n, txs)).toEqual([true, false, false]);
+      n.narwhal.stop();
+    });
+
+    test.each([["the mempool", false], ["a newer certificate of this node", true]])("a second install while the first one is in %s and its old certificate is dropped", (_where, sealed) => {
+      const { txs, n } = setup({ on: "sqlite" });
+      repair(n);
+      if (!sealed) { n.narwhal.stop(); Object.assign(n, n.boot()); n.narwhal.exitSyncMode(60); }   // known after a restart too
+      n.dag.pruneCertificatesBefore(11);
+      if (sealed) { n.mempool.remove([txs[0].tx_id]); n.saveMine(58, [txs[0]]); }
+      repair(n);
+      expect(inMempool(n, txs)).toEqual([true, false, false]);
+      n.narwhal.stop();
+    });
+
+    test("its old certificate dropped uncommitted while its new one is under way: not settled by that", () => {
+      const { createBullshark } = require(path.join(SRC, "consensus", "bullshark"));
+      const { txs, n } = setup({ on: "sqlite" });
+      repair(n);
+      expect(n.mempool.drain(250).map((t) => t.tx_id)).toEqual([txs[0].tx_id]);
+      n.saveMine(61, [txs[0]]);
+      createBullshark({ dag: n.dag, getNodeIds: () => [A, ME], onOrderedTxs: () => ({}), proposer: { nodeId: ME } })._recordUnorderedBeforePrune(12);
+      expect(n.dag.getTxRejection(txs[0].tx_id).reason).toBe("sealed_never_committed");
+      next(n);
+      expect(inMempool(n, txs)).toEqual([false, false, false]);
+      n.narwhal.stop();
+    });
+
+    test("a stop between the two writes of a second install: the old progress does not count for the new list", () => {
+      const txs = ["1", "2", "3", "4", "5"].map(revocation);
+      const n = node({ txs: [txs[0]], more: [[15, [txs[1]]], [20, [txs[2]]], [25, [txs[3]]], [28, [txs[4]]]], on: "sqlite" });
+      repair(n);
+      for (const t of txs.slice(0, 3)) { n.dag.addTx(t); n.mempool.remove([t.tx_id]); if (t !== txs[2]) next(n); }
+      expect(JSON.parse(n.dag.getConsensusMeta("narwhal_replay_at")).done).toBe(3);
+      n.dag.pruneCertificatesBefore(29);
+      n.narwhal.enterSyncMode();
+      n.dag.setConsensusMeta("narwhal_replay_due", "1");
+      const write = n.dag.setConsensusMeta, save = n.dag.saveMempoolTx;
+      let writes = 0;
+      n.dag.setConsensusMeta = (k, ...rest) => { if (/^narwhal_replay/.test(k) && ++writes > 1) return; write(k, ...rest); };
+      n.dag.saveMempoolTx = () => { };
+      n.narwhal.markSnapshotInstalled(60, 60);
+      n.narwhal.stop();
+      n.dag.setConsensusMeta = write; n.dag.saveMempoolTx = save;
+      Object.assign(n, n.boot());
+      n.narwhal.exitSyncMode(60);
+      next(n);
+      expect(inMempool(n, txs.slice(3))).toEqual([true, false]);
+      n.narwhal.stop();
+    });
+
+    test("the list is refused by the store: the next start holds them again", () => {
+      const { txs, n } = setup({ on: "sqlite" });
+      const write = n.dag.setConsensusMeta;
+      n.dag.setConsensusMeta = (k, ...rest) => { if (k === "narwhal_replay") throw new Error("disk is full"); return write(k, ...rest); };
+      n.dag.setConsensusMeta("narwhal_replay_due", "1");
+      repair(n);
+      expect(inMempool(n, txs)).toEqual([true, false, false]);
+      n.narwhal.stop();
+      n.dag.setConsensusMeta = write;
+      Object.assign(n, n.boot());
+      n.narwhal.exitSyncMode(60);
+      next(n);
+      expect(inMempool(n, txs)).toEqual([true, false, false]);
+      n.narwhal.stop();
+    });
+
+    test("the records of a batch of this node without a certificate wait behind them", () => {
+      const { txs, n } = setup();
+      const later = revocation("in my batch");
+      n.mempool.add(later);
+      jest.useFakeTimers();
+      try {
+        n.narwhal.exitSyncMode(60);                  // round 61: the record leaves in this node's batch
+        jest.advanceTimersByTime(5);
+        expect(n.mempool.has(later.tx_id)).toBe(false);
+        n.narwhal.enterSyncMode();
+        n.dag.pruneTransactionsExcept(new Set());
+        n.narwhal.markSnapshotInstalled(60, 60);
+        n.narwhal.exitSyncMode(61);                  // on to the next round without a certificate
+        expect(inMempool(n, [...txs, later])).toEqual([false, false, false, false]);
+        n.narwhal._checkSealedAwaiting();
+        expect(inMempool(n, [...txs, later])).toEqual([true, false, false, false]);
+        expect(n.narwhal.stats().sealedAwaitingCommit).toBe(3);
+      } finally { n.narwhal.stop(); jest.useRealTimers(); }
+    });
+
+    test("the same for a stored batch after a stop right after the install", () => {
+      const { txs, n } = setup({ on: "sqlite" });
+      const later = revocation("in my stored batch");
+      n.narwhal.stop();
+      n.dag.pruneTransactionsExcept(new Set());
+      n.dag.setConsensusMeta("narwhal_replay_due", "1");
+      n.dag.setConsensusMeta("narwhal_own_batch", JSON.stringify({ round: 61, txs: [later] }));
+      Object.assign(n, n.boot());
+      expect(inMempool(n, [...txs, later])).toEqual([false, false, false, false]);
+      expect(n.narwhal.stats().sealedAwaitingCommit).toBe(4);
+      n.narwhal.stop();
+    });
+
+    test("a record this node still followed in a certificate it does not hold goes after them too", () => {
+      const { txs, n } = setup();
+      const later = revocation("in a certificate elsewhere");
+      n.narwhal._noteOwnCertSealed({ hash: "cd".repeat(32), round: 58, batch: { txs: [later] } });
+      repair(n);
+      expect(n.narwhal.stats().sealedAwaitingCommit).toBe(3);
+      next(n, 60 + 31);                             // old enough to be put back by itself
+      expect(inMempool(n, [...txs, later])).toEqual([true, false, false, false]);
+      for (const t of txs) { expect(inMempool(n, [t, later])).toEqual([true, false]); n.dag.addTx(t); n.mempool.remove([t.tx_id]); next(n); }
+      next(n, 60 + 62);
+      expect(n.mempool.has(later.tx_id)).toBe(true);
+      n.narwhal.stop();
+    });
+
+    test("a committee change waiting here stays, also when a certificate of this node holds it", () => {
+      const { tx_id: _id, ...body } = ROTATION;
+      const rotation = { ...body, tx_id: computeTxId(body) };
+      const tx = revocation("beside it");
+      const n = node({ txs: [tx], more: [[59, [rotation]]] });
+      n.dag.pruneTransactionsExcept(new Set());
+      n.mempool.add(rotation);
+      repair(n);
+      expect(n.mempool.has(rotation.tx_id)).toBe(true);
+      expect(n.mempool.has(tx.tx_id)).toBe(true);
       n.narwhal.stop();
     });
   });
