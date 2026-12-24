@@ -36,7 +36,7 @@ const { getLogger } = require("../logger");
 const { TX_REJECTION_REASON, TX_TYPES } = require("../../../shared/constants");
 const { createRejectionSink } = require("./tx-rejection-sink");
 const { createShadowDecider, waveOfRound } = require("./shadow-decide");
-const { activeAtRound, activationWave, canDecideWave, bindingWave, bindingRound } = require("./deterministic-commit");
+const { activeAtRound, activationWave, canDecideWave, bindingWave, bindingRound, recordsRound } = require("./deterministic-commit");
 
 const log = getLogger("tip.bullshark");
 
@@ -408,9 +408,6 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
   // BFT_TIME_GENESIS_MS — every node parses the genesis ISO string into
   // the same integer ms anchor.
   let _lastAnchorTimestamp = 0;
-  // Before the rule applied an anchor: the last anchor's time as saved or served, for a node
-  // that restarted or joined. Only the rule's own floor reads it.
-  let _prevAnchorTime = 0;
   let _lastPrunedRotation = 0;
   try {
     const latestCommit = dag.getLatestCommit ? dag.getLatestCommit() : null;
@@ -464,6 +461,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     const W = activationWave();
     if (!Number.isFinite(W)) return;
     const meta = (k) => (dag.getConsensusMeta ? dag.getConsensusMeta(k) : null);
+    const raiseFloor = (ts) => { if (Number.isSafeInteger(ts) && ts > _lastAnchorTimestamp) _lastAnchorTimestamp = ts; };
     let anchorHash = null, resumeRound = NaN, underRule = false, wave = NaN;
     try {
       wave = Number(meta("det_last_applied_wave"));
@@ -472,6 +470,8 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
         resumeRound = 2 * wave + 2;
         underRule = true;
       } else {
+        // An anchor without records writes no commit row; its time is kept here.
+        raiseFloor(Number(meta("det_prev_anchor_ts")));
         anchorHash = meta("det_prev_anchor");
         resumeRound = Number(meta("det_prev_anchor_round"));
         if (!anchorHash || !Number.isSafeInteger(resumeRound)) return;
@@ -488,11 +488,10 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       // without it): the last applied anchor's own time, never below the
       // last commit row's (an anchor lifted past its own time is not known).
       if (!Number.isSafeInteger(ts) && Number.isInteger(anchor.timestamp)) ts = anchor.timestamp;
-      if (Number.isSafeInteger(ts) && ts > _lastAnchorTimestamp) _lastAnchorTimestamp = ts;
+      raiseFloor(ts);
     } else {
-      // An anchor without records writes no commit row; its time is kept here.
-      const ts = Number(meta("det_prev_anchor_ts"));
-      if (Number.isSafeInteger(ts) && ts > 0) _prevAnchorTime = ts;
+      // The old rule never lifts an anchor, so its own time is the one it was applied with.
+      raiseFloor(anchor.timestamp);
     }
     log.info(`Deterministic commit: resumed after round ${_lastCommittedRound} (${underRule ? "rule" : "before the rule"}), ${_orderedCertHashes.size} certificates ordered`);
   }
@@ -657,7 +656,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     // timestamp is healthier. This is deterministic across nodes — every
     // node sees the same cert with the same timestamp and makes the same
     // decision.
-    const floor = Math.max(_lastAnchorTimestamp || CONSENSUS.BFT_TIME_GENESIS_MS, det ? _prevAnchorTime : 0);
+    const floor = _lastAnchorTimestamp || CONSENSUS.BFT_TIME_GENESIS_MS;
     // Under the deterministic rule a decided anchor is never skipped: its
     // time is lifted to just past the previous anchor's, the same on every node.
     const certTs = det
@@ -1007,7 +1006,6 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       try {
         dag.setConsensusMeta("det_prev_anchor", leaderCert.hash);
         dag.setConsensusMeta("det_prev_anchor_round", voteRound);
-        // Last, so a stop in between never leaves a time newer than the anchor to resume from.
         dag.setConsensusMeta("det_prev_anchor_ts", certTs);
       } catch { /* best effort */ }
     }
@@ -1647,8 +1645,8 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
 
     /** Get the last committed round */
     lastCommittedRound: () => _lastCommittedRound,
-    // The last applied anchor's time, for a snapshot header; 0 while no activation round is set.
-    detLastAnchorTime: () => (Number.isFinite(activationWave()) ? Math.max(_lastAnchorTimestamp, _prevAnchorTime) : 0),
+    // The last applied anchor's time under the deterministic rule, for a snapshot header; 0 before it.
+    detLastAnchorTime: () => (_lastCommittedRound >= 2 * activationWave() + 2 ? _lastAnchorTimestamp : 0),
 
     pauseOrdering() { _orderingPaused = true; },
 
@@ -1711,19 +1709,18 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     resetBftTimeFloor() {
       try {
         const latestCommit = dag.getLatestCommit ? dag.getLatestCommit() : null;
-        if (latestCommit && latestCommit.cert_timestamp) {
-          let ts = Number(latestCommit.cert_timestamp) || 0;
-          // Under the deterministic rule the floor is the last applied
-          // anchor's time, which an empty anchor past the last commit row
-          // moves too (alignToSnapshot records it).
-          if (_lastCommittedRound >= 2 * activationWave() + 2) {
-            const detTs = Number(dag.getConsensusMeta ? dag.getConsensusMeta("det_last_anchor_ts") : NaN);
-            if (Number.isSafeInteger(detTs) && detTs > ts) ts = detTs;
-          }
-          if (ts !== _lastAnchorTimestamp) {
-            log.notice(`Bullshark: BFT-time floor reset ${_lastAnchorTimestamp} → ${ts} (post-snapshot)`);
-            _lastAnchorTimestamp = ts;
-          }
+        let ts = latestCommit && latestCommit.cert_timestamp ? Number(latestCommit.cert_timestamp) || 0 : 0;
+        // Once an activation round is set the floor is the last applied
+        // anchor's time, which an empty anchor past the last commit row
+        // moves too (alignToSnapshot records it).
+        if (Number.isFinite(activationWave())) {
+          const key = _lastCommittedRound >= 2 * activationWave() + 2 ? "det_last_anchor_ts" : "det_prev_anchor_ts";
+          const detTs = Number(dag.getConsensusMeta ? dag.getConsensusMeta(key) : NaN);
+          if (Number.isSafeInteger(detTs) && detTs > ts) ts = detTs;
+        }
+        if (ts > 0 && ts !== _lastAnchorTimestamp) {
+          log.notice(`Bullshark: BFT-time floor reset ${_lastAnchorTimestamp} → ${ts} (post-snapshot)`);
+          _lastAnchorTimestamp = ts;
         }
       } catch { /* best-effort */ }
     },
@@ -1783,7 +1780,6 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
             dag.setConsensusMeta("det_prev_anchor", "");
             dag.setConsensusMeta("det_prev_anchor_round", "");
             dag.setConsensusMeta("det_prev_anchor_ts", "");
-            _prevAnchorTime = 0;
           } catch { /* best effort */ }
         } else if (dag.setConsensusMeta) {
           // Before the rule a restart resumes from the snapshot's anchor (none stored: the full ordered
@@ -1792,10 +1788,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
             const anchor = _anchorAt(boundaryRound);
             dag.setConsensusMeta("det_prev_anchor", anchor ? anchor.hash : "");
             dag.setConsensusMeta("det_prev_anchor_round", anchor ? boundaryRound : "");
-            const ts = Math.max(anchor && Number.isInteger(anchor.timestamp) ? anchor.timestamp : 0,
-              Number.isSafeInteger(lastAnchorTs) ? lastAnchorTs : 0);
-            _prevAnchorTime = ts;
-            dag.setConsensusMeta("det_prev_anchor_ts", ts > 0 ? ts : "");
+            dag.setConsensusMeta("det_prev_anchor_ts", anchor && Number.isInteger(anchor.timestamp) ? anchor.timestamp : "");
           } catch { /* best effort */ }
         }
         _resetDet();
@@ -1838,6 +1831,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       deterministic: Number.isFinite(activationWave()) ? {
         activation_wave: activationWave(),
         binding_round: bindingRound(),
+        records_round: recordsRound(),
         binding_wave: bindingWave(),
         last_applied_wave: _detLastAppliedWave,
         queued: _detQueue.length,
