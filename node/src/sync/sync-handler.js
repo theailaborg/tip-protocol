@@ -157,9 +157,15 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
     // Request is still a single unframed message — one-shot request path
     // matches snapshot-handler's convention.
     const reqChunks = [];
-    for await (const chunk of stream.source) {
-      reqChunks.push(chunk.subarray ? chunk.subarray() : chunk);
-      break;
+    try {
+      for await (const chunk of stream.source) {
+        reqChunks.push(chunk.subarray ? chunk.subarray() : chunk);
+        break;
+      }
+    } catch (err) {
+      // A requester that gave up resets its stream; that is not a handler fault.
+      log.warn(`Sync: request from ${remotePeer} not read: ${err.message}`);
+      return;
     }
 
     if (reqChunks.length === 0) {
