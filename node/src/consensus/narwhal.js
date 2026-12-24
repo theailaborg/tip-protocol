@@ -30,7 +30,7 @@ const { nowMs } = require("../../../shared/time");
 const { safeSetInterval } = require("../safe-timer");
 
 const { CONSENSUS } = require("../../../shared/protocol-constants");
-const { SNAPSHOT_INSTALL_MARKER_KEY, BATCH_TX_SOFT_CAP, BATCH_TIME_MAX_AHEAD_MS } = require("../../../shared/constants");
+const { SNAPSHOT_INSTALL_MARKER_KEY, BATCH_TX_SOFT_CAP, BATCH_TIME_MAX_AHEAD_MS, GOSSIP_STALE_CERT_ROUNDS } = require("../../../shared/constants");
 const { requeueActive } = require("./sealed-requeue-gate");
 const {
   createBatch, verifyBatch,
@@ -941,6 +941,24 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   }
 
   // ── Batch handling ──────────────────────────────────────────────────────
+
+  /**
+   * True for a gossip message this node drops anyway, so the network does not
+   * forward it: a batch past the stale horizon (as handleIncomingBatch rejects it),
+   * or a certificate already stored from GOSSIP_STALE_CERT_ROUNDS or more below.
+   */
+  function isStaleGossip(topic, data) {
+    if (!_running) return false;
+    if (topic === network.TOPICS.MEMPOOL) {
+      const batch = deserializeBatch(decode("Batch", data));
+      return batch.round < _currentRound - CONSENSUS.VOTES_RETENTION_ROUNDS;
+    }
+    if (topic === network.TOPICS.CERTIFICATES) {
+      const cert = deserializeCertificate(decode("Certificate", data));
+      return cert.round <= _currentRound - GOSSIP_STALE_CERT_ROUNDS && !!dag.getCertificate(cert.hash);
+    }
+    return false;
+  }
 
   /**
    * Handle an incoming batch from a peer (via MEMPOOL topic).
@@ -2342,6 +2360,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       } catch { return null; }
     },
     handleIncomingCertificate,
+    isStaleGossip,
     lastRoundAdvanceAt: () => _lastRoundAdvanceAt,
 
     /**

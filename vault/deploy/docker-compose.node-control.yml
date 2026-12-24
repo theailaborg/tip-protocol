@@ -43,6 +43,7 @@ services:
       - "${VAULT_DATA_ROOT:?set VAULT_DATA_ROOT}/audit:/data"
       - "${VAULT_SECRETS_DIR:?set VAULT_SECRETS_DIR}/vault-audit-key.json:/secrets/vault-audit-key.json:ro"
       - "${VAULT_CONFIG_DIR:?set VAULT_CONFIG_DIR}/places.json:/config/places.json:ro"
+      - "${VAULT_DATA_ROOT}/backup:/backup"
     environment:
       NODE_OPTIONS: "--max-old-space-size=${VAULT_CONTROL_HEAP_MB:-320}"
       VAULT_PORT: "7670"
@@ -53,6 +54,9 @@ services:
       VAULT_IDENTITY_URL: "${VAULT_IDENTITY_URL:?read replica URL, never this machine's node}"
       VAULT_CORS_ORIGIN: "${VAULT_CORS_ORIGIN:-https://vault.theailab.org}"
       VAULT_AUDIT_EVERY_MS: "${VAULT_AUDIT_EVERY_MS:-86400000}"
+      # Encrypted backups of these records (SPEC section 25): off while the restore key is empty.
+      VAULT_BACKUP_PUB: "${VAULT_BACKUP_PUB:-}"
+      VAULT_BACKUP_EVERY_HOURS: "${VAULT_BACKUP_EVERY_HOURS:-24}"
       VAULT_AUDIT_BLOCKS: "${VAULT_AUDIT_BLOCKS:-32}"
       VAULT_RELAY_TOKEN_SHA256: "${VAULT_RELAY_TOKEN_SHA256:-}"
       VAULT_KEYLOG_URL: "${VAULT_KEYLOG_URL:-}"
@@ -67,6 +71,8 @@ services:
       VAULT_LINKS: "${VAULT_LINKS:-off}"
       # Comments on files (SPEC section 23): off unless "on".
       VAULT_COMMENTS: "${VAULT_COMMENTS:-off}"
+      # Shared folder editors (SPEC section 19): off unless "on".
+      VAULT_FOLDER_EDITORS: "${VAULT_FOLDER_EDITORS:-off}"
       VAULT_NOTIFY_URL: "${VAULT_NOTIFY_URL:-}"
       VAULT_NOTIFY_TOKEN: "${VAULT_NOTIFY_TOKEN:-}"
       VAULT_TRUST_CF_IP: "${VAULT_TRUST_CF_IP:-off}"
@@ -85,6 +91,7 @@ services:
       VAULT_USAGE_TOKEN: "${VAULT_USAGE_TOKEN:-}"
       VAULT_CLOSED_TEST_BYTES: "${VAULT_CLOSED_TEST_BYTES:-}"
       VAULT_PAID_SAFETY_CAP_BYTES: "${VAULT_PAID_SAFETY_CAP_BYTES:-}"
+      VAULT_SIGNED_CAP_MAX_BYTES: "${VAULT_SIGNED_CAP_MAX_BYTES:-}"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:7670/v1/coord/health').then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))"]
       interval: 30s
@@ -105,12 +112,17 @@ services:
     volumes:
       - "${VAULT_DATA_ROOT}/keylog:/data"
       - "${VAULT_SECRETS_DIR}/vault-log-key.json:/secrets/vault-log-key.json:ro"
+      - "${VAULT_DATA_ROOT}/keylog-backup:/backup"
     environment:
       NODE_OPTIONS: "--max-old-space-size=${VAULT_SMALL_HEAP_MB:-160}"
       VAULT_PORT: "7680"
       VAULT_HOST: "0.0.0.0"
       VAULT_DATA_DIR: /data
       VAULT_LOG_KEY_FILE: /secrets/vault-log-key.json
+      # Encrypted backups of the log (SPEC section 25a): off while the restore key is empty. While on,
+      # the log takes a new entry only once the vault-backup container has stored it.
+      VAULT_BACKUP_PUB: "${VAULT_BACKUP_PUB:-}"
+      VAULT_BACKUP_EVERY_HOURS: "${VAULT_BACKUP_EVERY_HOURS:-24}"
       VAULT_IDENTITY_URL: "${VAULT_IDENTITY_URL}"
       VAULT_WITNESS_URLS: "${VAULT_WITNESS_URLS:?at least one witness, outside The AI Lab in production}"
       VAULT_CORS_ORIGIN: "${VAULT_CORS_ORIGIN:-https://vault.theailab.org}"
@@ -118,6 +130,32 @@ services:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:7680/v1/dir/checkpoint').then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))"]
       interval: 30s
       timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # Sends the encrypted backups of the audit service and the key log to storage. It mounts only the
+  # two folders of encrypted files: no records, no keys. Its storage pass may add a file and nothing else.
+  vault-backup:
+    <<: *vault-control
+    profiles: ["backup"]
+    container_name: tip-vault-backup
+    hostname: vault-backup
+    command: ["sh", "-c", "echo 500 > /proc/self/oom_score_adj && exec node coordinator/backup-send.js"]
+    labels: { org.theailab.tip-vault: "1", org.theailab.tip-vault.role: "backup" }
+    deploy: { resources: { limits: { cpus: "${VAULT_SMALL_CPUS:-0.25}", memory: "${VAULT_SMALL_MEM:-256m}", pids: 256 } } }
+    mem_limit: ${VAULT_SMALL_MEM:-256m}
+    memswap_limit: ${VAULT_SMALL_MEM:-256m}
+    volumes:
+      - "${VAULT_DATA_ROOT}/backup:/backup"
+      - "${VAULT_DATA_ROOT}/keylog-backup:/backup-keylog"
+    environment:
+      NODE_OPTIONS: "--max-old-space-size=${VAULT_SMALL_HEAP_MB:-160}"
+      VAULT_BACKUP_DIR: "/backup,/backup-keylog"
+      VAULT_BACKUP_URL: "${VAULT_BACKUP_URL:-}"
+    healthcheck:
+      test: ["CMD", "node", "coordinator/backup-send.js", "--health"]
+      interval: 60s
+      timeout: 10s
       retries: 3
       start_period: 20s
 

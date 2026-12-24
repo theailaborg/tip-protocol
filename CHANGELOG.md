@@ -25,7 +25,24 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Lookups stay open during a consensus halt (they read only).
 - Simulation on Postgres with 1,000,000 pictures: about 4,100 rows and 50 ms per lookup with the 16-bit index (54,000 rows and up to 14 s for blank-like pictures) against 1 to 23 rows and 3 to 20 ms with `phash_key32`, every copy within 15 bits found. `node/tests/sim/content-lookup-scale-sim.js`.
 
+### Fixed
+
+**Late gossip that consensus drops as stale is no longer forwarded** (network path only, no consensus change, no activation date)
+
+- A batch older than the stale horizon (`VOTES_RETENTION_ROUNDS`), or a certificate the node already stores from `GOSSIP_STALE_CERT_ROUNDS` (50) or more rounds below its own, is ignored at the gossip check instead of being forwarded to every peer and dropped afterwards. A copy that arrives after gossipsub's 2-minute seen window counted as new, so a slow link draining its queue re-flooded old batches through the whole network: every node got busier, and the one with the least headroom stopped.
+- Such a batch is no longer signature-checked either. Its seen mark stays, so later copies are dropped as duplicates.
+- New counter `tip_network_gossip_stale_ignored_total`.
+
 ### Changed
+
+**A production node env from `register-node.js` matches the fleet** (scripts only; no consensus,
+schema or node change)
+- `--production` now writes `TIP_HANDSHAKE_REQUIRE_V2=true` and `TIP_P2P_KEY_MODE=secret`, as
+  every mainnet node runs, instead of the `.env.example` defaults meant for an older network.
+- New `--region XX` (ISO 3166-1 alpha-2, written to `TIP_REGION`), required with `--production`:
+  the example's `US` was right only for a US node.
+- `--production` generates a random 48-character `DB_PASSWORD` for the node instead of a
+  `CHANGE_ME` placeholder the operator had to replace. `TIP_PUBLIC_IP` stays a placeholder.
 
 **Indian organizations register with their PAN; a company's identity stays its CIN** (scripts only; no
 consensus, schema or node change)
@@ -58,6 +75,14 @@ consensus, schema or node change)
 - The billing service holds an allowed upload's size and any top-up credits until the node records the file. The node now calls `POST /api/media-quota/release` (`media-quota-client.release`) when an upload ends without a record: a signed abort of an uploading session, a failed finalize, an expired session in `cleanupExpired`, a document refused for its pages after the size check, or any other failure in init after an allowed size check.
 - The call names when the upload began (`started_at_ms`), so a newer upload of the same file keeps its own hold. It runs only after the upload's signature or upload pass is verified, is never awaited, never throws into the caller, and an older billing service (404) or an unreachable one just lets the hold lapse after 25 hours.
 - `402 media_quota_exceeded` details also carry `pending_bytes`, the room held by uploads in progress.
+
+### Fixed
+
+**A stalled cert-tail sync no longer freezes the link to that peer** (network path only, no consensus change, no activation date)
+
+- A sync serve whose reader stops reading now ends after `SYNC_TOTAL_TIMEOUT_MS` (30 s) without a frame taken, aborts its stream and stops counting the peer as served. Before, `sink()` could wait for ever, and while it did the transport rebuild ("failing while a sync is in flight, not rebuilding") and the heartbeat eviction both stood down for that peer, so a weak link stayed dead until a restart. Seen on mainnet between two partner nodes for 2.5 hours.
+- A serve that ends without delivering (stalled or reset by the reader) leaves no drain grace; a delivered one keeps it. Two serves to the same peer are counted separately, so one ending does not clear the other.
+- A requester that gives up (stall or oversized reply) now resets the stream instead of closing it: yamux's close never tells the sender to stop, the reset does.
 
 ### Changed
 

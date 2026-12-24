@@ -29,6 +29,7 @@ export const dropRequest = make("tip-vault-drop-request", CTX.dropRequest); // a
 export const dropPass = make("tip-vault-drop-pass", CTX.dropPass);       // audit service: one place takes one upload from a request link, briefly
 export const comment = make("tip-vault-comment", CTX.comment);            // a person who can open a file: adds or removes a comment on it (SPEC section 23)
 export const serviceDelete = make("tip-vault-service-delete", CTX.serviceDelete); // audit service: countersigns a billing deletion per file
+export const payerDelete = make("tip-vault-payer-delete", CTX.payerDelete); // audit service: a file's payer deletes a file billed to them (SPEC section 19)
 export const deletionReceipt = make("tip-vault-deletion-receipt", CTX.deletionReceipt); // audit service: tells an owner what was deleted
 
 export async function headerHash(h) { return b64(await sha256("tip-vault header v1|" + canon(h))); }
@@ -45,3 +46,6 @@ export function acceptLibrary(pinned, state, ownerDevicePubOk) {
   if (!Number.isSafeInteger(state.body.counter) || state.body.counter < (pinned ?? 0)) throw new Error("stale library state");
   return state.body.counter;
 }
+export const vaultErase = make("tip-vault-erase", CTX.vaultErase);        // an owner: delete my whole vault, or keep it after all (SPEC section 24)
+export const accountErase = make("tip-vault-account-erase", CTX.accountErase); // audit service: a place deletes one account record, with the owner's request
+export const erasureCertificate = make("tip-vault-erasure-certificate", CTX.erasureCertificate); // audit service: what was deleted, and what was kept

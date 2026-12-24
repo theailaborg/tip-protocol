@@ -215,7 +215,7 @@ service_containers() {
     case "$s" in
       vault-place) echo tip-vault-place ;; vault-place-2) echo tip-vault-place-2 ;;
       vault-audit) echo tip-vault-audit ;; vault-keylog) echo tip-vault-keylog ;;
-      vault-witness) echo tip-vault-witness ;;
+      vault-witness) echo tip-vault-witness ;; vault-backup) echo tip-vault-backup ;;
     esac
   done
 }
@@ -245,6 +245,13 @@ check_place_store() {
     ok "$budget_key set to VAULT_DISK_BUDGET ($bk bytes)"
   fi
   case "$bk" in ''|*[!0-9]*|0) die "$budget_key must be a whole number of bytes above 0" ;; esac
+  v="$(env_get "VAULT_${p}PLACE_BUDGET_START_BYTES")"
+  if [ -n "$v" ]; then
+    case "$v" in *[!0-9]*|0) die "VAULT_${p}PLACE_BUDGET_START_BYTES must be a whole number of bytes above 0, or empty" ;; esac
+    [ "$v" -le "$bk" ] || die "VAULT_${p}PLACE_BUDGET_START_BYTES is above $budget_key"
+  fi
+  v="$(env_get VAULT_NODE_ORG)"
+  if [ -n "$v" ]; then printf '%s' "$v" | grep -Eq '^tip://id/[A-Z]{2}-[0-9a-f]{16}$' || die "VAULT_NODE_ORG must be the organization's TIP-ID, or empty"; fi
   ok "copy $([ -n "$p" ] && echo 2 || echo 1) stores on $store with a budget of $bk bytes"
 }
 
