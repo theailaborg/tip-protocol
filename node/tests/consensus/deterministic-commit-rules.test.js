@@ -1047,53 +1047,38 @@ describe("an applied anchor and its cursor", () => {
     expect(groups).toEqual(straight.groups.filter((g) => g.round > 12));
   });
 
-  describe("the restart that sets the activation", () => {
+  describe("a restart before the rule applied its first anchor", () => {
     const byRound = fullDag(26, { txs: (r, a) => (a === NODES[0] ? [{ tx_id: `t${r}` }] : []) });
-    const straight = () => {
-      const dag = initDAG({ dbPath: ":memory:" });
-      const { b, groups } = makeBullshark(dag);
-      feed(dag, b, byRound, 26);
-      return groups;
-    };
+    const NOTE = ["det_prev_anchor", "det_prev_anchor_round", "det_prev_anchor_ts"];
     const restarted = (before, meddle = () => {}) => {
-      delete process.env[ENV];
       const dag = initDAG({ dbPath: ":memory:" });
       const first = makeBullshark(dag);
       feed(dag, first.b, byRound, before);
       for (const c of byRound[before + 1]) dag.saveCertificate(c);   // sealed after the last anchor
-      meddle(dag);
-      process.env[ENV] = "17";
+      const at = meddle(dag, first.b) || before;
       const { b, groups } = makeBullshark(dag);
-      feed(dag, b, byRound, 26, before + 1);
+      feed(dag, b, byRound, 26, at + 1);
       return first.groups.concat(groups);
     };
+    const straight = () => restarted(26 - 1);
+    beforeEach(() => { process.env[ENV] = "17"; });
 
     test("leaves out nothing that was sealed after the last anchor", () => {
-      process.env[ENV] = "17";
       const all = straight();
       expect(restarted(8)).toEqual(all);
-      expect(restarted(8, (dag) => dag.setConsensusMeta("last_consensus_index", 5))).toHaveLength(all.length);   // an anchor that waited
-    });
-
-    test("nor when the chain had no anchor yet", () => {
-      process.env[ENV] = "17";
-      const all = straight();
-      expect(restarted(1)).toEqual(all);
+      expect(restarted(8, (dag) => { dag.setConsensusMeta("last_consensus_index", 30); })).toHaveLength(all.length);   // an anchor that waited long
+      expect(restarted(1)).toEqual(all);                              // no anchor yet
       expect(restarted(0)).toEqual(all);
     });
 
-    test("keeps to the stored certificates when another release applied anchors since", () => {
-      const ids = (groups) => groups.flatMap((g) => g.ids);
-      process.env[ENV] = "17";
-      const all = ids(straight());
-      for (const later of [
-        (dag) => dag.setConsensusMeta("last_consensus_index", 100),
-        (dag) => dag.saveCommit({ round: 12, consensus_index: 5, cert_hash: "aa", tx_count: 1, cert_timestamp: T + 12_000, committed_at: T + 12_000 }),
-      ]) {
-        const got = ids(restarted(8, later));
-        expect(got.length).toBeLessThan(all.length);
-        expect(new Set(got).size).toBe(got.length);
-      }
+    test("goes on from the last commit row when its anchor was not noted", () => {
+      const all = straight();
+      expect(restarted(8, (dag, b) => {
+        const note = NOTE.map((k) => dag.getConsensusMeta(k));
+        feed(dag, b, byRound, 12, 9);
+        NOTE.forEach((k, i) => dag.setConsensusMeta(k, note[i]));
+        return 12;
+      })).toEqual(all);
     });
   });
 });

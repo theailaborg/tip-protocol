@@ -484,13 +484,12 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
           return;
         }
         if (!anchorHash || !Number.isSafeInteger(resumeRound)) return;
-        // Stale when another release applied anchors since. An anchor that was waiting for a
-        // certificate has counted a few times already, without being applied.
-        const at = meta("det_prev_anchor_index");
+        // A later commit row is a later anchor: the node stopped before it noted that one, or
+        // another release applied it.
         const last = dag.getLatestCommit ? dag.getLatestCommit() : null;
-        if (at && (_consensusIndex - Number(at) > 8 || Number(last?.round) > resumeRound)) {
-          log.warn(`Deterministic commit: the noted anchor (index ${at}) is not the last one (${_consensusIndex}); keeping the full ordered set`);
-          return;
+        if (last && last.anchor_cert_hash && Number(last.round) > resumeRound) {
+          anchorHash = last.anchor_cert_hash;
+          resumeRound = Number(last.round);
         }
       }
     } catch { return; }
@@ -1017,12 +1016,10 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     // on persistence success). Future rounds' anchors must beat this value.
     _lastAnchorTimestamp = certTs;
     _lastCommittedRound = voteRound;
-    if (!det && dag.setConsensusMeta) {
-      // Node-local resume point for a restart that comes before the rule applied
-      // its first anchor (#385). Kept without an activation too: the restart that
-      // sets the activation needs it.
+    if (!det && Number.isFinite(activationWave()) && dag.setConsensusMeta) {
+      // Node-local resume point for a restart after the activation round
+      // that comes before the rule applied its first anchor (#385).
       try {
-        dag.setConsensusMeta("det_prev_anchor_index", _consensusIndex);
         dag.setConsensusMeta("det_prev_anchor", leaderCert.hash);
         dag.setConsensusMeta("det_prev_anchor_round", voteRound);
         dag.setConsensusMeta("det_prev_anchor_ts", certTs);
@@ -1798,7 +1795,6 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
             // The old rule's last anchor predates the snapshot: a restart must never resume from it.
             dag.setConsensusMeta("det_prev_anchor", "");
             dag.setConsensusMeta("det_prev_anchor_round", "");
-            dag.setConsensusMeta("det_prev_anchor_index", "");
             dag.setConsensusMeta("det_prev_anchor_ts", "");
           } catch { /* best effort */ }
         } else if (dag.setConsensusMeta) {
@@ -1808,7 +1804,6 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
             const anchor = _anchorAt(boundaryRound);
             dag.setConsensusMeta("det_prev_anchor", anchor ? anchor.hash : "");
             dag.setConsensusMeta("det_prev_anchor_round", anchor ? boundaryRound : "");
-            dag.setConsensusMeta("det_prev_anchor_index", "");
             dag.setConsensusMeta("det_prev_anchor_ts", anchor && Number.isInteger(anchor.timestamp) ? anchor.timestamp : "");
           } catch { /* best effort */ }
         }

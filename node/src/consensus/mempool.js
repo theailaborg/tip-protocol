@@ -22,7 +22,7 @@
 const { nowMs } = require("../../../shared/time");
 
 const { CONSENSUS } = require("../../../shared/protocol-constants");
-const { TX_REJECTION_REASON } = require("../../../shared/constants");
+const { TX_REJECTION_REASON, TX_TYPES } = require("../../../shared/constants");
 const { createRejectionSink } = require("./tx-rejection-sink");
 const { recordShapeProblem } = require("../lib/record-shape");
 const { BATCH_BYTES_MAX } = require("./certificate");
@@ -30,7 +30,9 @@ const { getLogger } = require("../logger");
 
 const log = getLogger("tip.mempool");
 
-// Put back for another node (addLast): a score change with its signature is under 8 KB.
+// Put back for another node (addLast): a score change with its signature is under 8 KB. It may
+// wait as long as its cause may take (SCORE_CAUSE_WAIT_MS), also behind a node that is always busy.
+const LAST_AGE_MS = 3_600_000;
 const LAST_TX_BYTES_MAX = 32_768;
 const LAST_TXS_MAX = 1_000;
 
@@ -55,6 +57,9 @@ function createMempool(dag, options = {}) {
   /** @type {Map<string, { tx: Object, receivedAt: number, last?: boolean }>} */
   const _pending = new Map();
 
+  // Another node's score change rides after this node's own, however it came back here.
+  const _isLast = (tx) => tx.tx_type === TX_TYPES.SCORE_UPDATE && !!options.nodeId && !!tx.data?.node_id && tx.data.node_id !== options.nodeId;
+
   // Gossip has no drop memory: without tombstones peers re-add dead copies
   // forever (~3.2k foreign drops per peer per burst, 2026-07-12). Pruned
   // after maxTxAgeSec, once every live copy has aged out of peers' mempools.
@@ -76,7 +81,7 @@ function createMempool(dag, options = {}) {
       const persisted = dag.getMempoolTxs();
       for (const tx of persisted) {
         if (tx && tx.tx_id) {
-          _pending.set(tx.tx_id, { tx, receivedAt: nowMs() });
+          _pending.set(tx.tx_id, { tx, receivedAt: nowMs(), last: _isLast(tx) });
         }
       }
       if (persisted.length > 0) {
@@ -363,7 +368,7 @@ function createMempool(dag, options = {}) {
     }
     const evicted = [];  // [{ txId, tx }] — keep the body for tx_rejections
     for (const [txId, entry] of _pending) {
-      if (entry.receivedAt < cutoff) {
+      if (entry.receivedAt < cutoff - (entry.last ? LAST_AGE_MS : 0)) {
         _pending.delete(txId);
         evicted.push({ txId, tx: entry.tx });
       }
@@ -471,7 +476,7 @@ function createMempool(dag, options = {}) {
     // semantics for `drain()`. JS Maps don't expose a prepend; pivoting
     // through a fresh Map is the standard pattern.
     const restored = new Map();
-    restored.set(tx.tx_id, { tx, receivedAt: receivedAt || nowMs() });
+    restored.set(tx.tx_id, { tx, receivedAt: receivedAt || nowMs(), last: _isLast(tx) });
     for (const [k, v] of _pending) restored.set(k, v);
     _pending.clear();
     for (const [k, v] of restored) _pending.set(k, v);
@@ -488,13 +493,14 @@ function createMempool(dag, options = {}) {
   }
 
   /**
-   * Put back a tx that waits here for the sake of another node, which has it too: it rides
-   * when a batch has room after this node's own, and only so many of them, of so many bytes.
+   * Put back a tx of another node, which may be gone: it rides when a batch has room after
+   * this node's own, and only so many of them are kept, of so many bytes.
    * @param {Object} tx
    * @returns {{ added: boolean, reason?: string }}
    */
   function addLast(tx) {
-    if (!tx || !tx.tx_id || _tombstones.has(tx.tx_id) || _pending.has(tx.tx_id)) return { added: false, reason: "duplicate" };
+    if (!tx || !tx.tx_id || _pending.has(tx.tx_id)) return { added: false, reason: "duplicate" };
+    if (_tombstones.has(tx.tx_id)) return { added: false, reason: "tombstoned" };
     let waiting = 0;
     for (const e of _pending.values()) if (e.last) waiting++;
     const bytes = _txBytes(tx);

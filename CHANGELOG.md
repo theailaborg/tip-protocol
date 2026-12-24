@@ -30,7 +30,7 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An answer to a request for certificates is read up to the number of frames that can hold certificates.
 - From the records round a copy of a record whose id or signature is wrong is passed over at commit and changes nothing for the record itself (`tip_commit_copies_passed_over_total`), for a score change that names it, for a committee change, or for the same record waiting on its owner's node.
 - Once an activation round is set, a node that restarts or joins by snapshot takes up the last anchor's time also where that anchor carried no records, so it judges the next anchors as a node that ran throughout.
-- A node notes its last anchor without an activation round too, so the restart that sets the round goes on from that anchor. A chain that has had no anchor yet starts with the first one after a restart.
+- A restart before the rule's first anchor goes on from the last commit row when that is later than the noted anchor. A chain that has had no anchor yet starts with the first one.
 - Tests in `node/tests/consensus/commit-time-judgement.test.js`, `verified-marks.test.js`, `certificate-records-bound.test.js` and `deterministic-commit-rules.test.js`.
 
 **Node 2.9.30: public content lookup, "is this file, text or page on the record?"** (read path and a node-local index, no consensus change, no activation date)
@@ -52,7 +52,7 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 **Mempool: every record is measured before it goes in a batch** (node-local; no consensus change)
 
 - A record that goes back to the mempool is measured like a new one, and one on disk from before is measured when a batch is made. One larger than a batch may be leaves the mempool with the reason `record_shape_invalid`.
-- A score change that waits for its cause goes back first on the node that signed it. Other nodes keep it too, after their own records, up to 1,000 of them and 32 KB each.
+- A score change that waits for its cause goes back first on the node that signed it. Other nodes keep it too, after their own records, a limited number of small ones.
 
 **Stored records read back exactly as they were, on every database** (node-local storage, API and mempool; no consensus change, no migration)
 
