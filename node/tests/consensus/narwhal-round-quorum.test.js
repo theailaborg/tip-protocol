@@ -41,7 +41,7 @@ const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
 afterEach(() => { delete process.env[ENV]; });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function build({ activationMs = ACTIVE, seed, fetchCertificates } = {}) {
+function build({ activationMs = ACTIVE, seed, fetchCertificates, disk = false } = {}) {
   if (activationMs === LEGACY) delete process.env[ENV]; else process.env[ENV] = String(activationMs);
   const kp = { [SELF]: generateMLDSAKeypair(), [B]: generateMLDSAKeypair(), [C]: generateMLDSAKeypair(), [OUT]: generateMLDSAKeypair() };
   const dag = initDAG({ inMemory: true });
@@ -60,7 +60,7 @@ function build({ activationMs = ACTIVE, seed, fetchCertificates } = {}) {
     authorizedPeers: () => ({ [B]: { publicKey: kp[B].publicKey }, [C]: { publicKey: kp[C].publicKey } }),
   };
   if (seed) seed({ dag, kp });
-  const mempool = createMempool({ dag });
+  const mempool = createMempool(disk ? dag : { dag });
   const narwhal = createNarwhal({
     dag, mempool, network,
     config: {
@@ -784,6 +784,47 @@ describe("narwhal: one batch and one vote a round, whatever the database answers
     expect(once).toBe(false);
     expect(fx.published.length).toBeGreaterThan(sentBefore);
     expect(allOwn(fx, r).size).toBe(1);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("a round begun again while the database refuses keeps the batch it made", async () => {
+    const fx = build();
+    const refuse = jest.spyOn(fx.dag, "setConsensusMeta").mockImplementation(busy);
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(999);
+    await sleep(50);
+    const r = fx.narwhal.currentRound();
+    await deliverPreviousRound(fx, r);
+    await sleep(300);
+    expect(fx.narwhal.stats().metrics.writes_refused).toBeGreaterThan(0);
+    fx.narwhal.enterSyncMode();
+    fx.narwhal.exitSyncMode(r - 1);
+    expect(fx.narwhal.currentRound()).toBe(r);
+    refuse.mockRestore();
+    expect(fx.mempool.add(testTx(43)).added).toBe(true);
+    await sleep(900);
+    expect(allOwn(fx, r).size).toBe(1);
+    expect(JSON.parse(fx.dag.getConsensusMeta("narwhal_own_batch")).hash).toBe([...allOwn(fx, r)][0]);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("records of a batch the database refuses stay stored as waiting until it takes the batch", async () => {
+    const fx = build({ disk: true });
+    const refuse = jest.spyOn(fx.dag, "setConsensusMeta").mockImplementation(busy);
+    const tx = testTx(44);
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(999);
+    await sleep(50);
+    expect(fx.mempool.add(tx).added).toBe(true);
+    const r = fx.narwhal.currentRound();
+    await deliverPreviousRound(fx, r);
+    await sleep(300);
+    expect(fx.mempool.has(tx.tx_id)).toBe(false);
+    expect(fx.dag.getMempoolTx(tx.tx_id)).toBeTruthy();
+    refuse.mockRestore();
+    await sleep(400);
+    expect(JSON.parse(fx.dag.getConsensusMeta("narwhal_own_batch")).txs.map((t) => t.tx_id)).toEqual([tx.tx_id]);
+    expect(fx.dag.getMempoolTx(tx.tx_id)).toBeFalsy();
     fx.narwhal.stop();
   }, 10000);
 

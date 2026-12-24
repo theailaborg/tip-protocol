@@ -4676,8 +4676,8 @@ class SQLiteStore {
 
   // #44 — consensus_meta singleton kv (currently used to persist
   // consensus_index across restarts on idle federations).
-  setConsensusMeta(key, value) {
-    this._stmts.setConsensusMeta.run(key, String(value));
+  setConsensusMeta(key, value, first = false) {
+    this._synced(first, () => this._stmts.setConsensusMeta.run(key, String(value)));
   }
   getConsensusMeta(key) {
     const row = this._stmts.getConsensusMeta.get(key);
@@ -4895,9 +4895,16 @@ class SQLiteStore {
   // recordSeenVote returns `true` if we inserted a new row, `false` if a row
   // for (round, author) already existed (the caller should then check the
   // stored batch_hash via getSeenVote before signing anything).
-  recordSeenVote(round, author, batchHash) {
-    const res = this._stmts.saveSeenVote.run(round, author, batchHash);
+  recordSeenVote(round, author, batchHash, first = false) {
+    const res = this._synced(first, () => this._stmts.saveSeenVote.run(round, author, batchHash));
     return res.changes > 0;
+  }
+  // With synchronous = NORMAL the last commits can be lost when the power goes. A vote or a batch about to be
+  // sent is flushed to the disk, and with it all that was written before it (one log file).
+  _synced(first, write) {
+    if (!first || this.db.inTransaction) return write();
+    this.db.pragma("synchronous = FULL");
+    try { return write(); } finally { this.db.pragma("synchronous = NORMAL"); }
   }
   getSeenVote(round, author) {
     return this._stmts.getSeenVote.get(round, author) || null;

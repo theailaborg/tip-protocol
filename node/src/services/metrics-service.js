@@ -418,6 +418,7 @@ function narwhalSection(s) {
     counter("tip_narwhal_batches_parked_dropped_total", "Peer batches held for parents and dropped: too far ahead, or the bounded hold was full", nm.batches_parked_dropped),
     counter("tip_narwhal_own_batches_resent_total", "Own batches sent again after a restart in the same round (deterministic commit rule)", nm.own_batches_resent),
     counter("tip_narwhal_parent_fetches_total", "Requests to a batch's author for parents it names that gossip had not brought (deterministic commit)", nm.parent_fetches),
+    counter("tip_narwhal_messages_unreadable_total", "Batches and certificates refused before they were decoded, for holding too many fields", nm.messages_unreadable),
     counter("tip_narwhal_writes_refused_total", "Tries to store a vote or an own batch again that the database refused (busy; deterministic commit)", nm.writes_refused),
     counter("tip_narwhal_batches_waiting_late_parent_total", "Own batches that waited for a late previous-round certificate (deterministic commit rule)", nm.batches_waiting_late_parent),
     counter("tip_narwhal_own_batch_superseded_total", "Own batches superseded by an own certificate already sealed at the round; their txs go back to the mempool", nm.my_batches_superseded),

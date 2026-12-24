@@ -51,9 +51,10 @@ function frame(payload) {
  * `NETWORK.SNAPSHOT_MAX_FRAME_BYTES` (hostile-peer guard).
  *
  * @param {Buffer} buf
+ * @param {number} [maxFrames]  Throws at one more: a frame costs far more memory than the bytes of an empty one
  * @returns {Buffer[]}
  */
-function parseLengthPrefixedFrames(buf) {
+function parseLengthPrefixedFrames(buf, maxFrames = Infinity) {
   const widthBytes = NETWORK.SNAPSHOT_LENGTH_PREFIX_BYTES;
   const maxFrameBytes = NETWORK.SNAPSHOT_MAX_FRAME_BYTES;
   const frames = [];
@@ -72,6 +73,7 @@ function parseLengthPrefixedFrames(buf) {
     if (end > buf.length) {
       throw new Error(`truncated frame body: need ${len} bytes at offset ${start}, have ${buf.length - start}`);
     }
+    if (frames.length >= maxFrames) throw new Error(`more than ${maxFrames} frames`);
     frames.push(buf.subarray(start, end));
     offset = end;
   }

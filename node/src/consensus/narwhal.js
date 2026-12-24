@@ -39,6 +39,7 @@ const {
   computeQuorum, bftHaltThreshold,
   parentsBoundAt,
   recordProblem,
+  messageProblem,
 } = require("./certificate");
 const {
   serializeBatch, deserializeBatch,
@@ -262,6 +263,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // Own batches that waited for a late previous-round certificate.
     batches_waiting_late_parent: 0,
     parent_fetches: 0,       // requests to a batch's author for parents gossip had not brought
+    messages_unreadable: 0,  // batches and certificates refused before they were decoded (too many fields)
     writes_refused: 0,       // votes and own batches the database refused again (busy)
     // Rounds this node stayed in for its own batch's acks after the peers' quorum, and waits that ran out.
     rounds_held_for_own_cert: 0,
@@ -367,6 +369,10 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     log.notice(`Narwhal started at round ${_currentRound} (committee: ${_getCommittee().length}, registered: ${getNodeCount()}, quorum: ${_getQuorum()})`);
     _rehydrateSealedAwaiting();
     _restoreOwnBatchTxs();
+    if (parentsBoundAt(_currentRound)) {
+      // Left on disk by a stop between their commit and forget(): not to be sealed again.
+      _attempt("take settled records out of the mempool", () => mempool.remove(mempool.getAll().map((t) => t.tx_id).filter(_txSettled)));
+    }
     if (_unstored.length > 0) _storeAgain();
 
     if (_joinState === "ready") _scheduleNextRound(0);
@@ -590,23 +596,23 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // stored, before it leaves (as votes_seen is before an ack), so a restart in
     // this round sends the same one. Before it only the txs are stored.
     const cut = (txs) => {
-      const b = createBatch(_currentRound, nodeId, txs, privateKey, parentHashes);
-      if (parentHashes) _keepOwnBatch(b);
-      else if (txs.length > 0) _keepOwnBatch({ round: _currentRound, txs });
-      return b;
+      batch = createBatch(_currentRound, nodeId, txs, privateKey, parentHashes);
+      if (parentHashes) return _keepOwnBatch(batch);
+      if (txs.length > 0) _keepOwnBatch({ round: _currentRound, txs });
+      return true;
     };
     // Txs no batch could be cut from stay in the mempool, and the round goes on
     // with an empty batch.
     let batch = null;
     try {
-      mempool.drain(Math.min(CONSENSUS.MAX_TXS_PER_CERTIFICATE || BATCH_TX_SOFT_CAP, BATCH_TX_SOFT_CAP), (taken) => { batch = cut(taken); },
+      mempool.drain(Math.min(CONSENSUS.MAX_TXS_PER_CERTIFICATE || BATCH_TX_SOFT_CAP, BATCH_TX_SOFT_CAP), cut,
         recordsBoundAtRound(_currentRound) ? recordProblem : undefined);
     } catch (err) {
       // A batch that was already stored is this round's batch, and stays it.
       _metrics.batch_cuts_failed++;
       log.error(`Round ${_currentRound}: no batch could be made from the mempool's records: ${err.message}`);
     }
-    if (!batch) batch = cut([]);
+    if (!batch) cut([]);
     return _sendOwnBatch(batch, false);
   }
 
@@ -732,9 +738,11 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     const bound = Array.isArray(batch.parent_hashes);
     if (bound) _signedBatch = batch;
     const write = () => { if (typeof dag.setConsensusMeta === "function") dag.setConsensusMeta(OWN_BATCH_META_KEY, JSON.stringify(batch), bound); };
-    try { write(); } catch (err) {
+    try { write(); return true; } catch (err) {
       log.warn(`Round ${batch.round}: could not store own batch: ${err.message}`);
-      if (bound) _storeInTurn({ write });
+      // Its txs stay in the stored mempool until it is stored.
+      if (bound) _storeInTurn({ write, step: () => mempool.forget((batch.txs || []).map((t) => t.tx_id)) });
+      return false;
     }
   }
 
@@ -1061,6 +1069,13 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // Enforce size limit (batch is part of certificate, share the limit)
     if (data && data.length > CONSENSUS.CERTIFICATE_MAX_BYTES) {
       log.warn(`Rejected oversized batch: ${data.length} bytes`);
+      return;
+    }
+
+    const unreadable = messageProblem("Batch", data, _currentRound);
+    if (unreadable) {
+      _metrics.messages_unreadable++;
+      log.warn(`Rejected incoming batch: it ${unreadable}`);
       return;
     }
 
@@ -1762,6 +1777,18 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     }
   }
 
+  /**
+   * Records that waited here and are in a peer's certificate now. Nobody else answers for them, and that certificate
+   * may never be reached: they are followed as this node's own, and leave the disk only once they are settled.
+   */
+  function _leaveToPeer(cert, txs) {
+    if (txs.length > 0) _sealedAwaiting.set(cert.hash, { round: cert.round, txs, peer: true });
+  }
+
+  function _forgetPeerEntry(entry) {
+    if (entry.peer) mempool.forget(entry.txs.map((t) => t.tx_id));
+  }
+
   // Rounds looked back at start: every requeue attempt fits in the window;
   // anything older is left to the cert GC sweep, which records it.
   function _rehydrateWindowRounds() { return _requeueAfterRounds() * (SEALED_REQUEUE_MAX_ATTEMPTS + 1); }
@@ -1820,6 +1847,12 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     const after = _requeueAfterRounds();
     let allowed = null;
     for (const [hash, entry] of _sealedAwaiting) {
+      // At once, and not after the rounds below: a stored record counts as waiting wherever that is asked.
+      if (entry.peer && entry.txs.every((t) => _txSettled(t.tx_id))) {
+        _sealedAwaiting.delete(hash);
+        _forgetPeerEntry(entry);
+        continue;
+      }
       if (!entry.reachChecked && parentsBoundAt(entry.round) && _currentRound - 1 >= entry.round + UNREACHABLE_CHECK_ROUNDS) {
         const reached = _reachedByOthers(hash, entry.round);
         if (reached === true) entry.reachChecked = true;
@@ -1828,6 +1861,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
           if (allowed) {
             _sealedAwaiting.delete(hash);
             _requeueUnreachable(entry);
+            _forgetPeerEntry(entry);
             continue;
           }
         }
@@ -1865,9 +1899,10 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
           _requeueAttempts.delete(tx.tx_id);
         }
       }
+      _forgetPeerEntry(entry);
       _metrics.sealed_txs_requeued += requeued;
       _metrics.sealed_requeue_budget_spent += spent;
-      log.warn(`Round ${_currentRound}: own certificate from round ${entry.round} still uncommitted after ${_currentRound - entry.round} rounds, requeued ${requeued}/${open.length} txs${spent ? `, ${spent} past the requeue budget` : ""}`);
+      log.warn(`Round ${_currentRound}: ${entry.peer ? "a peer's" : "own"} certificate from round ${entry.round} still uncommitted after ${_currentRound - entry.round} rounds, requeued ${requeued}/${open.length} txs${spent ? `, ${spent} past the requeue budget` : ""}`);
     }
     // Bound the attempt maps: an entry whose tx settled, or that left the
     // mempool without being sealed again, would otherwise stay forever.
@@ -1939,7 +1974,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     }
     _metrics.sealed_unreachable_txs_requeued += requeued;
     _metrics.sealed_unreachable_budget_spent += spent;
-    log.warn(`Round ${_currentRound}: own certificate from round ${entry.round} is reached by no other member's certificate, requeued ${requeued}/${open.length} txs${spent ? `, ${spent} past the requeue budget` : ""}`);
+    log.warn(`Round ${_currentRound}: ${entry.peer ? "a peer's" : "own"} certificate from round ${entry.round} is reached by no other member's certificate, requeued ${requeued}/${open.length} txs${spent ? `, ${spent} past the requeue budget` : ""}`);
   }
 
   // ── Certificate reception ────────────────────────────────────────────────
@@ -1956,6 +1991,13 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // Enforce size limit
     if (data && data.length > CONSENSUS.CERTIFICATE_MAX_BYTES) {
       log.warn(`Rejected oversized certificate: ${data.length} bytes (max ${CONSENSUS.CERTIFICATE_MAX_BYTES})`);
+      return;
+    }
+
+    const unreadable = messageProblem("Certificate", data, _currentRound);
+    if (unreadable) {
+      _metrics.messages_unreadable++;
+      log.warn(`Rejected incoming certificate: it ${unreadable}`);
       return;
     }
 
@@ -2116,7 +2158,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     const inCert = new Map((cert.batch?.txs || []).filter(t => t.tx_id).map(t => [t.tx_id, t]));
     // From the records rule only the record itself counts, not a copy under its id: the commit passes over a copy.
     const goes = recordsBoundAtRound(cert.round) ? (id, held) => _sameRecord(held, inCert.get(id)) : null;
-    if (inCert.size > 0) mempool.remove([...inCert.keys()], goes);
+    if (inCert.size > 0 && !parentsBoundAt(cert.round)) mempool.remove([...inCert.keys()], goes);
+    else if (inCert.size > 0) _leaveToPeer(cert, mempool.takeOut([...inCert.keys()], goes));
 
     log.debug(`Round ${cert.round}: received certificate from ${cert.author_node_id} (${(cert.batch?.txs || []).length} txs)`);
   }

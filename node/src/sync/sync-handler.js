@@ -30,6 +30,7 @@ const { SNAPSHOT_SERVE } = require("../../../shared/constants");
 const { createMerkleTree } = require("./merkle-tree");
 const { encode, decode, bytesToHex, hexToBytes } = require("../network/proto");
 const { serializeCertificate, deserializeCertificate } = require("../consensus/certificate-codec");
+const { messageProblem } = require("../consensus/certificate");
 const { frame, parseLengthPrefixedFrames } = require("../network/framing");
 const { getLogger } = require("../logger");
 
@@ -42,6 +43,9 @@ const FETCH_MAX_HASHES = 1000;
 const FETCH_SERVE_BYTES = 16 * 1024 * 1024;
 const FETCH_MAX_BYTES = 2 * FETCH_SERVE_BYTES;
 const FETCH_TIMEOUT_MS = 5000;
+// A certificate is never smaller than its two signatures (over 6 KB), so an answer has no more frames than this allows.
+const SYNC_FRAMES_BASE = 1000;
+const SYNC_FRAME_MIN_BYTES = 1024;
 
 /**
  * Create the sync handler.
@@ -304,7 +308,7 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
         if (total > FETCH_MAX_BYTES) throw new Error(`answer exceeds ${FETCH_MAX_BYTES} bytes`);
         chunks.push(c);
       }
-      return parseLengthPrefixedFrames(Buffer.concat(chunks)).slice(1, -1);
+      return parseLengthPrefixedFrames(Buffer.concat(chunks), Math.min(hashes.length, FETCH_MAX_HASHES) + 2).slice(1, -1);
     };
     const reading = read();
     reading.catch(() => { /* seen by the race, or too late */ });
@@ -464,7 +468,8 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
 
       let frames;
       try {
-        frames = parseLengthPrefixedFrames(Buffer.concat(chunks));
+        const all = Buffer.concat(chunks);
+        frames = parseLengthPrefixedFrames(all, SYNC_FRAMES_BASE + Math.floor(all.length / SYNC_FRAME_MIN_BYTES));
       } catch (err) {
         log.warn(`Sync: framing parse failed from ${peerId.slice(0, 12)}: ${err.message}`);
         return { imported: 0, fromRound, toRound: fromRound, peerLatestRound: 0 };
@@ -533,6 +538,8 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
       const decoded = [];
       for (const certFrame of certFrames) {
         try {
+          const unreadable = messageProblem("Certificate", certFrame);
+          if (unreadable) throw new Error(`it ${unreadable}`);
           const cert = deserializeCertificate(decode("Certificate", certFrame));
           if (cert && cert.hash && !dag.getCertificate(cert.hash)) decoded.push(cert);
         } catch (err) {

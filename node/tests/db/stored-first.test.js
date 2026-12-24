@@ -40,7 +40,7 @@ describe.each(DATABASES)("%s", (name, make) => {
     await st.migrate();
     exit = jest.spyOn(process, "exit").mockImplementation(() => {});
   });
-  afterEach(async () => { jest.restoreAllMocks(); await st.close(); await where.done(); });
+  afterEach(async () => { await st.flushState(); jest.restoreAllMocks(); await st.close(); await where.done(); });
 
   const onDisk = async () => ({
     votes: (await st.knex("votes_seen").select("round", "author", "batch_hash").orderBy("round")).map((v) => `${v.round}|${v.author}|${v.batch_hash}`),
@@ -190,6 +190,47 @@ describe.each(DATABASES)("%s", (name, make) => {
     expect(await kept()).toBe(0);
   });
 
+  test("a vote waits for a row that had to take the state queue, whatever waited on the log before", async () => {
+    if (name === "SQLite") return;              // one connection there
+    const odd = "nul \u0000 inside";
+    const held = async (n, before) => {
+      st.recordSeenVote(1, "n", "h1", true);
+      await stored();
+      const blocks = [];
+      st._ff(() => new Promise((r) => blocks.push(r)));
+      if (before) { st.saveMempoolTx(waiting(1)); st.saveMempoolTx(waiting(2)); }
+      st.saveMempoolTx({ ...waiting(3), tx_id: odd + n });
+      st.recordSeenVote(n, "n", "h", true);
+      let said = false;
+      st.whenStored(() => { said = true; });
+      await new Promise((r) => setTimeout(r, 200));
+      const early = [said, (await onDisk()).votes.includes(`${n}|n|h`)];
+      blocks[0]();
+      await stored();
+      return [early, said, (await onDisk()).votes.includes(`${n}|n|h`)];
+    };
+    expect(await held(2, false)).toEqual([[false, false], true, true]);
+    expect(await held(3, true)).toEqual([[false, false], true, true]);
+  });
+
+  test("a row on its way through the log is there before it is dropped, also while odd rows are kept", async () => {
+    st.recordSeenVote(1, "n", "h1", true);
+    st.saveMempoolTx({ ...waiting(1), data: { x: "a" }, tx_id: "odd \u0000" });
+    await st.flushState();
+    const insert = st._dbInsertNow.bind(st);
+    let release;
+    jest.spyOn(st, "_dbInsertNow").mockImplementation(async (table, ...rest) => {
+      if (table === "mempool" && !release) await new Promise((r) => { release = r; });
+      return insert(table, ...rest);
+    });
+    st.saveMempoolTx(waiting(5));
+    st.deleteMempoolTxs(["t5"]);
+    await new Promise((r) => setTimeout(r, 200));
+    release();
+    await st.flushState();
+    expect((await rounds()).waiting).not.toContain("t5");
+  });
+
   test("rows of the rounds written inside a commit are there with it, and flushState waits for both", async () => {
     st.recordSeenVote(1, "n", "h1", true);
     st.saveMempoolTx(waiting(1));
@@ -238,6 +279,20 @@ describe.each(DATABASES)("%s", (name, make) => {
     expect(began).toBe(1);
   });
 
+  test("a statement holds at most 200 rows, and no more once it has 4 MB", async () => {
+    st.recordSeenVote(1, "n", "h1", true);
+    await stored();
+    const sizes = [];
+    const insert = st._dbInsertNow.bind(st);
+    jest.spyOn(st, "_dbInsertNow").mockImplementation((table, pk, rows, ...rest) => { sizes.push([table, rows.length]); return insert(table, pk, rows, ...rest); });
+    for (let i = 1; i <= 5; i++) st.saveMempoolTx({ ...waiting(i), data: { x: "y".repeat(1_500_000) } });
+    for (let i = 2; i <= 451; i++) st.recordSeenVote(i, "n", `h${i}`, true);
+    await stored();
+    expect(sizes.filter(([t]) => t === "mempool").map(([, n]) => n)).toEqual([3, 2]);
+    expect(sizes.filter(([t]) => t === "votes_seen").map(([, n]) => n)).toEqual([200, 200, 50]);
+    expect((await rounds()).waiting).toHaveLength(5);
+  });
+
   test("a write that fails in such a transaction stops the node and leaves none of it", async () => {
     st.recordSeenVote(1, "n", "h1", true);
     await stored();
@@ -268,10 +323,125 @@ describe.each(DATABASES)("%s", (name, make) => {
     expect(st.persistenceStats().queue_depth).toBe(0);
   });
 
+  test("a new value replaces an older one its column could not hold", async () => {
+    st._odd._cols.get("consensus_meta").value.max = 10;
+    const after = async (value) => {
+      st.setConsensusMeta("b", value, true);
+      await stored();
+      const again = where.open();
+      await again.migrate();
+      const got = again.getConsensusMeta("b");
+      await again.close();
+      return got;
+    };
+    for (const v of ["short", "much longer than ten", "short again", "again longer than ten"]) expect(await after(v)).toBe(v);
+    // Queued without a wait between them, the last one counts too.
+    st.setConsensusMeta("b", "one", true);
+    st.setConsensusMeta("b", "two, longer than ten", true);
+    expect(await after("three, longer than ten")).toBe("three, longer than ten");
+    st.setConsensusMeta("b", "four, longer than ten", true);
+    expect(await after("five")).toBe("five");
+  });
+
+  test("a record a commit on its way drops, and that waits again, is there afterwards; two that drop the same ones get by", async () => {
+    st.recordSeenVote(1, "n", "h1", true);
+    for (const i of [1, 2, 3]) st.saveMempoolTx(waiting(i));
+    await st.flushState();
+    const slow = () => st._ff(() => new Promise((r) => setTimeout(r, 150)));
+    st.runInTransaction(() => { slow(); st.deleteMempoolTxs(["t1", "t2"]); slow(); });
+    st.saveMempoolTx(waiting(1));
+    st.deleteMempoolTxs(["t2", "t1"]);
+    st.saveMempoolTx(waiting(1));
+    let said = false;
+    st.recordSeenVote(2, "n", "h2", true);
+    st.whenStored(() => { said = true; });
+    await st.flushState();
+    expect((await rounds()).waiting).toEqual(["t1", "t3"]);
+    expect(said).toBe(true);
+    expect(exit).not.toHaveBeenCalled();
+    expect(st._dropping.size).toBe(0);
+  });
+
+  test("a vote does not wait for a commit that drops other records", async () => {
+    if (name === "SQLite") return;              // one connection there
+    st.recordSeenVote(1, "n", "h1", true);
+    for (const i of [1, 2]) st.saveMempoolTx(waiting(i));
+    await st.flushState();
+    let release;
+    st.runInTransaction(() => { st.deleteMempoolTxs(["t1"]); st._ff(() => new Promise((r) => { release = r; })); });
+    st.deleteMempoolTxs(["t2"]);
+    st.recordSeenVote(2, "n", "h2", true);
+    await stored();
+    expect((await onDisk()).votes).toContain("2|n|h2");
+    release();
+  });
+
+  test("a vote during a bulk install waits for the rows buffered before it", async () => {
+    for (const begun of [false, true]) {
+      if (begun) { st.recordSeenVote(1, "n", "h1", true); await st.flushState(); }
+      st.beginBulkInstall();
+      st.saveCertificate(cert(begun ? 7 : 5));
+      st.recordSeenVote(begun ? 8 : 6, "n", "h", true);
+      await stored();
+      expect((await rounds()).certs).toContain(begun ? "c7" : "c5");
+      expect((await onDisk()).votes).toContain(begun ? "8|n|h" : "6|n|h");
+      await st.endBulkInstall();
+    }
+  });
+
+  test("a queue that goes on, or that waits for one that does, does not count as stuck", async () => {
+    st.recordSeenVote(1, "n", "h1", true);
+    await stored();
+    const insert = st._dbInsertNow.bind(st);
+    jest.spyOn(st, "_dbInsertNow").mockImplementation(async (...a) => { await new Promise((r) => setTimeout(r, 60)); return insert(...a); });
+    let age = 0;
+    const look = setInterval(() => { age = Math.max(age, st.persistenceStats().last_settled_age_ms); }, 5);
+    for (let i = 2; i <= 11; i++) {             // ten statements in one transaction, and a commit that waits for them
+      st.setConsensusMeta(`k${i}`, "x", true);
+    }
+    st.runInTransaction(() => { st.setConsensusMeta("committed", "1"); });
+    await st.flushState();
+    expect(age).toBeLessThan(400);
+    age = 0;
+    for (let i = 0; i < 10; i++) st._ff(() => new Promise((r) => setTimeout(r, 60)));
+    st.saveMempoolTx({ ...waiting(1), tx_id: "odd \u0000" });
+    st.recordSeenVote(20, "n", "h", true);      // waits for the state queue, which goes on
+    await st.flushState();
+    clearInterval(look);
+    expect(age).toBeLessThan(400);
+  });
+
+  test("there are connections for each queue, the search index and reads, whatever the setting", async () => {
+    const small = new KnexAdapter("better-sqlite3", { dbName: path.join(tmp, "pool.db"), dbPoolMax: 1 }, log);
+    expect(small.knex.client.pool.max).toBe(4);
+    await small.close();
+    if (name !== "Postgres") return;
+    const pg1 = new KnexAdapter("postgres", { dbUrl: require("../../knexfile").pg.connection, dbPoolMax: 1 }, log);
+    expect(pg1.knex.client.pool.max).toBe(4);
+    await pg1.close();
+  });
+
   test("with nothing of the kind written the step runs at once", () => {
     let ran = false;
     st.recordSeenVote(1, "n", "h1");
     st.whenStored(() => { ran = true; });
     expect(ran).toBe(true);
   });
+});
+
+test("the synchronous SQLite store flushes a vote and an own batch to the disk, and only those", () => {
+  const { SQLiteStore } = require("../../src/dag");
+  const store = new SQLiteStore(path.join(tmp, "sync.db"));
+  const at = [];
+  const run = (stmt) => { const real = store._stmts[stmt]; store._stmts[stmt] = { run: (...a) => { at.push(store.db.pragma("synchronous", { simple: true })); return real.run(...a); } }; };
+  run("saveSeenVote");
+  run("setConsensusMeta");
+  store.recordSeenVote(1, "n", "h");
+  store.recordSeenVote(2, "n", "h", true);
+  store.setConsensusMeta("b", "x");
+  store.setConsensusMeta("b", "y", true);
+  store.db.transaction(() => store.setConsensusMeta("b", "z", true))();
+  expect(at).toEqual([1, 2, 1, 2, 1]);
+  expect(store.db.pragma("synchronous", { simple: true })).toBe(1);
+  store.close();
 });
