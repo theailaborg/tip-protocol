@@ -143,6 +143,10 @@ describe("never a commit over a missing certificate", () => {
     const gap = b.parkedAnchorGap();
     expect(gap).not.toBeNull();
     expect(gap.round).toBeLessThanOrEqual(4);
+    // Parked, the anchor counter does not move, however often rounds complete.
+    const parkedIndex = b.stats().consensusIndex;
+    b.onRoundComplete(byRound[20], 20);
+    expect(b.stats().consensusIndex).toBe(parkedIndex);
     // The certificate arrives: everything commits, nothing twice, the late record once.
     dag.saveCertificate(late);
     b.onCertSaved(late.hash);
@@ -150,6 +154,7 @@ describe("never a commit over a missing certificate", () => {
     const s = b.stats();
     expect(s.metrics.det_anchors_applied).toBeGreaterThan(5);
     expect(s.deterministic.queued).toBe(0);
+    expect(s.consensusIndex).toBeGreaterThan(parkedIndex);
   });
 
   test("an old-rule anchor parked across the activation commits on its own, as on a node that had the certificate", () => {
@@ -223,11 +228,15 @@ describe("never a commit over a missing certificate", () => {
     feed(dag, b, rows);
     expect(b.stats().deterministic.queued).toBe(1);
     expect(b.parkedAnchorGap()?.round).toBe(3);
+    const parkedIndex = b.stats().consensusIndex;
+    feed(dag, b, rows);
+    expect(b.stats().consensusIndex).toBe(parkedIndex);
 
     dag.saveCertificate(late);
     expect(b.recheckParkedAnchor()).toBe(true);
     expect(b.parkedAnchorGap()).toBeNull();
     expect(b.lastCommittedRound()).toBe(6);
+    expect(b.stats().consensusIndex).toBeGreaterThan(parkedIndex);
   });
 });
 

@@ -35,6 +35,15 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+**A production node env from `register-node.js` matches the fleet** (scripts only; no consensus,
+schema or node change)
+- `--production` now writes `TIP_HANDSHAKE_REQUIRE_V2=true` and `TIP_P2P_KEY_MODE=secret`, as
+  every mainnet node runs, instead of the `.env.example` defaults meant for an older network.
+- New `--region XX` (ISO 3166-1 alpha-2, written to `TIP_REGION`), required with `--production`:
+  the example's `US` was right only for a US node.
+- `--production` generates a random 48-character `DB_PASSWORD` for the node instead of a
+  `CHANGE_ME` placeholder the operator had to replace. `TIP_PUBLIC_IP` stays a placeholder.
+
 **Indian organizations register with their PAN; a company's identity stays its CIN** (scripts only; no
 consensus, schema or node change)
 - `register-org.js` and `attach-org-registry.js` take `--pan`, required for India. Its 4th

@@ -33,7 +33,7 @@ const { shake256, canonicalJson, mldsaSign, mldsaVerify } = require("../../../sh
 const { nowMs } = require("../../../shared/time");
 const { computeNextRotationCommittee, epochIndexOfTime } = require("./participants");
 const { getLogger } = require("../logger");
-const { TX_REJECTION_REASON, TX_TYPES } = require("../../../shared/constants");
+const { TX_REJECTION_REASON, TX_TYPES, DECIDER_ERROR_LOG_INTERVAL_MS } = require("../../../shared/constants");
 const { createRejectionSink } = require("./tx-rejection-sink");
 const { createShadowDecider, waveOfRound } = require("./shadow-decide");
 const { activeAtRound, activationWave, canDecideWave, bindingWave, bindingRound } = require("./deterministic-commit");
@@ -91,11 +91,23 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
   // it never orders, writes or sends. TIP_SHADOW_DECIDE=0 turns it off.
   const _shadowOn = process.env.TIP_SHADOW_DECIDE !== "0";
   let _shadow = null;
+  function _deciderErrorLog(level, label) {
+    let lastAt = 0;
+    let skipped = 0;
+    return function logDeciderError(err, voteRound) {
+      const t = nowMs();
+      if (t - lastAt < DECIDER_ERROR_LOG_INTERVAL_MS) { skipped++; return; }
+      log[level](`${label}: decision up to round ${voteRound} failed${skipped ? ` (${skipped} more since the last report)` : ""}: ${err && err.message}`);
+      lastAt = t;
+      skipped = 0;
+    };
+  }
   const _newShadow = () => (_shadowOn ? createShadowDecider({
     getCertificate: (h) => dag.getCertificate(h),
     getCertificateByAuthorRound: (a, r) => dag.getCertificateByAuthorRound(a, r),
     getCertificatesByRound: (r) => dag.getCertificatesByRound(r),
     committeeAt: (r) => getNodeIds(r),
+    onError: _deciderErrorLog("warn", "Shadow rule"),
   }) : null);
   _shadow = _newShadow();
   const _liveByWave = new Map();          // wave -> anchor hash this rule committed
@@ -185,6 +197,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       // commits no committee change (else the rule would wait forever).
       canDecide: (w) => canDecideWave(w, _lastCommittedRound),
       extendWindow: (anchorHash, w) => _chainIsRotationFree(anchorHash, w),
+      onError: _deciderErrorLog("error", "Deterministic commit"),
     });
   }
 
