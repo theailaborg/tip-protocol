@@ -418,7 +418,29 @@ describe.each(DATABASES)("%s", (name, make) => {
     expect(st._dropping.size).toBe(0);
   });
 
-  test("what the rounds wrote before a prune is there for it", async () => {
+  test("a drop undone in a commit leaves its earlier drops noted, and a row that came back through the state queue goes again", async () => {
+    st.recordSeenVote(1, "n", "h1", true);
+    st.saveMempoolTx(waiting(1));
+    await st.flushState();
+    const slow = () => st._ff(() => new Promise((r) => setTimeout(r, 100)));
+    st.runInTransaction(() => {
+      slow();
+      st.deleteMempoolTxs(["t1"]);
+      expect(() => st.runInTransaction(() => { throw new Error("undone"); })).toThrow("undone");
+    });
+    expect([...st._dropping.keys()]).toEqual(["mempool|t1"]);
+    st.saveMempoolTx(waiting(1));
+    await st.flushState();
+    expect((await rounds()).waiting).toEqual(["t1"]);
+
+    st.runInTransaction(() => { slow(); st.deleteMempoolTxs(["t1"]); });
+    st.runInTransaction(() => { st.saveMempoolTx(waiting(1)); });
+    st.deleteMempoolTxs(["t1"]);
+    await st.flushState();
+    expect((await rounds()).waiting).toEqual([]);
+  });
+
+  test.each(["certificates", "votes"])("what the rounds wrote before a prune is there for it (%s)", async (which) => {
     if (name === "SQLite") return;              // one connection there
     st.recordSeenVote(1, "n", "h1", true);
     await st.flushState();
@@ -426,10 +448,9 @@ describe.each(DATABASES)("%s", (name, make) => {
     jest.spyOn(st, "_dbInsertRows").mockImplementation(async (...a) => { await new Promise((r) => setTimeout(r, 150)); return insert(...a); });
     st.saveCertificate(cert(5));
     st.recordSeenVote(5, "n", "h5", true);
-    st.pruneCertificatesBefore(8);
-    st.pruneVotesSeenBefore(8);
+    if (which === "votes") st.pruneVotesSeenBefore(8); else st.pruneCertificatesBefore(8);
     await st.flushState();
-    expect([(await rounds()).certs, (await onDisk()).votes]).toEqual([[], []]);
+    expect(which === "votes" ? (await onDisk()).votes : (await rounds()).certs).toEqual([]);
   });
 
   test("a state queue with nothing in it is not stuck, however long ago its last write was", () => {

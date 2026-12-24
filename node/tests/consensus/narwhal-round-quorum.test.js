@@ -750,6 +750,7 @@ describe("narwhal: a node outside the committee is waited for, but only shortly"
 });
 
 describe("narwhal: one batch and one vote a round, whatever the database answers", () => {
+  const { CONSENSUS } = require(path.join(SHARED, "protocol-constants"));
   afterEach(() => jest.restoreAllMocks());
   const busy = () => { throw new Error("database is locked"); };
   const allOwn = (fx, r) => new Set(fx.published.filter((m) => m.topic === "tip/mempool").map((m) => deserializeBatch(decode("Batch", m.buf)))
@@ -877,6 +878,31 @@ describe("narwhal: one batch and one vote a round, whatever the database answers
     expect([kept.round, kept.txs.map((t) => t.tx_id)]).toEqual([r + 1, [tx.tx_id]]);
     expect([allOwn(fx, r).size, allOwn(fx, r + 1).size]).toEqual([0, 1]);
     refuse.mockRestore();
+    fx.narwhal.stop();
+  }, 15000);
+
+  test("a batch that a newer one replaced is not sent again either, and its records stay stored until the newer one is", async () => {
+    const fx = build({ disk: true });
+    const refuse = jest.spyOn(fx.dag, "setConsensusMeta").mockImplementation(busy);
+    const tx = testTx(50);
+    fx.narwhal.start();
+    fx.narwhal.exitSyncMode(999);
+    await sleep(50);
+    expect(fx.mempool.add(tx).added).toBe(true);
+    const r = fx.narwhal.currentRound();
+    await deliverPreviousRound(fx, r);
+    await sleep(CONSENSUS.ROUND_TIMEOUT_MS + 500);          // asked to send it again meanwhile
+    const prev = fx.dag.getCertificatesByRound(r - 1).map((c) => c.hash);
+    for (const [id, acker] of [[B, C], [C, B]]) await fx.narwhal.handleIncomingCertificate(peerCert(fx, r, id, [id, acker], prev));
+    for (let i = 0; i < 100 && fx.mempool.has(tx.tx_id) === false && fx.narwhal.currentRound() === r; i++) await sleep(50);
+    await sleep(CONSENSUS.BATCH_WAIT_MS + 700);
+    expect(fx.mempool.has(tx.tx_id)).toBe(false);           // in the batch of r + 1, not stored either
+    expect(fx.dag.getMempoolTx(tx.tx_id)).toBeTruthy();
+    refuse.mockRestore();
+    await sleep(500);
+    expect(JSON.parse(fx.dag.getConsensusMeta("narwhal_own_batch")).round).toBe(r + 1);
+    expect(fx.dag.getMempoolTx(tx.tx_id)).toBeFalsy();
+    expect([allOwn(fx, r).size, allOwn(fx, r + 1).size]).toEqual([0, 1]);
     fx.narwhal.stop();
   }, 15000);
 
