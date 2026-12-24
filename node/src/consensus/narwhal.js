@@ -1079,17 +1079,18 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   /**
    * True for a gossip message this node drops anyway, so the network does not
    * forward it: a batch past the stale horizon (as handleIncomingBatch rejects it),
-   * or a certificate already stored from GOSSIP_STALE_CERT_ROUNDS or more below.
+   * a certificate already stored from GOSSIP_STALE_CERT_ROUNDS or more below, or
+   * a message over the size limit (messageProblem), which is not decoded here.
    */
   function isStaleGossip(topic, data) {
     if (!_running) return false;
     if (topic === network.TOPICS.MEMPOOL) {
-      if (messageProblem("Batch", data, _currentRound)) return false;   // refused by its handler, before it is decoded
+      if (messageProblem("Batch", data, _currentRound)) return true;   // the handler refuses it too
       const batch = deserializeBatch(decode("Batch", data));
       return batch.round < _currentRound - CONSENSUS.VOTES_RETENTION_ROUNDS;
     }
     if (topic === network.TOPICS.CERTIFICATES) {
-      if (messageProblem("Certificate", data, _currentRound)) return false;   // refused by its handler, before it is decoded
+      if (messageProblem("Certificate", data, _currentRound)) return true;   // the handler refuses it too
       const cert = deserializeCertificate(decode("Certificate", data));
       return cert.round <= _currentRound - GOSSIP_STALE_CERT_ROUNDS && !!dag.getCertificate(cert.hash);
     }
