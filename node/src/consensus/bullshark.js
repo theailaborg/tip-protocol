@@ -456,7 +456,8 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
    *   - before the rule applied an anchor, the history of the last anchor
    *     the old rule applied, and the committed round its vote round (also
    *     marking every stored certificate at or below it, as a restart did
-   *     before, left those certificates' records unapplied on that node).
+   *     before, left those certificates' records unapplied on that node);
+   *   - with no anchor at all yet, nothing is ordered.
    * With no activation set (the release default) this does nothing.
    */
   function _initDeterministicCursor() {
@@ -476,7 +477,21 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
         raiseFloor(Number(meta("det_prev_anchor_ts")));
         anchorHash = meta("det_prev_anchor");
         resumeRound = Number(meta("det_prev_anchor_round"));
+        if (anchorHash === null && _consensusIndex === 0 && !(dag.getLatestCommit && dag.getLatestCommit())) {
+          // This chain has had no anchor yet: every stored certificate is still to be ordered.
+          _orderedCertHashes.clear();
+          _lastCommittedRound = 0;
+          return;
+        }
         if (!anchorHash || !Number.isSafeInteger(resumeRound)) return;
+        // Stale when another release applied anchors since. An anchor that was waiting for a
+        // certificate has counted a few times already, without being applied.
+        const at = meta("det_prev_anchor_index");
+        const last = dag.getLatestCommit ? dag.getLatestCommit() : null;
+        if (at && (_consensusIndex - Number(at) > 8 || Number(last?.round) > resumeRound)) {
+          log.warn(`Deterministic commit: the noted anchor (index ${at}) is not the last one (${_consensusIndex}); keeping the full ordered set`);
+          return;
+        }
       }
     } catch { return; }
     const anchor = dag.getCertificate(anchorHash);
@@ -1002,10 +1017,12 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     // on persistence success). Future rounds' anchors must beat this value.
     _lastAnchorTimestamp = certTs;
     _lastCommittedRound = voteRound;
-    if (!det && Number.isFinite(activationWave()) && dag.setConsensusMeta) {
-      // Node-local resume point for a restart after the activation round
-      // that comes before the rule applied its first anchor (#385).
+    if (!det && dag.setConsensusMeta) {
+      // Node-local resume point for a restart that comes before the rule applied
+      // its first anchor (#385). Kept without an activation too: the restart that
+      // sets the activation needs it.
       try {
+        dag.setConsensusMeta("det_prev_anchor_index", _consensusIndex);
         dag.setConsensusMeta("det_prev_anchor", leaderCert.hash);
         dag.setConsensusMeta("det_prev_anchor_round", voteRound);
         dag.setConsensusMeta("det_prev_anchor_ts", certTs);
@@ -1781,6 +1798,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
             // The old rule's last anchor predates the snapshot: a restart must never resume from it.
             dag.setConsensusMeta("det_prev_anchor", "");
             dag.setConsensusMeta("det_prev_anchor_round", "");
+            dag.setConsensusMeta("det_prev_anchor_index", "");
             dag.setConsensusMeta("det_prev_anchor_ts", "");
           } catch { /* best effort */ }
         } else if (dag.setConsensusMeta) {
@@ -1790,6 +1808,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
             const anchor = _anchorAt(boundaryRound);
             dag.setConsensusMeta("det_prev_anchor", anchor ? anchor.hash : "");
             dag.setConsensusMeta("det_prev_anchor_round", anchor ? boundaryRound : "");
+            dag.setConsensusMeta("det_prev_anchor_index", "");
             dag.setConsensusMeta("det_prev_anchor_ts", anchor && Number.isInteger(anchor.timestamp) ? anchor.timestamp : "");
           } catch { /* best effort */ }
         }

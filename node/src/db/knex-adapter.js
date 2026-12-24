@@ -97,7 +97,7 @@ const ADVISORY_QUEUE_MAX_ROWS = 250_000; // rows of the writes that wait behind 
 const ADVISORY_WRITE_TIMEOUT_MS = 60_000;
 const LOG_ROWS_MAX = 200;   // rows in one statement: a parameter for each value, and databases limit those
 const LOG_BYTES_MAX = 4 * 1024 * 1024;   // and their size: a certificate can hold megabytes
-const _rowBytes = (row) => Object.values(row).reduce((n, v) => n + (typeof v === "string" ? v.length : 8), 0);
+const _rowBytes = (row) => Object.values(row).reduce((n, v) => n + (typeof v === "string" ? Buffer.byteLength(v) : 8), 0);
 
 // Every table read into memory at boot (see _hydrate).
 const HYDRATED_TABLES = [
@@ -380,11 +380,12 @@ class KnexAdapter {
     // One queue that goes on must not hide that the other hangs; one that waits for the other goes on when that does.
     const logAt = Math.max(this._logPendingSince[0] || 0, this._logLastSettledMs, this._logWaits ? this._ffLastSettledMs : 0);
     const logSettledAgeMs = this._logPendingSince.length ? now - logAt : 0;
-    const ffAt = Math.max(this._ffLastSettledMs, this._ffWaits ? this._logLastSettledMs : 0);
+    const ffAt = Math.max(this._ffPendingSince[0] || 0, this._ffLastSettledMs, this._ffWaits ? this._logLastSettledMs : 0);
+    const ffSettledAgeMs = this._ffPendingSince.length ? now - ffAt : 0;
     return {
       queue_depth: this._ffPendingSince.length + this._logPendingSince.length,
       oldest_pending_ms: Math.max(0, ...[this._ffPendingSince, this._logPendingSince].filter((q) => q.length > 0).map((q) => now - q[0])),
-      last_settled_age_ms: Math.max(now - ffAt, logSettledAgeMs),
+      last_settled_age_ms: Math.max(ffSettledAgeMs, logSettledAgeMs),
       parity_last_ok_age_ms: this._parityLastOkMs ? now - this._parityLastOkMs : -1,
     };
   }
@@ -884,9 +885,9 @@ class KnexAdapter {
     if (waiting) {
       waiting.size++;
       const before = waiting.writes.findLast((w) => w.table === table);
-      if (write.row && before && before.rows && before.rows.length < LOG_ROWS_MAX && before.bytes < LOG_BYTES_MAX) {
+      if (write.row && before && before.rows && before.rows.length < LOG_ROWS_MAX && before.bytes + entry.bytes <= LOG_BYTES_MAX) {
         before.rows.push(write.row);
-        before.bytes += _rowBytes(write.row);
+        before.bytes += entry.bytes;
       } else waiting.writes.push(entry);
       return;
     }
@@ -919,15 +920,19 @@ class KnexAdapter {
   /** A row of the log. `start`: a vote or an own batch from the activation, which the log begins with. */
   _logInsert(table, pkCols, row, onConflict, start = false) {
     // Odd rows, transactions and bulk installs belong to the state queue: the log goes on after it.
+    const pks = Array.isArray(pkCols) ? pkCols : [pkCols];
+    const key = `${table}|${row[pks[0]]}`;
     if ((this._logChain || start) && !this._txBuffer && !this._bulkInstall && !this._odd.misfit(table, row)) {
-      const pks = Array.isArray(pkCols) ? pkCols : [pkCols];
       this._logAfterDrops(table, [row[pks[0]]]);
+      this._dropping.delete(key);   // the row is there again after that commit: the next drop is one of its own
       if (onConflict === "ignore") return this._logWrite(table, { row });
       return this._logWrite(table, { run: async (k) => {
         await this._dbInsertNow(table, pkCols, row, onConflict, k);
         await this._odd.remove(k, table, OddRows.key(pks, row));   // the value before this one, if its column could not hold it
       } });
     }
+    this._dropping.delete(key);
+    if (this._txDrops) this._txDrops.delete(key);
     this._stateAfterLog();
     this._ff(() => this._dbInsert(table, pkCols, row, onConflict));
     if (this._logChain || start) this._logBehind = true;
@@ -935,7 +940,9 @@ class KnexAdapter {
 
   /** Rows of the log that go, by id: never ahead of the write that made them. */
   _logDrop(table, col, ids) {
-    this._logAfterDrops(table, ids);
+    // What a commit on its way drops goes with it: dropped again, all the log gets next would wait for that commit.
+    if (!this._txBuffer) ids = ids.filter((id) => !this._dropping.has(`${table}|${id}`));
+    if (ids.length === 0) return;
     if (this._logChain && !this._txBuffer && !this._bulkInstall && !this._odd.has(table)) {
       return this._logWrite(table, { run: (k) => this._dropByIds(table, col, ids, k) });
     }
@@ -2124,6 +2131,7 @@ class KnexAdapter {
 
   pruneCertificatesBefore(cutoffRound) {
     const n = this.mirror.pruneCertificatesBefore(cutoffRound);
+    this._stateAfterLog();
     this._ffOp(() => this._dropRows("certificates", (q) => q.where("round", "<", cutoffRound), (r) => r.round < cutoffRound));
     return n;
   }
@@ -2200,6 +2208,7 @@ class KnexAdapter {
 
   pruneVotesSeenBefore(cutoffRound) {
     const n = this.mirror.pruneVotesSeenBefore(cutoffRound);
+    this._stateAfterLog();
     this._ffOp(() => this._dropRows("votes_seen", (q) => q.where("round", "<", cutoffRound), (r) => r.round < cutoffRound));
     return n;
   }
@@ -2311,7 +2320,13 @@ class KnexAdapter {
     // Nested: join the enclosing transaction; a throw drops only this call's writes (an SQLite savepoint).
     if (this._txBuffer) {
       const mark = this._txBuffer.length;
-      try { return fn(); } catch (err) { this._txBuffer.length = mark; throw err; }
+      const drops = [...this._txDrops];
+      try { return fn(); } catch (err) {
+        this._txBuffer.length = mark;
+        this._txDrops.clear();
+        for (const key of drops) this._txDrops.add(key);
+        throw err;
+      }
     }
     const buffer = [];
     const prevBuffer = this._txBuffer;

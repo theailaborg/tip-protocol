@@ -30,7 +30,7 @@ const { nowMs } = require("../../../shared/time");
 const { safeSetInterval } = require("../safe-timer");
 
 const { CONSENSUS } = require("../../../shared/protocol-constants");
-const { SNAPSHOT_INSTALL_MARKER_KEY, BATCH_TX_SOFT_CAP, BATCH_TIME_MAX_AHEAD_MS } = require("../../../shared/constants");
+const { SNAPSHOT_INSTALL_MARKER_KEY, BATCH_TX_SOFT_CAP, BATCH_TIME_MAX_AHEAD_MS, TX_REJECTION_REASON } = require("../../../shared/constants");
 const { requeueActive } = require("./sealed-requeue-gate");
 const {
   createBatch, verifyBatch,
@@ -568,8 +568,12 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       // fresh batch would almost never match.
       const kept = _keptOwnBatch(_currentRound);
       // Its txs went back to the mempool at start; they leave in this batch.
-      if (kept) mempool.remove((kept.txs || []).map(t => t.tx_id));
-      if (kept) return _sendOwnBatch(kept, true);
+      if (kept) {
+        const ids = (kept.txs || []).map(t => t.tx_id);
+        // Off the disk only once the batch itself is there (_keepOwnBatch).
+        if (_unstored.some((e) => e.batch === kept)) mempool.takeOut(ids); else mempool.remove(ids);
+        return _sendOwnBatch(kept, true);
+      }
       const parents = _batchParents(_currentRound);
       if (!parents) {
         _metrics.seals_waiting_parents++;
@@ -737,11 +741,12 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   function _keepOwnBatch(batch) {
     const bound = Array.isArray(batch.parent_hashes);
     if (bound) _signedBatch = batch;
-    const write = () => { if (typeof dag.setConsensusMeta === "function") dag.setConsensusMeta(OWN_BATCH_META_KEY, JSON.stringify(batch), bound); };
+    // Tried again later: not over a newer batch, which may be stored and sent by then.
+    const write = () => { if ((!bound || _signedBatch === batch) && typeof dag.setConsensusMeta === "function") dag.setConsensusMeta(OWN_BATCH_META_KEY, JSON.stringify(batch), bound); };
     try { write(); return true; } catch (err) {
       log.warn(`Round ${batch.round}: could not store own batch: ${err.message}`);
       // Its txs stay in the stored mempool until it is stored.
-      if (bound) _storeInTurn({ write, step: () => mempool.forget((batch.txs || []).map((t) => t.tx_id)) });
+      if (bound) _storeInTurn({ write, batch, step: () => { if (_signedBatch === batch) mempool.forget((batch.txs || []).map((t) => t.tx_id)); } });
       return false;
     }
   }
@@ -796,6 +801,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
 
     // Broadcast batch on MEMPOOL topic (separate from certificates)
     _onceStored(batch.round, () => {
+      if (_neverStored(batch)) return;
       try {
         const batchBuf = encode("Batch", serializeBatch(batch));
         network.publish(network.TOPICS.MEMPOOL, batchBuf);
@@ -879,11 +885,17 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     dag.whenStored(() => { if (_running) step(); });
   }
 
+  /** A newer batch of this node took this one's place: it may have waited for a database that never stored it. */
+  function _neverStored(batch) {
+    return Array.isArray(batch.parent_hashes) && !!_signedBatch && _signedBatch.round > batch.round;
+  }
+
   function _rebroadcastOwnBatch() {
     if (!_myBatch) return;
     try {
       const buf = encode("Batch", serializeBatch(_myBatch));
-      _onceStored(_myBatch.round, () => network.publish(network.TOPICS.MEMPOOL, buf));
+      const batch = _myBatch;
+      _onceStored(batch.round, () => { if (!_neverStored(batch)) network.publish(network.TOPICS.MEMPOOL, buf); });
       log.debug(`Round ${_currentRound}: re-broadcast own batch`);
     } catch (err) {
       log.warn(`Round ${_currentRound}: batch re-broadcast failed: ${err.message}`);
@@ -1824,10 +1836,11 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     if (found > 0) log.info(`Sealed recovery: tracking ${found} own certificate(s) from rounds ${from}..${_currentRound} with uncommitted txs`);
   }
 
-  /** A tx is settled once it is committed or explicitly rejected. */
+  /** A tx is settled once it is committed or explicitly rejected, not when a mempool had no room or time for it once. */
   function _txSettled(txId) {
     if (dag.getTx(txId)) return true;
-    return typeof dag.getTxRejection === "function" && !!dag.getTxRejection(txId);
+    const row = typeof dag.getTxRejection === "function" ? dag.getTxRejection(txId) : null;
+    return !!row && row.reason !== TX_REJECTION_REASON.MEMPOOL_FULL && row.reason !== TX_REJECTION_REASON.MEMPOOL_TTL_EXPIRED;
   }
 
   /**

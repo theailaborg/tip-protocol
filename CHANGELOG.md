@@ -26,9 +26,11 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - From the activation a node that lacks a parent a peer's batch names asks that peer for it after 200 ms: `SyncRequest` has a new field `cert_hashes`, an answer holds at most 16 MB, and there is one request a peer at a time (`tip_narwhal_parent_fetches_total`).
 - From the binding round a node that accepted a record follows it to its commit also when it is in a peer's certificate. If nobody reaches that certificate, the record waits on this node again.
 - From the records round a batch holds at most 50,000 fields (about 7,000 records; a node puts at most 250 in one), and a larger batch or certificate is refused before it is decoded (`tip_narwhal_messages_unreadable_total`).
+- From the records round a batch's records hold at most 1,885,000 bytes as JSON and a record names at most 16 earlier ones.
 - An answer to a request for certificates is read up to the number of frames that can hold certificates.
 - From the records round a copy of a record whose id or signature is wrong is passed over at commit and changes nothing for the record itself (`tip_commit_copies_passed_over_total`), for a score change that names it, for a committee change, or for the same record waiting on its owner's node.
 - Once an activation round is set, a node that restarts or joins by snapshot takes up the last anchor's time also where that anchor carried no records, so it judges the next anchors as a node that ran throughout.
+- A node notes its last anchor without an activation round too, so the restart that sets the round goes on from that anchor. A chain that has had no anchor yet starts with the first one after a restart.
 - Tests in `node/tests/consensus/commit-time-judgement.test.js`, `verified-marks.test.js`, `certificate-records-bound.test.js` and `deterministic-commit-rules.test.js`.
 
 **Node 2.9.30: public content lookup, "is this file, text or page on the record?"** (read path and a node-local index, no consensus change, no activation date)
@@ -46,6 +48,11 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Simulation on Postgres with 1,000,000 pictures: about 4,100 rows and 50 ms per lookup with the 16-bit index (54,000 rows and up to 14 s for blank-like pictures) against 1 to 23 rows and 3 to 20 ms with `phash_key32`, every copy within 15 bits found. `node/tests/sim/content-lookup-scale-sim.js`.
 
 ### Fixed
+
+**Mempool: every record is measured before it goes in a batch** (node-local; no consensus change)
+
+- A record that goes back to the mempool is measured like a new one, and one on disk from before is measured when a batch is made. One larger than a batch may be leaves the mempool with the reason `record_shape_invalid`.
+- A score change that waits for its cause goes back first on the node that signed it. Other nodes keep it too, after their own records, up to 1,000 of them and 32 KB each.
 
 **Stored records read back exactly as they were, on every database** (node-local storage, API and mempool; no consensus change, no migration)
 

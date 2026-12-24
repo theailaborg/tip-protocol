@@ -284,8 +284,10 @@ describe("from the records round a batch or certificate of too many fields is re
     const judged = (txs) => { const b = createBatch(R_STAR, A, txs, KP[A].privateKey, parents); return [verifyBatch(b, getKey(A)).error || "ok", messageProblem("Batch", encode("Batch", serializeBatch(b)))]; };
     expect(judged(small(7142))).toEqual(["ok", null]);
     expect(judged(small(7143))[0]).toMatch(/too many records/);
-    expect(judged(small(1, Array(49993).fill("p")))).toEqual(["ok", null]);
-    expect(judged(small(1, Array(49994).fill("p")))[0]).toMatch(/too many records/);
+    expect(judged(small(2, Array(16).fill("p")))).toEqual(["ok", null]);
+    expect(judged(small(2, Array(17).fill("p")))[0]).toMatch(/no valid prev list/);
+    expect(judged(small(2173, Array(16).fill("p")))).toEqual(["ok", null]);
+    expect(judged(small(2174, Array(16).fill("p")))[0]).toMatch(/too many records/);
   });
 
   test("a node takes neither in, by gossip or by catch-up", async () => {

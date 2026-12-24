@@ -163,7 +163,7 @@ describe.each(RULES)("%s", (_name, activation) => {
     n.start();
     jest.advanceTimersByTime(3_100);
     await n.peers(true);
-    jest.advanceTimersByTime(5_000);         // the retry finds them and advances
+    jest.advanceTimersByTime(2_000);         // the retry finds them and advances
     failing = null;
     jest.advanceTimersByTime(1_500);         // the next retry; the record comes after it, before round 2 begins
     n.mempool.add(tx);
