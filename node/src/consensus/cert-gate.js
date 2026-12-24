@@ -19,6 +19,7 @@
 "use strict";
 
 const { verifyCertificate, computeQuorum, parentsBoundAt } = require("./certificate");
+const { recordsBoundAtRound } = require("./deterministic-commit");
 
 // Enough for many rounds of batches at the committee sizes the network runs;
 // an entry holds one signature string (about 6.6 KB of hex).
@@ -70,6 +71,7 @@ function createCertGate({ getCommittee, getNodeKey, cryptoPool = null }) {
     if (batchVerified) _metrics.batch_reuse++;
     // Judged here, on the certificate's round, and handed to the worker.
     const parentsBound = parentsBoundAt(cert.round);
+    const recordsBound = recordsBoundAtRound(cert.round);
     const ackCommittee = parentsBound ? committee : undefined;
 
     let result = null;
@@ -78,9 +80,9 @@ function createCertGate({ getCommittee, getNodeKey, cryptoPool = null }) {
       const add = (id) => { if (id && !(id in pubkeyMap)) pubkeyMap[id] = getNodeKey(id); };
       add(cert.author_node_id);
       for (const ack of (cert.acknowledgments || [])) add(ack && ack.acker_node_id);
-      result = await cryptoPool.verifyCert(cert, pubkeyMap, quorum, { batchVerified, parentsBound, committee: ackCommittee });
+      result = await cryptoPool.verifyCert(cert, pubkeyMap, quorum, { batchVerified, parentsBound, recordsBound, committee: ackCommittee });
     } else {
-      result = verifyCertificate(cert, getNodeKey, quorum, { batchVerified, parentsBound, committee: ackCommittee });
+      result = verifyCertificate(cert, getNodeKey, quorum, { batchVerified, parentsBound, recordsBound, committee: ackCommittee });
     }
     if (!result || !result.valid) {
       _metrics.rejected++;

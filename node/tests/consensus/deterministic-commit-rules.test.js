@@ -935,7 +935,45 @@ describe("a snapshot whose boundary anchor was lifted", () => {
     expect(run("snapshot")).toEqual(straight);
   });
 
-  test("with no activation round set a node reports no anchor time for a snapshot", () => {
+  test("a stop between the writes, a store without the saved time and an anchor no longer stored resume at the same time", () => {
+    process.env[ENV] = "9";
+    const byRound = fullDag(20, { ts: (r) => 1_790_000_000_000 + r * 1000 - (r === 9 ? 8000 : 0) });
+    const times = (change) => {
+      const dag = initDAG({ dbPath: ":memory:" });
+      let { b } = makeBullshark(dag);
+      feed(dag, b, byRound, 8);
+      change(dag);
+      ({ b } = makeBullshark(dag));
+      feed(dag, b, byRound, 20, 9);
+      return b.detAppliedAnchors().map((a) => `${a.wave}:${a.time}`);
+    };
+    const straight = times(() => {});
+    expect(straight[0]).toBe(`4:${1_790_000_000_000 + 7000 + 1}`);
+    expect(times((d) => d.setConsensusMeta("det_prev_anchor_ts", 1_790_000_000_000 + 5000))).toEqual(straight);
+    expect(times((d) => d.setConsensusMeta("det_prev_anchor_ts", ""))).toEqual(straight);
+    expect(times((d) => d.setConsensusMeta("det_prev_anchor", "gone"))[0]).toBe(straight[0]);
+  });
+
+  test("before the activation a restarted node refuses the same old-rule anchor as one that ran throughout", () => {
+    process.env[ENV] = "41";                         // the old rule throughout, no records before round 11
+    const byRound = fullDag(14, {
+      ts: (r) => 1_790_000_000_000 + r * 1000 - (r === 9 ? 8000 : 0),
+      txs: (r, a) => (r >= 8 && a === NODES[0] ? [{ tx_id: `t${r}` }] : []),
+    });
+    const run = (restart) => {
+      const dag = initDAG({ dbPath: ":memory:" });
+      let m = makeBullshark(dag);
+      feed(dag, m.b, byRound, 8);
+      if (restart) m = makeBullshark(dag);
+      feed(dag, m.b, byRound, 14, 9);
+      return m.groups.map((g) => `${g.round}:${g.ids.join()}`);
+    };
+    expect(run(false).length).toBeGreaterThan(0);
+    expect(run(false)[0].startsWith("10:")).toBe(false);
+    expect(run(true)).toEqual(run(false));
+  });
+
+  test("before the activation a node reports no anchor time for a snapshot", () => {
     const dag = initDAG({ dbPath: ":memory:" });
     const { b } = makeBullshark(dag);
     feed(dag, b, fullDag(10));
