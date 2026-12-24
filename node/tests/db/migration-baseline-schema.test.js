@@ -101,7 +101,8 @@ function introspect(db) {
   const tableNames = db
     .prepare(
       "SELECT name FROM sqlite_master WHERE type='table' " +
-      "AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'knex_%' ORDER BY name"
+      "AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'knex_%' " +
+      "AND name <> 'text_mark' ORDER BY name"   // the inline store's own, see SQLiteStore._markText
     )
     .all()
     .map((r) => r.name);

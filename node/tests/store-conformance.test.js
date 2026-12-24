@@ -302,7 +302,7 @@ describe.each(STORES)("store contract: %s", (storeName, makeDag, caps) => {
       expect(dag.getIdentity(id).creator_name).toBe(s);
       expect(dag.getPlatformLink(id, "github")).toMatchObject({ handle: s, profile_url: s });
       if (dag._store && dag._store.knex) {
-        const row = await dag._store.knex("platform_links").where({ tip_id: id }).first();
+        const row = (await dag._store._allRows("platform_links")).find((r) => r.tip_id === id);
         expect([row.handle, row.profile_url]).toEqual([s, s]);
       }
     }

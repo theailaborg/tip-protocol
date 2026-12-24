@@ -13,7 +13,7 @@ const path = require("path");
 const request = require("supertest");
 const SRC = path.resolve(__dirname, "../../src");
 const SHARED = path.resolve(__dirname, "../../../shared");
-const { initCrypto, generateMLDSAKeypair } = require(path.join(SHARED, "crypto"));
+const { initCrypto, generateMLDSAKeypair, shake256 } = require(path.join(SHARED, "crypto"));
 const { MAX_NESTING, MAX_BODY_NESTING, valueProblem, recordShapeProblem } = require(path.join(SRC, "lib", "record-shape"));
 const { initDAG } = require(path.join(SRC, "dag"));
 const { initScoring } = require(path.join(SRC, "scoring"));
@@ -61,13 +61,25 @@ describe("fields with a column of their own", () => {
   test("a record is refused when one cannot be stored", () => {
     for (const f of fields) {
       for (const v of odd) expect(recordShapeProblem({ data: { [f]: v } })).toBe(`${f} holds a character that cannot be stored`);
-      for (const v of ["plain \ud83d\ude00", "", null, undefined, 5]) expect(recordShapeProblem({ data: { [f]: v } })).toBeNull();
+      for (const v of ["plain \ud83d\ude00", "", null, undefined]) expect(recordShapeProblem({ data: { [f]: v } })).toBeNull();
     }
+    expect(recordShapeProblem({ data: { handle: 5 } })).toBe("handle must be text");
+    expect(recordShapeProblem({ data: { content_type_hint: "h".repeat(17) } })).toBe("content_type_hint is longer than 16 characters");
     // Everything else is kept as JSON, which can hold any string.
     expect(recordShapeProblem({ data: { extras: { note: odd[0] }, content: odd[1] } })).toBeNull();
     expect(recordShapeProblem({ data: { handle: "h".repeat(255), profile_url: "u".repeat(2048) } })).toBeNull();
     expect(recordShapeProblem({ data: { handle: "h".repeat(256) } })).toBe("handle is longer than 255 characters");
     for (const v of [null, {}, { data: null }, { data: "x" }]) expect(recordShapeProblem(v)).toBeNull();
+  });
+
+  test("a refusal that cannot change is answered with 400, a passing one with 503", () => {
+    const { createTxSubmitter } = require(path.join(SRC, "services", "helpers"));
+    const status = (reason) => {
+      const { submitTx, submitBatch } = createTxSubmitter({ current: { addTx: () => ({ added: false, reason }), mempool: { remove() {} } } });
+      return [() => submitTx({ tx_id: "a" }), () => submitBatch([{ tx_id: "a" }])].map((f) => { try { return f(); } catch (e) { return e.status; } });
+    };
+    expect(status("record_shape_invalid")).toEqual([400, 400]);
+    expect(status("persistence_backpressure")).toEqual([503, 503]);
   });
 
   test("every request that carries one says so with a 400", () => {
@@ -95,11 +107,21 @@ describe("a fingerprint envelope", () => {
   const zlib = require("zlib");
   const schema = require(path.join(SRC, "schemas", "content-register"));
   const env = (json) => ({ profile: "cf-fingerprints-1", encoding: "gzip+base64", data: zlib.gzipSync(json).toString("base64") });
-  const code = (json) => { try { schema.parseFingerprintItems(env(json)); return "ok"; } catch (e) { return [e.status, e.code]; } };
+  const code = (json) => { try { schema.openFingerprints(env(json), shake256(json)); return "ok"; } catch (e) { return [e.status, e.code]; } };
   test("unpacks to at most 64 MB, and its items keep to the nesting limit", () => {
-    expect(code("[" + " ".repeat(64 * 1024 * 1024 - 2) + "]")).toBe("ok");
+    expect(code("[" + " ".repeat(64 * 1024 * 1024 - 2) + "]")).toEqual([400, "fingerprints_empty"]);
     expect(code("[" + " ".repeat(64 * 1024 * 1024 - 1) + "]")).toEqual([413, "fingerprints_too_large"]);
     expect(code(text(5000, false))).toEqual([400, "fingerprints_items_invalid"]);
-    expect(() => schema.parseFingerprintItems({ encoding: "gzip+base64", data: "bm90IGd6aXA=" })).toThrow(expect.objectContaining({ code: "fingerprints_decode_failed" }));
+    expect(() => schema.openFingerprints({ encoding: "gzip+base64", data: "bm90IGd6aXA=" }, "")).toThrow(expect.objectContaining({ code: "fingerprints_decode_failed" }));
   });
+});
+
+test("a record refused for its shape is the caller's to fix (400), a full mempool is not (503)", () => {
+  const { createTxSubmitter } = require("../../src/services/helpers");
+  const status = (reason) => {
+    const { submitTx, submitBatch } = createTxSubmitter({ current: { addTx: () => ({ added: false, reason }) } });
+    return [() => submitTx({ tx_id: "a" }), () => submitBatch([{ tx_id: "a" }])].map((f) => { try { f(); } catch (e) { return e.status; } });
+  };
+  expect(status("record_shape_invalid")).toEqual([400, 400]);
+  expect(status("mempool_full")).toEqual([503, 503]);
 });

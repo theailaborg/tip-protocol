@@ -290,6 +290,22 @@ describe("content register: document page limits", () => {
     await expect(fx.contentService.register(body)).rejects.toMatchObject({ status: 403, code: "signature_invalid" });
     expect(mediaQuota.checkDocPages).not.toHaveBeenCalled();
   });
+
+  test("fingerprints are unpacked once, after the signature check", async () => {
+    const fx = _setup();
+    const { kp, tipId } = _signer(fx, "unpack-order");
+    const other = generateMLDSAKeypair();
+    const unzip = jest.spyOn(require("zlib"), "gunzipSync");
+    try {
+      const body = (privKey) => _buildRegisterBody({ tipId, privKey, content: "with prints", fingerprints: _packFingerprints([docItem()]) });
+      const [unsigned, signed] = [body(other.privateKey), body(kp.privateKey)];
+      unzip.mockClear();
+      await expect(fx.contentService.register(unsigned)).rejects.toMatchObject({ status: 403, code: "signature_invalid" });
+      expect(unzip).not.toHaveBeenCalled();
+      await fx.contentService.register(signed);
+      expect(unzip).toHaveBeenCalledTimes(1);
+    } finally { unzip.mockRestore(); }
+  });
 });
 
 // ─── 1c. Similar content — matcher wired into the content API ───────────────
