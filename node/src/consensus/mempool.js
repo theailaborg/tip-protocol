@@ -24,6 +24,7 @@ const { nowMs } = require("../../../shared/time");
 const { CONSENSUS } = require("../../../shared/protocol-constants");
 const { TX_REJECTION_REASON } = require("../../../shared/constants");
 const { createRejectionSink } = require("./tx-rejection-sink");
+const { valueProblem } = require("../lib/record-shape");
 const { getLogger } = require("../logger");
 
 const log = getLogger("tip.mempool");
@@ -118,6 +119,13 @@ function createMempool(dag, options = {}) {
       return { added: false, reason: "persistence_backpressure" };
     }
 
+    const problem = valueProblem(tx);
+    if (problem) {
+      _counters.rejected_total++;
+      log.warn(`Rejecting tx ${tx.tx_id}: ${problem}`);
+      return { added: false, reason: TX_REJECTION_REASON.MEMPOOL_RECORD_SHAPE };
+    }
+
     // Over-budget tx can never ride a valid cert; admitting it would
     // head-of-line block drain forever (drain always takes the first tx).
     const txBytes = Buffer.byteLength(JSON.stringify(tx));
@@ -141,6 +149,19 @@ function createMempool(dag, options = {}) {
     if (_onTxAdded) _onTxAdded(tx);
 
     return { added: true };
+  }
+
+  function _setAside(txId, tx, problem) {
+    _pending.delete(txId);
+    _counters.rejected_total++;
+    log.warn(`Taking tx ${txId} out of the mempool: ${problem}`);
+    // Without its body, which may be what cannot be stored.
+    _persistRejection({ tx_id: txId, tx_type: tx.tx_type }, TX_REJECTION_REASON.MEMPOOL_RECORD_SHAPE, problem);
+    if (dag && typeof dag.deleteMempoolTxs === "function") {
+      try { dag.deleteMempoolTxs([txId]); } catch (err) {
+        log.warn(`Mempool disk cleanup failed: ${err.message}`);
+      }
+    }
   }
 
   /**
@@ -176,6 +197,9 @@ function createMempool(dag, options = {}) {
     // No owner-chain: the cert DAG is the order. Drain in insertion order up to
     // the count + byte budget; consensus fixes the final ordering.
     for (const [txId, entry] of _pending) {
+      if (drained.length >= limit) break;
+      const problem = valueProblem(entry.tx);
+      if (problem) { _setAside(txId, entry.tx, problem); continue; }
       if (!_take(txId, entry)) break;
     }
 

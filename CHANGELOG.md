@@ -25,6 +25,13 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Lookups stay open during a consensus halt (they read only).
 - Simulation on Postgres with 1,000,000 pictures: about 4,100 rows and 50 ms per lookup with the 16-bit index (54,000 rows and up to 14 s for blank-like pictures) against 1 to 23 rows and 3 to 20 ms with `phash_key32`, every copy within 15 bits found. `node/tests/sim/content-lookup-scale-sim.js`.
 
+### Fixed
+
+**One fixed limit on the shape of a record** (API, mempool and worker pool; no consensus change, no activation date)
+
+- Request bodies nest at most 56 levels and records 64, and hold finite numbers only (`node/src/lib/record-shape.js`). The API answers 400 `body_shape_invalid`; the mempool refuses with `record_shape_invalid`, and a record already waiting that breaks the limit leaves it with that reason.
+- A certificate that cannot be handed to a verify worker is refused with a reason instead of an exception.
+
 ### Changed
 
 **A production node env from `register-node.js` matches the fleet** (scripts only; no consensus,

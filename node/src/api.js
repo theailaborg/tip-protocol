@@ -23,6 +23,7 @@ const { getLogger, access: logAccess } = require("./logger");
 const { requestId } = require("./middleware/request-id");
 const { createConsensusGate } = require("./middleware/consensus-gate");
 const { createTimestampFormat } = require("./middleware/timestamp-format");
+const { bodyShape } = require("./lib/record-shape");
 const { createTxSubmitter } = require("./services/helpers");
 
 // Services
@@ -187,6 +188,8 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
   // the global parser below skips a body already parsed.
   app.use("/v1/content/lookup", express.json({ limit: config.lookupBodyMaxBytes || 2 * 1024 * 1024 }));
   app.use(express.json({ limit: config.requestBodyMaxBytes || 25 * 1024 * 1024 }));
+  // Ahead of everything that walks a body or signs, hashes or stores it.
+  app.use(bodyShape);
   // Timestamp normalisation: internal code uses integer ms (see
   // shared/time.js); external clients consume ISO 8601. Single
   // conversion seam — applies to every /v1/ request and response.

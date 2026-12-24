@@ -499,3 +499,26 @@ describe("mempool — exported surface", () => {
     }
   });
 });
+
+describe("a record no batch can carry", () => {
+  const nested = (n) => JSON.parse('{"d":'.repeat(n) + "1" + "}".repeat(n));
+
+  test("is refused when it is added", () => {
+    const mempool = createMempool(null, {});
+    for (const payload of [nested(100), nested(5000), { a: Infinity }]) {
+      expect(mempool.add(makeTx("bad", { payload }))).toEqual({ added: false, reason: TX_REJECTION_REASON.MEMPOOL_RECORD_SHAPE });
+    }
+    expect(mempool.add(makeTx("good", { payload: nested(20) })).added).toBe(true);
+    expect(mempool.size()).toBe(1);
+  });
+
+  test("leaves the mempool and the disk when it was there from before a restart, and holds up nothing", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    for (const tx of [makeTx("a"), makeTx("bad", { tx_type: "TEST", payload: nested(2000) }), makeTx("b")]) dag.saveMempoolTx(tx);
+    const mempool = createMempool(dag, {});
+    expect(mempool.size()).toBe(3);
+    expect(ids(mempool.drain(10))).toEqual(["a", "b"]);
+    expect([mempool.size(), dag.getMempoolTxs().length]).toEqual([0, 0]);
+    expect(dag.getTxRejection("bad")).toMatchObject({ reason: TX_REJECTION_REASON.MEMPOOL_RECORD_SHAPE });
+  });
+});
