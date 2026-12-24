@@ -405,4 +405,16 @@ describe.each([["before the activation", null], ["from the activation", "1"]])("
     expect(n.narwhal.stats().metrics.batch_cuts_failed).toBe(1);
     await n.down();
   });
+
+  test("an error after the batch was stored keeps that batch", async () => {
+    const n = await (await node(STORES[0][1]))();
+    n.mempool.add(record(1));
+    const drain = n.mempool.drain;
+    n.mempool.drain = (...args) => { drain(...args); throw new Error("after"); };
+    n.narwhal.start();
+    try { n.narwhal.exitSyncMode(0); } catch { /* not in sync mode */ }
+    for (let t = 0; t < 60 && n.sent.length === 0; t++) await sleep(50);
+    expect(n.sent[0].txs.map((t) => t.tx_id)).toEqual([record(1).tx_id]);
+    await n.down();
+  });
 });

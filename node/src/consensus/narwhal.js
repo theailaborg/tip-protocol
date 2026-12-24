@@ -430,6 +430,12 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     return _running && _joinState === "ready" && !_byzantineForkHalt;
   }
 
+  // Whatever fails in here, the round goes on: every caller sets or keeps a
+  // timer after it, and the next one tries again.
+  function _tryProduceBatch() {
+    try { _produceBatch(); } catch (err) { log.error(`Round ${_currentRound}: could not produce a batch: ${err.message}`); }
+  }
+
   function _beginRound() {
     if (!_canProduce()) return;
 
@@ -438,8 +444,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // Try certificate immediately (works in single-node mode where quorum=1)
     // In single-node, this will create cert + advance round synchronously.
     const roundBeforeTry = _currentRound;
-    // Whatever fails in here, the round timer below is set.
-    try { _produceBatch(); } catch (err) { log.error(`Round ${_currentRound}: could not produce a batch: ${err.message}`); }
+    _tryProduceBatch();
 
     // Only set the timeout if the round hasn't already advanced.
     // In single-node, _tryCreateCertificate → _tryAdvanceRound fires synchronously,
@@ -451,7 +456,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
         if (!_running) return;
 
         // A batch held back for a parent quorum goes out once it is there.
-        if (parentsBoundAt(_currentRound)) _produceBatch();
+        if (parentsBoundAt(_currentRound)) _tryProduceBatch();
         if (!_myCertificateCreated) {
           log.debug(`Round ${_currentRound}: timeout, attempting certificate with ${(_batchAcks.get(_myBatch?.hash) || []).length} acks`);
           _tryCreateCertificate();
@@ -579,7 +584,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       mempool.drain(Math.min(CONSENSUS.MAX_TXS_PER_CERTIFICATE || BATCH_TX_SOFT_CAP, BATCH_TX_SOFT_CAP), (taken) => { batch = cut(taken); },
         recordsBoundAtRound(_currentRound) ? recordProblem : undefined);
     } catch (err) {
-      batch = null;
+      // A batch that was already stored is this round's batch, and stays it.
       _metrics.batch_cuts_failed++;
       log.error(`Round ${_currentRound}: no batch could be made from the mempool's records: ${err.message}`);
     }
@@ -623,7 +628,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
           for (const [m, until] of _noParentWaitUntil) if (until <= round) _noParentWaitUntil.delete(m);
         }
       }
-      _produceBatch();
+      _tryProduceBatch();
     }, CONSENSUS.PARENT_WAIT_MS);
   }
 
@@ -767,7 +772,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
         log.debug(`Round ${_currentRound}: DAG cert reconcile failed: ${err.message}`);
       }
 
-      if (parentsBoundAt(_currentRound)) _produceBatch();
+      if (parentsBoundAt(_currentRound)) _tryProduceBatch();
       _tryCreateCertificate();
       _tryAdvanceRound();
       // Keep retrying if still stuck
@@ -1915,7 +1920,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // above is enough), so no local mutation here.
     // A parent arrived: a batch held for a parent quorum may now go out.
     if (cert.round === _currentRound - 1 && parentsBoundAt(_currentRound) && !_myBatch) {
-      _produceBatch();
+      _tryProduceBatch();
     } else if (cert.round === _currentRound - 1 && activeAtRound(_currentRound) && !parentsBoundAt(_currentRound)
       && _myBatch && !_myCertificateCreated) {
       // Before a later binding round: a seal held for a parent quorum may now go ahead.

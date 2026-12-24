@@ -24,7 +24,7 @@ const { nowMs } = require("../../../shared/time");
 const { CONSENSUS } = require("../../../shared/protocol-constants");
 const { TX_REJECTION_REASON } = require("../../../shared/constants");
 const { createRejectionSink } = require("./tx-rejection-sink");
-const { valueProblem } = require("../lib/record-shape");
+const { recordShapeProblem } = require("../lib/record-shape");
 const { getLogger } = require("../logger");
 
 const log = getLogger("tip.mempool");
@@ -119,7 +119,7 @@ function createMempool(dag, options = {}) {
       return { added: false, reason: "persistence_backpressure" };
     }
 
-    const problem = valueProblem(tx);
+    const problem = recordShapeProblem(tx);
     if (problem) {
       _counters.rejected_total++;
       log.warn(`Rejecting tx ${tx.tx_id}: ${problem}`);
@@ -182,7 +182,7 @@ function createMempool(dag, options = {}) {
   // peers reject the cert, stalling consensus (live halt, 2026-07-04).
   const _batchByteBudget = () => Math.floor(CONSENSUS.CERTIFICATE_MAX_BYTES * 0.85);
 
-  function drain(limit = CONSENSUS.MAX_TXS_PER_CERTIFICATE, store = null, problemOf = valueProblem) {
+  function drain(limit = CONSENSUS.MAX_TXS_PER_CERTIFICATE, store = null, problemOf = recordShapeProblem) {
     _evictStale();
 
     const byteBudget = _batchByteBudget();

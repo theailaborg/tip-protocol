@@ -14,7 +14,7 @@ const request = require("supertest");
 const SRC = path.resolve(__dirname, "../../src");
 const SHARED = path.resolve(__dirname, "../../../shared");
 const { initCrypto, generateMLDSAKeypair } = require(path.join(SHARED, "crypto"));
-const { MAX_NESTING, MAX_BODY_NESTING, valueProblem } = require(path.join(SRC, "lib", "record-shape"));
+const { MAX_NESTING, MAX_BODY_NESTING, valueProblem, recordShapeProblem } = require(path.join(SRC, "lib", "record-shape"));
 const { initDAG } = require(path.join(SRC, "dag"));
 const { initScoring } = require(path.join(SRC, "scoring"));
 const { createApp } = require(path.join(SRC, "api"));
@@ -53,4 +53,53 @@ test("the API answers 400 before any handler, on both body parsers", async () =>
     const ok = await send(url, `{"extras":${text(MAX_BODY_NESTING - 1, true)}}`);
     expect(ok.body.error.code).not.toBe("body_shape_invalid");
   }
+});
+
+describe("fields with a column of their own", () => {
+  const odd = ["a\u0000b", "cut \ud83d"];
+  const fields = ["profile_url", "handle", "creator_name", "decision_note", "recusal_reason"];
+  test("a record is refused when one cannot be stored", () => {
+    for (const f of fields) {
+      for (const v of odd) expect(recordShapeProblem({ data: { [f]: v } })).toBe(`${f} holds a character that cannot be stored`);
+      for (const v of ["plain \ud83d\ude00", "", null, undefined, 5]) expect(recordShapeProblem({ data: { [f]: v } })).toBeNull();
+    }
+    // Everything else is kept as JSON, which can hold any string.
+    expect(recordShapeProblem({ data: { extras: { note: odd[0] }, content: odd[1] } })).toBeNull();
+    expect(recordShapeProblem({ data: { handle: "h".repeat(255), profile_url: "u".repeat(2048) } })).toBeNull();
+    expect(recordShapeProblem({ data: { handle: "h".repeat(256) } })).toBe("handle is longer than 255 characters");
+    for (const v of [null, {}, { data: null }, { data: "x" }]) expect(recordShapeProblem(v)).toBeNull();
+  });
+
+  test("every request that carries one says so with a 400", () => {
+    const S = (n) => require(path.join(SRC, "schemas", n));
+    const review = { review_id: "r", reviewer_tip_id: "tip://id/US-1", signature: "aa", suggested_origin: "AG" };
+    const cases = [
+      ["prescan-review-dismissed", "decision_note", review], ["prescan-review-confirmed", "decision_note", review],
+      ["prescan-review-recused", "recusal_reason", review],
+      ["link-platform", "profile_url", { tip_id: "tip://id/US-1", platform: "github", claim_signature: "aa", claimed_at: 1767225600000 }, "https://github.com/a#"],
+      ["link-platform", "vp_oauth_handle", { tip_id: "tip://id/US-1", platform: "github", profile_url: "https://github.com/a", claim_signature: "aa", claimed_at: 1767225600000 }],
+    ];
+    for (const [schema, field, body, head = ""] of cases) {
+      for (const v of odd) {
+        let err;
+        try { S(schema).validateRequest({ ...body, [field]: head + v }, { dag: initDAG({ dbPath: ":memory:" }) }); } catch (e) { err = e; }
+        expect([schema, err.status, err.code]).toEqual([schema, 400, `${field.replace("vp_oauth_", "")}_invalid`]);
+      }
+    }
+    const { isAcceptedMime } = S("media-upload");
+    expect([isAcceptedMime("image/png"), isAcceptedMime("image/" + "p".repeat(122)), isAcceptedMime("image/" + "p".repeat(123))]).toEqual([true, true, false]);
+  });
+});
+
+describe("a fingerprint envelope", () => {
+  const zlib = require("zlib");
+  const schema = require(path.join(SRC, "schemas", "content-register"));
+  const env = (json) => ({ profile: "cf-fingerprints-1", encoding: "gzip+base64", data: zlib.gzipSync(json).toString("base64") });
+  const code = (json) => { try { schema.parseFingerprintItems(env(json)); return "ok"; } catch (e) { return [e.status, e.code]; } };
+  test("unpacks to at most 64 MB, and its items keep to the nesting limit", () => {
+    expect(code("[" + " ".repeat(64 * 1024 * 1024 - 2) + "]")).toBe("ok");
+    expect(code("[" + " ".repeat(64 * 1024 * 1024 - 1) + "]")).toEqual([413, "fingerprints_too_large"]);
+    expect(code(text(5000, false))).toEqual([400, "fingerprints_items_invalid"]);
+    expect(() => schema.parseFingerprintItems({ encoding: "gzip+base64", data: "bm90IGd6aXA=" })).toThrow(expect.objectContaining({ code: "fingerprints_decode_failed" }));
+  });
 });

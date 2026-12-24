@@ -22,8 +22,14 @@
 "use strict";
 
 const { getLogger } = require("../logger");
+const { noteText } = require("../lib/db-text");
 
 const log = getLogger("tip.tx-rejections");
+
+// The rejected record can hold anything; these notes must always fit their columns.
+const TX_ID_CHARS = 128;
+const TX_TYPE_CHARS = 64;
+const DETAIL_CHARS = 2000;
 
 /**
  * Build a `persist(tx, reason, detail, opts?)` function bound to a
@@ -53,21 +59,22 @@ function createRejectionSink({ dag, nodeId }) {
   return function persist(tx, reason, detail, opts) {
     if (!tx || !tx.tx_id) return;
     if (!dag || typeof dag.saveTxRejection !== "function") return;
+    const txId = noteText(tx.tx_id, TX_ID_CHARS);
     try {
       dag.saveTxRejection({
-        tx_id:             tx.tx_id,
+        tx_id:             txId,
         reason,
-        reason_detail:     detail || null,
+        reason_detail:     noteText(detail || null, DETAIL_CHARS),
         rejected_at_round: opts && opts.round != null ? opts.round : null,
         dropper_node_id:   droppingNodeId,
-        tx_type:           tx.tx_type || null,
+        tx_type:           noteText(tx.tx_type || null, TX_TYPE_CHARS),
         tx_data:           tx,
       });
     } catch (err) {
       // Never let a logging miss block the surrounding flow. The drop
       // already happened; failing to record it is a degraded but
       // non-fatal state.
-      log.warn(`tx_rejection persist failed for ${tx.tx_id}: ${err.message}`);
+      log.warn(`tx_rejection persist failed for ${txId}: ${err.message}`);
     }
   };
 }

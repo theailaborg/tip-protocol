@@ -37,6 +37,15 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Lookups stay open during a consensus halt (they read only).
 - Simulation on Postgres with 1,000,000 pictures: about 4,100 rows and 50 ms per lookup with the 16-bit index (54,000 rows and up to 14 s for blank-like pictures) against 1 to 23 rows and 3 to 20 ms with `phash_key32`, every copy within 15 bits found. `node/tests/sim/content-lookup-scale-sim.js`.
 
+### Fixed
+
+**Stored text reads back exactly as it was, on every database** (node-local storage, API and mempool; no consensus change, no migration)
+
+- Text columns keep any JavaScript string: the rare one a database cannot hold as it stands is written escaped and read back unchanged, so memory, disk and the state root agree after a restart (`node/src/lib/db-text.js`). The API answers 400 for such a value in a profile link, handle, display name or review note, and the mempool refuses the record.
+- Perceptual index writes are advisory: a row the database refuses is skipped with a warning (`... write skipped`) instead of stopping the node.
+- Rejection notes are cut and cleaned to fit their columns.
+- A fingerprint envelope unpacks to at most 64 MB (413 `fingerprints_too_large`), and a declared mime type is at most 128 characters.
+
 ### Changed
 
 **Indian organizations register with their PAN; a company's identity stays its CIN** (scripts only; no

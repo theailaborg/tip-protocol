@@ -17,7 +17,8 @@ const { nowMs } = require("../../../shared/time");
 const { shake256, mldsaSign, mldsaVerify, computeTxId } = require("../../../shared/crypto");
 const { getLogger } = require("../logger");
 const { hexToBytes } = require("../network/proto");
-const { valueProblem } = require("../lib/record-shape");
+const { recordShapeProblem } = require("../lib/record-shape");
+const { isPlain } = require("../lib/db-text");
 const { bindingActiveAtRound, recordsBoundAtRound } = require("./deterministic-commit");
 
 const log = getLogger("tip.certificate");
@@ -158,12 +159,14 @@ function verifyBatch(batch, publicKey, opts = {}) {
 function recordProblem(t) {
   if (!t || typeof t !== "object") return "is not an object";
   if (typeof t.tx_id !== "string" || !t.tx_id || typeof t.tx_type !== "string" || !t.tx_type) return "has no id or type";
+  if (!isPlain(t.tx_id) || !isPlain(t.tx_type)) return "has an id or type that cannot be stored";
   // A sender always writes a data object; any other form would read as one in the digest.
   if (!t.data || typeof t.data !== "object" || Array.isArray(t.data)) return "has no data object";
   if (!Number.isSafeInteger(t.timestamp) || t.timestamp <= 0) return "has no valid time";
-  if (t.prev && !(Array.isArray(t.prev) && t.prev.every(p => typeof p === "string"))) return "has no valid prev list";
-  try { hexToBytes(t.signature); } catch { return "has no valid signature form"; }
-  return valueProblem(t);
+  if (t.prev && !(Array.isArray(t.prev) && t.prev.every(p => typeof p === "string" && isPlain(p)))) return "has no valid prev list";
+  // It travels as bytes: text that is not whole hex would arrive as something else.
+  if (t.signature != null && !(typeof t.signature === "string" && t.signature.length % 2 === 0 && /^[0-9a-f]*$/i.test(t.signature))) return "has no valid signature form";
+  return recordShapeProblem(t);
 }
 
 function _verifyBatchHash(batch, { parentHashes, bound, createdAt, records } = {}) {

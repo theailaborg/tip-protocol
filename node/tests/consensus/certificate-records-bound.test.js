@@ -19,7 +19,7 @@ const SRC = path.resolve(__dirname, "../../src");
 const { initCrypto, generateMLDSAKeypair, computeTxId } = require(path.join(SHARED, "crypto"));
 const { loadTypes, encode, decode } = require(path.join(SRC, "network", "proto"));
 const { serializeCertificate, deserializeCertificate, serializeBatch, deserializeBatch } = require(path.join(SRC, "consensus", "certificate-codec"));
-const { createBatch, verifyBatch, createBatchAck, createCertificate, verifyCertificate } = require(path.join(SRC, "consensus", "certificate"));
+const { createBatch, verifyBatch, createBatchAck, createCertificate, verifyCertificate, recordProblem } = require(path.join(SRC, "consensus", "certificate"));
 const { createCertGate } = require(path.join(SRC, "consensus", "cert-gate"));
 const { createCryptoPool } = require(path.join(SRC, "lib", "crypto-pool"));
 const { initDAG } = require(path.join(SRC, "dag"));
@@ -107,6 +107,31 @@ describe("a certificate's hash stands for one list of records", () => {
     const forged = { ...b, signature: "00".repeat(3309), txs: [{ ...b.txs[0], data: nested(100) }] };
     expect(verifyBatch(forged, keyOf(NODES[0])).error).toBe("Batch signature invalid");
     expect(verifyBatch({ ...forged, signature: b.signature }, keyOf(NODES[0])).error).toContain("nests deeper");
+  });
+});
+
+describe("what a record in such a batch must be", () => {
+  const ok = () => rec(1);
+  const CASES = {
+    "is not an object": [() => null, () => "x"],
+    "has no id or type": [(t) => ({ ...t, tx_id: "" }), (t) => ({ ...t, tx_id: 5 }), (t) => ({ ...t, tx_type: undefined }), (t) => ({ ...t, tx_type: { a: 1 } })],
+    "has an id or type that cannot be stored": [(t) => ({ ...t, tx_id: "a\u0000" }), (t) => ({ ...t, tx_type: "X\ud83d" })],
+    "has no data object": [(t) => ({ ...t, data: null }), (t) => ({ ...t, data: [] }), (t) => ({ ...t, data: "x" })],
+    "has no valid time": [0, -1, 1.5, "1", null, 2 ** 53].map((v) => (t) => ({ ...t, timestamp: v })),
+    "has no valid prev list": [(t) => ({ ...t, prev: "p" }), (t) => ({ ...t, prev: [1] }), (t) => ({ ...t, prev: ["\ud83d"] })],
+    "has no valid signature form": [(t) => ({ ...t, signature: "zz" }), (t) => ({ ...t, signature: "abc" })],
+    "profile_url holds a character that cannot be stored": [(t) => ({ ...t, data: { profile_url: "a\u0000" } })],
+    "handle is longer than 255 characters": [(t) => ({ ...t, data: { handle: "h".repeat(256) } })],
+  };
+  test.each(Object.entries(CASES))("%s", (why, changes) => {
+    expect(recordProblem(ok())).toBeNull();
+    for (const change of changes) {
+      const bad = change(ok());
+      expect(recordProblem(bad)).toBe(why);
+      // A receiver says the same of a batch that holds it, whoever signed it.
+      const b = createBatch(9, NODES[0], [ok()], keys[0].privateKey, ["x", "y", "z"], T);
+      expect(verifyBatch({ ...b, txs: [bad] }, keyOf(NODES[0]))).toEqual({ valid: false, error: `Batch record ${why}` });
+    }
   });
 });
 

@@ -31,6 +31,7 @@ const { UPLOAD_CHECKSUM_CRC32, DOCUMENT_MIMES, DOCUMENT_MIME_VALUES } = require(
 const TIP_ID_RE = /^tip:\/\/id\/[A-Z]{2}-[0-9a-f]{16}$/;
 const HEX_RE = /^[0-9a-f]+$/i;
 const MIME_RE = /^(image|audio|video)\/[a-z0-9.+\-]+$/i;
+const MIME_MAX_CHARS = 128;
 const DOCUMENT_MIME_SET = new Set(DOCUMENT_MIME_VALUES);
 // Browsers label RTF either way; the stored mime is the sniffed one anyway.
 const DOCUMENT_MIME_ALIASES = new Set(["text/rtf"]);
@@ -41,6 +42,7 @@ function isDocumentMime(mime) {
 
 function isAcceptedMime(mime) {
   if (typeof mime !== "string") return false;
+  if (mime.length > MIME_MAX_CHARS) return false;
   const m = mime.toLowerCase();
   return MIME_RE.test(m) || DOCUMENT_MIME_SET.has(m) || DOCUMENT_MIME_ALIASES.has(m);
 }
