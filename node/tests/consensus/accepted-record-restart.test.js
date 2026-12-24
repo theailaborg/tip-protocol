@@ -134,6 +134,22 @@ function dieAsRecordsLeaveTheQueue(n) {
   };
 }
 
+/** The process dies when the batch is stored and its records are still in the stored queue: they are in both places. */
+function dieWithTheRecordsInBothPlaces(n) {
+  const { dag } = n;
+  n.died = false;
+  dag.deleteMempoolTxs = () => {
+    n.died = true;
+    for (const write of ["setConsensusMeta", "saveMempoolTx", "saveCertificate", "deleteMempoolTxs"]) dag[write] = () => {};
+  };
+}
+
+const ids = (txs) => txs.map((t) => t.tx_id);
+/** Where the store alone has the records: in the queue, and in the own batch. */
+const stored = (n) => ({ queue: ids(n.dag.getMempoolTxs()), batch: ids(JSON.parse(n.dag.getConsensusMeta("narwhal_own_batch")).txs) });
+/** Every record in the batches this process sent; a batch published again counts once. */
+const batchedIds = (n) => [...new Map(n.sent.map((b) => [b.hash, b])).values()].flatMap((b) => ids(b.txs));
+
 async function batchedRecord(boot, i) {
   const n = await boot();
   const tx = record(i);
@@ -187,6 +203,30 @@ describe.each(STORES)("records of an uncertified own batch survive a restart (%s
     const s = b.state(tx.tx_id);
     await b.down();
     expect(s).toBe("queued");
+  }, 20000);
+
+  test.each([["the same round", 999], ["a later round", 1400]])("records in both the stored queue and the stored batch are kept once, back in %s", async (_l, peerRound) => {
+    const boot = await node(makeStore);
+    const a = await boot();
+    const want = ids([41, 42, 43].map((i) => { const tx = record(i); a.mempool.add(tx); return tx; }));
+    dieWithTheRecordsInBothPlaces(a);
+    a.narwhal.start();
+    a.narwhal.exitSyncMode(999);
+    for (let k = 0; k < 40 && !a.died; k++) await sleep(50);
+    await a.down();
+    const b = await boot();
+    expect(stored(b)).toEqual({ queue: want, batch: want });   // the crash left two copies
+    b.narwhal.start();
+    const queued = ids(b.mempool.getAll());
+    b.narwhal.exitSyncMode(peerRound);
+    for (let k = 0; k < 40 && !b.sentIn(want[2]); k++) await sleep(50);
+    const got = { queued, batched: batchedIds(b), left: b.mempool.size() };
+    await b.down();
+    const c = await boot();
+    const onDisk = stored(c);
+    await c.down();
+    expect(got).toEqual({ queued: want, batched: want, left: 0 });
+    expect(onDisk).toEqual({ queue: [], batch: want });
   }, 20000);
 
   test("a node that stops during a sync keeps the record of its uncertified batch", async () => {
@@ -376,6 +416,38 @@ describe.each(STORES)("the same from the deterministic-commit activation (%s)", 
     const s = b.state(tx.tx_id);
     await b.down();
     expect(s).toBe("queued");
+  }, 20000);
+
+  // 1: cut under the new rule. 1001: cut in the last round before it, back past it.
+  test.each([["the same round", "1", 999], ["a later round", "1", 1400], ["a later round, past the activation", "1001", 1400]])("records in both the stored queue and the stored batch are kept once, back in %s", async (_l, activation, peerRound) => {
+    process.env[ENV] = activation;
+    const boot = await node(makeStore);
+    const a = await boot();
+    const want = ids([51, 52, 53].map((i) => { const tx = record(i); a.mempool.add(tx); return tx; }));
+    dieWithTheRecordsInBothPlaces(a);
+    a.narwhal.start();
+    a.narwhal.exitSyncMode(999);
+    await parents(a);
+    await until(() => a.died);
+    await a.down();
+    const b = await boot();
+    expect(stored(b)).toEqual({ queue: want, batch: want });   // the crash left two copies
+    const kept = JSON.parse(b.dag.getConsensusMeta("narwhal_own_batch"));
+    b.narwhal.start();
+    const queued = ids(b.mempool.getAll());
+    b.narwhal.exitSyncMode(peerRound);
+    if (peerRound !== 999) await parents(b);
+    await until(() => b.sentIn(want[2]));
+    const got = { queued, batched: batchedIds(b), left: b.mempool.size() };
+    const sentHash = b.sent.find((x) => x.txs.length > 0)?.hash;
+    await b.down();
+    const c = await boot();
+    const onDisk = stored(c);
+    await c.down();
+    expect(got).toEqual({ queued: want, batched: want, left: 0 });
+    expect(onDisk).toEqual({ queue: [], batch: want });
+    // Back in the round of the stored batch, that very batch goes out.
+    expect(sentHash === kept.hash).toBe(peerRound === 999);
   }, 20000);
 
   test("a node that stops during a sync keeps the record", async () => {

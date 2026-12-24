@@ -11,6 +11,25 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+**Node 2.10.0: deterministic commit rule, switched on at round R* (32,365,237)** (commit rule change, gated on a DAG round; every node must run this release before R*)
+
+- From R* every node commits the same anchors in the same order from the certificates alone. Today's rule commits an anchor when a quorum of vote certificates has arrived at the moment a node checks, so nodes could commit different anchors and group records differently. The new rule decides each wave only from a complete view: a missing certificate means wait, never a timeout decision.
+- A wave's anchor commits directly with V = n - Q + 1 distinct committee votes (3 of 6, 3 of 7; Bullshark's f + 1 when n = 3f + 1); earlier anchors commit oldest first when a later anchor's history reaches them.
+- From R*: one certificate per (round, author), named by its batch; acks count only from committee members; a batch names a quorum of previous-round committee parents; a node never jumps to a round it cannot seal in. A committee change that no anchor able to order it can commit before it takes effect is refused instead of holding the rule.
+- A far committee member keeps its round until its own batch is sealed (at most `PARENT_WAIT_MS`), so its certificates are referenced instead of skipped.
+- Restart and snapshot install resume from the rule's last applied anchor; an anchor apply is one transaction.
+- `DETERMINISTIC_COMMIT_ACTIVATION_ROUND` in `shared/constants.js` is 32,365,237. `TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND` and `TIP_DETERMINISTIC_COMMIT_BINDING_ROUND` override it on an isolated test network only.
+- Before R* nothing changes: a read-only shadow of the rule has run on mainnet since 2.9.23, and its decisions were the same on all 8 nodes (December 24, 4,047 waves).
+
+### Fixed
+
+**Records a node accepted are no longer lost when it restarts under load** (mempool and own batch, both before and after R*)
+
+- The records in a node's own uncertified batch are stored with it and go back to its mempool after a restart; settled or sealed records are not put back.
+- A node's mempool expiry pauses while it is syncing or catching up, so records it accepted do not age out during a long snapshot install.
+
+### Added
+
 **Node 2.9.30: public content lookup, "is this file, text or page on the record?"** (read path and a node-local index, no consensus change, no activation date)
 
 - `POST /v1/content/lookup` takes, per item, a file's exact SHAKE-256 (`exact`) and/or its tip-content-fingerprint output (`perceptual`) and returns exact matches (`match: "file"` by `media[].media_id`, `"content"` by the whole-record `content_hash`) and near copies (`"near"`, with the per-modality score). Up to 8 items and 10 cards each, retracted records and replies left out. Read-only, no-store, POST so hashes stay out of URLs and logs. Schema in `node/src/schemas/content-lookup.js`.
