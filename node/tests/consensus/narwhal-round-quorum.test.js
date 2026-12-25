@@ -41,7 +41,7 @@ const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
 afterEach(() => { delete process.env[ENV]; });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function build({ activationMs = ACTIVE, seed, fetchCertificates, disk = false } = {}) {
+function build({ nodeCount = 3, activationMs = ACTIVE, seed, fetchCertificates, disk = false } = {}) {
   if (activationMs === LEGACY) delete process.env[ENV]; else process.env[ENV] = String(activationMs);
   const kp = { [SELF]: generateMLDSAKeypair(), [B]: generateMLDSAKeypair(), [C]: generateMLDSAKeypair(), [OUT]: generateMLDSAKeypair() };
   const dag = initDAG({ inMemory: true });
@@ -67,7 +67,7 @@ function build({ activationMs = ACTIVE, seed, fetchCertificates, disk = false } 
       nodeId: SELF, nodeRegisteredId: SELF, nodePrivateKey: kp[SELF].privateKey, nodePublicKey: kp[SELF].publicKey,
     },
     getNodeKey: (id) => dag.getNode(id)?.public_key || null,
-    getNodeCount: () => 3,
+    getNodeCount: () => nodeCount,
     getCommittee: (round) => getActiveCommittee(dag, round != null ? round : narwhal.currentRound()),
     onCommit: () => {},
     onCertSaved: () => {},
@@ -836,25 +836,66 @@ describe("narwhal: a node outside the committee is waited for, but only shortly"
     fx.narwhal.stop();
   }, 10000);
 
-  test("two such nodes cannot take turns: after one wait there is none for either", async () => {
-    const fx = build();
-    const { r } = await outsiderLate(fx);
-    await sleep(650);
-    expect(ownBatch(fx, r)).toBeTruthy();
-    const second = "tip://node/outsider2";
-    const kp = generateMLDSAKeypair();
-    fx.dag.saveNode({ node_id: second, name: second, public_key: kp.publicKey, status: "active", registered_at: 1767225600000 });
+  const SECOND = "tip://node/outsider2";
+  function second(fx) {
+    fx.kp[SECOND] = generateMLDSAKeypair();
+    fx.dag.saveNode({ node_id: SECOND, name: SECOND, public_key: fx.kp[SECOND].publicKey, status: "active", registered_at: 1767225600000 });
+  }
+  // The rest of round r, with a batch of each outsider in `outs` that this node signs; the batch of r + 1 is not out yet.
+  async function finishRound(fx, r, outs) {
     const prev = fx.dag.getCertificatesByRound(r - 1).map((c) => c.hash);
-    fx.narwhal.handleIncomingBatch(encode("Batch", serializeBatch(createBatch(r, second, [], kp.privateKey, prev))));
-    expect(fx.dag.getSeenVote(r, second)).toBeTruthy();
+    const batches = outs.map((id) => createBatch(r, id, [], fx.kp[id].privateKey, prev));
+    for (const b of batches) fx.narwhal.handleIncomingBatch(encode("Batch", serializeBatch(b)));
     ackOwn(fx, r, B);
     await sleep(20);
     for (const [id, other] of [[B, C], [C, B]]) await fx.narwhal.handleIncomingCertificate(peerCert(fx, r, id, [id, other], prev));
-    await sleep(CONSENSUS.BATCH_WAIT_MS + 100);
-    expect(ownBatch(fx, r + 1)).toBeTruthy();
-    expect(fx.narwhal.stats().metrics.batches_waiting_late_parent).toBe(1);
+    return batches.map((b) => createCertificate(r, b.author_node_id, b, [B, C].map((id) => createBatchAck(b.hash, id, nowMs(), fx.kp[id].privateKey)), prev, fx.kp[b.author_node_id].privateKey));
+  }
+  const waits = (fx) => fx.narwhal.stats().metrics.batches_waiting_late_parent;
+
+  test("one that stays away does not cost another its place: that one is still waited for", async () => {
+    const fx = build();
+    second(fx);
+    const { r } = await outsiderLate(fx);
+    await sleep(650);
+    expect(ownBatch(fx, r)).toBeTruthy();
+    const [, late] = await finishRound(fx, r, [OUT, SECOND]);
+    await sleep(CONSENSUS.BATCH_WAIT_MS + 150);
+    expect(ownBatch(fx, r + 1)).toBeNull();
+    await fx.narwhal.handleIncomingCertificate(encode("Certificate", serializeCertificate(late)));
+    await sleep(20);
+    expect(ownBatch(fx, r + 1).parent_hashes).toContain(late.hash);
     fx.narwhal.stop();
   }, 10000);
+
+  // Rounds r to r + n - 1; `inTime(k, id)` says whose certificate of round r + k is here before the next batch. Returns the rounds that waited.
+  async function drive(fx, n, outs, inTime = () => false) {
+    const { r } = await outsiderLate(fx);
+    const waited = [];
+    let before = 0;
+    for (let k = 0; k < n; k++) {
+      for (let i = 0; i < 100 && !ownBatch(fx, r + k); i++) await sleep(20);
+      expect(ownBatch(fx, r + k)).toBeTruthy();
+      if (waits(fx) > before) waited.push(k);
+      before = waits(fx);
+      for (const c of await finishRound(fx, r + k, outs)) {
+        if (inTime(k, c.author_node_id)) await fx.narwhal.handleIncomingCertificate(encode("Certificate", serializeCertificate(c)));
+      }
+    }
+    fx.narwhal.stop();
+    return waited;
+  }
+
+  test("two that stay away: the pause of each doubles with each miss", async () => {
+    const fx = build();
+    second(fx);
+    expect(await drive(fx, 33, [OUT, SECOND])).toEqual([0, 1, 10, 11, 30, 31]);
+  }, 60000);
+
+  test("a certificate that is there in time takes a miss back", async () => {
+    const fx = build();
+    expect(await drive(fx, 22, [OUT], (k) => k === 4)).toEqual([0, 10, 20]);
+  }, 60000);
 
   test("one whose batch this node did not sign is not waited for", async () => {
     const fx = build();
@@ -1094,8 +1135,8 @@ describe("narwhal: one batch and one vote a round, whatever the database answers
 
 describe("narwhal: a parent gossip has not brought is asked of the node that names it", () => {
   // Round 1 is here; `late` (round 2, by the node outside the committee) is not. B names it in its round-3 batch.
-  async function heldBatch({ fetchCertificates, author = B, deep = false } = {}) {
-    const fx = build({ fetchCertificates: (...a) => fetchCertificates(fx, ...a) });
+  async function heldBatch({ fetchCertificates, author = B, deep = false, nodeCount } = {}) {
+    const fx = build({ nodeCount, fetchCertificates: (...a) => fetchCertificates(fx, ...a) });
     const below = seedRound(fx, 1);
     fx.below = below;
     fx.narwhal.start();
@@ -1154,6 +1195,24 @@ describe("narwhal: a parent gossip has not brought is asked of the node that nam
     expect([fx.signed(), !!fx.dag.getCertificate(fx.late.hash)]).toEqual([false, false]);
     expect(out.flatMap((o) => o.mock.calls).filter((c) => c.join(" ").includes("Rejected certificate from"))).toHaveLength(2);
     out.forEach((o) => o.mockRestore());
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("one certificate of an answer that cannot be stored does not cost the rest", async () => {
+    const id = "tip://node/more";
+    let other;
+    const fx = await heldBatch({ nodeCount: 5, fetchCertificates: async (f, _from, hashes) => [f.late, other].filter((c) => hashes.includes(c.hash)).map(wire) });
+    fx.kp[id] = generateMLDSAKeypair();
+    fx.dag.saveNode({ node_id: id, name: id, public_key: fx.kp[id].publicKey, status: "active", registered_at: 1767225600000 });
+    other = makeCert(fx, 2, id, [B, C], fx.below);
+    const parents = [...fx.dag.getCertificatesByRound(2).map((c) => c.hash), fx.late.hash, other.hash];
+    fx.narwhal.handleIncomingBatch(encode("Batch", serializeBatch(createBatch(3, C, [], fx.kp[C].privateKey, parents))));
+    const save = fx.dag.saveCertificate;
+    let failed = 0;
+    fx.dag.saveCertificate = (c) => { if (c.hash === fx.late.hash) { failed++; throw new Error("database is locked"); } return save(c); };
+    await sleep(700);
+    expect(failed).toBeGreaterThan(0);
+    expect(!!fx.dag.getCertificate(other.hash)).toBe(true);
     fx.narwhal.stop();
   }, 10000);
 

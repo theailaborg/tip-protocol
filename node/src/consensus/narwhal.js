@@ -204,7 +204,11 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   // certificates (or is too far behind) cannot slow every round.
   const PARENT_WAIT_BACKOFF_ROUNDS = 10;
   const _noParentWaitUntil = new Map();             // author → first round it is waited for again
-  let _noOutsiderWaitUntil = 0;                     // one pause for all authors outside the committee: they cannot take turns
+  // Outside the committee the pause doubles with each miss, and each certificate that is there in time
+  // takes one miss back: those that stay away hardly slow the rounds, however many they are, and one
+  // that is late now and then keeps its place.
+  const OUTSIDER_MISSES_MAX = 6;
+  const _outsiderMisses = new Map();                // author → { until: first round it is waited for again, misses }
   // A node outside the committee is waited for as well (its records, and its way into the committee,
   // are in its certificates), but only this long, so that no such node can hold a round up for more.
   const OUTSIDER_WAIT_MS = 500;
@@ -614,6 +618,10 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       // arrives re-runs this; the wait runs out after PARENT_WAIT_MS.
       // A round that has its quorum already is decided without it: no wait.
       if (_parentWaitRound !== _currentRound && _roundQuorumCount() < _getQuorum() && _waitForLateParents(parents)) return false;
+      for (const c of parents) {
+        const m = _outsiderMisses.get(c.author_node_id);
+        if (m && m.misses > 0) m.misses--;
+      }
       parentHashes = parents.map(c => c.hash);
     }
 
@@ -661,10 +669,9 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     const have = new Set(parents.map(c => c.author_node_id));
     const late = [];
     if (outsiders) {
-      if (_noOutsiderWaitUntil > r) return late;
       const committee = new Set(_getCommittee(r - 1));
       for (const [m, last] of _outsiderBatchRound) {
-        if (last === r - 1 && !have.has(m) && !committee.has(m)) late.push(m);
+        if (last === r - 1 && !have.has(m) && !committee.has(m) && !(_outsiderMisses.get(m)?.until > r)) late.push(m);
       }
       return late;
     }
@@ -708,7 +715,10 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
         const parents = _batchParents(round);
         if (!parents) return;
         const late = _lateParentAuthors(round, parents);
-        if (_lateParentAuthors(round, parents, true).length > 0) _noOutsiderWaitUntil = round + PARENT_WAIT_BACKOFF_ROUNDS;
+        for (const m of _lateParentAuthors(round, parents, true)) {
+          const misses = Math.min((_outsiderMisses.get(m)?.misses || 0) + 1, OUTSIDER_MISSES_MAX);
+          _outsiderMisses.set(m, { until: round + PARENT_WAIT_BACKOFF_ROUNDS * 2 ** (misses - 1), misses });
+        }
         for (const m of late) _noParentWaitUntil.set(m, round + PARENT_WAIT_BACKOFF_ROUNDS);
         if (_noParentWaitUntil.size > 4 * Math.max(1, _getCommittee().length)) {
           for (const [m, until] of _noParentWaitUntil) if (until <= round) _noParentWaitUntil.delete(m);
@@ -1580,7 +1590,9 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
         .then(async (bufs) => {
           const asked = new Set(wanted);
           for (const buf of bufs || []) {           // one at a time, with room for other work in between
-            await handleIncomingCertificate(buf, asked);
+            try { await handleIncomingCertificate(buf, asked); } catch (err) {
+              log.warn(`Round ${e.round}: a certificate asked of ${e.author} could not be taken: ${err.message}`);
+            }
             await new Promise((next) => setImmediate(next));
           }
         })

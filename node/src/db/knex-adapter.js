@@ -467,6 +467,12 @@ class KnexAdapter {
     this.log.info("KnexAdapter: schema ready, mirror hydrated");
   }
 
+  /** The state as a start builds it, without a write: for a check on a database a node may be using. */
+  async hydrateOnly() {
+    if (await this.knex.schema.hasTable("odd_rows")) await this._odd.load(this.knex, HYDRATED_TABLES);
+    await this._hydrate();
+  }
+
   // This release never leaves a row in both places. An earlier release does not know odd_rows: a row
   // it wrote while it ran on this database is the newer of the two.
   async _dropStaleOddRows() {
@@ -980,6 +986,7 @@ class KnexAdapter {
 
   /** Settles once every waiting record taken so far is on disk. */
   stored() {
+    if (this._bulkInstall) { this._chainBulkPass(); return Promise.all([this._ffChain, this._logChain]); }
     return this._logChain && !this._logBehind ? this._logChain : Promise.all([this._ffChain, this._logChain]);
   }
 

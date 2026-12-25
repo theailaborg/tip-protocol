@@ -45,25 +45,30 @@ async function main() {
   await require(path.join(ROOT, "shared/crypto")).initCrypto();
   const { KnexAdapter } = require(path.join(ROOT, "node/src/db/knex-adapter"));
   const { computeStateMerkleRootPerTable } = require(path.join(ROOT, "node/src/consensus/state-root"));
-  const config = require(path.join(ROOT, "node/src/config"));
-  const cfg = typeof config.load === "function" ? config.load() : (config.config || config);
+  const cfg = { dbUrl: process.env.DATABASE_URL || null, dbName: process.env.DB_NAME || null };   // the rest comes from DB_* in the adapter
 
   const expected = await _expectedRoot();
-  const adapter = new KnexAdapter(process.env.DB_DRIVER || "postgres", cfg, null);
+  const quiet = () => {};
+  const adapter = new KnexAdapter(process.env.DB_DRIVER || "postgres", cfg,
+    { info: quiet, debug: quiet, notice: quiet, warn: console.warn, error: console.error });
   // --migrate applies pending migrations first, exactly as the next boot would.
-  if (process.argv.includes("--migrate")) await adapter.knex.migrate.latest();
-  await adapter._hydrate();
+  if (process.argv.includes("--migrate")) await adapter.migrate(); else await adapter.hydrateOnly();
   const rebuilt = adapter.mirror.stateRoot();
 
-  console.log(`database : ${process.env.DB_NAME || cfg.dbName || "(DATABASE_URL)"}`);
+  console.log(`database : ${cfg.dbUrl ? "(DATABASE_URL)" : cfg.dbName || "tip_protocol"}`);
   console.log(`rebuilt  : ${rebuilt}`);
   console.log(`expected : ${expected.root}  (${expected.source})`);
   for (const t of computeStateMerkleRootPerTable(adapter.mirror)) {
     console.log(`  ${t.table.padEnd(24)} ${t.root}  rows=${t.count}`);
   }
   const ok = rebuilt === expected.root;
-  console.log(ok ? "MATCH: safe to restart" : "MISMATCH: do not restart, this node would halt at boot");
-  return ok ? 0 : 1;
+  if (ok) { console.log("MATCH: safe to restart"); return 0; }
+  const own = await adapter.knex("commits").orderBy("round", "desc").first("round", "state_merkle_root");
+  console.log(own && own.state_merkle_root === rebuilt
+    ? `The database is as its own last commit, round ${own.round}, left it. If the other node is at a later round it has moved on: start the release that ran here before and try again.`
+    : "The database does not rebuild to its own last commit either.");
+  console.log("MISMATCH: do not restart on this check");
+  return 1;
 }
 
 main().then((code) => process.exit(code)).catch((err) => {

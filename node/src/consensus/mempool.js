@@ -160,17 +160,18 @@ function createMempool(dag, options = {}) {
       return { added: false, reason: "tx_too_large" };
     }
 
+    // On disk first: a record the database does not take now is not accepted, and the client sends it again.
+    if (dag && typeof dag.saveMempoolTx === "function") {
+      try { dag.saveMempoolTx(tx); } catch (err) {
+        _counters.rejected_total++;
+        log.warn(`Mempool persist failed for ${tx.tx_id}, not accepted: ${err.message}`);
+        return { added: false, reason: "persistence_backpressure" };
+      }
+    }
     _pending.set(tx.tx_id, { tx, receivedAt: nowMs() });
     _counters.received_total++;
     // Accepted now: an earlier refusal says nothing about it any more.
     _clearRefusal(tx.tx_id);
-
-    // Persist to disk
-    if (dag && typeof dag.saveMempoolTx === "function") {
-      try { dag.saveMempoolTx(tx); } catch (err) {
-        log.warn(`Mempool persist failed for ${tx.tx_id}: ${err.message}`);
-      }
-    }
 
     // Notify listener (Narwhal wakes from idle)
     if (_onTxAdded) _onTxAdded(tx);

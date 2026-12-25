@@ -725,3 +725,20 @@ describe("mempool expiry pause (a syncing node cannot batch what it holds)", () 
     expect(mempool.stats().counters.evicted_total).toBe(2);
   });
 });
+
+describe("mempool.add: a record the database does not take is not accepted", () => {
+  test("it is refused so the client tries again, and the next try is taken", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    const save = dag.saveMempoolTx;
+    let busy = true;
+    const seen = [];
+    dag.saveMempoolTx = (tx) => { if (busy) throw new Error("This database connection is busy"); return save(tx); };
+    const mempool = createMempool(dag, {});
+    mempool.onTxAdded?.((tx) => seen.push(tx.tx_id));
+    expect(mempool.add(makeTx("A"))).toEqual({ added: false, reason: "persistence_backpressure" });
+    expect([ids(mempool.getAll()), seen, mempool.stats().counters.received_total]).toEqual([[], [], 0]);
+    busy = false;
+    expect(mempool.add(makeTx("A"))).toEqual({ added: true });
+    expect([ids(mempool.getAll()), dag.getMempoolTxs().map((t) => t.tx_id)]).toEqual([["A"], ["A"]]);
+  });
+});

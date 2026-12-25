@@ -281,6 +281,18 @@ describe.each(DATABASES)("%s", (name, make) => {
     expect(await there(waiting(4))).toBe(true);
   });
 
+  test("stored() waits for a record taken during a snapshot install, before the first vote and after it", async () => {
+    const there = async (n) => { st.saveMempoolTx(waiting(n)); await st.stored(); return (await st.knex("mempool").select("tx_id")).some((t) => t.tx_id === `t${n}`); };
+    st.beginBulkInstall();
+    expect(await there(1)).toBe(true);
+    st.endBulkInstall();
+    st.recordSeenVote(1, "n", "h1", true);
+    st.beginBulkInstall();
+    expect([await there(2), await there(3)]).toEqual([true, true]);
+    st.endBulkInstall();
+    expect(await there(4)).toBe(true);
+  });
+
   test("rows of the rounds written inside a commit are there with it, and flushState waits for both", async () => {
     st.recordSeenVote(1, "n", "h1", true);
     st.saveMempoolTx(waiting(1));
