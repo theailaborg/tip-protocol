@@ -393,10 +393,21 @@ describe("the last applied anchor and the install marker", () => {
     expect(await again.recoverInterruptedInstall()).toBe(true);
     expect(await again.resolveStaleInstallMarker()).toBe("inconsistent");
     // One that breaks off meanwhile does not make it resolvable again.
+    const seen = [], write = destDag.setConsensusMeta;
+    destDag.setConsensusMeta = (k, v, ...rest) => { if (k === SNAPSHOT_INSTALL_MARKER_KEY) seen.push(v); return write(k, v, ...rest); };
     await expect(install(fx, destDag, () => true, { truncateAfterFraction: 0.6 })).rejects.toThrow();
+    destDag.setConsensusMeta = write;
+    expect(new Set(seen)).toEqual(new Set(["in_progress:2:final"]));   // a stop at any moment leaves it
     expect(marker(destDag)).toBe("in_progress:2:final");
     await install(fx, destDag, () => true);
     expect(marker(destDag)).toBe("");
+  });
+
+  test("a failure while the anchor is stored fails the install too", async () => {
+    const fx = buildCommittedDag({ committeeSize: 2, seedTxs: 3 });
+    const destDag = initDAG({ dbPath: ":memory:" });
+    await expect(install(fx, destDag, () => { throw new Error("read failed"); })).rejects.toThrow(/could not be stored/);
+    expect(marker(destDag)).toBe("in_progress:2:final");
   });
 
   test("an attempt that ends before its first row leaves the marker of an earlier one", async () => {
