@@ -15,7 +15,8 @@
 # Licensed under TIPCL-1.0
 
 # ── Stage 1: Build ────────────────────────────────────────────────────────────
-FROM node:24-alpine AS build
+# The exact release, so a rebuild on any host gives the same node. Raise it here on purpose, both stages.
+FROM node:24.24.0-alpine AS build
 
 WORKDIR /build
 
@@ -24,17 +25,19 @@ RUN apk add --no-cache python3 make g++
 
 # Copy package files and install production dependencies
 # Install all production dependencies (root + node workspace)
-COPY package*.json ./
-COPY node/package*.json ./node/
+COPY package.json ./
+COPY node/package.json ./node/
+# The exact version and hash of every library: scripts/update-image-lock.sh writes it.
+COPY node/image-lock.json ./package-lock.json
 # Vendored local dependency: node/package.json references tip-content-fingerprint
 # as file:vendor/...tgz, so the tarball must be in the context before install.
 # npm extracts it into node_modules (a real dir), so only the build stage needs it.
 COPY node/vendor/ ./node/vendor/
-RUN npm install --omit=dev && \
+RUN npm ci --omit=dev && \
     rm -rf node_modules/wasmcurves/test node_modules/wasmcurves/benchmarks
 
 # ── Stage 2: Runtime ──────────────────────────────────────────────────────────
-FROM node:24-alpine AS runtime
+FROM node:24.24.0-alpine AS runtime
 
 # Build identity. Passed by the release workflow; a local build falls back to the
 # node package version, so /health never claims a release it is not.

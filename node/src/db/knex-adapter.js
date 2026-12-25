@@ -99,15 +99,18 @@ const LOG_ROWS_MAX = 200;   // rows in one statement: a parameter for each value
 const LOG_BYTES_MAX = 4 * 1024 * 1024;   // and their size: a certificate can hold megabytes
 const _rowBytes = (row) => Object.values(row).reduce((n, v) => n + (typeof v === "string" ? Buffer.byteLength(v) : 8), 0);
 
-// Every table read into memory at boot (see _hydrate).
-const HYDRATED_TABLES = [
-  "transactions", "identities", "content", "scores", "prescan_jobs",
-  "upload_sessions", "dedup_registry", "revocations", "verification_providers", "nodes",
-  "entity_keys", "certificates", "owner_heads", "commits", "votes_seen",
-  "mempool", "tx_rejections", "dispute_details", "domain_bindings", "platform_links",
-  "org_members", "pending_domain_claims", "consensus_meta", "committee_history", "interests_registry",
-  "protocol_params", "rotation_participation", "prescan_reviews",
-];
+// Every table read into memory at boot (see _hydrate), with its primary key.
+const PRIMARY_KEYS = {
+  transactions: ["tx_id"], identities: ["tip_id"], content: ["tip_ctid"], scores: ["tip_id"], prescan_jobs: ["job_id"],
+  upload_sessions: ["session_id"], dedup_registry: ["dedup_hash"], revocations: ["tip_id"], verification_providers: ["vp_id"],
+  nodes: ["node_id"], entity_keys: ["entity_type", "entity_id", "valid_from_ts"], certificates: ["hash"], owner_heads: ["entity_key"],
+  commits: ["round"], votes_seen: ["round", "author"], mempool: ["tx_id"], tx_rejections: ["tx_id"], dispute_details: ["evidence_hash"],
+  domain_bindings: ["domain"], platform_links: ["id"], org_members: ["invite_tx_id"], pending_domain_claims: ["domain"],
+  consensus_meta: ["key"], committee_history: ["rotation_number"], interests_registry: ["slug"],
+  protocol_params: ["param_key", "effective_from_height"], rotation_participation: ["node_id", "rotation_number", "bucket"],
+  prescan_reviews: ["review_id"],
+};
+const HYDRATED_TABLES = Object.keys(PRIMARY_KEYS);
 
 function _isBigintColumn(key) {
   return BIGINT_COLUMN_PATTERN.test(key) || BIGINT_COLUMN_NAMES.has(key);
@@ -459,8 +462,25 @@ class KnexAdapter {
   async migrate() {
     await this.knex.migrate.latest();
     await this._odd.load(this.knex, HYDRATED_TABLES);
+    await this._dropStaleOddRows();
     await this._hydrate();
     this.log.info("KnexAdapter: schema ready, mirror hydrated");
+  }
+
+  // This release never leaves a row in both places. An earlier release does not know odd_rows: a row
+  // it wrote while it ran on this database is the newer of the two.
+  async _dropStaleOddRows() {
+    for (const [table, pks] of Object.entries(PRIMARY_KEYS)) {
+      for (const row of this._odd.all(table)) {
+        const pk = Object.fromEntries(pks.map((c) => [c, row[c]]));
+        if (this._odd.misfit(table, pk)) continue;   // no row of the table can have this key
+        const key = OddRows.key(pks, row);
+        const held = await this.knex(table).where(pk).first();
+        if (!held || OddRows.key(pks, held) !== key) continue;
+        await this._odd.remove(this.knex, table, key);
+        this.log.warn(`KnexAdapter: a ${table} row was in its table and in odd_rows, the one in the table stays`);
+      }
+    }
   }
 
   async _allRows(table) {
@@ -2648,4 +2668,4 @@ class KnexAdapter {
   }
 }
 
-module.exports = { KnexAdapter };
+module.exports = { KnexAdapter, PRIMARY_KEYS };

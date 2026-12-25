@@ -22,13 +22,8 @@ function resolveDriver(config) {
 function createStore(config, log) {
   const driver = resolveDriver(config);
   if (!KNEX_DRIVERS.has(driver)) return null;
-  try {
-    const { KnexAdapter } = require("./knex-adapter");
-    return new KnexAdapter(driver, config, log);
-  } catch (err) {
-    if (log) log.warn(`createStore: KnexAdapter unavailable (${err.message}) — SQLite/memory fallback`);
-    return null;
-  }
+  const { KnexAdapter } = require("./knex-adapter");
+  return new KnexAdapter(driver, config, log);
 }
 
 module.exports = { createStore, resolveDriver };

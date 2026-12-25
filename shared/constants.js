@@ -1399,7 +1399,7 @@ const BACKFILL_SLOW_MS = 30000;
 // committee, and numbers anchors by wave. A round, not a time: rounds are
 // carried in certificates, so every node crosses it at the same point. Set at
 // release to a round reached after every node runs the release; never means off.
-const DETERMINISTIC_COMMIT_ACTIVATION_ROUND = 32365237;   // mainnet: never before 2026-12-31 00:00 UTC, about 2027-01-01 08:30 UTC
+const DETERMINISTIC_COMMIT_ACTIVATION_ROUND = 37000001;   // mainnet: about 2027-01-24
 // From the same round an acker signs a batch only if the batch's time is at most this far
 // ahead of its own clock. No lower bound: a resent or late batch keeps its time, and anchor
 // time never moves back.

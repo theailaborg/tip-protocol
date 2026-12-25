@@ -5904,7 +5904,9 @@ function initDAG(config) {
 
 // ─── Async entry point (Knex / SQLite / MemoryStore) ─────────────────────────
 // Used by node/src/index.js. Awaits KnexAdapter.migrate() for server-side DBs;
-// falls back to initDAG() for SQLite and memory paths (resolves synchronously).
+// SQLite and memory paths go through initDAG(). A node whose database cannot be
+// opened stops here and is started again by its supervisor: on an empty store it
+// would take part in consensus without its own votes and history.
 async function initDAGAsync(config) {
   const { createStore } = require("./db/index");
   const store = createStore(config, log);
@@ -5914,7 +5916,11 @@ async function initDAGAsync(config) {
     if (dbPath && Database) {
       await _runSqliteMigrations(dbPath);
     }
-    return initDAG(config);
+    const dag = initDAG(config);
+    if (config.dbPath && !config.dbPath.startsWith(":memory") && !(dag._store instanceof SQLiteStore)) {
+      throw new Error(`The SQLite database ${config.dbPath} could not be opened`);
+    }
+    return dag;
   }
 
   // Retry up to 5 times so the node tolerates the DB container starting after
@@ -5936,9 +5942,8 @@ async function initDAGAsync(config) {
     }
   }
 
-  log.warn(`Knex init failed after ${MAX_ATTEMPTS} attempts (${lastErr.message}) — falling back to SQLite/memory`);
   try { store.close(); } catch { /* ignore */ }
-  return initDAG(config);
+  throw new Error(`The database could not be opened in ${MAX_ATTEMPTS} attempts: ${lastErr.message}`);
 }
 
 // ─── Write genesis block and founding VP into a fresh store ──────────────────

@@ -9,7 +9,7 @@ const fs = require("fs");
 const os = require("os");
 const { randomBytes } = require("crypto");
 const { initCrypto } = require("../../../shared/crypto");
-const { KnexAdapter } = require("../../src/db/knex-adapter");
+const { KnexAdapter, PRIMARY_KEYS } = require("../../src/db/knex-adapter");
 const { loadTypes } = require("../../src/network/proto");
 const { log } = require("../../src/logger");
 
@@ -209,6 +209,42 @@ describe.each(DATABASES)("%s", (_name, database) => {
     const s = await open();
     await s.knex("verification_providers").insert({ vp_id: "tip://vp/raw", name: "\u0001json:\"x\"", jurisdiction: "US", jurisdiction_tier: "green", status: "active", registered_at: T });
     expect((await open()).getVP("tip://vp/raw").name).toBe("\u0001json:\"x\"");
+  });
+
+  test("the primary key of every table read at a start is the one the database has", async () => {
+    const s = await open();
+    const { rows } = _name === "Postgres"
+      ? await s.knex.raw("SELECT c.relname AS t, a.attname AS c FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey) WHERE i.indisprimary AND c.relnamespace = current_schema()::regnamespace")
+      : { rows: await s.knex.raw("SELECT m.name AS t, p.name AS c FROM sqlite_master m, pragma_table_info(m.name) p WHERE m.type = 'table' AND p.pk > 0") };
+    const has = {};
+    for (const r of rows) (has[r.t] = has[r.t] || []).push(r.c);
+    for (const [table, pks] of Object.entries(PRIMARY_KEYS)) expect([table, [...pks].sort()]).toEqual([table, (has[table] || []).sort()]);
+  });
+
+  test("a row an earlier release wrote to its table wins over the one in odd_rows at the next start", async () => {
+    const s = await open();
+    for (const [save, rec, , v] of oddRecords()) if (v === TEXTS[1]) s[save](rec);
+    await s.flush();
+    const odd = await s.knex("odd_rows").select("*");
+    // The earlier release knows only the tables: it writes some of these rows again, with plain texts.
+    let taken = 0;
+    const seen = new Set();
+    for (const { table_name: table, row_json } of odd) {
+      const row = JSON.parse(row_json);
+      const pk = Object.fromEntries(PRIMARY_KEYS[table].map((c) => [c, row[c]]));
+      if (seen.has(table) || s._odd.misfit(table, pk)) continue;
+      seen.add(table);
+      for (const [c, x] of Object.entries(row)) if (typeof x === "string" && s._odd.misfit(table, { [c]: x })) row[c] = "newer";
+      await s.knex(table).insert(row);
+      taken++;
+    }
+    expect(taken).toBeGreaterThan(3);
+    expect(await s._parityMismatches(s._paritySnapshot())).not.toEqual([]);
+    const again = await open();
+    expect((await again.knex("odd_rows").select("*")).length).toBe(odd.length - taken);
+    expect(await again._parityMismatches(again._paritySnapshot())).toEqual([]);
+    expect(canon(again).filter((r) => r.includes('"newer"')).length).toBeGreaterThan(2);
+    await settled(again);
   });
 
   test("a row that fits again is an ordinary row from then on", async () => {

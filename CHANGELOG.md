@@ -11,6 +11,13 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+**Node 2.11.0: the commit rule starts at round 37,000,001, with the changes below** (every committee member must run this release before that round)
+
+- `DETERMINISTIC_COMMIT_ACTIVATION_ROUND` is 37,000,001, the round the running nodes already have in `.env`. That line can stay.
+- A node whose database cannot be opened at a start stops, and its supervisor starts it again. Before, it went on with an empty store in memory.
+- A row found both in its table and in `odd_rows` at a start was written by an earlier release in between: the one in the table stays.
+- The node image installs the exact library versions of `node/image-lock.json` on Node.js 24.24.0, so every host builds the same node. `scripts/update-image-lock.sh` renews the file.
+
 **Deterministic commit: a node whose commit waited for a certificate at or below its last committed round asks for it** (no rule, message or activation change)
 
 - After a short outage a node could be missing one certificate of the round it committed last. Every later certificate names it, the decision waits for it, and the catch-up asks only from the round after. The rounds went on and the commit stood still, with no alarm and nothing to fetch it. In simulation about 1 outage in 70 ended so.
