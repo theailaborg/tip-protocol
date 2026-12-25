@@ -37,7 +37,7 @@ _pc.consensus.batch_wait_ms = 5;
 PC.init(_pc);
 
 const H = require(path.join(__dirname, "..", "helpers", "partial-mesh-harness"));
-const { createTopologyNet, makeNode, waitFor, generateMLDSAKeypair, shake256, computeTxId } = H;
+const { createTopologyNet, makeNode, waitFor, expectOneOrder, generateMLDSAKeypair, shake256, computeTxId } = H;
 beforeAll(async () => { await H.init(); });
 const T0 = 1767225600000;
 
@@ -45,11 +45,11 @@ const T0 = 1767225600000;
 // i (home on another subnet, linked only to the cloud nodes).
 const NAMES = ["a", "b", "c", "r", "s", "i"];
 const id = (n) => `tip://node/${n}`;
-function boot({ links, rule, committee = ["a", "b", "c", "r", "s"] }) {
+function boot({ links, rule, committee = ["a", "b", "c", "r", "s"], firstCommitRound = 0 }) {
   const net = createTopologyNet({ links: links.map(([x, y]) => [id(x), id(y)]), rule: typeof rule === "function" ? (nid) => rule(nid.split("/").pop()) : rule });
   const all = NAMES.map((n) => ({ nodeId: id(n), ...generateMLDSAKeypair() }));
   const committeeIds = committee.map(id);
-  const nodes = Object.fromEntries(all.map((m) => [m.nodeId.split("/").pop(), makeNode(m.nodeId, m, all, committeeIds, net)]));
+  const nodes = Object.fromEntries(all.map((m) => [m.nodeId.split("/").pop(), makeNode(m.nodeId, m, all, committeeIds, net, { firstCommitRound })]));
   Object.values(nodes).forEach((n) => n.narwhal.start());
   return { net, nodes };
 }
@@ -90,9 +90,21 @@ describe("partial mesh, production topology", () => {
       const set = new Set(submitted);
       await waitFor(() => Object.values(nodes).every((n) => new Set(n.orderedTxIds.filter((t) => set.has(t))).size === K), { timeoutMs: 45000 });
       expect(nodes.i.sealed()).toBeGreaterThan(0);
-      const seqs = Object.values(nodes).map((n) => n.orderedTxIds.filter((t) => set.has(t)));
-      for (const s of seqs) { expect(s.length).toBe(K); expect(new Set(s).size).toBe(K); expect(s).toEqual(seqs[0]); }
+      expectOneOrder(nodes, submitted);
       expect(net.stats.relayed.consensus).toBeGreaterThan(0); // acks between i and r/s took the relay path
+    } finally { stopAll(nodes); }
+  }, 70000);
+});
+
+describe("a slow machine", () => {
+  test("the first commit comes after more than 30 rounds: the records are sent again, and there is still one order", async () => {
+    const { nodes } = boot({ links: PROD_LINKS, rule: "neighbor", firstCommitRound: 36 });
+    try {
+      const K = 10; const submitted = [];
+      for (let k = 0; k < K; k++) submitted.push(submitTx(k % 2 ? nodes.i : nodes.r, 9000 + k));
+      const set = new Set(submitted);
+      await waitFor(() => Object.values(nodes).every((n) => new Set(n.orderedTxIds.filter((t) => set.has(t))).size === K), { timeoutMs: 45000 });
+      expect(expectOneOrder(nodes, submitted)).toBeGreaterThan(0);   // they really were sent again
     } finally { stopAll(nodes); }
   }, 70000);
 });
@@ -129,8 +141,7 @@ describe("random partial meshes (seeded)", () => {
         const set = new Set(submitted);
         await waitFor(() => Object.values(nodes).every((n) => new Set(n.orderedTxIds.filter((t) => set.has(t))).size === K), { timeoutMs: 50000 });
         for (const n of ["a", "b", "c", "r", "s"]) expect(nodes[n].sealed()).toBeGreaterThan(0);
-        const seqs = Object.values(nodes).map((n) => n.orderedTxIds.filter((t) => set.has(t)));
-        for (const s of seqs) expect(s).toEqual(seqs[0]);
+        expectOneOrder(nodes, submitted);
       } finally { stopAll(nodes); }
     }, 70000);
   }
@@ -144,8 +155,7 @@ describe("mixed versions during rollout", () => {
       for (let k = 0; k < K; k++) submitted.push(submitTx(nodes.a, 5000 + k));
       const set = new Set(submitted);
       await waitFor(() => Object.values(nodes).every((n) => new Set(n.orderedTxIds.filter((t) => set.has(t))).size === K), { timeoutMs: 45000 });
-      const seqs = Object.values(nodes).map((n) => n.orderedTxIds.filter((t) => set.has(t)));
-      for (const s of seqs) expect(s).toEqual(seqs[0]);
+      expectOneOrder(nodes, submitted);
       expect(nodes.i.sealed()).toBe(0); // r and s still drop i's forwarded batches
     } finally { stopAll(nodes); }
   }, 60000);
