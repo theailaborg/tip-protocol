@@ -66,6 +66,23 @@ function createMempool(dag, options = {}) {
   /** @type {Map<string, number>} */
   const _tombstones = new Map();
 
+  // Refusals of records accepted since that the database could not take away yet: id to the time of the refusal.
+  /** @type {Map<string, number>} */
+  const _oldRefusals = new Map();
+
+  function _clearRefusal(txId, at = null) {
+    if (!dag || typeof dag.deleteTxRejection !== "function") return;
+    let row = null;
+    try {
+      row = dag.getTxRejection(txId);
+      if (row && (at === null || row.rejected_at_ms === at)) dag.deleteTxRejection(txId);
+      _oldRefusals.delete(txId);
+    } catch (err) {
+      if (row) _oldRefusals.set(txId, row.rejected_at_ms);
+      log.warn(`Rejection cleanup failed for ${txId}, tried again with the next batch: ${err.message}`);
+    }
+  }
+
   /** @type {Function|null} Callback when a tx is added (used by Narwhal to wake from idle) */
   let _onTxAdded = null;
 
@@ -146,9 +163,7 @@ function createMempool(dag, options = {}) {
     _pending.set(tx.tx_id, { tx, receivedAt: nowMs() });
     _counters.received_total++;
     // Accepted now: an earlier refusal says nothing about it any more.
-    if (dag && typeof dag.deleteTxRejection === "function") {
-      try { dag.deleteTxRejection(tx.tx_id); } catch (err) { log.warn(`Rejection cleanup failed for ${tx.tx_id}: ${err.message}`); }
-    }
+    _clearRefusal(tx.tx_id);
 
     // Persist to disk
     if (dag && typeof dag.saveMempoolTx === "function") {
@@ -203,6 +218,7 @@ function createMempool(dag, options = {}) {
   const _batchByteBudget = () => Math.min(Math.floor(CONSENSUS.CERTIFICATE_MAX_BYTES * 0.85), BATCH_BYTES_MAX - 100_000);
 
   function drain(limit = CONSENSUS.MAX_TXS_PER_CERTIFICATE, store = null, problemOf = recordShapeProblem) {
+    for (const [id, at] of [..._oldRefusals]) _clearRefusal(id, at);
     _evictStale();
 
     const byteBudget = _batchByteBudget();

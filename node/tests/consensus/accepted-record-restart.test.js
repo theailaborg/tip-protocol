@@ -377,6 +377,24 @@ describe.each(STORES)("the same from the deterministic-commit activation (%s)", 
     expect(again.parent_hashes).toHaveLength(2);
   }, 20000);
 
+  test.each([["before", -1000, true], ["after", 1000, false]])("a refusal noted %s the batch or certificate was made: back is %s", async (_l, by, back) => {
+    process.env[ENV] = "1";
+    const boot = await node(makeStore);
+    const { n, tx, batch } = await batched(boot, 41);
+    const sealed = record(42);
+    const own = createBatch(999, SELF, [sealed], kp[SELF].privateKey, []);
+    const c = createCertificate(999, SELF, own, [B, C].map((id) => createBatchAck(own.hash, id, nowMs(), kp[id].privateKey)), [], kp[SELF].privateKey);
+    n.dag.saveCertificate(c);
+    const refuse = (t, at) => n.dag.saveTxRejection({ tx_id: t.tx_id, tx_type: t.tx_type, reason: "revalidation_failed", rejected_at_ms: at, dropper_node_id: SELF, tx_data: t });
+    refuse(tx, batch.created_at + by); refuse(sealed, c.timestamp + by);
+    await n.down();
+    const b = await boot();
+    b.narwhal.start();
+    const got = [b.mempool.has(tx.tx_id), b.narwhal.stats().sealedAwaitingCommit, !b.dag.getTxRejection(tx.tx_id), !b.dag.getTxRejection(sealed.tx_id)];
+    await b.down();
+    expect(got).toEqual([back, back ? 1 : 0, back, back]);
+  }, 20000);
+
   test("batch attempts for a later round do not read the stored batch back each time", async () => {
     process.env[ENV] = "1";
     const boot = await node(makeStore);

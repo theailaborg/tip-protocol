@@ -805,6 +805,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     if (!kept || !Array.isArray(kept.txs)) return;
     const own = typeof dag.getCertificateByAuthorRound === "function" ? dag.getCertificateByAuthorRound(nodeId, kept.round) : null;
     const sealed = new Set(((own && own.batch && own.batch.txs) || []).map(t => t.tx_id));
+    _clearOldRefusals(kept.txs, kept.created_at);
     const open = kept.txs.filter(t => t && t.tx_id && !sealed.has(t.tx_id) && !_txSettled(t.tx_id));
     const restored = _requeueTxs(open);
     _metrics.own_batch_txs_restored += restored;
@@ -2034,6 +2035,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
         const cert = dag.getCertificateByAuthorRound(nodeId, r);
         if (!cert || _sealedAwaiting.has(cert.hash)) continue;
         const txs = ((cert.batch && cert.batch.txs) || []).filter(t => !t || !held.has(t.tx_id));
+        if (parentsBoundAt(cert.round)) _clearOldRefusals(txs, cert.timestamp);
         if (txs.some(t => t && t.tx_id && !_txSettled(t.tx_id))) {
           _sealedAwaiting.set(cert.hash, { round: cert.round, txs });
           found++;
@@ -2058,6 +2060,18 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   }
 
   /**
+   * At start. A record is accepted again after a refusal, and signed into a batch at madeAt: that refusal is
+   * not about it. Its row may still be there when the node stopped before the database took it away.
+   */
+  function _clearOldRefusals(txs, madeAt) {
+    if (!Number.isSafeInteger(madeAt) || typeof dag.deleteTxRejection !== "function") return;
+    for (const t of txs) {
+      const row = t && t.tx_id ? dag.getTxRejection(t.tx_id) : null;
+      if (row && row.rejected_at_ms < madeAt) _attempt("take away an old refusal", () => dag.deleteTxRejection(t.tx_id));
+    }
+  }
+
+  /**
    * Run on every round advance. A certificate is looked at once, when it is
    * _requeueAfterRounds() old (nothing is read before that, so this costs one
    * pass per tx-bearing certificate, never per round). Settled txs are
@@ -2075,7 +2089,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     const after = _requeueAfterRounds();
     let allowed = null;
     const halves = [];
-    for (const [hash, entry] of _sealedAwaiting) {
+    // The newest first: what goes back goes to the front, so the oldest comes out ahead.
+    for (const [hash, entry] of [..._sealedAwaiting].sort((a, b) => b[1].round - a[1].round)) {
       // At once, and not after the rounds below: a stored record counts as waiting wherever that is asked.
       if (entry.peer && entry.txs.every((t) => _txSettled(t.tx_id))) {
         _sealedAwaiting.delete(hash);
@@ -2120,6 +2135,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       }
       // All past their quick tries and nobody has them: one may be why. Half goes back now, the rest one round after
       // the certificate of that half is looked at: together they would share one again, and none would end up alone.
+      // A record can so commit before one that was ahead of it here. Otherwise neither ever would.
       if (!entry.reachChecked && !entry.heldAt && open.length > 1 && open.every((t) => _unreachableRequeues.get(t.tx_id) > UNREACHABLE_REQUEUE_MAX_ATTEMPTS)) {
         const wait = new Set(open.splice(Math.ceil(open.length / 2)));
         halves.push([hash, { ...entry, txs: [...wait], heldAt: _currentRound + 1 }]);

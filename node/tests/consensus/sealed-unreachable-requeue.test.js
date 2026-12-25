@@ -347,6 +347,22 @@ describe("records that share a certificate nobody gets, all past their quick tri
     narwhal.stop();
   });
 
+  test("so do those of two certificates looked at together, the older one's first", () => {
+    process.env[ENV] = "1";
+    const { mempool, narwhal, byRound } = setup();
+    const txs = [1, 2, 3, 4].map((i) => makeTx(`two-${i}`)), ids = txs.map((t) => t.tx_id);
+    narwhal._noteOwnCertSealed({ ...byRound[3][C], batch: { txs: txs.slice(0, 2) } });
+    narwhal._noteOwnCertSealed({ hash: shake256("two"), round: 5, batch: { txs: txs.slice(2) } });
+    narwhal._checkSealedAwaiting();                 // nobody reaches either
+    expect(mempool.drain(10).map((t) => t.tx_id)).toEqual(ids);
+    narwhal.exitSyncMode(48);
+    narwhal._noteOwnCertSealed({ hash: shake256("two-a"), round: 9, batch: { txs: txs.slice(0, 2) } });
+    narwhal._noteOwnCertSealed({ hash: shake256("two-b"), round: 10, batch: { txs: txs.slice(2) } });
+    narwhal._checkSealedAwaiting();                 // 30 rounds without a commit
+    expect(mempool.drain(10).map((t) => t.tx_id)).toEqual(ids);
+    narwhal.stop();
+  });
+
   test("half goes back, and the rest 30 rounds later: one that is why nobody gets it ends up alone", () => {
     process.env[ENV] = "1";
     const { mempool, narwhal } = setup();
@@ -405,6 +421,29 @@ describe("a record waiting here that a peer's certificate holds (from the bindin
     fx.narwhal._checkSealedAwaiting();
     expect(waits(fx, tx)).toEqual([true, true]);
     fx.narwhal.stop();
+  });
+
+  test("those past their quick tries are on disk while their half waits, and leave it once committed", async () => {
+    const fx = setup();
+    const { dag, mempool, narwhal } = fx;
+    const txs = [1, 2, 3, 4].map((i) => makeTx(`peer-half-${i}`)), ids = txs.map((t) => t.tx_id);
+    const onDisk = () => ids.map((id) => !!dag.getMempoolTx(id));
+    for (let i = 0; i < 65; i++) {
+      narwhal._noteOwnCertSealed({ hash: shake256(`peer-half-${i}`), round: 3, batch: { txs } });
+      narwhal._checkSealedAwaiting();
+      mempool.remove(ids);
+    }
+    for (const r of [48, 90]) { narwhal.exitSyncMode(r); narwhal._checkSealedAwaiting(); mempool.remove(ids); }
+    expect(narwhal.stats().sealedAwaitingCommit).toBe(0);
+    for (const t of txs) mempool.add(t);
+    await fx.fromD(txs);
+    narwhal._checkSealedAwaiting();
+    expect(ids.map((id) => mempool.has(id))).toEqual([true, true, false, false]);
+    expect(onDisk()).toEqual([true, true, true, true]);
+    for (const t of txs.slice(2)) dag.addTx(t);
+    narwhal._checkSealedAwaiting();
+    expect(onDisk()).toEqual([true, true, false, false]);
+    narwhal.stop();
   });
 
   test("leaves the disk once it is committed, and only then", async () => {
