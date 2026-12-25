@@ -46,6 +46,10 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+**Node 2.10.1** (no consensus change, no migration, no activation date; nodes can be upgraded one at a time beside 2.10.0)
+
+- The next three entries. Before going back to 2.10.0, and before moving forward again after that, check that `odd_rows` is empty.
+
 **Mempool: every record is measured before it goes in a batch** (node-local; no consensus change)
 
 - A record that goes back to the mempool is measured like a new one, and one on disk from before is measured when a batch is made. One larger than a batch may be leaves the mempool with the reason `record_shape_invalid`.
