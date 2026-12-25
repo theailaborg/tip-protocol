@@ -191,7 +191,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     const old = { wave: _detMeta("det_last_applied_wave"), anchor: _detMeta("det_last_applied_anchor"), ts: _detMeta("det_last_anchor_ts") };
     let one = null;
     try { one = JSON.parse(_detMeta(DET_CURSOR_META_KEY) || "null"); } catch { one = null; }
-    return one && Number.isSafeInteger(one.wave) && (old.wave === String(one.wave) || old.wave === one.old) ? one : old;
+    return one && (one.wave === "" || Number.isSafeInteger(one.wave)) && (old.wave === String(one.wave) || old.wave === one.old) ? one : old;
   }
   function _newDetDecider() {
     const W = activationWave();
@@ -383,8 +383,9 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     return typeof dag.runInTransaction === "function" ? dag.runInTransaction(fn) : fn();
   }
 
+  /** True once it is stored (the separate keys may still be owed: _detCursor() reads past them). */
   function _saveDetCursor(wave, anchor, ts = _lastAnchorTimestamp) {
-    if (!dag.setConsensusMeta) return;
+    if (!dag.setConsensusMeta) return true;
     _detCursorOwed = { wave, anchor, ts };
     try {
       // First, so the separate keys are never ahead of it.
@@ -395,6 +396,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       dag.setConsensusMeta("det_last_anchor_ts", ts);
       dag.setConsensusMeta(DET_CURSOR_META_KEY, JSON.stringify({ wave, anchor, ts }));   // all agree: `old` is over
     } catch (err) { log.warn(`Deterministic commit: cursor write failed: ${err.message}`); }
+    return !_detCursorOwed;
   }
 
   function _resetDet() {
@@ -1825,9 +1827,11 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     /**
      * Snapshot install: the commit frontier and anchor count become the snapshot's exactly. Anchors
      * committed past it (during the install, or on the state it replaces) commit again, or their
-     * txs, pruned with the stale history, never apply.
+     * txs, pruned with the stale history, never apply. False when the store refused a part of it: a
+     * restart would go on from the anchor before the install, on the state after it.
      */
     alignToSnapshot(boundaryRound, consensusIndex, lastAnchorTs = 0) {
+      let stored = true;
       _resetShadow();
       if (Number.isFinite(activationWave())) {
         const w = waveOfRound(Math.max(1, Number(boundaryRound) || 0) - 1);
@@ -1846,23 +1850,23 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
               anchor && Number.isInteger(anchor.timestamp) ? anchor.timestamp : 0,
               Number.isSafeInteger(lastAnchorTs) ? lastAnchorTs : 0,
             );
-            _saveDetCursor(w, anchor ? anchor.hash : "", ts > 0 ? ts : _detCursor().ts);
+            stored = _saveDetCursor(w, anchor ? anchor.hash : "", ts > 0 ? ts : _detCursor().ts);
             // The old rule's last anchor predates the snapshot: a restart must never resume from it.
             dag.setConsensusMeta("det_prev_anchor", "");
             dag.setConsensusMeta("det_prev_anchor_round", "");
             dag.setConsensusMeta("det_prev_anchor_ts", "");
-          } catch { /* best effort */ }
+          } catch (err) { stored = false; log.warn(`alignToSnapshot: the snapshot's anchor could not be stored: ${err.message}`); }
         } else if (dag.setConsensusMeta) {
           // Before the rule a restart resumes from the snapshot's anchor (none stored: the full ordered
           // set), never from this node's last anchor before the snapshot. The rule has applied nothing in the
           // snapshot's history, so what it applied here before counts no more.
-          if (_detCursor().wave) _saveDetCursor("", "", "");
           try {
+            if (_detCursorOwed || _detCursor().wave) stored = _saveDetCursor("", "", "");
             const anchor = _anchorAt(boundaryRound);
             dag.setConsensusMeta("det_prev_anchor", anchor ? anchor.hash : "");
             dag.setConsensusMeta("det_prev_anchor_round", anchor ? boundaryRound : "");
             dag.setConsensusMeta("det_prev_anchor_ts", anchor && Number.isInteger(anchor.timestamp) ? anchor.timestamp : "");
-          } catch { /* best effort */ }
+          } catch (err) { stored = false; log.warn(`alignToSnapshot: the snapshot's anchor could not be stored: ${err.message}`); }
         }
         _resetDet();
       }
@@ -1888,9 +1892,10 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
         _consensusIndex = consensusIndex;
         if (dag.setConsensusMeta) {
           try { dag.setConsensusMeta("last_consensus_index", _consensusIndex); }
-          catch (err) { log.warn(`alignToSnapshot: consensus_meta write failed: ${err.message}`); }
+          catch (err) { stored = false; log.warn(`alignToSnapshot: consensus_meta write failed: ${err.message}`); }
         }
       }
+      return stored;
     },
 
     /** Stats for monitoring */

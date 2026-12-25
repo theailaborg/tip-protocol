@@ -114,6 +114,10 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
     certs_rejected: 0,
   };
 
+  // At the end of the marker from the install's first deletion on: from there this node's last applied anchor
+  // may no longer fit its state, though the state's root is right, so only a whole install ends it.
+  const FINAL = ":final";
+
   // ── Install-once guard ───────────────────────────────────────────────────
   // When a node resumes after a long pause it reconnects to all peers
   // simultaneously. Each reconnection triggers onPeerAuthorized → peer-sync
@@ -229,6 +233,10 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
     if (!marker || !String(marker).startsWith("in_progress")) { _releaseHeldOrdering(); return "none"; }
     const latest = typeof dag.getLatestCommit === "function" ? dag.getLatestCommit() : null;
     if (!latest || !latest.state_merkle_root) return "no_commit";
+    if (String(marker).endsWith(FINAL)) {
+      log.warn("Snapshot: stale marker NOT resolvable , the install stopped while it replaced this node's own rows (resync required)");
+      return "inconsistent";
+    }
     const selfRoot = computeStateMerkleRoot(dag);
     if (selfRoot !== latest.state_merkle_root) {
       log.warn(
@@ -733,6 +741,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
     const pausesOrdering = !!bullshark && typeof bullshark.pauseOrdering === "function";
     if (pausesOrdering) bullshark.pauseOrdering();
     let markerArmed = false;   // in_progress written for this attempt
+    let markerBefore = "";     // what an earlier attempt or a stop left there
     let anyRowLanded = false;  // at least one batch reached the DB
     let bulkBegun = false;
     let installedOk = false;
@@ -854,7 +863,8 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
             _installProgress = { phase: "syncing", installed: 0, total: snapTotalRows, bytes: totalBytes, percent: 0 };
             // First: refused, no install has begun. narwhal clears it once this node's removed records are held.
             dag.setConsensusMeta(REPLAY_DUE_META_KEY, "1");
-            dag.setConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY, `in_progress:${Number(header.round)}`);
+            markerBefore = String((typeof dag.getConsensusMeta === "function" && dag.getConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY)) || "");
+            dag.setConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY, `in_progress:${Number(header.round)}${markerBefore.endsWith(FINAL) ? FINAL : ""}`);
             await dag.flushState();
             markerArmed = true;
             _snapServing = true;
@@ -1172,6 +1182,8 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
       // Delete local rows the peer didn't stream: the old wipe's deletion
       // exactness without its destructive window. Runs ONLY after attestation,
       // else an unattested stream could destroy honest auth material.
+      dag.setConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY, `in_progress:${snapshotRound}${FINAL}`);
+      await dag.flushState();
       const prunedRows = dag.pruneCanonicalStateExcept(streamedPks);
       if (prunedRows.length > 0) {
         await dag.flushState();
@@ -1224,6 +1236,21 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
       // trusted checkpoint , before this, a crash stays in syncing and resyncs.
       dag.runInTransaction(() => { _installHeaderCommitRow(header); });
       await dag.flushState();
+      // Bullshark moves to the snapshot before the marker is cleared: a stop in between must never leave
+      // this state with the anchor from before the install, or the anchors between are applied to it again.
+      // Nothing is ordered meanwhile, and it is done before any AE tick can re-detect a deferred commit or
+      // BFT-time violation.
+      resetTakeovers(dag);
+      resetRegisteredAgain(dag);
+      if (typeof onSnapshotInstalled === "function") {
+        let stored = true;
+        try {
+          stored = onSnapshotInstalled(Math.max(peerCommittedRound, snapshotRound), Math.max(peerConsensusIndex, snapshotConsensusIndex), peerLastAnchorTs);
+        } catch (err) {
+          log.error(`Snapshot: onSnapshotInstalled callback failed: ${err.message} — node may experience BFT-time violations or stale pending commits until restart`);
+        }
+        if (stored === false) throw new Error("the snapshot's anchor could not be stored");
+      }
       dag.setConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY, "");
       await dag.flushState();
       _snapServing = false;
@@ -1252,19 +1279,6 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
       // 2f+1 of authorized peers and the cert tail reaches peerCommittedRound.
       if (narwhal && typeof narwhal.markSnapshotInstalled === "function") {
         narwhal.markSnapshotInstalled(snapshotRound, peerCommittedRound);
-      }
-
-      // Notify bullshark synchronously, immediately after narwhal state transition,
-      // so cancelPendingCommit + resetBftTimeFloor fire before any AE tick can
-      // re-detect a deferred commit or BFT-time violation.
-      resetTakeovers(dag);
-      resetRegisteredAgain(dag);
-      if (typeof onSnapshotInstalled === "function") {
-        try {
-          onSnapshotInstalled(Math.max(peerCommittedRound, snapshotRound), Math.max(peerConsensusIndex, snapshotConsensusIndex), peerLastAnchorTs);
-        } catch (err) {
-          log.error(`Snapshot: onSnapshotInstalled callback failed: ${err.message} — node may experience BFT-time violations or stale pending commits until restart`);
-        }
       }
 
       installedOk = true;
@@ -1313,9 +1327,10 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
       if (owns()) {
         if (markerArmed && !anyRowLanded) {
           try {
-            dag.setConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY, "");
+            // One that was there before stands for rows an earlier attempt left.
+            dag.setConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY, markerBefore);
             if (typeof dag.flushState === "function") await dag.flushState();
-            log.warn(`Snapshot: aborted from ${peerId.slice(0, 12)} before any row landed, install marker cleared`);
+            log.warn(`Snapshot: aborted from ${peerId.slice(0, 12)} before any row landed, install marker ${markerBefore ? "as before" : "cleared"}`);
           } catch { /* the marker path resolves it on the next AE tick */ }
         }
         _snapInstallInProgress = false;

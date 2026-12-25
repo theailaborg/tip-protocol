@@ -409,7 +409,7 @@ function narwhalSection(s) {
     counter("tip_narwhal_sealed_requeue_budget_spent_total", "Txs left alone after the requeue budget; the cert GC sweep records them if they never commit", nm.sealed_requeue_budget_spent),
     counter("tip_narwhal_sealed_certs_unreachable_total", "Own certificates no other committee member's certificate reaches, 3 rounds after their round (deterministic commit rule); their txs go back to the mempool at once. Rising means this node's certificates land too late to be named", nm.sealed_certs_unreachable),
     counter("tip_narwhal_sealed_unreachable_txs_requeued_total", "Txs put back in the mempool from own certificates no other member reaches", nm.sealed_unreachable_txs_requeued),
-    counter("tip_narwhal_sealed_unreachable_budget_spent_total", "Txs left alone after 64 such requeues", nm.sealed_unreachable_budget_spent),
+    counter("tip_narwhal_sealed_unreachable_budget_spent_total", "Txs past 64 such requeues, from then on requeued every 30 rounds", nm.sealed_unreachable_budget_spent),
     counter("tip_narwhal_certs_unblocked_total", "Parked certs unblocked when parents arrived", nm.certs_unblocked),
     counter("tip_narwhal_certs_rejected_parents_total", "Peer certs refused for referencing fewer than a quorum of the previous round's committee (deterministic commit rule)", nm.certs_rejected_parents),
     counter("tip_narwhal_seals_waiting_parents_total", "Own batches held because fewer than a quorum of previous-round committee parents were stored", nm.seals_waiting_parents),

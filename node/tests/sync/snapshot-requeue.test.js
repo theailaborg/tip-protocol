@@ -17,6 +17,8 @@
 
 "use strict";
 
+const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const SRC = path.resolve(__dirname, "../../src");
 const SHARED = path.resolve(__dirname, "../../../shared");
@@ -32,9 +34,13 @@ const { buildCommittedDag } = require("../helpers/commit-builder");
 const { attemptInstall } = require("../helpers/snapshot-install");
 
 const GATE = "TIP_SEALED_REQUEUE_ACTIVATION_MS";
-let savedGate;
+const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tip-requeue-"));
+const savedEnv = process.env[ENV];
+let savedGate, files = 0;
 beforeAll(async () => { await initCrypto(); await loadTypes(); savedGate = process.env[GATE]; });
-afterAll(() => { if (savedGate === undefined) delete process.env[GATE]; else process.env[GATE] = savedGate; });
+afterAll(() => { if (savedGate === undefined) delete process.env[GATE]; else process.env[GATE] = savedGate; fs.rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => { if (savedEnv === undefined) delete process.env[ENV]; else process.env[ENV] = savedEnv; });
 beforeEach(() => { process.env[GATE] = "0"; });
 
 const A = "tip://node/a", ME = "tip://node/me";
@@ -52,16 +58,16 @@ function revocation(tag) {
 /** This node with its own certificate of `round` holding `txs`, already past the 30-round check. */
 function node({ round = 10, at = 60, txs, author = ME, on = "memory", more = [], maxSize }) {
   const kp = { [A]: generateMLDSAKeypair(), [ME]: generateMLDSAKeypair() };
-  const dag = on === "memory" ? initDAG({ inMemory: true }) : initDAG({ dbPath: ":memory:" });
+  const dag = on === "memory" ? initDAG({ inMemory: true }) : initDAG({ dbPath: path.join(dir, `${++files}.db`) });
   for (const id of [A, ME]) dag.saveNode({ node_id: id, name: id, public_key: kp[id].publicKey, status: "active", registered_at: T0 });
   dag.saveCommitteeRotation({
     rotation_number: 1, effective_round: 1,
     committee: [A, ME].map((id) => ({ node_id: id, public_key: kp[id].publicKey })),
     prev_rotation: 0, signer_node_ids: [], signatures: [], payload_hash: "test-snapshot-requeue", committed_at: T0,
   });
-  const save = (r, who, list) => {
-    const b = createBatch(r, who, list, kp[who].privateKey, []);
-    const c = createCertificate(r, who, b, [A, ME].map((id) => createBatchAck(b.hash, id, nowMs(), kp[id].privateKey)), [], kp[who].privateKey);
+  const save = (r, who, list, parents = []) => {
+    const b = createBatch(r, who, list, kp[who].privateKey, parents);
+    const c = createCertificate(r, who, b, [A, ME].map((id) => createBatchAck(b.hash, id, nowMs(), kp[id].privateKey)), parents, kp[who].privateKey);
     dag.saveCertificate(c);
     return c;
   };
@@ -87,7 +93,7 @@ function node({ round = 10, at = 60, txs, author = ME, on = "memory", more = [],
   narwhal.exitSyncMode(at);
   narwhal._checkSealedAwaiting();
   expect(narwhal.stats().sealedAwaitingCommit).toBe(0);   // it looked settled
-  return { dag, mempool, narwhal, cert, boot, saveMine: (r, list) => save(r, ME, list) };
+  return { dag, mempool, narwhal, cert, boot, save, saveMine: (r, list) => save(r, ME, list) };
 }
 
 /** What an install does to this node's history: everything the peer does not have goes. */
@@ -259,21 +265,61 @@ describe("a record of this node that a snapshot repair removed", () => {
       n.narwhal.stop();
     });
 
-    test("one whose certificates never settle it holds the others for all its tries, no longer", () => {
-      const { txs, n } = setup();
-      repair(n);
-      for (let k = 0; k < 4; k++) {                  // the first time and three more
-        expect(inMempool(n, txs)).toEqual([true, false, false]);
+    /** Its record is sealed again, `times` times, and settles nowhere; `reached` = the other member's certificates name that one. */
+    const sealedInVain = (n, tx, times, { reached = false, ahead = 31 } = {}) => {
+      for (let k = 0; k < times && n.mempool.has(tx.tx_id); k++) {
         n.mempool.drain(250);
         const round = n.narwhal.currentRound();
-        n.narwhal._noteOwnCertSealed({ hash: `${k}`.repeat(64), round, batch: { txs: [txs[0]] } });
+        let named = n.saveMine(round, [tx]);
+        n.narwhal._noteOwnCertSealed(named);
+        if (reached) for (let r = round + 1; r <= round + 4; r++) named = n.save(r, A, [], [named.hash]);
+        next(n, round + 4);
+        next(n, round + ahead);
         next(n);
-        expect(inMempool(n, txs)).toEqual([false, false, false]);
-        next(n, round + 31);
       }
-      next(n);
+    };
+
+    test("one whose certificates others have and that never settles holds the others for all its tries, no longer", () => {
+      process.env[ENV] = "1";
+      const { txs, n } = setup();
+      repair(n);
+      sealedInVain(n, txs[0], 3, { reached: true });
+      expect(inMempool(n, txs)).toEqual([true, false, false]);
+      sealedInVain(n, txs[0], 1, { reached: true });
       expect(inMempool(n, txs)).toEqual([false, true, false]);
       n.narwhal.stop();
+    });
+
+    test.each([
+      ["before the binding round, where that is not known", undefined, { reached: true }],
+      ["the node carried forward past where it can tell", "1", { ahead: 70 }],
+    ])("one not known to have reached the others is never given up (%s)", (_what, binding, how) => {
+      if (binding) process.env[ENV] = binding;
+      const { txs, n } = setup();
+      repair(n);
+      if (how.ahead) sealedInVain(n, txs[0], 1, { ahead: 70 });
+      sealedInVain(n, txs[0], 12, how);
+      expect(inMempool(n, txs)).toEqual([true, false, false]);
+      n.narwhal.stop();
+    });
+
+    test.each([["a stop at once", 0], ["a full mempool for ten rounds, then a stop", 10]])("one that expired after its old certificate was pruned is still on disk (%s)", (_what, rounds) => {
+      const { txs, n } = setup({ on: "sqlite", maxSize: 5 });
+      repair(n);
+      n.dag.pruneCertificatesBefore(59);
+      const clock = jest.spyOn(Date, "now"), at = Date.now() + 301_000;
+      clock.mockImplementation(() => at);
+      try {
+        expect(n.mempool.drain(250)).toEqual([]);
+        expect(n.dag.getTxRejection(txs[0].tx_id).reason).toBe("mempool_ttl_expired");
+        if (rounds) for (let i = 0; i < 5; i++) n.mempool.add(revocation(`new${i}`));
+        for (let i = 0; i < rounds; i++) next(n);
+        n.narwhal.stop();
+        Object.assign(n, n.boot());
+        n.narwhal.exitSyncMode(61);
+        for (let i = 0; i < 5; i++) { if (rounds) n.mempool.drain(250); next(n); }
+        expect(inMempool(n, txs)).toEqual([true, false, false]);
+      } finally { clock.mockRestore(); n.narwhal.stop(); }
     });
 
     test("one refused at the commit whose first refusal was only that it had no room: the next one goes back", () => {
