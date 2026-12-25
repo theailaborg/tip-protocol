@@ -470,16 +470,14 @@ describe("a record of this node that a snapshot repair removed", () => {
       n.narwhal.stop();
     });
 
-    test("a full mempool: they wait, and none is lost", () => {
+    test("a full mempool: they go back all the same, in their order", () => {
       const { txs, n } = setup({ maxSize: 1 });
       const other = { ...ROTATION };                // stays in the mempool over an install
       n.mempool.add(other);
       repair(n);
-      expect(inMempool(n, txs)).toEqual([false, false, false]);
-      expect(n.narwhal.stats().sealedAwaitingCommit).toBe(2);
-      n.mempool.remove([other.tx_id]);
-      next(n);
       expect(inMempool(n, txs)).toEqual([true, false, false]);
+      expect(n.mempool.add(revocation("new")).reason).toBe("mempool_full");
+      expect(n.dag.getTxRejection(txs[0].tx_id)).toBeFalsy();
       n.narwhal.stop();
     });
 
@@ -607,6 +605,7 @@ describe("a record of this node that a snapshot repair removed", () => {
         n.narwhal.enterSyncMode();
         n.narwhal.exitSyncMode(61);                  // on without a certificate
         expect(n.dag.getMempoolTxs().map((t) => t.tx_id)).toContain(txs[0].tx_id);
+        expect(n.mempool.has(txs[0].tx_id)).toBe(true);
       } finally { n.narwhal.stop(); jest.useRealTimers(); }
     });
 

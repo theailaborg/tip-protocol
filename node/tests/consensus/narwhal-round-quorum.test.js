@@ -1002,7 +1002,7 @@ describe("narwhal: one batch and one vote a round, whatever the database answers
     fx.narwhal.stop();
   }, 15000);
 
-  test("a record accepted after a mempool once had no room for it still waits after a restart", async () => {
+  test("a record accepted after an earlier refusal, whatever its reason, still waits after a restart", async () => {
     const fx = build({ disk: true });
     for (const [i, reason] of [[47, "mempool_full"], [48, "mempool_ttl_expired"], [49, "revalidation_failed"]]) {
       fx.dag.saveTxRejection({ tx_id: testTx(i).tx_id, reason, dropper_node_id: SELF, tx_type: "REGISTER_CONTENT", tx_data: testTx(i) });
@@ -1010,7 +1010,7 @@ describe("narwhal: one batch and one vote a round, whatever the database answers
     }
     fx.narwhal.enterSyncMode();
     fx.narwhal.start();
-    expect([47, 48, 49].map((i) => fx.mempool.has(testTx(i).tx_id))).toEqual([true, true, false]);
+    expect([47, 48, 49].map((i) => fx.mempool.has(testTx(i).tx_id))).toEqual([true, true, true]);
     fx.narwhal.stop();
   });
 

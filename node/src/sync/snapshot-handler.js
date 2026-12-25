@@ -74,6 +74,7 @@ const { getLogger } = require("../logger");
 const log = getLogger("tip.snapshot");
 
 const K = SNAPSHOT_FRAME_KIND;
+const PHASES = [K.STATE, K.TX, K.COMMIT, K.ROTATION, K.CERT, K.RP];   // in the order they are served
 
 // Prefix each frame body with its 1-byte kind tag so the receiver routes frames
 // as they stream; doubles as a format discriminator (raw protobuf never starts
@@ -336,7 +337,8 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
     // data. _snapInstallInProgress (client receive-path flag) is NOT checked
     // here so stable majority peers can serve multiple minority nodes concurrently even
     // if they themselves installed a snapshot in a prior recovery cycle.
-    if (_snapServing) {
+    // Nor one that stopped half way: its marker is still there.
+    if (_snapServing || (typeof dag.getConsensusMeta === "function" && String(dag.getConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY) || "").startsWith("in_progress"))) {
       const errHeader = encode("SnapshotHeader", _emptyHeader("snapshot install in progress — try another peer"));
       await stream.sink([_frameKind(K.HEADER, errHeader)]);
       log.info(`Snapshot: declined ${remotePeer} — local snapshot install in progress`);
@@ -744,14 +746,15 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
     if (pausesOrdering) bullshark.pauseOrdering();
     let markerArmed = false;   // in_progress written for this attempt
     let markerBefore = "";     // what an earlier attempt or a stop left there
+    let anyRowLanded = false;  // at least one batch reached the DB
     let final = false;
     const markFinal = async (round) => {
       if (final) return;
+      anyRowLanded = true;                      // what follows is not undone by an abort
       dag.setConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY, `in_progress:${Number(round)}${FINAL}`);
       await dag.flushState();
       final = true;
     };
-    let anyRowLanded = false;  // at least one batch reached the DB
     let bulkBegun = false;
     let installedOk = false;
 
@@ -844,6 +847,10 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
         if (!header && kind !== K.HEADER) {
           throw new Error(`snapshot stream did not start with a header frame (kind=${kind})`);
         }
+        // One header, then the phases in the order they are served, each whole before the next: what a later
+        // one writes relies on what the ones before it proved.
+        const of = kind === K.PHASE_END ? decode("SnapshotPhaseEnd", proto).kind : kind;
+        if (header && of !== (PHASES[phaseVerified.size] ?? K.END)) throw new Error(`snapshot frame of kind ${of} out of order`);
         switch (kind) {
           case K.HEADER: {
             if (!owns()) throw new Error("install superseded: its open wedged and was cleared");
@@ -877,6 +884,8 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
             dag.setConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY, `in_progress:${Number(header.round)}${markerBefore.endsWith(FINAL) ? FINAL : ""}`);
             await dag.flushState();
             markerArmed = true;
+            // A peer that agreed with it while this was being opened may have made the node ready again.
+            if (narwhal && typeof narwhal.joinState === "function" && narwhal.joinState() !== "syncing") narwhal.enterSyncMode();
             _snapServing = true;
             // Route DB writes through per-table batchInsert with per-row
             // conflict semantics (Postgres only; no-op where unsupported).
@@ -1073,7 +1082,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
       // Every phase must have delivered its trailer , a peer that omitted one
       // (to skip that phase's integrity root) is rejected. The serve always
       // emits all six, even for empty phases.
-      for (const k of [K.STATE, K.TX, K.COMMIT, K.ROTATION, K.CERT, K.RP]) {
+      for (const k of PHASES) {
         if (!phaseVerified.has(k)) throw new Error(`snapshot missing phase-end trailer for kind ${k}`);
       }
       // Terminator counts cross-check the per-phase counters.

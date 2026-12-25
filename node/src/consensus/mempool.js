@@ -462,9 +462,12 @@ function createMempool(dag, options = {}) {
    *
    * @param {Object} tx           A validated transaction (must have tx_id)
    * @param {number} receivedAt   Original submit timestamp (epoch ms)
+   * @param {Object} [opts]
+   * @param {boolean} [opts.accepted]  It waited here before and left in a batch: it goes back even
+   *   when the mempool is full. No more come back than were under way, and add() takes no new ones meanwhile.
    * @returns {{ added: boolean, reason?: string }}
    */
-  function addFront(tx, receivedAt) {
+  function addFront(tx, receivedAt, { accepted = false } = {}) {
     if (!tx || !tx.tx_id) {
       _counters.rejected_total++;
       return { added: false, reason: "tx missing tx_id" };
@@ -478,7 +481,7 @@ function createMempool(dag, options = {}) {
       // Not an error; just leave the existing entry in place.
       return { added: false, reason: "duplicate" };
     }
-    if (_pending.size >= maxSize) {
+    if (_pending.size >= maxSize && !accepted) {
       _counters.rejected_total++;
       _persistRejection(tx, TX_REJECTION_REASON.MEMPOOL_FULL, `cap=${maxSize} (front-load)`);
       log.warn(`Mempool full (${maxSize}), rejecting front-load tx ${tx.tx_id}`);

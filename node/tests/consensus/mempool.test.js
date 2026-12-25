@@ -268,6 +268,10 @@ describe("mempool.addFront — rejection paths", () => {
     expect(r).toEqual({ added: false, reason: "mempool_full" });
     expect(mempool.stats().counters.rejected_total).toBe(1);
     expect(mempool.size()).toBe(2);
+    // One that was accepted here before goes back all the same; new ones still find no room.
+    expect(mempool.addFront(makeTx("D"), nowMs(), { accepted: true })).toEqual({ added: true });
+    expect(mempool.add(makeTx("E"))).toEqual({ added: false, reason: "mempool_full" });
+    expect(ids(mempool.drain(10))).toEqual(["D", "A", "B"]);
   });
 });
 
