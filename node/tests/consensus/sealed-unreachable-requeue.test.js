@@ -213,6 +213,7 @@ describe("own certificate no other member reaches (from the binding round)", () 
       narwhal._checkSealedAwaiting();
       mempool.remove([tx.tx_id]);
     }
+    narwhal._checkSealedAwaiting();                 // looked at every round, counted once
     const m = narwhal.stats().metrics;
     expect(m.sealed_unreachable_txs_requeued).toBe(64);
     expect(m.sealed_unreachable_budget_spent).toBe(1);

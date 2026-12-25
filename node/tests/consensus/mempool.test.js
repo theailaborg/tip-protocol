@@ -486,6 +486,17 @@ describe("mempool — tx_rejections wiring on TTL eviction", () => {
     expect(dag.countTxRejections()).toBe(2);
   });
 
+  test("the disk row of an expired record goes, unless another part still answers for it", () => {
+    const dag = initDAG({ inMemory: true });
+    const mempool = createMempool(dag, { maxTxAgeSec: 1 });
+    const [gone, kept] = [makeTx("ttl-gone"), makeTx("ttl-kept")];
+    mempool.keepStored(() => new Set([kept.tx_id]));
+    for (const t of [gone, kept]) { dag.saveMempoolTx(t); mempool.addFront(t, nowMs() - 5000); }
+    expect(mempool.drain(10)).toEqual([]);
+    expect([gone, kept].map((t) => mempool.has(t.tx_id))).toEqual([false, false]);
+    expect([gone, kept].map((t) => !!dag.getMempoolTx(t.tx_id))).toEqual([false, true]);
+  });
+
   test("getAll() also triggers eviction wiring (mempool gossip path)", () => {
     // _evictStale is called from both drain() and getAll(); the gossip
     // path uses getAll, so a tx that ages out without ever being drained
