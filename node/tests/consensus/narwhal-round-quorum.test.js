@@ -836,6 +836,26 @@ describe("narwhal: a node outside the committee is waited for, but only shortly"
     fx.narwhal.stop();
   }, 10000);
 
+  test("two such nodes cannot take turns: after one wait there is none for either", async () => {
+    const fx = build();
+    const { r } = await outsiderLate(fx);
+    await sleep(650);
+    expect(ownBatch(fx, r)).toBeTruthy();
+    const second = "tip://node/outsider2";
+    const kp = generateMLDSAKeypair();
+    fx.dag.saveNode({ node_id: second, name: second, public_key: kp.publicKey, status: "active", registered_at: 1767225600000 });
+    const prev = fx.dag.getCertificatesByRound(r - 1).map((c) => c.hash);
+    fx.narwhal.handleIncomingBatch(encode("Batch", serializeBatch(createBatch(r, second, [], kp.privateKey, prev))));
+    expect(fx.dag.getSeenVote(r, second)).toBeTruthy();
+    ackOwn(fx, r, B);
+    await sleep(20);
+    for (const [id, other] of [[B, C], [C, B]]) await fx.narwhal.handleIncomingCertificate(peerCert(fx, r, id, [id, other], prev));
+    await sleep(CONSENSUS.BATCH_WAIT_MS + 100);
+    expect(ownBatch(fx, r + 1)).toBeTruthy();
+    expect(fx.narwhal.stats().metrics.batches_waiting_late_parent).toBe(1);
+    fx.narwhal.stop();
+  }, 10000);
+
   test("one whose batch this node did not sign is not waited for", async () => {
     const fx = build();
     const { r } = await outsiderLate(fx, { signed: false });
@@ -1131,6 +1151,21 @@ describe("narwhal: a parent gossip has not brought is asked of the node that nam
     await sleep(2500);
     expect(fx.fetches()).toBe(5);
     expect([fx.signed(), !!fx.dag.getCertificate(fx.late.hash)]).toEqual([false, false]);
+    fx.narwhal.stop();
+  }, 10000);
+
+  test("an answer is taken one certificate at a time, and only what was asked for", async () => {
+    let extra; let ticks = 0; let running = true;
+    const fx = await heldBatch({ fetchCertificates: async (f) => {
+      extra = Array.from({ length: 5 }, (_, i) => makeCert(f, 1, OUT, i % 2 ? [B, C] : [C, B], []));
+      (function tick() { if (running && !f.dag.getCertificate(f.late.hash)) { ticks++; setImmediate(tick); } })();
+      return [...extra, f.first, f.late, f.late].map(wire);
+    } });
+    for (let i = 0; i < 40 && !fx.signed(); i++) await sleep(50);
+    running = false;
+    expect(fx.signed()).toBe(true);
+    expect([...extra, fx.first].filter((c) => fx.dag.getCertificate(c.hash))).toEqual([]);
+    expect(ticks).toBeGreaterThanOrEqual(6);        // other work ran between the certificates
     fx.narwhal.stop();
   }, 10000);
 

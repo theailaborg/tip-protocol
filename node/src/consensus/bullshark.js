@@ -1429,7 +1429,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
           if (typeof dag.getTxRejection === "function" && dag.getTxRejection(tx.tx_id)) continue;
           if (typeof dag.getMempoolTx === "function" && dag.getMempoolTx(tx.tx_id)) continue;
           _persistRejection(tx, TX_REJECTION_REASON.SEALED_NEVER_COMMITTED,
-            `certificate from ${cert.author_node_id} at round ${cert.round} was pruned before any committed anchor reached it`,
+            `certificate from ${cert.author_node_id} at round ${cert.round} was pruned before this record was committed: no committed anchor reached it, or its signature no longer counted at the commit`,
             { round: cert.round });
           recorded++;
         }
