@@ -385,6 +385,11 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     log.notice(`Narwhal started at round ${_currentRound} (committee: ${_getCommittee().length}, registered: ${getNodeCount()}, quorum: ${_getQuorum()})`);
     if (typeof mempool.keepStored === "function") mempool.keepStored(() => (_replayOut ? _heldIds([_replayOut.entry]) : null));
     _attempt("read the records to put back", _restoreReplay);
+    // One that waits here was accepted after any refusal, or is judged again. One to put back may have been refused since.
+    _attempt("take away refusals of waiting records", () => {
+      const back = _heldIds(_replayEntries());
+      _clearOldRefusals([[mempool.getAll().filter((t) => !back.has(t.tx_id)), Number.MAX_SAFE_INTEGER]]);
+    });
     _restoreOwnBatchTxs();
     _attempt("hold the records to put back", () => {
       if (typeof dag.getConsensusMeta === "function" && dag.getConsensusMeta(REPLAY_DUE_META_KEY) === "1") _holdForReplay();
@@ -1898,8 +1903,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     let found = 0;
     try {
       for (const [round, ids] of _storedReplay()) for (const id of ids) if (!first.has(id)) first.set(id, round);
-      for (const e of _replayEntries()) take(e.round, e.txs);
       _clearOldRefusals(_madeBy(dag.iterateCertsByAuthor(nodeId)));
+      for (const e of _replayEntries()) take(e.round, e.txs);
       for (const cert of dag.iterateCertsByAuthor(nodeId)) if (take(cert.round, (cert.batch && cert.batch.txs) || [])) found++;
     } catch (err) {
       log.warn(`Sealed recovery: could not read own certificates: ${err.message}`);

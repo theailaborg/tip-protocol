@@ -2297,7 +2297,7 @@ class KnexAdapter {
         origin_node_id: rec.origin_node_id || null,
         tx_data: txData,
         subject_tip_id: subj,
-      }, "merge"));   // the mirror decided: a new row, or a judgment in the place of one that was none
+      }, "merge"));   // the mirror decided: a new row, or a judgment in the place of another
     }
     return inserted;
   }
