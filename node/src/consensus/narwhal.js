@@ -391,7 +391,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     });
     _rehydrateSealedAwaiting();
     // Left on disk by a stop between their commit or refusal and forget(): not to be sealed again. A refusal counts
-    // only for one that waited to be put back: any other was accepted here after it.
+    // only for one that waited to be put back. Any other may have been accepted here after it: it is judged again.
     _attempt("take settled records out of the mempool", () => {
       const back = _heldIds(_replayEntries());
       mempool.remove(mempool.getAll().map((t) => t.tx_id).filter((id) => (back.has(id) ? _txSettled(id) : !!dag.getTx(id))));
@@ -2118,16 +2118,16 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
         log.warn(`Round ${_currentRound}: own certificate from round ${entry.round} still uncommitted after ${_currentRound - entry.round} rounds (${open.length} txs); requeue starts at the activation`);
         continue;
       }
-      // All past their quick tries and nobody has them: one may be why. Half goes back now, the rest at its next
-      // turn, so that one ends up alone.
+      // All past their quick tries and nobody has them: one may be why. Half goes back now, the rest one round after
+      // the certificate of that half is looked at: together they would share one again, and none would end up alone.
       if (!entry.reachChecked && !entry.heldAt && open.length > 1 && open.every((t) => _unreachableRequeues.get(t.tx_id) > UNREACHABLE_REQUEUE_MAX_ATTEMPTS)) {
         const wait = new Set(open.splice(Math.ceil(open.length / 2)));
-        halves.push([hash, { ...entry, txs: [...wait], heldAt: _currentRound }]);
+        halves.push([hash, { ...entry, txs: [...wait], heldAt: _currentRound + 1 }]);
         entry.txs = entry.txs.filter((t) => !wait.has(t));
       }
       let requeued = 0;
       let spent = 0;
-      for (const tx of open) {
+      for (const tx of [...open].reverse()) {       // each goes to the front, so the first one last
         // A certificate nobody is known to have is no try: it could not have settled anything. Before the
         // binding round that is not asked.
         const attempts = (_requeueAttempts.get(tx.tx_id) || 0) + (entry.reachChecked || !parentsBoundAt(entry.round) ? 1 : 0);
@@ -2204,7 +2204,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     const open = entry.txs.filter(t => t && t.tx_id && !_txSettled(t.tx_id));
     _metrics.sealed_certs_unreachable++;
     let requeued = 0;
-    for (const tx of open) {
+    for (const tx of [...open].reverse()) {         // each goes to the front, so the first one last
       const attempts = (_unreachableRequeues.get(tx.tx_id) || 0) + 1;
       const r = mempool.addFront(tx, nowMs(), { accepted: true });
       if (r && r.added) {

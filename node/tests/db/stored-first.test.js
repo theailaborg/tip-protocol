@@ -60,6 +60,15 @@ describe.each(DATABASES)("%s", (name, make) => {
     expect(await onDisk()).toEqual({ votes: [1, 2, 3, 4, 5].map((i) => `${i}|n|h${i}`), batch: "batch 5" });
   });
 
+  test("a refusal taken away once its record is accepted is gone from the disk too; one that comes after it is there", async () => {
+    const note = (id, reason) => st.saveTxRejection({ tx_id: id, reason, dropper_node_id: "n", tx_data: { tx_id: id } });
+    note("a", "first"); note("b", "first"); note("c", "first");
+    expect([st.deleteTxRejection("a"), st.deleteTxRejection("b"), st.deleteTxRejection("none")]).toEqual([true, true, false]);
+    note("b", "second");
+    await st.flushState();
+    expect((await st.knex("tx_rejections").select("tx_id", "reason").orderBy("tx_id")).map((r) => `${r.tx_id} ${r.reason}`)).toEqual(["b second", "c first"]);
+  });
+
   test("an older value still on its way in the state queue never lands on top", async () => {
     let release;
     st._ff(() => new Promise((r) => { release = r; }));

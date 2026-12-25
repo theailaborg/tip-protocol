@@ -434,6 +434,26 @@ describe("mempool — tx_rejections wiring on mempool_full", () => {
     expect(dag.countTxRejections()).toBe(0);
   });
 
+  test("a record accepted after a refusal is no longer noted as refused; one that is not accepted still is", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    const mempool = createMempool(dag, { maxSize: 1, nodeId: "tip://node/test" });
+    const note = (id) => dag.saveTxRejection({ tx_id: id, reason: TX_REJECTION_REASON.REVALIDATION_FAILED, dropper_node_id: "x" });
+    note("AGAIN"); note("NOT");
+    expect([mempool.add(makeTx("AGAIN")).added, mempool.add(makeTx("NOT")).added]).toEqual([true, false]);
+    expect([dag.getTxRejection("AGAIN"), dag.getTxRejection("NOT").reason]).toEqual([null, TX_REJECTION_REASON.REVALIDATION_FAILED]);
+    note("AGAIN");
+    expect(mempool.add(makeTx("AGAIN"))).toEqual({ added: false, reason: "duplicate" });
+    expect(dag.getTxRejection("AGAIN")).not.toBeNull();
+  });
+
+  test("a database that cannot take the note away does not hold the record up", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    dag.deleteTxRejection = () => { throw new Error("busy"); };
+    const mempool = createMempool(dag, { nodeId: "tip://node/test" });
+    expect(mempool.add(makeTx("BUSY")).added).toBe(true);
+    expect([mempool.has("BUSY"), !!dag.getMempoolTx("BUSY")]).toEqual([true, true]);
+  });
+
   test("missing tx_id is logged but not persisted (no PK to index)", () => {
     const dag = initDAG({ dbPath: ":memory:" });
     const mempool = createMempool(dag, { nodeId: "tip://node/test" });

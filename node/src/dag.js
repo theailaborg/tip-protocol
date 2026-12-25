@@ -2374,6 +2374,8 @@ class MemoryStore {
   getTxRejection(txId) {
     return this._parseRejectionRow(this._txRejections.get(txId));
   }
+  /** Of a tx accepted since. Returns true if there was one. */
+  deleteTxRejection(txId) { return this._txRejections.delete(txId); }
   getTxRejectionsByReason(reason, opts = {}) {
     const since = opts.since != null ? opts.since : 0;
     const limit = opts.limit != null ? opts.limit : Infinity;
@@ -3661,6 +3663,7 @@ class SQLiteStore {
          WHERE tx_rejections.reason IN (${UNJUDGED_SQL}) AND excluded.reason NOT IN (${UNJUDGED_SQL})`
       ),
       getTxRejection: this.db.prepare("SELECT * FROM tx_rejections WHERE tx_id=?"),
+      deleteTxRejection: this.db.prepare("DELETE FROM tx_rejections WHERE tx_id=?"),
       // Reverse-chronological so dashboards / outcome endpoint see most
       // recent first. Cap with LIMIT at the call site.
       getTxRejectionsByReason: this.db.prepare(
@@ -5021,6 +5024,7 @@ class SQLiteStore {
   getTxRejection(txId) {
     return this._parseRejectionRow(this._stmts.getTxRejection.get(txId));
   }
+  deleteTxRejection(txId) { return this._stmts.deleteTxRejection.run(txId).changes > 0; }
   getTxRejectionsByReason(reason, opts = {}) {
     const since = opts.since != null ? opts.since : 0;
     // SQLite has no Infinity; pass -1 to mean "no limit" (LIMIT -1 returns all rows).
@@ -5785,6 +5789,7 @@ function _buildDagHandle(store, config) {
     // endpoint reads getTxRejection.
     saveTxRejection: (rec) => store.saveTxRejection(rec),
     getTxRejection: (txId) => store.getTxRejection(txId),
+    deleteTxRejection: (txId) => store.deleteTxRejection(txId),
     getTxRejectionsByReason: (reason, opts) => store.getTxRejectionsByReason(reason, opts),
     getTxRejectionsByTipId: (tipId) => store.getTxRejectionsByTipId(tipId),
     countTxRejections: () => store.countTxRejections(),

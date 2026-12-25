@@ -204,6 +204,17 @@ describe("own certificate no other member reaches (from the binding round)", () 
     narwhal.stop();
   });
 
+  test.each(["mempool_full", "mempool_ttl_expired"])("one refused with %s was never judged: it goes back", (reason) => {
+    process.env[ENV] = "1";
+    const { dag, mempool, narwhal, byRound } = setup();
+    const own = makeTx(reason);
+    dag.saveTxRejection({ tx_id: own.tx_id, reason, dropper_node_id: C, tx_type: own.tx_type, tx_data: own });
+    track(narwhal, byRound[3][C], own);
+    narwhal._checkSealedAwaiting();
+    expect(mempool.has(own.tx_id)).toBe(true);
+    narwhal.stop();
+  });
+
   test("64 requeues at once per tx, from then on one every 30 rounds, for as long as nobody reaches it", () => {
     process.env[ENV] = "1";
     const { mempool, narwhal } = setup();
@@ -296,6 +307,46 @@ describe("records that share a certificate nobody gets, all past their quick tri
     narwhal.stop();
   });
 
+  // A certificate that holds one of `bad` is never reached; any other commits at once.
+  const roundsUntilOthersCommit = (size, bad, max) => {
+    process.env[ENV] = "1";
+    const { dag, mempool, narwhal, byRound } = setup();
+    const txs = Array.from({ length: size }, (_, i) => makeTx(`spread-${i}`)), isBad = new Set(bad.map((i) => txs[i].tx_id));
+    for (const t of txs) mempool.add(t);
+    let k = 0;
+    for (let left = size - bad.length; k < max && left > 0; k++) {
+      const batch = mempool.drain(250), r = narwhal.currentRound();
+      if (batch.some((t) => isBad.has(t.tx_id))) narwhal._noteOwnCertSealed({ hash: shake256(`spread-${k}`), round: r, batch: { txs: batch } });
+      else { for (const t of batch) dag.addTx(t); left -= batch.length; }
+      const at = (q, a) => (byRound[q] ? byRound[q][a].hash : shake256(`${a}${q}`));
+      for (const a of [A, B]) {
+        dag.saveCertificate({ hash: shake256(`${a}${r}`), round: r, author_node_id: a, parent_hashes: [at(r - 1, A), at(r - 1, B)], signature: "00", timestamp: 1767225600000, acknowledgments: [],
+          batch: { round: r, author_node_id: a, txs: [], hash: shake256(`b${a}${r}`), signature: "00" } });
+      }
+      narwhal.exitSyncMode(r);
+      narwhal._checkSealedAwaiting();
+    }
+    narwhal.stop();
+    return k;
+  };
+  test.each([[16, [0]], [16, [1]], [16, [5]], [16, [6]], [16, [12]], [16, [15]], [32, [3, 20]], [60, [0, 30, 59]]])("%i records of which %j are why nobody gets it: the others are all committed", (size, bad) => {
+    expect(roundsUntilOthersCommit(size, bad, 1500)).toBeLessThan(1500);
+  }, 60000);
+
+  test("they go back in the order they had", () => {
+    process.env[ENV] = "1";
+    const { mempool, narwhal, byRound } = setup();
+    const txs = [1, 2, 3, 4].map((i) => makeTx(`order-${i}`)), ids = txs.map((t) => t.tx_id);
+    narwhal._noteOwnCertSealed({ ...byRound[3][C], batch: { txs } });
+    narwhal._checkSealedAwaiting();                 // nobody reaches it
+    expect(mempool.drain(10).map((t) => t.tx_id)).toEqual(ids);
+    narwhal.exitSyncMode(48);
+    narwhal._noteOwnCertSealed({ hash: shake256("order"), round: 9, batch: { txs } });
+    narwhal._checkSealedAwaiting();                 // 30 rounds without a commit
+    expect(mempool.drain(10).map((t) => t.tx_id)).toEqual(ids);
+    narwhal.stop();
+  });
+
   test("half goes back, and the rest 30 rounds later: one that is why nobody gets it ends up alone", () => {
     process.env[ENV] = "1";
     const { mempool, narwhal } = setup();
@@ -316,7 +367,11 @@ describe("records that share a certificate nobody gets, all past their quick tri
     clear();
     narwhal._checkSealedAwaiting();
     expect(back()).toEqual([false, false, false, false]);
-    narwhal.exitSyncMode(r + 40);                  // whole: only so many rounds are read again after a restart
+    narwhal.exitSyncMode(r + 29);                  // the round the first half is looked at again
+    narwhal._checkSealedAwaiting();
+    expect(back()).toEqual([false, false, false, false]);
+    narwhal.exitSyncMode(r + 30);
+    expect(narwhal.currentRound()).toBe(r + 31);
     narwhal._checkSealedAwaiting();
     expect(back()).toEqual([false, false, true, true]);
     expect(narwhal.stats().sealedAwaitingCommit).toBe(0);
@@ -338,6 +393,17 @@ describe("a record waiting here that a peer's certificate holds (from the bindin
     fx.narwhal._checkSealedAwaiting();
     expect(waits(fx, tx)).toEqual([true, true]);
     expect(fx.narwhal.stats().sealedAwaitingCommit).toBe(0);
+    fx.narwhal.stop();
+  });
+
+  test("also when it was refused once before it was accepted", async () => {
+    const fx = setup();
+    const tx = makeTx("peer-again");
+    fx.dag.saveTxRejection({ tx_id: tx.tx_id, reason: "revalidation_failed", dropper_node_id: C, tx_type: tx.tx_type, tx_data: tx });
+    expect(fx.mempool.add(tx).added).toBe(true);
+    await fx.fromD([tx]);
+    fx.narwhal._checkSealedAwaiting();
+    expect(waits(fx, tx)).toEqual([true, true]);
     fx.narwhal.stop();
   });
 

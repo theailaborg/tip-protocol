@@ -1014,6 +1014,16 @@ describe("narwhal: one batch and one vote a round, whatever the database answers
     fx.narwhal.stop();
   });
 
+  test("so does one whose id was refused after it was accepted here: that says nothing about the copy that waits", async () => {
+    const fx = build({ disk: true });
+    expect(fx.mempool.add(testTx(50)).added).toBe(true);
+    fx.dag.saveTxRejection({ tx_id: testTx(50).tx_id, reason: "revalidation_failed", dropper_node_id: SELF, tx_type: "REGISTER_CONTENT", tx_data: testTx(50) });
+    fx.narwhal.enterSyncMode();
+    fx.narwhal.start();
+    expect(fx.mempool.has(testTx(50).tx_id)).toBe(true);
+    fx.narwhal.stop();
+  });
+
   test("a vote the database refuses is sent once it is stored, and another batch of that author and round is not signed", async () => {
     const fx = build();
     fx.narwhal.start();

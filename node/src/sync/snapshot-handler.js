@@ -337,7 +337,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
     // data. _snapInstallInProgress (client receive-path flag) is NOT checked
     // here so stable majority peers can serve multiple minority nodes concurrently even
     // if they themselves installed a snapshot in a prior recovery cycle.
-    // Nor one that stopped half way: its marker is still there.
+    // Nor by one that stopped half way: its marker is still there.
     if (_snapServing || (typeof dag.getConsensusMeta === "function" && String(dag.getConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY) || "").startsWith("in_progress"))) {
       const errHeader = encode("SnapshotHeader", _emptyHeader("snapshot install in progress — try another peer"));
       await stream.sink([_frameKind(K.HEADER, errHeader)]);
@@ -1298,6 +1298,8 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
       // gated until anti-entropy asserts our state_merkle_root matches
       // 2f+1 of authorized peers and the cert tail reaches peerCommittedRound.
       if (narwhal && typeof narwhal.markSnapshotInstalled === "function") {
+        // With the marker gone a peer may have made the node ready before this: its removed records would not be held.
+        if (typeof narwhal.joinState === "function" && narwhal.joinState() !== "syncing") narwhal.enterSyncMode();
         narwhal.markSnapshotInstalled(snapshotRound, peerCommittedRound);
       }
 

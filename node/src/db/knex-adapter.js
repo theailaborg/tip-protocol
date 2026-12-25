@@ -2303,6 +2303,11 @@ class KnexAdapter {
   }
 
   getTxRejection(txId) { return this.mirror.getTxRejection(txId); }
+  deleteTxRejection(txId) {
+    if (!this.mirror.deleteTxRejection(txId)) return false;
+    this._ffOp(() => this._dropRow("tx_rejections", { tx_id: txId }));   // in turn with the writes of saveTxRejection
+    return true;
+  }
   getTxRejectionsByReason(reason, opts) { return this.mirror.getTxRejectionsByReason(reason, opts); }
   getTxRejectionsByTipId(tipId) { return this.mirror.getTxRejectionsByTipId(tipId); }
   countTxRejections() { return this.mirror.countTxRejections(); }
