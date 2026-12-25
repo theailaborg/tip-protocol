@@ -96,7 +96,8 @@ describe.each(DATABASES)("%s", (name, make) => {
 
   test("an older value still on its way in the state queue never lands on top", async () => {
     let release;
-    st._ff(() => new Promise((r) => { release = r; }));
+    const held = new Promise((r) => { release = r; });
+    st._ff(() => held);
     st.setConsensusMeta("b", "old");
     st.setConsensusMeta("b", "new", true);
     setTimeout(() => release(), 100);
@@ -111,7 +112,8 @@ describe.each(DATABASES)("%s", (name, make) => {
     st.recordSeenVote(1, "n", "h1", true);
     await stored();
     let release;
-    st._ff(() => new Promise((r) => { release = r; }));
+    const held = new Promise((r) => { release = r; });
+    st._ff(() => held);
     st.recordSeenVote(2, "n", "h2", true);
     st.setConsensusMeta("b", "batch 2", true);
     await stored();
@@ -161,7 +163,8 @@ describe.each(DATABASES)("%s", (name, make) => {
     st.recordSeenVote(1, "n", "h1", true);
     await stored();
     let release;
-    st._ff(() => new Promise((r) => { release = r; }));
+    const held = new Promise((r) => { release = r; });
+    st._ff(() => held);
     st.saveCertificate(cert(1));
     st.saveMempoolTx(waiting(1));
     st.saveMempoolTx(waiting(2));
@@ -176,10 +179,11 @@ describe.each(DATABASES)("%s", (name, make) => {
     st.recordSeenVote(1, "n", "h1", true);
     await stored();
     let release;
+    const held = new Promise((r) => { release = r; });
     const insert = st._dbInsertNow.bind(st);
     const order = [];
     jest.spyOn(st, "_dbInsertNow").mockImplementation(async (table, ...rest) => {
-      if (table === "certificates") await new Promise((r) => { release = r; });
+      if (table === "certificates") await held;
       await insert(table, ...rest);
       order.push(table);
     });
@@ -253,8 +257,10 @@ describe.each(DATABASES)("%s", (name, make) => {
     await st.flushState();
     const insert = st._dbInsertNow.bind(st);
     let release;
+    const held = new Promise((r) => { release = r; });
+    let first = true;
     jest.spyOn(st, "_dbInsertNow").mockImplementation(async (table, ...rest) => {
-      if (table === "mempool" && !release) await new Promise((r) => { release = r; });
+      if (table === "mempool" && first) { first = false; await held; }
       return insert(table, ...rest);
     });
     st.saveMempoolTx(waiting(5));
@@ -296,7 +302,8 @@ describe.each(DATABASES)("%s", (name, make) => {
   test("a record queued just before a snapshot install begins is stored before stored() settles, and its removal removes it", async () => {
     const rows = async () => (await st.knex("mempool").select("tx_id").orderBy("tx_id")).map((t) => t.tx_id);
     let release;
-    st._ff(() => new Promise((r) => { release = r; }));   // a write under way, as when an install begins
+    const held = new Promise((r) => { release = r; });
+    st._ff(() => held);   // a write under way, as when an install begins
     await new Promise((r) => setTimeout(r, 5));
     for (const n of [1, 2, 3]) st.saveMempoolTx(waiting(n));
     st.runInTransaction(() => { st.saveInterest({ slug: "s", label: "S", category: "c", registered_at: 1, registered_by_vp_id: "v", tx_id: "t" }); });
@@ -328,7 +335,8 @@ describe.each(DATABASES)("%s", (name, make) => {
     st.recordSeenVote(1, "n", "h1", true);
     await stored();
     let release;
-    jest.spyOn(st, "_dbInsertNow").mockImplementationOnce(() => new Promise((r) => { release = r; }));
+    const held = new Promise((r) => { release = r; });
+    jest.spyOn(st, "_dbInsertNow").mockImplementationOnce(() => held);
     st.recordSeenVote(2, "n", "h2", true);
     await new Promise((r) => setTimeout(r, 120));
     st._ff(async () => { });                    // the other queue goes on, and does not hide it
@@ -449,7 +457,8 @@ describe.each(DATABASES)("%s", (name, make) => {
     for (const i of [1, 2]) st.saveMempoolTx(waiting(i));
     await st.flushState();
     let release;
-    st.runInTransaction(() => { st.deleteMempoolTxs(["t1"]); st._ff(() => new Promise((r) => { release = r; })); });
+    const held = new Promise((r) => { release = r; });
+    st.runInTransaction(() => { st.deleteMempoolTxs(["t1"]); st._ff(() => held); });
     st.deleteMempoolTxs(["t2"]);
     st.recordSeenVote(2, "n", "h2", true);
     await stored();
@@ -463,7 +472,8 @@ describe.each(DATABASES)("%s", (name, make) => {
     for (const i of [1, 2]) st.saveMempoolTx(waiting(i));
     await st.flushState();
     let release;
-    st.runInTransaction(() => { st.deleteMempoolTxs(["t1"]); st._ff(() => new Promise((r) => { release = r; })); });
+    const held = new Promise((r) => { release = r; });
+    st.runInTransaction(() => { st.deleteMempoolTxs(["t1"]); st._ff(() => held); });
     st.deleteMempoolTxs(["t1", "t2"]);
     st.deleteMempoolTxs(["t1"]);
     st.recordSeenVote(2, "n", "h2", true);
