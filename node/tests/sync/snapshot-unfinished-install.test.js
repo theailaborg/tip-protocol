@@ -71,7 +71,7 @@ function makeNode(dag, selfId, keys, peers) {
   return { dag, bullshark, narwhal, snapshot, ae, network };
 }
 
-async function run({ refuse, restart, peerLower = false }) {
+async function run({ refuse, restart, peerLower = false, peerWaits = false }) {
   const fx = buildCommittedDag({ committeeSize: 2, round: 40, seedTxs: 3 });
   const peers = { map: { "peer-S": PEER }, nodes: {} };
   const src = peers.nodes["peer-S"] = makeNode(fx.sourceDag, PEER, fx.committeeKeys, { map: {}, nodes: {} });
@@ -94,6 +94,7 @@ async function run({ refuse, restart, peerLower = false }) {
     const low = buildCommittedDag({ committeeSize: 2, round: 38, seedTxs: 3 });
     peers.nodes["peer-S"] = makeNode(low.sourceDag, PEER, low.committeeKeys, { map: {}, nodes: {} });
   }
+  if (peerWaits) peers.nodes["peer-S"].narwhal.enterSyncMode();
   b.ae._setRunning(true);
   let t = nowMs();
   const clock = jest.spyOn(Date, "now").mockImplementation(() => t);
@@ -115,4 +116,6 @@ test.each([
   ["stopped before the marker is cleared, then started again", { refuse: markerClear, restart: true }],
   ["the store refuses the position once, no restart", { refuse: position, restart: false }],
   ["stopped, and the only node left is one commit lower", { refuse: markerClear, restart: true, peerLower: true }],
+  ["stopped, and the only node left waits as well", { refuse: markerClear, restart: true, peerWaits: true }],
+  ["stopped, and the only node left waits and is one commit lower", { refuse: markerClear, restart: true, peerLower: true, peerWaits: true }],
 ])("%s", (_what, how) => run(how), 60000);

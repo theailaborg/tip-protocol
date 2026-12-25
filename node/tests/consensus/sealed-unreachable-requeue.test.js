@@ -58,7 +58,7 @@ function makeTx(tag) {
  * by A at 5). ownChain: C also certifies rounds 7 to 10, each naming its own
  * previous certificate, and neither A nor B names any of them.
  */
-function setup(top = 8, { ownChain = false, before = null } = {}) {
+function setup(top = 8, { ownChain = false, before = null, maxSize } = {}) {
   const kp = { [A]: generateMLDSAKeypair(), [B]: generateMLDSAKeypair(), [C]: generateMLDSAKeypair(), [D]: generateMLDSAKeypair() };
   const dag = initDAG({ inMemory: true });
   for (const id of [A, B, C, D]) dag.saveNode({ node_id: id, name: id, public_key: kp[id].publicKey, status: "active", registered_at: 1767225600000 });
@@ -91,7 +91,7 @@ function setup(top = 8, { ownChain = false, before = null } = {}) {
     byRound[r] = row;
     prev = [row[A], row[B]];
   }
-  const mempool = createMempool(dag);
+  const mempool = createMempool(dag, maxSize ? { maxSize } : {});
   const narwhal = createNarwhal({
     dag, mempool,
     network: { TOPICS: { MEMPOOL: "m", CERTIFICATES: "c", CONSENSUS: "x" }, publish: () => { }, authorizedPeers: () => ({}) },
@@ -235,6 +235,91 @@ describe("own certificate no other member reaches (from the binding round)", () 
     }
     expect(narwhal.stats().metrics.sealed_requeue_budget_spent).toBe(0);
     expect(narwhal.stats().metrics.sealed_unreachable_budget_spent).toBe(1);
+    narwhal.stop();
+  });
+});
+
+describe("a full mempool (from the binding round)", () => {
+  beforeEach(() => { process.env[ENV] = "1"; });
+  const fill = (mempool) => { for (const k of ["x", "y", "z"]) mempool.add(makeTx(k)); };
+
+  test("a record of a certificate nobody reaches goes back at once", () => {
+    const { dag, mempool, narwhal, byRound } = setup(8, { maxSize: 3 });
+    const own = makeTx("own");
+    fill(mempool);
+    track(narwhal, byRound[3][C], own);
+    narwhal._checkSealedAwaiting();
+    expect([mempool.has(own.tx_id), !!dag.getMempoolTx(own.tx_id), !!dag.getTxRejection(own.tx_id)]).toEqual([true, true, false]);
+    narwhal.stop();
+  });
+
+  test("so does one of a certificate that did not commit in 30 rounds", () => {
+    const { dag, mempool, narwhal, byRound } = setup(8, { maxSize: 3 });
+    const own = makeTx("slow");
+    fill(mempool);
+    track(narwhal, byRound[4][C], own);
+    narwhal._checkSealedAwaiting();                 // A names it: it is reached
+    expect(mempool.has(own.tx_id)).toBe(false);
+    narwhal.exitSyncMode(48);
+    narwhal._checkSealedAwaiting();
+    expect([mempool.has(own.tx_id), !!dag.getMempoolTx(own.tx_id), !!dag.getTxRejection(own.tx_id)]).toEqual([true, true, false]);
+    narwhal.stop();
+  });
+});
+
+describe("records that share a certificate nobody gets, all past their quick tries", () => {
+  test("those of a certificate the others reach go back together", () => {
+    process.env[ENV] = "1";
+    const { mempool, narwhal, byRound } = setup();
+    const txs = [1, 2, 3, 4].map((i) => makeTx(`together-${i}`));
+    const back = () => txs.map((t) => mempool.has(t.tx_id));
+    for (let i = 0; i < 65; i++) {
+      narwhal._noteOwnCertSealed({ hash: shake256(`together-${i}`), round: 3, batch: { txs } });
+      if (i === 64) narwhal._noteOwnCertSealed({ ...byRound[4][C], batch: { txs } });
+      narwhal._checkSealedAwaiting();
+      mempool.remove(txs.map((t) => t.tx_id));
+    }
+    narwhal.exitSyncMode(48);
+    narwhal._checkSealedAwaiting();
+    expect(back()).toEqual([true, true, true, true]);
+    narwhal.stop();
+  });
+
+  test("a certificate of which it cannot be told goes back whole", () => {
+    process.env[ENV] = "1";
+    const { mempool, narwhal } = setup();
+    const txs = [1, 2, 3, 4].map((i) => makeTx(`untold-${i}`));
+    narwhal.exitSyncMode(48);
+    narwhal._noteOwnCertSealed({ hash: shake256("untold"), round: 9, batch: { txs } });
+    narwhal._checkSealedAwaiting();
+    expect(txs.map((t) => mempool.has(t.tx_id))).toEqual([true, true, true, true]);
+    narwhal.stop();
+  });
+
+  test("half goes back, and the rest 30 rounds later: one that is why nobody gets it ends up alone", () => {
+    process.env[ENV] = "1";
+    const { mempool, narwhal } = setup();
+    const txs = [1, 2, 3, 4].map((i) => makeTx(`shared-${i}`));
+    const back = () => txs.map((t) => mempool.has(t.tx_id));
+    const clear = () => mempool.remove(txs.map((t) => t.tx_id));
+    for (let i = 0; i < 65; i++) {
+      narwhal._noteOwnCertSealed({ hash: shake256(`shared-${i}`), round: 3, batch: { txs } });
+      narwhal._checkSealedAwaiting();
+      clear();
+    }
+    expect(narwhal.stats().sealedAwaitingCommit).toBe(1);
+    narwhal.exitSyncMode(48);
+    const r = narwhal.currentRound();
+    narwhal._checkSealedAwaiting();
+    expect(back()).toEqual([true, true, false, false]);
+    expect(narwhal.stats().sealedAwaitingCommit).toBe(1);        // the others are still followed
+    clear();
+    narwhal._checkSealedAwaiting();
+    expect(back()).toEqual([false, false, false, false]);
+    narwhal.exitSyncMode(r + 40);                  // whole: only so many rounds are read again after a restart
+    narwhal._checkSealedAwaiting();
+    expect(back()).toEqual([false, false, true, true]);
+    expect(narwhal.stats().sealedAwaitingCommit).toBe(0);
     narwhal.stop();
   });
 });

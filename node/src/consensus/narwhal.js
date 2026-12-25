@@ -390,8 +390,12 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       if (typeof dag.getConsensusMeta === "function" && dag.getConsensusMeta(REPLAY_DUE_META_KEY) === "1") _holdForReplay();
     });
     _rehydrateSealedAwaiting();
-    // Left on disk by a stop between their commit or refusal and forget(): not to be sealed again.
-    _attempt("take settled records out of the mempool", () => mempool.remove(mempool.getAll().map((t) => t.tx_id).filter(_txSettled)));
+    // Left on disk by a stop between their commit or refusal and forget(): not to be sealed again. A refusal counts
+    // only for one that waited to be put back: any other was accepted here after it.
+    _attempt("take settled records out of the mempool", () => {
+      const back = _heldIds(_replayEntries());
+      mempool.remove(mempool.getAll().map((t) => t.tx_id).filter((id) => (back.has(id) ? _txSettled(id) : !!dag.getTx(id))));
+    });
     if (_unstored.length > 0) _storeAgain();
 
     if (_joinState === "ready") _scheduleNextRound(0);
@@ -981,12 +985,10 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   // Re-insert in reverse so the batch's first tx ends up at the mempool head.
   function _requeueTxs(txs) {
     let requeued = 0;
-    const held = _heldIds(), replay = _heldIds(_replayEntries());
+    const held = _heldIds();
     for (let k = txs.length - 1; k >= 0; k--) {
-      // Its batch leaves the disk: there again before that, room in the mempool or not.
-      if (replay.has(txs[k].tx_id)) _attempt("store a record to put back", () => dag.saveMempoolTx(txs[k]));
       if (held.has(txs[k].tx_id)) continue;         // it keeps its turn
-      _attempt("put a record back in the mempool", () => { if (mempool.addFront(txs[k], nowMs())?.added) requeued++; });
+      _attempt("put a record back in the mempool", () => { if (mempool.addFront(txs[k], nowMs(), { accepted: true })?.added) requeued++; });
     }
     return requeued;
   }
@@ -1992,7 +1994,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
 
   /**
    * Its open records that are nowhere go to the front of the mempool: at first all, later one that expired
-   * there or found no room. False once none is open. Given up are only one the mempool refuses for what it is,
+   * there. False once none is open. Given up are only one the mempool refuses for what it is,
    * and one whose certificates others reached and that did not settle in all its tries (never before the
    * binding round, where that is not known).
    */
@@ -2003,9 +2005,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     let back = 0;
     for (const tx of [...open].reverse()) {         // each goes to the front, so the first one last
       if (underway.has(tx.tx_id)) continue;
-      const res = mempool.addFront(tx, nowMs());
+      const res = mempool.addFront(tx, nowMs(), { accepted: true });
       if (res.added) back++;
-      else if (res.reason === "mempool_full") break;
       else if (res.reason !== "duplicate") spent.add(tx.tx_id);
     }
     _metrics.sealed_txs_requeued += back;
@@ -2073,6 +2074,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     if (_sealedAwaiting.size === 0) return;
     const after = _requeueAfterRounds();
     let allowed = null;
+    const halves = [];
     for (const [hash, entry] of _sealedAwaiting) {
       // At once, and not after the rounds below: a stored record counts as waiting wherever that is asked.
       if (entry.peer && entry.txs.every((t) => _txSettled(t.tx_id))) {
@@ -2102,7 +2104,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
           if (entry.txs.length === 0) { _sealedAwaiting.delete(hash); continue; }
         }
       }
-      if (_currentRound - entry.round < after) continue;
+      if (_currentRound - (entry.heldAt ?? entry.round) < after) continue;
       _sealedAwaiting.delete(hash);
 
       const open = entry.txs.filter(t => t && t.tx_id && !_txSettled(t.tx_id));
@@ -2116,6 +2118,13 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
         log.warn(`Round ${_currentRound}: own certificate from round ${entry.round} still uncommitted after ${_currentRound - entry.round} rounds (${open.length} txs); requeue starts at the activation`);
         continue;
       }
+      // All past their quick tries and nobody has them: one may be why. Half goes back now, the rest at its next
+      // turn, so that one ends up alone.
+      if (!entry.reachChecked && !entry.heldAt && open.length > 1 && open.every((t) => _unreachableRequeues.get(t.tx_id) > UNREACHABLE_REQUEUE_MAX_ATTEMPTS)) {
+        const wait = new Set(open.splice(Math.ceil(open.length / 2)));
+        halves.push([hash, { ...entry, txs: [...wait], heldAt: _currentRound }]);
+        entry.txs = entry.txs.filter((t) => !wait.has(t));
+      }
       let requeued = 0;
       let spent = 0;
       for (const tx of open) {
@@ -2128,13 +2137,12 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
           spent++;
           continue;
         }
-        const r = mempool.addFront(tx, nowMs());
+        const r = mempool.addFront(tx, nowMs(), { accepted: true });
         if (r && r.added) {
           _requeueAttempts.set(tx.tx_id, attempts);
           requeued++;
         } else if (!(r && r.reason === "duplicate")) {
-          // Not queued (tombstoned, mempool full, which records its own
-          // rejection): nothing will seal it again, so stop tracking it.
+          // Not queued (tombstoned, too large): nothing will seal it again, so stop tracking it.
           _requeueAttempts.delete(tx.tx_id);
         }
       }
@@ -2143,6 +2151,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       _metrics.sealed_requeue_budget_spent += spent;
       log.warn(`Round ${_currentRound}: ${entry.peer ? "a peer's" : "own"} certificate from round ${entry.round} still uncommitted after ${_currentRound - entry.round} rounds, requeued ${requeued}/${open.length} txs${spent ? `, ${spent} past the requeue budget` : ""}`);
     }
+    for (const [hash, entry] of halves) _sealedAwaiting.set(hash, entry);
     // Bound the attempt maps: an entry whose tx settled, or that left the
     // mempool without being sealed again, would otherwise stay forever.
     for (const attemptsMap of [_requeueAttempts, _unreachableRequeues]) {
@@ -2197,7 +2206,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     let requeued = 0;
     for (const tx of open) {
       const attempts = (_unreachableRequeues.get(tx.tx_id) || 0) + 1;
-      const r = mempool.addFront(tx, nowMs());
+      const r = mempool.addFront(tx, nowMs(), { accepted: true });
       if (r && r.added) {
         _unreachableRequeues.set(tx.tx_id, attempts);
         requeued++;
