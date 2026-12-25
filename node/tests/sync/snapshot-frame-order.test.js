@@ -109,6 +109,15 @@ test("a node with an unfinished install serves none until it is ended", async ()
   expect(dag.getLatestCommit().round).toBe(40);
 });
 
+test("a node that a peer makes ready while the end of the install is being stored is handed over like any other", async () => {
+  const dag = own(), flush = dag.flushState;
+  let state = "syncing", handed = null;
+  const narwhal = { joinState: () => state, enterSyncMode: () => { state = "syncing"; }, markSnapshotInstalled: () => { handed = state; } };
+  dag.flushState = async () => { await flush(); if ((dag.getConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY) || "") === "" && dag.getLatestCommit().round === 40) state = "ready"; };
+  await attemptInstall(fx.sourceDag, dag, { chunkSize: 4096, destOptions: { narwhal } });
+  expect(handed).toBe("syncing");
+});
+
 test.each([["ready", 1], ["catching_up", 1], ["syncing", 0]])("a node that is %s when the first row comes waits until the install is done", async (state, asked) => {
   const dag = own(), at = [];
   const narwhal = {

@@ -1,7 +1,8 @@
 /**
  * @file tests/sync/snapshot-unfinished-install.test.js
  * @description An install that did not finish is ended by another whole one, also from
- * a peer that is not ahead: the peers may be waiting for this very node.
+ * a ready peer that is not ahead. One that is itself waiting is never a source: what it
+ * holds may be far behind what this node had already taken part in.
  *
  * © 2026 The AI Lab Intelligence Unobscured, Inc.
  * License: TIPCL-1.0
@@ -71,7 +72,7 @@ function makeNode(dag, selfId, keys, peers) {
   return { dag, bullshark, narwhal, snapshot, ae, network };
 }
 
-async function run({ refuse, restart, peerLower = false, peerWaits = false }) {
+async function run({ refuse, restart, peerLower = false, peerWaits = false, ends = true }) {
   const fx = buildCommittedDag({ committeeSize: 2, round: 40, seedTxs: 3 });
   const peers = { map: { "peer-S": PEER }, nodes: {} };
   const src = peers.nodes["peer-S"] = makeNode(fx.sourceDag, PEER, fx.committeeKeys, { map: {}, nodes: {} });
@@ -105,8 +106,8 @@ async function run({ refuse, restart, peerLower = false, peerWaits = false }) {
   }
   clock.mockRestore();
   for (const n of [a, b, src]) { n.ae.stop(); n.narwhal.stop(); }
-  expect(b.narwhal.joinState()).not.toBe("syncing");
-  expect(destDag.getConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY) || "").toBe("");
+  expect(b.narwhal.joinState() !== "syncing").toBe(ends);
+  expect(destDag.getConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY) || "").toBe(ends ? "" : "in_progress:40:final");
 }
 const markerClear = (k, v) => k === SNAPSHOT_INSTALL_MARKER_KEY && v === "";
 const position = (k) => k === "last_consensus_index";
@@ -116,6 +117,6 @@ test.each([
   ["stopped before the marker is cleared, then started again", { refuse: markerClear, restart: true }],
   ["the store refuses the position once, no restart", { refuse: position, restart: false }],
   ["stopped, and the only node left is one commit lower", { refuse: markerClear, restart: true, peerLower: true }],
-  ["stopped, and the only node left waits as well", { refuse: markerClear, restart: true, peerWaits: true }],
-  ["stopped, and the only node left waits and is one commit lower", { refuse: markerClear, restart: true, peerLower: true, peerWaits: true }],
+  ["stopped, and the only node left waits as well: it goes on waiting", { refuse: markerClear, restart: true, peerWaits: true, ends: false }],
+  ["stopped, and the only node left waits and is one commit lower: it goes on waiting", { refuse: markerClear, restart: true, peerLower: true, peerWaits: true, ends: false }],
 ])("%s", (_what, how) => run(how), 60000);

@@ -145,6 +145,10 @@ function createMempool(dag, options = {}) {
 
     _pending.set(tx.tx_id, { tx, receivedAt: nowMs() });
     _counters.received_total++;
+    // Accepted now: an earlier refusal says nothing about it any more.
+    if (dag && typeof dag.deleteTxRejection === "function") {
+      try { dag.deleteTxRejection(tx.tx_id); } catch (err) { log.warn(`Rejection cleanup failed for ${tx.tx_id}: ${err.message}`); }
+    }
 
     // Persist to disk
     if (dag && typeof dag.saveMempoolTx === "function") {

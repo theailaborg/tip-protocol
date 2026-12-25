@@ -2064,11 +2064,7 @@ function createAntiEntropy({ network, syncHandler, snapshotHandler, narwhal, get
           // A syncing source serves a mixed blend (live state no longer
           // pairs with its attested header); never install from it.
           const candJoin = String(freshCandidate?.join_state || "ready");
-          // To end an unfinished install here, one that waits with the state of its own last commit will do: it may
-          // be waiting for this node. One in the middle of an install itself declines.
-          const whole = repair && candJoin === "syncing" && !!freshCandidate.attested_head_root
-            && freshCandidate.attested_head_root === freshCandidate.state_merkle_root;
-          if (freshCandidate && !whole && (candJoin === "syncing" || candJoin === "catching_up")) {
+          if (freshCandidate && (candJoin === "syncing" || candJoin === "catching_up")) {
             _log.warn(
               `anti-entropy: triggerSnapshotResync: skipping ${candidatePeer.slice(0, 12)}: ` +
               `source is ${candJoin}, not a valid snapshot source`

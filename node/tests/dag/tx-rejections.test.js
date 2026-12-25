@@ -347,3 +347,14 @@ describe.each(SCENARIOS)("dag.countTxRejections — %s", (_label, makeStore) => 
     });
   });
 });
+
+describe.each(SCENARIOS)("dag.deleteTxRejection — %s", (_label, makeStore) => {
+  test("takes that one away, once; a later one is kept again", () => {
+    withDag(makeStore, (dag) => {
+      for (const id of ["tip://tx/a", "tip://tx/b"]) dag.saveTxRejection(makeRej({ tx_id: id }));
+      expect([dag.deleteTxRejection("tip://tx/a"), dag.deleteTxRejection("tip://tx/a")]).toEqual([true, false]);
+      expect([!!dag.getTxRejection("tip://tx/a"), !!dag.getTxRejection("tip://tx/b")]).toEqual([false, true]);
+      expect(dag.saveTxRejection(makeRej({ tx_id: "tip://tx/a" }))).toBe(true);
+    });
+  });
+});
