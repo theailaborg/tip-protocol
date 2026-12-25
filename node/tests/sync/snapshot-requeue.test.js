@@ -307,7 +307,7 @@ describe("a record of this node that a snapshot repair removed", () => {
       const { txs, n } = setup({ on: "sqlite", maxSize: 5 });
       repair(n);
       n.dag.pruneCertificatesBefore(59);
-      const clock = jest.spyOn(Date, "now"), at = Date.now() + 301_000;
+      const clock = jest.spyOn(Date, "now"), at = nowMs() + 301_000;
       clock.mockImplementation(() => at);
       try {
         expect(n.mempool.drain(250)).toEqual([]);
@@ -320,6 +320,39 @@ describe("a record of this node that a snapshot repair removed", () => {
         for (let i = 0; i < 5; i++) { if (rounds) n.mempool.drain(250); next(n); }
         expect(inMempool(n, txs)).toEqual([true, false, false]);
       } finally { clock.mockRestore(); n.narwhal.stop(); }
+    });
+
+    describe.each([["before", undefined], ["from", "1"]])("one refused while its row was kept (%s the binding round)", (_what, binding) => {
+      const refusedAfterExpiry = () => {
+        if (binding) process.env[ENV] = binding;
+        const txs = three().slice(0, 2);
+        const n = node({ txs, on: "sqlite" });
+        repair(n);
+        const clock = jest.spyOn(Date, "now"), at = nowMs() + 301_000;
+        clock.mockImplementation(() => at);
+        n.mempool.drain(250);                        // both expire
+        clock.mockRestore();
+        expect(n.dag.getMempoolTxs().length).toBe(2);
+        n.dag.saveTxRejection({ tx_id: txs[0].tx_id, reason: "revalidation_failed", dropper_node_id: ME });
+        return { n, txs };
+      };
+
+      test("is not proposed again after a stop", () => {
+        const { n, txs } = refusedAfterExpiry();
+        n.narwhal.stop();
+        Object.assign(n, n.boot());
+        expect(inMempool(n, txs)).toEqual([false, true]);
+        expect(n.dag.getMempoolTx(txs[0].tx_id)).toBeFalsy();
+        n.narwhal.stop();
+      });
+
+      test("leaves the disk at another install", () => {
+        const { n, txs } = refusedAfterExpiry();
+        repair(n);
+        expect(n.dag.getMempoolTx(txs[0].tx_id)).toBeFalsy();
+        expect(n.dag.getMempoolTx(txs[1].tx_id)).toBeTruthy();
+        n.narwhal.stop();
+      });
     });
 
     test("one refused at the commit whose first refusal was only that it had no room: the next one goes back", () => {

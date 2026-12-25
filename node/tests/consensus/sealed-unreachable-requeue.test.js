@@ -217,6 +217,13 @@ describe("own certificate no other member reaches (from the binding round)", () 
     const m = narwhal.stats().metrics;
     expect(m.sealed_unreachable_txs_requeued).toBe(64);
     expect(m.sealed_unreachable_budget_spent).toBe(1);
+    // Another record in its certificate goes back at once, without it.
+    const other = makeTx("other");
+    narwhal._noteOwnCertSealed({ hash: shake256("both"), round: 3, batch: { txs: [tx, other] } });
+    narwhal._checkSealedAwaiting();
+    expect([tx, other].map((t) => mempool.has(t.tx_id))).toEqual([false, true]);
+    expect(narwhal.stats().sealedAwaitingCommit).toBe(2);        // it stays followed
+    mempool.remove([other.tx_id]);
     for (let i = 1; i <= 12; i++) {
       narwhal.exitSyncMode(8 + 40 * i);
       narwhal._checkSealedAwaiting();
@@ -227,6 +234,7 @@ describe("own certificate no other member reaches (from the binding round)", () 
       expect(mempool.has(tx.tx_id)).toBe(false);
     }
     expect(narwhal.stats().metrics.sealed_requeue_budget_spent).toBe(0);
+    expect(narwhal.stats().metrics.sealed_unreachable_budget_spent).toBe(1);
     narwhal.stop();
   });
 });
