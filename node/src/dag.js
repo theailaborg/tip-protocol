@@ -2335,14 +2335,14 @@ class MemoryStore {
   // ── Tx Rejections (#64 follow-up: no-loss invariant) ──────────────────
   // Per-node observation log for txs that were admitted past the API but
   // never made it into dag.txs. First observation wins (idempotent on
-  // tx_id), a peer re-broadcast of an already-rejected tx is a no-op,
-  // but for one that judged nothing (TX_REJECTION_UNJUDGED): a judgment replaces it.
+  // tx_id), the latest judgment. One that judged nothing (TX_REJECTION_UNJUDGED) never
+  // takes the place of another. The time tells whether it came after a batch was made.
   // NOT consensus state: each node's drop sites observe their own POV,
   // so this table intentionally diverges across nodes. Excluded from
   // iterateCanonicalState / state_merkle_root.
   saveTxRejection(rec) {
     const before = this._txRejections.get(rec.tx_id);
-    if (before && (!TX_REJECTION_UNJUDGED.has(before.reason) || TX_REJECTION_UNJUDGED.has(rec.reason))) return false;
+    if (before && TX_REJECTION_UNJUDGED.has(rec.reason)) return false;
     // tx_data is held as a JSON string, mirroring SQLite's TEXT column.
     // Reads parse it back on the way out — same pipeline both stores.
     const txData = rec.tx_data == null
@@ -3649,9 +3649,8 @@ class SQLiteStore {
       clearMempoolBefore: this.db.prepare("DELETE FROM mempool WHERE received_at < ?"),
       countMempool: this.db.prepare("SELECT COUNT(*) AS n FROM mempool"),
 
-      // Tx rejections — #64 follow-up no-loss invariant. INSERT OR IGNORE
-      // on tx_id PK so peer re-broadcast of an already-rejected tx is a
-      // silent no-op; the original reason wins, unless it judged nothing and this one does.
+      // Tx rejections — #64 follow-up no-loss invariant. One row per
+      // tx_id: the latest judgment, and one that judged nothing never replaces another.
       saveTxRejection: this.db.prepare(
         `INSERT INTO tx_rejections
            (tx_id,reason,reason_detail,rejected_at_ms,rejected_at_round,dropper_node_id,tx_type,origin_node_id,tx_data,subject_tip_id)
@@ -3660,7 +3659,7 @@ class SQLiteStore {
            reason=excluded.reason, reason_detail=excluded.reason_detail, rejected_at_ms=excluded.rejected_at_ms,
            rejected_at_round=excluded.rejected_at_round, dropper_node_id=excluded.dropper_node_id, tx_type=excluded.tx_type,
            origin_node_id=excluded.origin_node_id, tx_data=excluded.tx_data, subject_tip_id=excluded.subject_tip_id
-         WHERE tx_rejections.reason IN (${UNJUDGED_SQL}) AND excluded.reason NOT IN (${UNJUDGED_SQL})`
+         WHERE excluded.reason NOT IN (${UNJUDGED_SQL})`
       ),
       getTxRejection: this.db.prepare("SELECT * FROM tx_rejections WHERE tx_id=?"),
       deleteTxRejection: this.db.prepare("DELETE FROM tx_rejections WHERE tx_id=?"),
