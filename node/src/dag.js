@@ -2334,8 +2334,7 @@ class MemoryStore {
 
   // ── Tx Rejections (#64 follow-up: no-loss invariant) ──────────────────
   // Per-node observation log for txs that were admitted past the API but
-  // never made it into dag.txs. First observation wins (idempotent on
-  // tx_id), the latest judgment. One that judged nothing (TX_REJECTION_UNJUDGED) never
+  // never made it into dag.txs. One row per tx_id, the latest judgment. One that judged nothing (TX_REJECTION_UNJUDGED) never
   // takes the place of another. The time tells whether it came after a batch was made.
   // NOT consensus state: each node's drop sites observe their own POV,
   // so this table intentionally diverges across nodes. Excluded from
