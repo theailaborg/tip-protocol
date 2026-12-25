@@ -5763,6 +5763,8 @@ function _buildDagHandle(store, config) {
     recordSeenVote: (round, author, batchHash, first) => store.recordSeenVote(round, author, batchHash, first),
     // fn runs once every row written with `first` is on disk: at once where a write is, as in SQLite.
     whenStored: (fn) => (store.whenStored ? store.whenStored(fn) : fn()),
+    // Settles once every waiting record taken so far is on disk; null where a write is there at once.
+    stored: () => (store.stored ? store.stored() : null),
     getSeenVote: (round, author) => store.getSeenVote(round, author),
     pruneVotesSeenBefore: (cutoff) => store.pruneVotesSeenBefore(cutoff),
 

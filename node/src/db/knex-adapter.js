@@ -978,6 +978,11 @@ class KnexAdapter {
     this._logChain = this._logTail().then(fn).catch((err) => this.log.error(`KnexAdapter step after a stored write failed: ${err.message}`));
   }
 
+  /** Settles once every waiting record taken so far is on disk. */
+  stored() {
+    return this._logChain && !this._logBehind ? this._logChain : Promise.all([this._ffChain, this._logChain]);
+  }
+
   // A lost persistence write means this node rebuilds DIVERGENT state
   // at its next restart (live incident 2026-07-04: disk-full dropped
   // rows silently, node forked after restart). Fail-stop: crash loudly

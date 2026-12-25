@@ -265,6 +265,22 @@ describe.each(DATABASES)("%s", (name, make) => {
     expect((await rounds()).waiting).not.toContain("t5");
   });
 
+  test("stored() waits for a waiting record already taken, before the first vote, after it, and as an odd row", async () => {
+    const insert = st._dbInsertNow.bind(st);
+    jest.spyOn(st, "_dbInsertNow").mockImplementation(async (...a) => { await new Promise((next) => setTimeout(next, 60)); return insert(...a); });
+    const there = async (tx) => {
+      st.saveMempoolTx(tx);
+      await st.stored();
+      if (tx.tx_id.startsWith("odd")) return Number((await st.knex("odd_rows").where({ table_name: "mempool" }).count({ n: "*" }).first()).n) === 1;
+      return (await st.knex("mempool").select("tx_id")).some((t) => t.tx_id === tx.tx_id);
+    };
+    expect(await there(waiting(1))).toBe(true);
+    st.recordSeenVote(1, "n", "h1", true);
+    expect(await there(waiting(2))).toBe(true);
+    expect(await there({ ...waiting(3), tx_id: "odd \u0000" })).toBe(true);
+    expect(await there(waiting(4))).toBe(true);
+  });
+
   test("rows of the rounds written inside a commit are there with it, and flushState waits for both", async () => {
     st.recordSeenVote(1, "n", "h1", true);
     st.saveMempoolTx(waiting(1));

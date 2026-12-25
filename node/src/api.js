@@ -235,7 +235,12 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
     res.json = (body) => {
       // Don't double-wrap if already wrapped (by errorHandler)
       if (body && body.ok !== undefined) return _json(body);
-      return _json({ ok: true, status: res.statusCode, data: body });
+      const answer = { ok: true, status: res.statusCode, data: body };
+      // "Accepted" is said once the record is on disk: a node that stops before that has not said it.
+      const stored = res.statusCode === 202 && typeof dag.stored === "function" ? dag.stored() : null;
+      if (!stored) return _json(answer);
+      stored.then(() => _json(answer)).catch(next);
+      return res;
     };
 
     next();
