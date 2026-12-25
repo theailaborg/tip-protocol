@@ -1143,14 +1143,17 @@ describe("narwhal: a parent gossip has not brought is asked of the node that nam
     fx.narwhal.stop();
   }, 10000);
 
-  test("a node that never sends it is asked a few times and no more; a certificate that is not valid is not taken", async () => {
+  test("a node that never sends it is asked a few times and no more; a certificate that is not valid is not taken, and checked once an answer", async () => {
+    const out = ["log", "warn", "error"].map((k) => jest.spyOn(console, k).mockImplementation(() => {}));
     const fx = await heldBatch({ fetchCertificates: async (f, _from, hashes) => {
       if (f.fetches() % 2) throw new Error("no answer");
-      return [Buffer.from("not a certificate"), wire({ ...f.late, signature: "00" })];
+      return [Buffer.from("not a certificate"), ...Array(4).fill(wire({ ...f.late, signature: "00" }))];
     } });
     await sleep(2500);
     expect(fx.fetches()).toBe(5);
     expect([fx.signed(), !!fx.dag.getCertificate(fx.late.hash)]).toEqual([false, false]);
+    expect(out.flatMap((o) => o.mock.calls).filter((c) => c.join(" ").includes("Rejected certificate from"))).toHaveLength(2);
+    out.forEach((o) => o.mockRestore());
     fx.narwhal.stop();
   }, 10000);
 
