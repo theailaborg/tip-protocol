@@ -101,6 +101,9 @@ class OddRows {
     this._of(table).set(key, _parse(row_json));
   }
 
+  /** Leaves it out of memory only. */
+  forget(table, key) { this._rows.get(table)?.delete(key); }
+
   async remove(k, table, key) {
     const m = this._rows.get(table);
     if (!m || !m.has(key)) return;

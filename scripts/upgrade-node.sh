@@ -34,7 +34,7 @@ $DOCKER compose run --rm --no-deps -T ${NODE_OPTIONS:+-e NODE_OPTIONS="$NODE_OPT
 RC=${PIPESTATUS[0]}
 set -e
 if [ "$RC" != "0" ]; then
-  echo "== GATE FAILED (rc=$RC): node left STOPPED on $TAG, do not start it" >&2; exit 3
+  echo "== GATE FAILED (rc=$RC): node left STOPPED on $TAG, do not start $TAG; the lines above say whether the release before it may run again" >&2; exit 3
 fi
 
 $DOCKER compose up -d --no-deps --force-recreate tip-node </dev/null

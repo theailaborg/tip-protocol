@@ -16,8 +16,8 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `DETERMINISTIC_COMMIT_ACTIVATION_ROUND` is 37,000,001, the round the running nodes already have in `.env`. That line can stay.
 - A node whose database cannot be opened at a start stops, and its supervisor starts it again. Before, it went on with an empty store in memory.
 - A row found both in its table and in `odd_rows` at a start was written by an earlier release in between: the one in the table stays.
-- A request that hands in a record is answered with 202 once the record is on disk, also during a snapshot install; one the database does not take is answered with 503. If the node stops before that, the sender sees a failed request and sends it again.
-- `scripts/check-boot-root.js` loads the database as a start does, with the rows kept in `odd_rows`, reads `DATABASE_URL`, and says so when the other node has moved on to a later round.
+- A request that hands in a record is answered with 202 once the record is on disk, also during a snapshot install. If the node stops before that, the sender sees a failed request and sends it again.
+- `scripts/check-boot-root.js` loads the database as a start does, with the rows kept in `odd_rows`, reads `DATABASE_URL`, refuses a database with an unfinished snapshot install, and says so when the other node has moved on to a later round.
 - The node image installs the exact library versions of `node/image-lock.json` on Node.js 24.24.0, so every host builds the same node. `scripts/update-image-lock.sh` renews the file.
 
 **Deterministic commit: a node whose commit waited for a certificate at or below its last committed round asks for it** (no rule, message or activation change)

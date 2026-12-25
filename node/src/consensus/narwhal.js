@@ -205,8 +205,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   const PARENT_WAIT_BACKOFF_ROUNDS = 10;
   const _noParentWaitUntil = new Map();             // author → first round it is waited for again
   // Outside the committee the pause doubles with each miss, and each certificate that is there in time
-  // takes one miss back: those that stay away hardly slow the rounds, however many they are, and one
-  // that is late now and then keeps its place.
+  // takes one miss back: those that always stay away soon hardly slow the rounds, and one that is late
+  // now and then keeps its place. No such node can cost a round more than OUTSIDER_WAIT_MS.
   const OUTSIDER_MISSES_MAX = 6;
   const _outsiderMisses = new Map();                // author → { until: first round it is waited for again, misses }
   // A node outside the committee is waited for as well (its records, and its way into the committee,

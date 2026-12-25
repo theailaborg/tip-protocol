@@ -12,7 +12,8 @@
  *
  * Flags: --peer <url> (compare with that node's /v1/state-root) or --expect <root>;
  * --migrate applies pending migrations first (run with the node stopped).
- * Exit 0 on a match, 1 on a mismatch, 2 on an error.
+ * Exit 0 on a match, 1 on a mismatch, 2 on an error. On anything but a match never start the
+ * new release: the text says whether the one that ran before may be started again.
  *
  * © 2026 The AI Lab Intelligence Unobscured, Inc.
  * License: TIPCL-1.0
@@ -61,11 +62,17 @@ async function main() {
   for (const t of computeStateMerkleRootPerTable(adapter.mirror)) {
     console.log(`  ${t.table.padEnd(24)} ${t.root}  rows=${t.count}`);
   }
-  const ok = rebuilt === expected.root;
-  if (ok) { console.log("MATCH: safe to restart"); return 0; }
+  const { SNAPSHOT_INSTALL_MARKER_KEY } = require(path.join(ROOT, "shared/constants"));
+  const install = String(adapter.mirror.getConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY) || "");
+  if (install.startsWith("in_progress")) {
+    console.log(`A snapshot install is not finished (${install}). Start the release that ran here before, let it finish and try again.`);
+    console.log("MISMATCH: do not restart on this check");
+    return 1;
+  }
+  if (rebuilt === expected.root) { console.log("MATCH: safe to restart"); return 0; }
   const own = await adapter.knex("commits").orderBy("round", "desc").first("round", "state_merkle_root");
   console.log(own && own.state_merkle_root === rebuilt
-    ? `The database is as its own last commit, round ${own.round}, left it. If the other node is at a later round it has moved on: start the release that ran here before and try again.`
+    ? `The database is as its own last commit, round ${own.round}, left it. If the other node is at a later round it has moved on: start the release that ran here before, wait until it is ready and try again.`
     : "The database does not rebuild to its own last commit either.");
   console.log("MISMATCH: do not restart on this check");
   return 1;

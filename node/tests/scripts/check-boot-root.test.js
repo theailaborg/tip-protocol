@@ -60,7 +60,28 @@ test.each(DATABASES)("%s: a row its column cannot hold counts, with and without 
   expect(later.out).toContain("as its own last commit, round 7, left it");
   expect(later.out).toContain("MISMATCH");
 
+  // As after a while on a release that does not know odd_rows: the row in the table is the newer one.
+  const both = where.open();
+  await both.knex("interests_registry").insert({ ...(await both.knex("interests_registry").where({ slug: "plain" }).first()), slug: "odd", label: "newer" });
+  await both.close();
+  const reader = where.open();
+  await reader.hydrateOnly();
+  const newer = reader.mirror.stateRoot();
+  await reader.close();
+  expect(newer).not.toBe(root);
+  expect(check("--expect", newer).code).toBe(0);
+  expect(check("--expect", root).code).toBe(1);
+  const left = where.open();
+  expect((await left.knex("odd_rows").where({ table_name: "interests_registry" })).length).toBe(1);   // it only read
+  await left.knex("consensus_meta").insert({ key: "snapshot_install_state", value: "in_progress:7" });
+  await left.close();
+  const half = check("--migrate", "--expect", newer);
+  expect(half).toMatchObject({ code: 1, out: expect.stringContaining("install is not finished") });
+  expect(half.out).not.toContain("MATCH: safe");
+
   const again = where.open();
+  expect((await again.knex("odd_rows").where({ table_name: "interests_registry" })).length).toBe(0);  // --migrate does what a start does
+  await again.knex("consensus_meta").where({ key: "snapshot_install_state" }).del();
   await again.knex("interests_registry").where({ slug: "plain" }).del();
   await again.close();
   const broken = check("--expect", root);

@@ -469,13 +469,16 @@ class KnexAdapter {
 
   /** The state as a start builds it, without a write: for a check on a database a node may be using. */
   async hydrateOnly() {
-    if (await this.knex.schema.hasTable("odd_rows")) await this._odd.load(this.knex, HYDRATED_TABLES);
+    if (await this.knex.schema.hasTable("odd_rows")) {
+      await this._odd.load(this.knex, HYDRATED_TABLES);
+      await this._dropStaleOddRows({ onDisk: false });
+    }
     await this._hydrate();
   }
 
   // This release never leaves a row in both places. An earlier release does not know odd_rows: a row
   // it wrote while it ran on this database is the newer of the two.
-  async _dropStaleOddRows() {
+  async _dropStaleOddRows({ onDisk = true } = {}) {
     for (const [table, pks] of Object.entries(PRIMARY_KEYS)) {
       for (const row of this._odd.all(table)) {
         const pk = Object.fromEntries(pks.map((c) => [c, row[c]]));
@@ -483,7 +486,7 @@ class KnexAdapter {
         const key = OddRows.key(pks, row);
         const held = await this.knex(table).where(pk).first();
         if (!held || OddRows.key(pks, held) !== key) continue;
-        await this._odd.remove(this.knex, table, key);
+        if (onDisk) await this._odd.remove(this.knex, table, key); else this._odd.forget(table, key);
         this.log.warn(`KnexAdapter: a ${table} row was in its table and in odd_rows, the one in the table stays`);
       }
     }
@@ -824,7 +827,8 @@ class KnexAdapter {
       const prevTrx = this._activeTrx;
       this._activeTrx = null;
       let pending;
-      try { pending = fn(); } finally { this._activeTrx = prevTrx; }
+      this._buffering = true;   // a write queued before the install began is made in its place, never buffered
+      try { pending = fn(); } finally { this._activeTrx = prevTrx; this._buffering = false; }
       if (pending && typeof pending.then === "function") {
         this._chainBulkPass();   // rows buffered before this write land before it
         this._chainWrite(() => pending);
@@ -1033,7 +1037,7 @@ class KnexAdapter {
     // is preserved there because non-state tables (transactions/certs/commits)
     // aren't cleared and collide with genesis-seeded rows. Returns nothing, so
     // _ff chains no per-row promise for a buffered row.
-    if (this._bulkInstall) {
+    if (this._bulkInstall && this._buffering) {
       let buf = this._bulkInstall.get(table);
       if (!buf) { buf = { pkCols, onConflict, rows: [] }; this._bulkInstall.set(table, buf); }
       buf.rows.push(row);

@@ -293,6 +293,25 @@ describe.each(DATABASES)("%s", (name, make) => {
     expect(await there(4)).toBe(true);
   });
 
+  test("a record queued just before a snapshot install begins is stored before stored() settles, and its removal removes it", async () => {
+    const rows = async () => (await st.knex("mempool").select("tx_id").orderBy("tx_id")).map((t) => t.tx_id);
+    let release;
+    st._ff(() => new Promise((r) => { release = r; }));   // a write under way, as when an install begins
+    await new Promise((r) => setTimeout(r, 5));
+    for (const n of [1, 2, 3]) st.saveMempoolTx(waiting(n));
+    st.runInTransaction(() => { st.saveInterest({ slug: "s", label: "S", category: "c", registered_at: 1, registered_by_vp_id: "v", tx_id: "t" }); });
+    const there = st.stored();
+    st.beginBulkInstall();
+    st.deleteMempoolTxs(["t3"]);
+    release();
+    await there;
+    expect((await rows()).slice(0, 2)).toEqual(["t1", "t2"]);
+    expect((await st.knex("interests_registry").select("slug")).map((r) => r.slug)).toEqual(["s"]);
+    st.endBulkInstall();
+    await st.flushState();
+    expect(await rows()).toEqual(["t1", "t2"]);
+  });
+
   test("rows of the rounds written inside a commit are there with it, and flushState waits for both", async () => {
     st.recordSeenVote(1, "n", "h1", true);
     st.saveMempoolTx(waiting(1));
