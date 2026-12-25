@@ -390,10 +390,8 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       if (typeof dag.getConsensusMeta === "function" && dag.getConsensusMeta(REPLAY_DUE_META_KEY) === "1") _holdForReplay();
     });
     _rehydrateSealedAwaiting();
-    if (parentsBoundAt(_currentRound)) {
-      // Left on disk by a stop between their commit and forget(): not to be sealed again.
-      _attempt("take settled records out of the mempool", () => mempool.remove(mempool.getAll().map((t) => t.tx_id).filter(_txSettled)));
-    }
+    // Left on disk by a stop between their commit or refusal and forget(): not to be sealed again.
+    _attempt("take settled records out of the mempool", () => mempool.remove(mempool.getAll().map((t) => t.tx_id).filter(_txSettled)));
     if (_unstored.length > 0) _storeAgain();
 
     if (_joinState === "ready") _scheduleNextRound(0);
@@ -1920,6 +1918,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       if (entry.txs.length === 0) _sealedAwaiting.delete(hash);
     }
     const stored = held.length > 0 || first.size > 0;
+    if (_replayOut) mempool.forget(_replayOut.entry.txs.map((t) => t.tx_id).filter(_txSettled));
     _replay = held;
     _replayOut = null;
     _replayDone = 0;
@@ -2084,19 +2083,23 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
       if (!entry.reachChecked && parentsBoundAt(entry.round) && _currentRound - 1 >= entry.round + UNREACHABLE_CHECK_ROUNDS) {
         const reached = _reachedByOthers(hash, entry.round);
         if (reached === true) entry.reachChecked = true;
-        const quick = reached === false && entry.txs.every((t) => !t || (_unreachableRequeues.get(t.tx_id) || 0) < UNREACHABLE_REQUEUE_MAX_ATTEMPTS);
-        if (reached === false && !quick && !entry.slow) {
-          entry.slow = true;
-          _metrics.sealed_unreachable_budget_spent += entry.txs.length;
-        }
-        if (quick) {
-          if (allowed === null) allowed = requeueActive(nowMs());
-          if (allowed) {
-            _sealedAwaiting.delete(hash);
-            _requeueUnreachable(entry);
-            _forgetPeerEntry(entry);
-            continue;
+        if (reached === false) {
+          entry.txs = entry.txs.filter((t) => t && t.tx_id);
+          const tries = (t) => _unreachableRequeues.get(t.tx_id) || 0;
+          for (const t of entry.txs) {
+            if (tries(t) !== UNREACHABLE_REQUEUE_MAX_ATTEMPTS) continue;
+            _unreachableRequeues.set(t.tx_id, UNREACHABLE_REQUEUE_MAX_ATTEMPTS + 1);   // counted once
+            _metrics.sealed_unreachable_budget_spent++;
           }
+          // The others do not wait with those past their quick tries: such a one may be why nobody has it.
+          const quick = entry.txs.filter((t) => tries(t) < UNREACHABLE_REQUEUE_MAX_ATTEMPTS);
+          if (quick.length > 0 && allowed === null) allowed = requeueActive(nowMs());
+          if (quick.length > 0 && allowed) {
+            entry.txs = entry.txs.filter((t) => tries(t) >= UNREACHABLE_REQUEUE_MAX_ATTEMPTS);
+            _requeueUnreachable({ ...entry, txs: quick });
+            _forgetPeerEntry({ ...entry, txs: quick });
+          }
+          if (entry.txs.length === 0) { _sealedAwaiting.delete(hash); continue; }
         }
       }
       if (_currentRound - entry.round < after) continue;
