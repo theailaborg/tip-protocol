@@ -377,7 +377,7 @@ describe.each(STORES)("the same from the deterministic-commit activation (%s)", 
     expect(again.parent_hashes).toHaveLength(2);
   }, 20000);
 
-  test.each([["before", -1000, true], ["after", 1000, false]])("a refusal noted %s the batch or certificate was made: back is %s", async (_l, by, back) => {
+  test.each([["before", [-1000], true], ["after", [1000], false], ["before and again after", [-1000, 1000], false]])("a refusal noted %s the batch or certificate was made: %j ms, back is %s", async (_l, times, back) => {
     process.env[ENV] = "1";
     const boot = await node(makeStore);
     const { n, tx, batch } = await batched(boot, 41);
@@ -386,13 +386,46 @@ describe.each(STORES)("the same from the deterministic-commit activation (%s)", 
     const c = createCertificate(999, SELF, own, [B, C].map((id) => createBatchAck(own.hash, id, nowMs(), kp[id].privateKey)), [], kp[SELF].privateKey);
     n.dag.saveCertificate(c);
     const refuse = (t, at) => n.dag.saveTxRejection({ tx_id: t.tx_id, tx_type: t.tx_type, reason: "revalidation_failed", rejected_at_ms: at, dropper_node_id: SELF, tx_data: t });
-    refuse(tx, batch.created_at + by); refuse(sealed, c.timestamp + by);
+    for (const by of times) { refuse(tx, batch.created_at + by); refuse(sealed, c.timestamp + by); }
     await n.down();
     const b = await boot();
     b.narwhal.start();
     const got = [b.mempool.has(tx.tx_id), b.narwhal.stats().sealedAwaitingCommit, !b.dag.getTxRejection(tx.tx_id), !b.dag.getTxRejection(sealed.tx_id)];
     await b.down();
     expect(got).toEqual([back, back ? 1 : 0, back, back]);
+  }, 20000);
+
+  test("a database that cannot take an old refusal away does not stop the start", async () => {
+    process.env[ENV] = "1";
+    const boot = await node(makeStore);
+    const { n, tx, batch } = await batched(boot, 43);
+    n.dag.saveTxRejection({ tx_id: tx.tx_id, tx_type: tx.tx_type, reason: "revalidation_failed", rejected_at_ms: batch.created_at - 1000, dropper_node_id: SELF, tx_data: tx });
+    await n.down();
+    const b = await boot();
+    b.dag.deleteTxRejection = () => { throw new Error("busy"); };
+    expect(() => b.narwhal.start()).not.toThrow();
+    const started = b.narwhal.stats();
+    await b.down();
+    expect(started).toBeTruthy();
+  }, 20000);
+
+  test("records put back after a snapshot keep their order when an earlier one has an old refusal", async () => {
+    process.env[ENV] = "1";
+    const boot = await node(makeStore);
+    const n = await boot();
+    const older = record(44), newer = record(45);
+    for (const [round, tx] of [[995, older], [996, newer]]) {
+      const own = createBatch(round, SELF, [tx], kp[SELF].privateKey, []);
+      n.dag.saveCertificate(createCertificate(round, SELF, own, [B, C].map((id) => createBatchAck(own.hash, id, nowMs(), kp[id].privateKey)), [], kp[SELF].privateKey));
+    }
+    n.dag.saveTxRejection({ tx_id: older.tx_id, tx_type: older.tx_type, reason: "revalidation_failed", rejected_at_ms: nowMs() - 60000, dropper_node_id: SELF, tx_data: older });
+    n.dag.setConsensusMeta("narwhal_replay_due", "1");
+    await n.down();
+    const b = await boot();
+    b.narwhal.start();
+    const list = JSON.parse(b.dag.getConsensusMeta("narwhal_replay"));
+    await b.down();
+    expect(list).toEqual([[995, [older.tx_id]], [996, [newer.tx_id]]]);
   }, 20000);
 
   test("batch attempts for a later round do not read the stored batch back each time", async () => {

@@ -239,14 +239,14 @@ describe.each(SCENARIOS)("dag.saveTxRejection / getTxRejection — %s", (_label,
     });
   });
 
-  test.each(["MEMPOOL_FULL", "MEMPOOL_TTL_EXPIRED", "SEALED_NEVER_COMMITTED"])("a judgment replaces %s, and nothing replaces a judgment", (open) => {
+  test.each(["MEMPOOL_FULL", "MEMPOOL_TTL_EXPIRED", "SEALED_NEVER_COMMITTED"])("a judgment replaces %s, and only a later judgment replaces a judgment", (open) => {
     withDag(makeStore, (dag) => {
       const at = (reason, detail, ms) => makeRej({ tx_id: "tip://tx/judged", reason: TX_REJECTION_REASON[reason], reason_detail: detail, rejected_at_ms: ms });
       expect(dag.saveTxRejection(at(open, "not judged", 1000))).toBe(true);
       expect(dag.saveTxRejection(at("REVALIDATION_FAILED", "judged", 2000))).toBe(true);
-      expect(dag.saveTxRejection(at("CONTENT_ALREADY_REGISTERED", "judged again", 3000))).toBe(false);
+      expect(dag.saveTxRejection(at("CONTENT_ALREADY_REGISTERED", "judged again", 3000))).toBe(true);
       expect(dag.saveTxRejection(at(open, "not judged", 4000))).toBe(false);
-      expect(dag.getTxRejection("tip://tx/judged")).toMatchObject({ reason: "revalidation_failed", reason_detail: "judged", rejected_at_ms: 2000 });
+      expect(dag.getTxRejection("tip://tx/judged")).toMatchObject({ reason: "content_already_registered", reason_detail: "judged again", rejected_at_ms: 3000 });
       expect(dag.countTxRejections()).toBe(1);
     });
   });

@@ -805,7 +805,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     if (!kept || !Array.isArray(kept.txs)) return;
     const own = typeof dag.getCertificateByAuthorRound === "function" ? dag.getCertificateByAuthorRound(nodeId, kept.round) : null;
     const sealed = new Set(((own && own.batch && own.batch.txs) || []).map(t => t.tx_id));
-    _clearOldRefusals(kept.txs, kept.created_at);
+    _clearOldRefusals([[kept.txs, kept.created_at]]);
     const open = kept.txs.filter(t => t && t.tx_id && !sealed.has(t.tx_id) && !_txSettled(t.tx_id));
     const restored = _requeueTxs(open);
     _metrics.own_batch_txs_restored += restored;
@@ -1899,6 +1899,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     try {
       for (const [round, ids] of _storedReplay()) for (const id of ids) if (!first.has(id)) first.set(id, round);
       for (const e of _replayEntries()) take(e.round, e.txs);
+      _clearOldRefusals(_madeBy(dag.iterateCertsByAuthor(nodeId)));
       for (const cert of dag.iterateCertsByAuthor(nodeId)) if (take(cert.round, (cert.batch && cert.batch.txs) || [])) found++;
     } catch (err) {
       log.warn(`Sealed recovery: could not read own certificates: ${err.message}`);
@@ -2035,7 +2036,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
         const cert = dag.getCertificateByAuthorRound(nodeId, r);
         if (!cert || _sealedAwaiting.has(cert.hash)) continue;
         const txs = ((cert.batch && cert.batch.txs) || []).filter(t => !t || !held.has(t.tx_id));
-        if (parentsBoundAt(cert.round)) _clearOldRefusals(txs, cert.timestamp);
+        _clearOldRefusals(_madeBy([cert]));
         if (txs.some(t => t && t.tx_id && !_txSettled(t.tx_id))) {
           _sealedAwaiting.set(cert.hash, { round: cert.round, txs });
           found++;
@@ -2060,15 +2061,26 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   }
 
   /**
-   * At start. A record is accepted again after a refusal, and signed into a batch at madeAt: that refusal is
+   * At start, and when own records are put back after a snapshot. A record is accepted again after a refusal, and signed into a batch at madeAt: that refusal is
    * not about it. Its row may still be there when the node stopped before the database took it away.
    */
-  function _clearOldRefusals(txs, madeAt) {
-    if (!Number.isSafeInteger(madeAt) || typeof dag.deleteTxRejection !== "function") return;
-    for (const t of txs) {
-      const row = t && t.tx_id ? dag.getTxRejection(t.tx_id) : null;
-      if (row && row.rejected_at_ms < madeAt) _attempt("take away an old refusal", () => dag.deleteTxRejection(t.tx_id));
+  function _clearOldRefusals(made) {
+    if (typeof dag.deleteTxRejection !== "function") return;
+    const old = [];
+    for (const [txs, madeAt] of made) {
+      if (!Number.isSafeInteger(madeAt)) continue;
+      for (const t of txs) {
+        const row = t && t.tx_id ? dag.getTxRejection(t.tx_id) : null;
+        if (row && row.rejected_at_ms < madeAt) old.push(t.tx_id);
+      }
     }
+    // Only now: a database may refuse a write while certificates are read from it.
+    for (const id of old) _attempt("take away an old refusal", () => dag.deleteTxRejection(id));
+  }
+
+  /** From the binding round an own certificate has its batch's time; before it, one of its signers'. */
+  function* _madeBy(certs) {
+    for (const cert of certs) if (parentsBoundAt(cert.round)) yield [(cert.batch && cert.batch.txs) || [], cert.timestamp];
   }
 
   /**

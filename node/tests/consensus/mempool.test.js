@@ -454,18 +454,26 @@ describe("mempool — tx_rejections wiring on mempool_full", () => {
     expect([mempool.has("BUSY"), !!dag.getMempoolTx("BUSY")]).toEqual([true, true]);
   });
 
+  test("nor does one that cannot be read", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    dag.getTxRejection = () => { throw new Error("busy"); };
+    const mempool = createMempool(dag, { nodeId: "tip://node/test" });
+    expect(mempool.add(makeTx("UNREAD")).added).toBe(true);
+    expect(mempool.drain(10)).toHaveLength(1);
+  });
+
   test("and takes it away with a later batch, but never a refusal that came after", () => {
     const dag = initDAG({ dbPath: ":memory:" });
     const mempool = createMempool(dag, { nodeId: "tip://node/test" });
     const refuse = (id, at) => dag.saveTxRejection({ tx_id: id, tx_type: "X", reason: "revalidation_failed", rejected_at_ms: at, dropper_node_id: "n", tx_data: makeTx(id) });
-    refuse("OLD", 1000); refuse("LATER", 1000);
+    refuse("OLD", 1000); refuse("LATER", 1000);              // LATER is refused again once accepted
     const real = dag.deleteTxRejection;
     dag.deleteTxRejection = () => { throw new Error("busy"); };
     for (const id of ["OLD", "LATER"]) expect(mempool.add(makeTx(id)).added).toBe(true);
     mempool.drain(10);
     expect([!!dag.getTxRejection("OLD"), !!dag.getTxRejection("LATER")]).toEqual([true, true]);
+    refuse("LATER", 2000);
     dag.deleteTxRejection = real;
-    dag.deleteTxRejection("LATER"); refuse("LATER", 2000);
     mempool.drain(10);
     expect([dag.getTxRejection("OLD"), dag.getTxRejection("LATER").rejected_at_ms]).toEqual([null, 2000]);
     refuse("OLD", 3000);
