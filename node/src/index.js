@@ -28,7 +28,7 @@ PC.init(getGenesisPayload().protocol_constants);
 
 const http = require("http");
 const { createApp } = require("./api");
-const { initDAGAsync } = require("./dag");
+const { initDAGAsync, MemoryStore, SQLiteStore } = require("./dag");
 const { initScoring } = require("./scoring");
 const { createScheduler } = require("./scheduler");
 const { initNetworkAndConsensus } = require("./init-network");
@@ -120,7 +120,9 @@ async function main() {
 
   const dag = await initDAGAsync(config);
   dag.startPersistenceGuards();
-  log.notice(`DB          : connected (${effectiveDriver})`);
+  // The store in use, which need not be the configured one: without better-sqlite3 it is memory.
+  const inUse = dag._store instanceof MemoryStore ? "memory" : dag._store instanceof SQLiteStore ? "sqlite" : effectiveDriver;
+  log.notice(`DB          : connected (${inUse})`);
   log.info(`DAG initialised. Transactions: ${dag.count()}`);
 
   // Look up this node's registered ID from the node registry (by public key)
