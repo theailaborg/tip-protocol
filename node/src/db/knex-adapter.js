@@ -1931,6 +1931,7 @@ class KnexAdapter {
   }
 
   getCommit(round) { return this.mirror.getCommit(round); }
+  getCommitAtOrBefore(round) { return this.mirror.getCommitAtOrBefore(round); }
   getLatestCommit() { return this.mirror.getLatestCommit(); }
   getCommitsFromRound(from) { return this.mirror.getCommitsFromRound(from); }
   getCommitsInRoundRange(from, to, limit) { return this.mirror.getCommitsInRoundRange(from, to, limit); }

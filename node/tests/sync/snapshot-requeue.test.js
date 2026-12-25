@@ -22,6 +22,7 @@ const SRC = path.resolve(__dirname, "../../src");
 const SHARED = path.resolve(__dirname, "../../../shared");
 const { initCrypto, generateMLDSAKeypair, shake256, computeTxId } = require(path.join(SHARED, "crypto"));
 const { nowMs } = require(path.join(SHARED, "time"));
+const { CONSENSUS } = require(path.join(SHARED, "protocol-constants"));
 const { initDAG } = require(path.join(SRC, "dag"));
 const { createMempool } = require(path.join(SRC, "consensus", "mempool"));
 const { createNarwhal } = require(path.join(SRC, "consensus", "narwhal"));
@@ -137,6 +138,16 @@ describe("a record of this node that a snapshot repair removed", () => {
     repair(n, [], 2000);
     expect(n.mempool.has(tx.tx_id)).toBe(true);
     n.narwhal.stop();
+  });
+
+  test("with a gc_depth above the retention floor the search goes back that far", () => {
+    const depth = jest.spyOn(CONSENSUS, "GC_DEPTH", "get").mockReturnValue(8000);
+    const tx = revocation("deep");
+    const n = node({ round: 10, at: 6000, txs: [tx] });
+    repair(n, [], 6000);
+    expect(n.mempool.has(tx.tx_id)).toBe(true);
+    n.narwhal.stop();
+    depth.mockRestore();
   });
 
   test("before the sealed-requeue activation time nothing is proposed again", () => {
