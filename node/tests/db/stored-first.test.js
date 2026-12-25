@@ -69,6 +69,31 @@ describe.each(DATABASES)("%s", (name, make) => {
     expect((await st.knex("tx_rejections").select("tx_id", "reason").orderBy("tx_id")).map((r) => `${r.tx_id} ${r.reason}`)).toEqual(["b second", "c first"]);
   });
 
+  test("whatever the order of refusals and their removal, in and out of a transaction or a bulk install: the disk ends up as the memory", async () => {
+    const ids = ["a", "b", "c", "d"];
+    const disk = async () => Object.fromEntries((await st.knex("tx_rejections").select("tx_id", "reason_detail")).map((r) => [r.tx_id, r.reason_detail]));
+    for (let seed = 1; seed <= 12; seed++) {
+      let x = seed * 7919, bulk = false;
+      const rand = (k) => { x = (x * 1103515245 + 12345) & 0x7fffffff; return (x >> 8) % k; };
+      const step = (i) => {
+        const id = ids[rand(ids.length)];
+        if (rand(2)) st.saveTxRejection({ tx_id: id, reason: "revalidation_failed", reason_detail: `${seed}-${i}`, dropper_node_id: "n", tx_data: { tx_id: id } });
+        else st.deleteTxRejection(id);
+      };
+      for (let i = 0; i < 80; i++) {
+        const k = rand(10);
+        if (k === 0) st.runInTransaction(() => { for (let j = 0; j < 4; j++) step(i * 100 + j); });
+        else if (k === 1 && !bulk) { st.beginBulkInstall(); bulk = true; }
+        else if (k === 2 && bulk) { st.endBulkInstall(); bulk = false; }
+        else if (k === 3 && !bulk) await st.flushState();
+        else step(i);
+      }
+      if (bulk) st.endBulkInstall();
+      await st.flushState();
+      expect(await disk()).toEqual(Object.fromEntries(ids.map((id) => st.getTxRejection(id)).filter(Boolean).map((r) => [r.tx_id, r.reason_detail])));
+    }
+  }, 60000);
+
   test("an older value still on its way in the state queue never lands on top", async () => {
     let release;
     st._ff(() => new Promise((r) => { release = r; }));

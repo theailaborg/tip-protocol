@@ -390,7 +390,7 @@ describe("commit-handler — COMMITTEE_ROTATION (§4 + #34)", () => {
           signerNodeIds: prevCommittee.slice(0, 3).map(m => m.node_id),
           signatureMutator: (sig, signerId) => {
             // Corrupt one signer's sig — flip a byte
-            if (signerId === prevCommittee[0].node_id) return "00" + sig.slice(2);
+            if (signerId === prevCommittee[0].node_id) return (sig.startsWith("00") ? "01" : "00") + sig.slice(2);
             return sig;
           },
         });
