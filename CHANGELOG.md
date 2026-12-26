@@ -23,7 +23,8 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 **Network: a handshake whose connection closes midway ends, so the next one can start** (no message or protocol change)
 
 - When two nodes reconnect at the same moment, both connections can close while a handshake runs. That handshake could wait on its closed stream without end, and every later handshake with the same peer joined it, so the two stayed connected but not authorized until one of them restarted.
-- The wait for a stream to finish is now 3 seconds at most. The regular retry then authorizes the peer again.
+- The wait for a stream to finish is now 1 second at most. The regular retry then authorizes the peer again.
+- A handshake that finishes on a connection that has closed meanwhile no longer authorizes the peer. Before, the peer could stay authorized without a connection.
 - Tests in `node/tests/network/handshake-v2.test.js`.
 
 **Deterministic commit: a node whose commit waited for a certificate at or below its last committed round asks for it** (no rule, message or activation change)

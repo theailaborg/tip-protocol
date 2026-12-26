@@ -213,6 +213,12 @@ async function _openStream(ctx, remotePeerId, protocol) {
 }
 
 function _authorize(ctx, remotePeerId, peerNodeId, conn) {
+  // The connection may have closed while the handshake finished. Trusting it
+  // would leave a peer that is authorized, unreachable and never dialed again.
+  if (conn && conn.status && conn.status !== "open") {
+    log.info(`Handshake with ${remotePeerId.slice(0, 12)} finished on a closed connection; waiting for the next one`);
+    return;
+  }
   // Trust is bound to the connection the handshake ran on; any other
   // connection to this peer id is closed (it never proved anything).
   if (conn && typeof ctx.bindConnection === "function") ctx.bindConnection(remotePeerId, conn);

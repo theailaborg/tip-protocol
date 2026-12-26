@@ -32,7 +32,7 @@ const MAX_FRAME_BYTES = 64 * 1024;   // pre-authentication: keep it small
 const PREFIX_BYTES = 4;
 const PRE_HELLO_TIMEOUT_MS = 2000;
 const PROOF_TIMEOUT_MS = 3000;
-const STREAM_END_TIMEOUT_MS = 3000;
+const STREAM_END_TIMEOUT_MS = 1000;
 
 /**
  * Wait for a stream to finish, but not for ever: once its connection is gone
