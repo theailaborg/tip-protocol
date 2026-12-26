@@ -829,6 +829,7 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
         },
         originCode: rec.origin_code,
         registeredAt: rec.registered_at,
+        prescanCompletedAt: rec.prescan_completed_at,
         originChanged,
       }),
       prescan_note: PRESCAN_NOTES[rec.prescan_tier] || null,

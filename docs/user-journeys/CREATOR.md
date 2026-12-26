@@ -285,7 +285,8 @@ Your dashboard feed (the JSON behind your "To Do" list) emits these author-facin
 ┌────────────────────────────────────────────────────────────────┐
 │  type:     content_flagged_for_review                          │
 │  priority: high                                                │
-│  When:     HIGH or CRITICAL prescan tier, OH origin, age < 48h │
+│  When:     HIGH or CRITICAL prescan tier, OH origin, less than │
+│            48h since the scan verdict                          │
 │                                                                │
 │  Title:    "{hours}h to reconsider —                           │
 │             reviewer engages after that."                      │
@@ -296,7 +297,9 @@ Your dashboard feed (the JSON behind your "To Do" list) emits these author-facin
 │             examine it at h=48."                               │
 │  Action:   [ Update origin ] →                                 │
 │            /content/{ctid}/update-origin                       │
-│  Deadline: registered_at + CONTENT_GRACE.FLAGGED_MS (48h)      │
+│  Deadline: prescan_completed_at + CONTENT_GRACE.FLAGGED_MS     │
+│            (48h), the moment the reviewer trigger fires;       │
+│            registered_at + 48h if the row has no verdict time  │
 │  Dismiss:  self-correct OR clock passes 48h (then B takes over)│
 └────────────────────────────────────────────────────────────────┘
 
@@ -307,12 +310,12 @@ Your dashboard feed (the JSON behind your "To Do" list) emits these author-facin
 │                                                                │
 │  Title:    "Independent reviewer is examining your content."   │
 │  Summary:  "{ctid}: a reviewer was assigned at {ISO}.          │
-│             You can still update the origin at zero penalty    │
-│             until they decide."                                │
-│  Action:   [ Update origin ] →                                 │
-│            /content/{ctid}/update-origin                       │
+│             The origin cannot be changed and the record        │
+│             cannot be retracted until the reviewer decides."   │
+│  Action:   none (the node refuses an origin update and a       │
+│            retract while the review is open)                   │
 │  Deadline: none (reviewer SLA bounds it server-side)           │
-│  Dismiss:  reviewer DISMISS/CONFIRM/RECUSE  OR  self-correct   │
+│  Dismiss:  reviewer DISMISS/CONFIRM/RECUSE                     │
 └────────────────────────────────────────────────────────────────┘
 
 ┌────────────────────────────────────────────────────────────────┐

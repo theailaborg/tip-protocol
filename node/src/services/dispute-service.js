@@ -1161,6 +1161,12 @@ function createDisputeService({ dag, scoring, config, submitTx, submitBatch, dis
 
         const registeredMs = c.registered_at ? c.registered_at : NaN;
         if (!Number.isFinite(registeredMs)) continue;
+        // The 48h reconsider window runs from the scan verdict, the anchor
+        // the reviewer trigger (getContentsNeedingReview) and canUpdateOrigin
+        // use. A slow scan lands well after registration, so counting from
+        // registered_at shows a deadline that is too early. registered_at
+        // only when the row has no verdict time.
+        const windowStartMs = Number.isFinite(c.prescan_completed_at) ? c.prescan_completed_at : registeredMs;
 
         const openReview = typeof dag.getOpenPrescanReviewByCtid === "function"
           ? dag.getOpenPrescanReviewByCtid(c.ctid)
@@ -1208,25 +1214,22 @@ function createDisputeService({ dag, scoring, config, submitTx, submitBatch, dis
         }
 
         // ── B. content_under_review (TRIGGERED) ─────────────────────────
-        // Reviewer assigned and evaluating. Creator can still self-correct
-        // (closes the review as CLOSED_SELF_CORRECT). No hard deadline
-        // exposed here — the reviewer SLA bounds it server-side.
+        // Reviewer assigned and evaluating. The case is in the reviewer's
+        // hands: canUpdateOrigin and canRetract both refuse while the review
+        // is open, so the item offers no action. No hard deadline exposed
+        // here — the reviewer SLA bounds it server-side.
         if (openReview && openReview.state === PRESCAN_REVIEW_STATES.TRIGGERED) {
           items.push({
             id: `content_under_review:${c.ctid}`,
             type: "content_under_review",
             priority: "high",
             title: `Independent reviewer is examining your content.`,
-            summary: `${_ctidLabel(c.ctid)}: a reviewer was assigned at ${toIso(openReview.triggered_at_ms || registeredMs + CONTENT_GRACE.FLAGGED_MS)}. You can still update the origin at zero penalty until they decide.`,
+            summary: `${_ctidLabel(c.ctid)}: a reviewer was assigned at ${toIso(openReview.triggered_at_ms || windowStartMs + CONTENT_GRACE.FLAGGED_MS)}. The origin cannot be changed and the record cannot be retracted until the reviewer decides.`,
             role: "author",
             ctid: c.ctid,
             dispute_id: null,
             deadline: null,
-            action: {
-              kind: "update_origin",
-              label: "Update origin",
-              href: `/content/${encodeURIComponent(c.ctid)}/update-origin`,
-            },
+            action: null,
             metadata: {
               review_id: openReview.review_id,
               review_state: openReview.state,
@@ -1245,15 +1248,15 @@ function createDisputeService({ dag, scoring, config, submitTx, submitBatch, dis
         // Pre-h=48 reconsideration window. Surfaces from h=0 onwards —
         // the FE renders this as the primary "your content was flagged"
         // notification on the dashboard, mirroring the post-registration
-        // warning banner. Hidden once content age passes h=48 (the
+        // warning banner. Hidden once the window passes h=48 (the
         // trigger fires, B/C take over) or the creator self-corrects.
         if (c.status !== CONTENT_STATUS.REGISTERED) continue;
-        const ageMs = now - registeredMs;
+        const ageMs = now - windowStartMs;
         if (ageMs >= CONTENT_GRACE.FLAGGED_MS) continue;
 
         const remainingMs = Math.max(0, CONTENT_GRACE.FLAGGED_MS - ageMs);
         const remainingHours = Math.max(1, Math.round(remainingMs / 3600000));
-        const deadlineMs = registeredMs + CONTENT_GRACE.FLAGGED_MS;
+        const deadlineMs = windowStartMs + CONTENT_GRACE.FLAGGED_MS;
         items.push({
           id: `content_flagged_for_review:${c.ctid}`,
           type: "content_flagged_for_review",

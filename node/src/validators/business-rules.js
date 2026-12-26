@@ -443,9 +443,9 @@ function canUpdateOrigin(dag, { ctid, author_tip_id, new_origin_code }, { now })
   //       creator must wait for the DISMISS / CONFIRM call. Letting
   //       the creator bail out mid-review wastes reviewer effort and
   //       lets a savvy creator dodge an unfavourable reviewer
-  //       assignment by abandoning at h=49 for free. Retract still
-  //       works at this stage (it's withdrawal, not a same-content
-  //       fix) — see canRetract, which doesn't gate on review state.
+  //       assignment by abandoning at h=49 for free. Retract is
+  //       refused at this stage too — see canRetract, which applies
+  //       the same lockout while a review is open.
   //   (c) No open review: HIGH/CRITICAL + override gets the 48h
   //       flagged window; everything else gets the 24h unflagged.
   const openReview = typeof dag.getOpenPrescanReviewByCtid === "function"
