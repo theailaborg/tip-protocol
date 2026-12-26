@@ -20,6 +20,12 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `scripts/check-boot-root.js` loads the database as a start does, with the rows kept in `odd_rows`, reads `DATABASE_URL`, refuses a database with an unfinished snapshot install, and says so when the other node has moved on to a later round.
 - The node image installs the exact library versions of `node/image-lock.json` on Node.js 24.24.0, so every host builds the same node. `scripts/update-image-lock.sh` renews the file.
 
+**Network: a handshake whose connection closes midway ends, so the next one can start** (no message or protocol change)
+
+- When two nodes reconnect at the same moment, both connections can close while a handshake runs. That handshake could wait on its closed stream without end, and every later handshake with the same peer joined it, so the two stayed connected but not authorized until one of them restarted.
+- The wait for a stream to finish is now 3 seconds at most. The regular retry then authorizes the peer again.
+- Tests in `node/tests/network/handshake-v2.test.js`.
+
 **Deterministic commit: a node whose commit waited for a certificate at or below its last committed round asks for it** (no rule, message or activation change)
 
 - After a short outage a node could be missing one certificate of the round it committed last. Every later certificate names it, the decision waits for it, and the catch-up asks only from the round after. The rounds went on and the commit stood still, with no alarm and nothing to fetch it. In simulation about 1 outage in 70 ended so.

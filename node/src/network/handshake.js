@@ -29,7 +29,7 @@ const { PROTOCOL } = require("../../../shared/constants");
 const { mldsaSign, mldsaVerify } = require("../../../shared/crypto");
 const { encode, decode, bytesToHex, hexToBytes } = require("./proto");
 const { buildKnownPeers, dialKnownPeers } = require("./peer-discovery");
-const { HANDSHAKE_V2_PROTOCOL, respondV2, initiateV2, refuseBusy, peerMatchesNode } = require("./handshake-v2");
+const { HANDSHAKE_V2_PROTOCOL, respondV2, initiateV2, refuseBusy, settled, peerMatchesNode } = require("./handshake-v2");
 const { getLogger } = require("../logger");
 
 const log = getLogger("tip.handshake");
@@ -292,7 +292,7 @@ async function _initiate(remotePeerId, ctx) {
       genesisHash: hexToBytes(hs.genesisHash),
     });
 
-    await stream.sink([msg]);
+    await settled(stream.sink([msg]));
 
     // Read ack with timeout
     const timeout = setTimeout(() => {
@@ -308,7 +308,7 @@ async function _initiate(remotePeerId, ctx) {
 
     if (!ackData) {
       log.warn(`No ack from ${remotePeerId.slice(0, 12)}`);
-      await stream.close();
+      await settled(stream.close());
       _closeConn(ctx, remotePeerId, conn);
       return;
     }
@@ -322,7 +322,7 @@ async function _initiate(remotePeerId, ctx) {
     // Much more useful than the previous "No ack from X" silent timeout.
     if (ack.error) {
       log.warn(`Rejected by ${remotePeerId.slice(0, 12)}: ${ack.error}`);
-      await stream.close();
+      await settled(stream.close());
       _closeConn(ctx, remotePeerId, conn);
       return;
     }
@@ -334,7 +334,7 @@ async function _initiate(remotePeerId, ctx) {
 
     let result = verify(peerNodeId, ctx.chainId, peerRound, peerSignature, peerGenesisHash, ctx.chainId, ctx.genesisHash, ctx.getNodeKey);
     if (result.valid && !(await peerMatchesNode(remotePeerId, peerNodeId))) result = { valid: false, error: "Peer id does not belong to that node" };
-    await stream.close();
+    await settled(stream.close());
 
     if (!result.valid) {
       log.warn(`Ack rejected from ${remotePeerId.slice(0, 12)}: ${result.error}`);
@@ -362,7 +362,7 @@ async function _initiate(remotePeerId, ctx) {
 
   } catch (err) {
     log.warn(`Initiate to ${remotePeerId.slice(0, 12)} failed: ${err.message}`);
-    try { await stream.close(); } catch { /* ignore */ }
+    try { await settled(stream.close()); } catch { /* ignore */ }
   }
 }
 
@@ -395,7 +395,7 @@ async function _tryV2(remotePeerId, ctx) {
     }
   }
   const r = await initiateV2(stream, remotePeerId, ctx);
-  try { await stream.close(); } catch { /* ignore */ }
+  try { await settled(stream.close()); } catch { /* ignore */ }
   if (!r.ok && r.busy) {
     // The peer is at capacity: keep the connection and try again shortly.
     log.info(`Handshake v2 with ${remotePeerId.slice(0, 12)}: peer busy, retrying`);
@@ -484,7 +484,7 @@ async function handleIncomingV2({ stream, connection }, ctx) {
     });
   } catch (err) { r = { ok: false, error: err.message || String(err) }; }
   if (!r.ok && r.error === "busy") return;
-  try { await stream.close(); } catch { /* ignore */ }
+  try { await settled(stream.close()); } catch { /* ignore */ }
   if (!r.ok) {
     log.warn(`Rejected v2 from ${remotePeerId.slice(0, 12)}: ${r.error}`);
     _closeConn(ctx, remotePeerId, connection);
