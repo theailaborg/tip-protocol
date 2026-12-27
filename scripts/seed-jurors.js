@@ -159,9 +159,10 @@ async function main() {
     }
 
     // Real Groth16 proof; gov id derives from the pubkey so re-runs are
-    // idempotent (same identity, same dedup_hash).
+    // idempotent (same identity, same dedup_hash). GOVJUROR and 22 characters
+    // of the key are the 30 that encodeGovId takes.
     const { dedup_hash, proof: zk_proof } =
-      await generateDedupProof(`GOV-JUROR-${kf.public_key.slice(0, 24)}`, "1990-01-01", region);
+      await generateDedupProof(`GOV-JUROR-${kf.public_key.slice(0, 22)}`, "1990-01-01", region);
     const idFields = {
       region,
       public_key:        kf.public_key,

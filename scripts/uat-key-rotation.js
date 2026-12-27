@@ -106,7 +106,7 @@ async function _registerIdentity(label) {
   const kp = generateMLDSAKeypair();
   const region = "US";
   const tipId = generateTIPID(region, kp.publicKey);
-  const govId = `uat-key:${tipId}:${label}`;
+  const govId = `uat-key:${tipId}`;
   const { dedup_hash: dedupHash, proof: zkProof } = await generateDedupProof(govId, "1990-01-01", region);
   const fields = {
     region, public_key: kp.publicKey, dedup_hash: dedupHash,

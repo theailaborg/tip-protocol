@@ -51,12 +51,23 @@ function _loadVKey() {
 
 /**
  * Encode a government ID to a BN128 field element.
- * Normalise to uppercase alphanumeric, take first 30 bytes, interpret as BigInt.
+ * Normalise to uppercase alphanumeric, at most 30 bytes, interpret as BigInt.
+ * A longer ID is refused: two IDs that agree on their first 30 characters
+ * would share one dedup hash. A holder registered before this refusal existed
+ * proves the old hash with the first 30 characters of canonicalizeGovId.
  * @param {string} govId
  * @returns {string} decimal string
+ * @throws {Error} code GOV_ID_TOO_LONG
  */
 function encodeGovId(govId) {
-  const norm  = canonicalizeGovId(govId).slice(0, GOV_ID_MAX_CHARS);
+  const norm  = canonicalizeGovId(govId);
+  if (norm.length > GOV_ID_MAX_CHARS) {
+    // The ID is private and never part of the message.
+    throw Object.assign(
+      new Error(`The ID has ${norm.length} letters and digits, the maximum is ${GOV_ID_MAX_CHARS}. A shortened ID would give two holders the same dedup hash.`),
+      { code: "GOV_ID_TOO_LONG" },
+    );
+  }
   const hex   = Buffer.from(norm, "utf8").toString("hex");
   return hex ? BigInt("0x" + hex).toString() : "0";
 }

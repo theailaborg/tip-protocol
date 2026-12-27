@@ -14,8 +14,8 @@
 "use strict";
 
 // encodeGovId packs the canonical string into one BN128 field element, which
-// caps it at 30 bytes. Anything longer is truncated there, so a caller able to
-// refuse instead must use this bound rather than inventing its own.
+// caps it at 30 bytes. The bound cannot be raised without changing every
+// committed hash, so encodeGovId refuses anything longer.
 const GOV_ID_MAX_CHARS = 30;
 
 /** Uppercase, drop every separator: punctuation is presentation, not identity. */
