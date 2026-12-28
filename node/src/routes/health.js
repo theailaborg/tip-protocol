@@ -1,15 +1,18 @@
 "use strict";
 
 const express = require("express");
-const { TX_TYPES, PROTOCOL } = require("../../../shared/constants");
+const { PROTOCOL } = require("../../../shared/constants");
 const PC = require("../../../shared/protocol-constants");
 const { asyncHandler } = require("../middleware/error-handler");
 const { nowIso } = require("../../../shared/time");
+const { isOperator, operatorOnly, shared } = require("../middleware/operator-view");
+
+const PUBLIC_VIEW_MS = 1000;
 
 function createRouter({ dag, scoring, config, consensus, network }) {
   const router = express.Router();
 
-  router.get("/health", (req, res) => {
+  function buildHealth(full) {
     // Deep check: verify DB is actually readable
     let dbOk = true;
     let dagCount = 0;
@@ -37,8 +40,6 @@ function createRouter({ dag, scoring, config, consensus, network }) {
     else if (consensusHalt?.halted) { status = "halted"; statusCode = 503; }
     else { status = "ok"; statusCode = 200; }
 
-    const mem = process.memoryUsage();
-
     const body = {
       status,
       node_id: config.nodeRegisteredId || config.nodeId,
@@ -46,6 +47,27 @@ function createRouter({ dag, scoring, config, consensus, network }) {
       dag_count: dagCount,
       version: config.nodeVersion,
       protocol: PROTOCOL.version,
+    };
+
+    if (!full) {
+      body.peers = { connected: peerCount };
+      body.timestamp = nowIso();
+      if (cons) {
+        const n = cons.stats().narwhal || {};
+        body.consensus = {
+          narwhal: {
+            round: n.round, running: n.running, joinState: n.joinState,
+            quorum: n.quorum, activeParticipants: n.activeParticipants, registeredNodes: n.registeredNodes,
+            lastRoundAdvanceAt: n.lastRoundAdvanceAt, byzantineForkHalt: n.byzantineForkHalt ? true : null,
+          },
+        };
+        if (consensusHalt) body.consensus.halt = { halted: !!consensusHalt.halted };
+      }
+      return { statusCode, body };
+    }
+
+    const mem = process.memoryUsage();
+    Object.assign(body, {
       uptime_seconds: Math.floor(process.uptime()),
       p2p: net ? {
         peer_id: net.peerId,
@@ -66,7 +88,7 @@ function createRouter({ dag, scoring, config, consensus, network }) {
         array_buffers: Math.round((mem.arrayBuffers || 0) / 1048576),
       },
       timestamp: nowIso(),
-    };
+    });
 
     // Consensus stats (if running)
     if (cons) {
@@ -74,7 +96,15 @@ function createRouter({ dag, scoring, config, consensus, network }) {
       if (consensusHalt) body.consensus.halt = consensusHalt;
     }
 
-    res.status(statusCode).json(body);
+    return { statusCode, body };
+  }
+
+  // Public answer: is it up, which node, which version, is it keeping up.
+  // The operator's token adds memory, peers and consensus counters.
+  const publicHealth = shared(PUBLIC_VIEW_MS, () => buildHealth(false));
+  router.get("/health", (req, res) => {
+    const { statusCode, body } = isOperator(req, config) ? buildHealth(true) : publicHealth();
+    res.status(statusCode).json({ ...body });
   });
 
   // Readiness (vs /health liveness): 200 only when caught-up, so an LB drains a
@@ -103,12 +133,12 @@ function createRouter({ dag, scoring, config, consensus, network }) {
       dag_tx_count: dag.count(),
       protocol_version: PROTOCOL.version,
       node_version: config.nodeVersion,
-      identity_count: dag.getTxsByType(TX_TYPES.REGISTER_IDENTITY).length,
-      content_count: dag.getTxsByType(TX_TYPES.REGISTER_CONTENT).length,
+      identity_count: dag.identityCount(),
+      content_count: dag.contentCount(),
     });
   });
 
-  router.get("/node/peers", (req, res) => {
+  router.get("/node/peers", operatorOnly(config), (req, res) => {
     const net = network?.current;
     res.json({
       connected: net ? net.peerCount() : 0,

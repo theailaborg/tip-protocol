@@ -16,16 +16,8 @@
 "use strict";
 
 const express = require("express");
-const crypto = require("crypto");
+const { bearerOk } = require("../middleware/operator-view");
 const { asyncHandler } = require("../middleware/error-handler");
-
-// Constant-time bearer check; both sides hashed so length never leaks.
-function _bearerOk(header, token) {
-  const presented = typeof header === "string" && header.startsWith("Bearer ") ? header.slice(7) : "";
-  const a = crypto.createHash("sha256").update(presented).digest();
-  const b = crypto.createHash("sha256").update(token).digest();
-  return crypto.timingSafeEqual(a, b);
-}
 
 function createRouter({ oversightService, config }) {
   const router = express.Router();
@@ -36,7 +28,7 @@ function createRouter({ oversightService, config }) {
     if (!token) {
       return res.status(403).json({ error: "Oversight needs TIP_OVERSIGHT_TOKEN on this node", code: "not_configured" });
     }
-    if (!_bearerOk(req.headers.authorization, token)) {
+    if (!bearerOk(req.headers.authorization, token)) {
       return res.status(401).json({ error: "unauthorized", code: "unauthorized" });
     }
     res.json(oversightService.snapshot());
