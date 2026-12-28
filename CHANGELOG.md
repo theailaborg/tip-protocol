@@ -64,6 +64,7 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - A row its table cannot hold as it is (a longer text, a character the database refuses, another type) is kept whole in a new node-local table, `odd_rows`, and read back from there, so memory, disk and the state root agree after a restart. What a column holds is read from the database at boot (`node/src/db/odd-rows.js`). Ordinary rows are stored as before.
 - `odd_rows` is made at startup, not by a migration, so a node can go back to the release before. Before going back, check that it is empty.
+- A node on the built-in SQLite store has no `odd_rows`. It writes a text SQLite cannot store exactly with a mark in front, and 2.10.0 reads that mark as part of the text. Before going back, search a dump of the database for the id in the table `text_mark`: it must be found there and nowhere else.
 - The API answers 400 for a text that cannot be stored in a profile link, handle, display name or review note, and the mempool refuses the record. A record refused for its shape is answered with 400 instead of 503.
 - Search index writes have a queue of their own, bounded in writes and rows, with a time limit each. A row the database refuses is skipped with a warning (`... write skipped`). A snapshot install waits for the state writes only. The connection pool has at least two connections.
 - A round whose database transaction is rolled back stops the node (exit 78), as any other lost write does, so the restart goes on from the round before.
