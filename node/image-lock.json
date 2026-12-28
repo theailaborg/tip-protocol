@@ -24,7 +24,7 @@
     },
     "node": {
       "name": "@tip-protocol/node",
-      "version": "2.11.0",
+      "version": "2.11.1",
       "license": "SEE LICENSE IN ../LICENSE.txt",
       "dependencies": {
         "@aws-sdk/client-s3": "^3.1061.0",

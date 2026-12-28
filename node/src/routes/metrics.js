@@ -21,7 +21,7 @@
 "use strict";
 
 const express = require("express");
-const { bearerOk } = require("../middleware/operator-view");
+const { bearerOk, isOperator } = require("../middleware/operator-view");
 const { createMetricsService } = require("../services/metrics-service");
 
 function createRouter({ dag, config, consensus, network, lookupMeter = null }) {
@@ -29,9 +29,9 @@ function createRouter({ dag, config, consensus, network, lookupMeter = null }) {
   const metricsService = createMetricsService({ dag, config, consensus, network, lookupMeter });
 
   router.get("/metrics", (req, res) => {
-    // TIP_METRICS_TOKEN set -> scrape-only endpoint on the public API port.
-    // Unset -> open (dev / private-network deployments).
-    if (config.metricsToken && !bearerOk(req.headers.authorization, config.metricsToken)) {
+    // Scrape-only endpoint on the public API port, for the operator. Without a
+    // token it is open in development and closed in production.
+    if (!isOperator(req, config)) {
       return res.status(401).type("text/plain").send("unauthorized");
     }
     res.type("text/plain; version=0.0.4").send(metricsService.buildBody());

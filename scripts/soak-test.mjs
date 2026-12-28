@@ -83,7 +83,7 @@ function elapsed(startMs) {
 function get(port, urlPath, timeoutMs = 3000) {
   return new Promise(resolve => {
     const req = http.get(
-      { hostname: 'localhost', port, path: urlPath, timeout: timeoutMs },
+      { hostname: 'localhost', port, path: urlPath, timeout: timeoutMs, headers: { authorization: `Bearer ${process.env.TIP_METRICS_TOKEN || ''}` } },
       res => {
         let d = '';
         res.on('data', c => d += c);
@@ -190,6 +190,7 @@ async function pollNode(port) {
   ns.halt_reason  = halt.reason      || '';
   ns.byzantine_fork_halt = nw.byzantineForkHalt || null;
 
+  if (nw.joinState && !nw.metrics) throw new Error(`port ${port}: /health gives no counters, set TIP_METRICS_TOKEN to the node's token`);
   const newAcksRefused = metrics.acks_refused_divergent_peer || 0;
 
   // Pull divergence data from sync-status (richer than health for this)

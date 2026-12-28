@@ -45,7 +45,7 @@ fi
 echo ""
 echo "── Anti-Entropy Counters (cumulative since node start) ──"
 for port in "${PORTS[@]}"; do
-  result=$(curl -s --max-time 3 "http://localhost:$port/v1/stats" 2>/dev/null)
+  result=$(curl -s --max-time 3 -H "Authorization: Bearer ${TIP_METRICS_TOKEN:-}" "http://localhost:$port/v1/stats" 2>/dev/null)
   echo "$result" | python3 -c "
 import sys,json
 try:
@@ -65,7 +65,7 @@ echo ""
 echo "── Byzantine Fork Halt Status ──"
 ALL_OK=true
 for port in "${PORTS[@]}"; do
-  result=$(curl -s --max-time 3 "http://localhost:$port/v1/stats" 2>/dev/null)
+  result=$(curl -s --max-time 3 -H "Authorization: Bearer ${TIP_METRICS_TOKEN:-}" "http://localhost:$port/v1/stats" 2>/dev/null)
   echo "$result" | python3 -c "
 import sys,json
 try:

@@ -41,7 +41,7 @@ function createRouter({ dag, config, consensus, network, statsService }) {
 
   router.get("/stats", (req, res) => {
     const s = statsService.nodeSnapshot();
-    if (isOperator(req, config)) return res.json(s);
+    if (isOperator(req, config)) return res.set("Cache-Control", "no-store").json(s);
     const { node_id, node_type, version } = s.node;
     return res.json({ node: { node_id, node_type, version }, dag: s.dag, timestamp: s.timestamp });
   });

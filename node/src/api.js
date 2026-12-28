@@ -156,12 +156,12 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
   app.use("/v1/zk", express.static(path.resolve(__dirname, "../../circuits")));
   app.use("/download", express.static(path.resolve(__dirname, "../../browser-extension")));
   app.get("/scoring", (req, res) => res.sendFile(path.resolve(__dirname, "public/scoring.html")));
-  // Operator status page: peers, rounds, state root, sync state. Public, no
-  // key; reads only the public endpoints it links to.
   app.get("/", (req, res) => res.json({
     ok: true, status: 200,
     data: { service: "TIP node", status_page: "/status", health: "/health", about: "https://theailab.org" },
   }));
+  // Status page: rounds, state root, sync state. Public, no key; reads only the
+  // public endpoints it links to.
   app.get("/status", (req, res) => res.sendFile(path.resolve(__dirname, "public/status.html")));
 
   // Middleware

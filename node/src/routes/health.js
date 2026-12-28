@@ -107,7 +107,9 @@ function createRouter({ dag, scoring, config, consensus, network }) {
   // The operator's token adds memory, peers and consensus counters.
   const publicHealth = shared(PUBLIC_VIEW_MS, () => buildHealth(false));
   router.get("/health", (req, res) => {
-    const { statusCode, body } = isOperator(req, config) ? buildHealth(true) : publicHealth();
+    const full = isOperator(req, config);
+    if (full) res.set("Cache-Control", "no-store");
+    const { statusCode, body } = full ? buildHealth(true) : publicHealth();
     res.status(statusCode).json({ ...body });
   });
 

@@ -33,6 +33,7 @@ function parseArgs(argv) {
   return out;
 }
 
+// TIP_METRICS_TOKEN goes to every URL given, so name only nodes that share it.
 async function digest(url, from, to) {
   const r = await fetch(`${url}/v1/debug/history-digest?from=${from}&to=${to}`, {
     signal: AbortSignal.timeout(30_000),

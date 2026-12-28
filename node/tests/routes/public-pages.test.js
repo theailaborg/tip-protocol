@@ -14,6 +14,7 @@ const request = require("supertest");
 
 const SRC = path.resolve(__dirname, "../../src");
 const healthRoutes = require(path.join(SRC, "routes", "health"));
+const metricsRoutes = require(path.join(SRC, "routes", "metrics"));
 const statsRoutes = require(path.join(SRC, "routes", "stats"));
 const { createStatsService } = require(path.join(SRC, "services", "stats-service"));
 const { bootstrapAddrOf } = require("../../../scripts/founding-peers");
@@ -82,6 +83,20 @@ describe("public view", () => {
     expect(no.body.ok).toBe(false);
     expect((await request(app).get(url).set("Authorization", "Bearer wrong")).status).toBe(401);
     expect((await request(app).get(url).set(auth)).status).toBe(200);
+  });
+
+  test.each([["production", undefined, 401], ["production", TOKEN, 200], ["development", undefined, 200]])("/metrics in %s with token %s answers %i", async (mode, metricsToken, status) => {
+    const before = process.env.NODE_ENV;
+    process.env.NODE_ENV = mode;
+    try {
+      const app = express().use(metricsRoutes.createRouter({ dag: { count: () => 1 }, config: { nodeId: "tip://node/self", metricsToken }, consensus: { current: null }, network: { current: null } }));
+      expect((await request(app).get("/metrics").set(metricsToken ? auth : {})).status).toBe(status);
+    } finally { process.env.NODE_ENV = before; }
+  });
+
+  test("the operator's answers are not kept by a cache", async () => {
+    const { app } = makeApp();
+    for (const url of ["/health", "/v1/stats"]) expect((await request(app).get(url).set(auth)).headers["cache-control"]).toBe("no-store");
   });
 
   test("a forwarded or local address does not open the operator view", async () => {
