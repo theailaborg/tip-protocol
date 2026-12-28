@@ -55,7 +55,7 @@ Expected response:
 ```json
 {
   "status": "ok",
-  "version": "2.11.0",
+  "version": "2.11.1",
   "node_id": "tip://node/<id>",
   "dag_count": 0
 }

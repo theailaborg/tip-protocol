@@ -250,8 +250,7 @@ docker compose logs -f tip-node
 curl -s http://localhost:$PORT/health | jq '{joinState: .data.consensus.narwhal.joinState, halted: .data.consensus.halt.halted, peers: .data.peers.connected}'
 # → { "joinState": "ready", "halted": false, "peers": 0 }    ← founding node alone
 
-# The full answer is for the operator: send the TIP_METRICS_TOKEN from .env.
-curl -s -H "Authorization: Bearer $TIP_METRICS_TOKEN" http://localhost:$PORT/health | jq -r '.data.p2p.bootstrap_addr'
+curl -s http://localhost:$PORT/health | jq -r '.data.p2p.bootstrap_addr'
 # → "/ip4/<your-ip>/tcp/4001/p2p/12D3Koo..."
 ```
 

@@ -9,6 +9,17 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+**Node 2.11.1: the public pages show a node's health, the full detail needs the operator token** (no consensus, message or database change; runs beside 2.11.0)
+
+- `/health` and `/v1/stats` answer the public with the status, node id, version, record count, number of peers, the address a new node dials, and whether the node keeps up. With `TIP_METRICS_TOKEN` as a Bearer token they answer as before.
+- `/node/peers`, `/v1/stats/consensus` and `/v1/debug/*` need the token. Monitoring that reads them, or memory and counters from `/health`, must send it.
+- The public `/health` and `/v1/sync-status` are built at most once a second, however many ask. `/node/info` no longer reads every record to count them.
+- The request limit also covers `/node/*` and `/constants`. Behind a proxy, set `TIP_TRUST_PROXY` so it counts each visitor and not the proxy.
+- The front page `/` points to `/status` and `/health`.
+- Tests in `node/tests/routes/public-pages.test.js`.
+
 ### Added
 
 **Node 2.11.0: the commit rule starts at round 37,000,001, with the changes below** (every committee member must run this release before that round)

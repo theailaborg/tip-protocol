@@ -40,6 +40,11 @@ function createRouter({ dag, scoring, config, consensus, network }) {
     else if (consensusHalt?.halted) { status = "halted"; statusCode = 503; }
     else { status = "ok"; statusCode = 200; }
 
+    // Public on purpose: a new node reads it here to join (scripts/founding-peers.js).
+    const bootstrapAddr = net && config.publicIp
+      ? `/ip4/${config.publicIp}/tcp/${config.p2pPort || 4001}/p2p/${net.peerId}`
+      : null;
+
     const body = {
       status,
       node_id: config.nodeRegisteredId || config.nodeId,
@@ -51,6 +56,7 @@ function createRouter({ dag, scoring, config, consensus, network }) {
 
     if (!full) {
       body.peers = { connected: peerCount };
+      body.p2p = net ? { bootstrap_addr: bootstrapAddr } : null;
       body.timestamp = nowIso();
       if (cons) {
         const n = cons.stats().narwhal || {};
@@ -72,9 +78,7 @@ function createRouter({ dag, scoring, config, consensus, network }) {
       p2p: net ? {
         peer_id: net.peerId,
         multiaddrs: net.multiaddrs(),
-        bootstrap_addr: config.publicIp
-          ? `/ip4/${config.publicIp}/tcp/${config.p2pPort || 4001}/p2p/${net.peerId}`
-          : null,
+        bootstrap_addr: bootstrapAddr,
       } : null,
       peers: {
         connected: peerCount,

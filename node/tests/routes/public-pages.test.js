@@ -16,6 +16,7 @@ const SRC = path.resolve(__dirname, "../../src");
 const healthRoutes = require(path.join(SRC, "routes", "health"));
 const statsRoutes = require(path.join(SRC, "routes", "stats"));
 const { createStatsService } = require(path.join(SRC, "services", "stats-service"));
+const { bootstrapAddrOf } = require("../../../scripts/founding-peers");
 const { isOperator, shared } = require(path.join(SRC, "middleware", "operator-view"));
 
 const TOKEN = "t".repeat(40);
@@ -46,7 +47,7 @@ function makeApp({ metricsToken = TOKEN, halted = false } = {}) {
   return { app, calls };
 }
 
-const PRIVATE = ["203.0.113.7", "12D3KooW", "memory_mb", "uptime", "arrivalDelay", "rtt", "mempool", "node/slow", "staleMs"];
+const PRIVATE = ["12D3KooWpeer", "multiaddrs", "memory_mb", "uptime", "arrivalDelay", "rtt", "mempool", "node/slow", "staleMs"];
 
 describe("public view", () => {
   test.each(["/health", "/v1/health", "/v1/stats", "/node/info"])("%s holds no internal detail", async (url) => {
@@ -58,6 +59,14 @@ describe("public view", () => {
   test("/health keeps what the plugin, the endpoint check and the status page read", async () => {
     const { body } = await request(makeApp().app).get("/health");
     expect(body).toMatchObject({ status: "ok", node_id: "tip://node/self", version: "2.11.1", dag_count: 42, peers: { connected: 2 }, consensus: { narwhal: { joinState: "ready", running: true, quorum: 4 }, halt: { halted: false } } });
+  });
+
+  test("/health gives the address a new node dials, and /node/info does not", async () => {
+    const { app } = makeApp();
+    const { body } = await request(app).get("/health");
+    expect(body.p2p).toEqual({ bootstrap_addr: "/ip4/203.0.113.7/tcp/4001/p2p/12D3KooWself" });
+    expect(bootstrapAddrOf(body)).toBe("/ip4/203.0.113.7/tcp/4001");
+    expect((await request(app).get("/node/info")).text).not.toContain("203.0.113.7");
   });
 
   test("a halted node still answers 503", async () => {
