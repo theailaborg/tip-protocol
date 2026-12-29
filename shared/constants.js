@@ -147,6 +147,8 @@ const SNAPSHOT_REQUEST = Object.freeze({
 const SNAPSHOT_SERVE = Object.freeze({
   CERT_PIN_MAX_MS: 2 * 60 * 60_000,
   CERT_PIN_MAX_WINDOWS: 2,
+  // A node rebuilds a congested connection within seconds; only a joiner that stays away is given up.
+  CERT_PIN_RECONNECT_MS: 60_000,
   // "sent" = handed to the kernel; the tail drains at the serve's own rate.
   INFLIGHT_BOUND_BYTES: 16 * 1024 * 1024,   // Linux tcp_wmem autotuning maximum
   DRAIN_GRACE_MIN_MS: 30_000,

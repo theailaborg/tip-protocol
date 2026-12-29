@@ -678,8 +678,10 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
   // A slow download outlasts GC_DEPTH; without the pin the source has pruned the
   // joiner's catch-up range and answers snapshot_required, and the joiner loops.
   function _prunePins() {
-    const cutoff = nowMs() - SNAPSHOT_SERVE.CERT_PIN_MAX_MS;
-    for (const [peer, pin] of _certPins) if (pin.since < cutoff) _certPins.delete(peer);
+    const now = nowMs();
+    for (const [peer, pin] of _certPins) {
+      if (pin.since < now - SNAPSHOT_SERVE.CERT_PIN_MAX_MS || (pin.goneAt && pin.goneAt < now - SNAPSHOT_SERVE.CERT_PIN_RECONNECT_MS)) _certPins.delete(peer);
+    }
   }
 
   /**
@@ -707,8 +709,11 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
     if (fromRound > pin.fromRound) pin.fromRound = fromRound;
   }
 
-  /** The joiner disconnected: nothing is kept for it any more. */
   function releaseCertPin(peerId) { _certPins.delete(peerId); }
+
+  /** The joiner's last connection closed: its pin goes unless it is back within CERT_PIN_RECONNECT_MS. */
+  function joinerDisconnected(peerId) { const pin = _certPins.get(peerId); if (pin) pin.goneAt = nowMs(); }
+  function joinerConnected(peerId) { const pin = _certPins.get(peerId); if (pin) pin.goneAt = 0; }
 
   function lastInstallSource() { return _lastInstallSource; }
 
@@ -1863,7 +1868,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
     isServingTo,
     certRetentionFloor,
     advanceCertPin,
-    releaseCertPin,
+    releaseCertPin, joinerDisconnected, joinerConnected,
     lastInstallSource,
     SNAPSHOT_PROTOCOL,
     /** Cumulative counters for /metrics. */

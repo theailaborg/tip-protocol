@@ -433,7 +433,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
       || (typeof syncHandler.isServingTo === "function" && syncHandler.isServingTo(peerId)));
   }
   if (network && typeof network.onPeerDisconnected === "function") {
-    network.onPeerDisconnected((peerId) => snapshotHandler.releaseCertPin(peerId));
+    network.onPeerDisconnected((peerId) => snapshotHandler.joinerDisconnected(peerId));
   }
   if (network && typeof network.setStaleGossipCheck === "function") {
     network.setStaleGossipCheck((topic, data) => narwhal.isStaleGossip(topic, data));
@@ -550,6 +550,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
   if (network) {
     // Auto-sync after handshake completes
     network.onPeerAuthorized(async (peerId, tipNodeId) => {
+      snapshotHandler.joinerConnected(peerId);
       await onPeerAuthorized(peerId, tipNodeId, {
         syncHandler, snapshotHandler, commitHandler, dag, narwhal, bullshark, nodeId,
         queryPeerStatus: antiEntropy.queryPeer,
