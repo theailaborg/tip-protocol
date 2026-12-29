@@ -28,7 +28,7 @@ export const LAYOUT = [
 // comes from standings signed with billingPub's key, as VP sends them.
 // strict: places and the audit service enforce the fresh check to delete for good and upload
 // tickets from the start (SPEC sections 13a and 16a), as production will once both are on.
-export async function startStack({ identity, basePort = 0, host = "127.0.0.1", quiet = true, auditEveryMs = 0, relayToken = null, features = { sharing: true, owners: true, ctid: true, comments: true }, membership = null, access = {}, strict = false, nodeOrgs = {}, billingPub = null } = {}) {
+export async function startStack({ identity, basePort = 0, host = "127.0.0.1", quiet = true, auditEveryMs = 0, relayToken = null, features = { sharing: true, owners: true, ctid: true, comments: true }, membership = null, access = {}, strict = false, nodeOrgs = {}, billingPub = null, freeLinks = null } = {}) {
   const root = await mkdtemp(join(tmpdir(), "tip-vault-stack-"));
   const auditSig = sig.keygen(), auditKem = kem.keygen(), logKey = sig.keygen(), witKey = sig.keygen();
   const port = (i) => (basePort ? basePort + i : 0);
@@ -36,7 +36,7 @@ export async function startStack({ identity, basePort = 0, host = "127.0.0.1", q
   for (let i = 0; i < LAYOUT.length; i++) gws.push(await createGateway({ ...(strict ? { eraseFrom: 0, requireTicket: true } : {}), dataDir: join(root, LAYOUT[i].id), placeId: LAYOUT[i].id, region: LAYOUT[i].region, domain: LAYOUT[i].domain, identity, membership, auditPub: auditSig.publicKey, ...(nodeOrgs[LAYOUT[i].id] ? { nodeOrg: nodeOrgs[LAYOUT[i].id] } : {}), port: port(i), host, quiet, sweepMs: 3600e3, ...(access[LAYOUT[i].id] ? { accessMode: "approved", allow: access[LAYOUT[i].id].allow } : {}) }));
   const tested = new Date().toISOString();
   const places = LAYOUT.map((p, i) => ({ ...p, ...(p.backup ? { backup: { ...p.backup, restore_tested: tested } } : {}), ...(access[p.id] || nodeOrgs[p.id] ? { restricted: true } : {}), ...(nodeOrgs[p.id] ? { node_org: nodeOrgs[p.id] } : {}), url: `http://${host}:${gws[i].port}` }));
-  const coord = await createCoordinator({ ...(strict ? { eraseFrom: 0, requireTicket: true } : {}), dataDir: join(root, "audit"), places, membership, ...(billingPub ? { billingPub } : {}), relayTokenSha256: relayToken ? createHash("sha256").update(relayToken).digest("hex") : undefined, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity, port: port(10), host, quiet, auditEveryMs, allowComments: true, allowEditors: true });
+  const coord = await createCoordinator({ ...(strict ? { eraseFrom: 0, requireTicket: true } : {}), dataDir: join(root, "audit"), places, membership, ...(billingPub ? { billingPub } : {}), ...(freeLinks ? { freeLinkBytes: freeLinks.bytes, freeLinkFrom: freeLinks.from } : {}), relayTokenSha256: relayToken ? createHash("sha256").update(relayToken).digest("hex") : undefined, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity, port: port(10), host, quiet, auditEveryMs, allowComments: true, allowEditors: true });
   const witness = createWitness({ sk: witKey.secretKey, logPub: logKey.publicKey });
   const dir = await createDirectory({ dataDir: join(root, "keylog"), logSk: logKey.secretKey, identity, witnesses: [witness], port: port(11), host, quiet });
   const config = {
