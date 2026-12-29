@@ -122,6 +122,7 @@ jobs:
           npm test -- --runTestsByPath tests/store-conformance.test.js
           tests/db/knex-adapter-committee.test.js tests/db/knex-adapter-snapshot.test.js
           tests/db/odd-rows.test.js
+          tests/db/knex-cert-window.test.js
           tests/consensus/accepted-record-restart.test.js
 
   examples:

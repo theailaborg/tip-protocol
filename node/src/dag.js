@@ -40,6 +40,7 @@ const { noteText, markStatement } = require("./lib/db-text");
 const { TX_TYPES, PRESCAN_REVIEW_STATES, PENDING_OWNER_HEAD_TTL_MS, UPLOAD_SESSION_STATE, TEXT_LSH, DOCUMENT_MATCH } = require("../../shared/constants");
 const { SCORE, CONTENT_GRACE, REVIEWER, CONSENSUS } = require("../../shared/protocol-constants");
 const { subjectTipId, subjectTipIds } = require("./tx-attribution");
+const { CERT_PAGE_ROUNDS } = require("./consensus/cert-window");
 const { quantizeProbability } = require("../../shared/prescan-probability");
 const { log } = require("./logger");
 
@@ -874,6 +875,15 @@ class OrgMemberMap extends SmtMap {
   }
 }
 
+// A round dropped while the peer was reading is an error, never a silent gap.
+async function* _streamCertPages(store, fromRound, toRound) {
+  const first = Math.max(fromRound, store.getEarliestCertRound());
+  for (let r = first; r <= toRound; r += CERT_PAGE_ROUNDS) {
+    if (store.getEarliestCertRound() > r) throw new Error(`certificates of round ${r} are no longer stored`);
+    yield* [...store.iterateCertsByRoundRange(r, Math.min(toRound, r + CERT_PAGE_ROUNDS - 1))];
+  }
+}
+
 class MemoryStore {
   constructor() {
     this._smt = createSMT();   // #88 , must exist before any canonical map
@@ -1662,15 +1672,22 @@ class MemoryStore {
         : cmpBin(a.author_node_id, b.author_node_id));
     for (const c of sorted) yield c;
   }
+  // The same certificates in the same order, a few rounds at a time, for a peer on a slow
+  // link: nothing stays in memory, and no cursor stays open, while it reads.
+  async *streamCertificates(fromRound, toRound) { yield* _streamCertPages(this, fromRound, toRound); }
+  getEarliestStoredCertRound() { return this.getEarliestCertRound(); }
   certificateCount() { return this._certs.size; }
   transactionCount() { return this._txs.size; }
   // Cert GC (§2): drop every cert with round < cutoffRound. Returns number
   // of rows deleted. Callers must ensure the cutoff leaves enough history
   // for still-active consensus (parent refs, waiter, fast-forward).
-  pruneCertificatesBefore(cutoffRound) {
+  // `storedCutoff` is lower while a joiner still needs older rounds; a store
+  // with one copy keeps them, KnexAdapter keeps them in its database only.
+  pruneCertificatesBefore(cutoffRound, storedCutoff = cutoffRound) {
+    const below = Math.min(cutoffRound, storedCutoff);
     let n = 0;
     for (const [hash, cert] of this._certs) {
-      if (cert.round < cutoffRound) {
+      if (cert.round < below) {
         this._certs.delete(hash);
         n++;
       }
@@ -4432,6 +4449,8 @@ class SQLiteStore {
       yield this._parseCert(row);
     }
   }
+  async *streamCertificates(fromRound, toRound) { yield* _streamCertPages(this, fromRound, toRound); }
+  getEarliestStoredCertRound() { return this.getEarliestCertRound(); }
   certificateCount() {
     return this._stmts.countCerts.get().n;
   }
@@ -4442,8 +4461,8 @@ class SQLiteStore {
   // deleted. SQLite DELETE also removes the INSERT OR IGNORE dedup key so
   // the same cert hash would be accepted again if it re-arrived — by
   // design, since GC only targets rounds consensus has moved past.
-  pruneCertificatesBefore(cutoffRound) {
-    return this._stmts.pruneCertsBefore.run(cutoffRound).changes;
+  pruneCertificatesBefore(cutoffRound, storedCutoff = cutoffRound) {
+    return this._stmts.pruneCertsBefore.run(Math.min(cutoffRound, storedCutoff)).changes;
   }
   _parseCert(row) {
     if (!row) return null;
@@ -5645,7 +5664,7 @@ function _buildDagHandle(store, config) {
     getCertificatesFromRound: (fromRound) => store.getCertificatesFromRound(fromRound),
     certificateCount: () => store.certificateCount(),
     transactionCount: () => store.transactionCount(),
-    pruneCertificatesBefore: (cutoff) => store.pruneCertificatesBefore(cutoff),
+    pruneCertificatesBefore: (cutoff, storedCutoff) => store.pruneCertificatesBefore(cutoff, storedCutoff),
     incrementalVacuum: (maxPages) => store.incrementalVacuum(maxPages),
 
     // ── Commit checkpoints (§15 Bullshark anchor commits) ───────────────
@@ -5675,6 +5694,8 @@ function _buildDagHandle(store, config) {
     // the joiner's getActiveCommittee derives a different K-window than
     // full-history nodes for the K rounds after snapshot install.
     iterateCertsByRoundRange: (fromRound, toRound) => store.iterateCertsByRoundRange(fromRound, toRound),
+    streamCertificates: (fromRound, toRound) => store.streamCertificates(fromRound, toRound),
+    getEarliestStoredCertRound: () => store.getEarliestStoredCertRound(),
 
     // ── Committee history (§4 + #34 — chain-of-trust) ───────────────────
     // saveCommitteeRotation: write a rotation row (idempotent on rotation_number).

@@ -148,6 +148,7 @@ async function createNetworkNode(options = {}) {
   let _topicHandlers = {};
   const _authorizedPeers = new Map();
   let _onPeerAuthorized = null;
+  let _onPeerDisconnected = null;
   let _transferGuard = null;   // (peerId) => true while a rebuild would kill a sync in flight
   let _staleGossipCheck = null;   // (topic, data) => true for a message consensus drops as stale
 
@@ -718,6 +719,7 @@ async function createNetworkNode(options = {}) {
 
     // If this was a bootstrap peer, restart its retry chain.
     bootstrapReconnect.onPeerDisconnect(remotePeerId);
+    if (_onPeerDisconnected) _onPeerDisconnected(remotePeerId);
   });
 
   // Transport auto-heal: sustained one-directional send failures mean the
@@ -970,6 +972,8 @@ async function createNetworkNode(options = {}) {
 
     /** Register callback for when a peer completes TIP handshake */
     onPeerAuthorized(fn) { _onPeerAuthorized = fn; },
+    /** Register callback for when the last connection to a peer closes */
+    onPeerDisconnected(fn) { _onPeerDisconnected = fn; },
     setTransferGuard(fn) { _transferGuard = fn; },
     setStaleGossipCheck(fn) { _staleGossipCheck = fn; },
 

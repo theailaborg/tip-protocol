@@ -33,8 +33,9 @@ const { shake256, canonicalJson, mldsaSign, mldsaVerify } = require("../../../sh
 const { nowMs } = require("../../../shared/time");
 const { computeNextRotationCommittee, epochIndexOfTime } = require("./participants");
 const { getLogger } = require("../logger");
-const { TX_REJECTION_REASON, TX_TYPES, DECIDER_ERROR_LOG_INTERVAL_MS } = require("../../../shared/constants");
+const { TX_REJECTION_REASON, TX_TYPES, DECIDER_ERROR_LOG_INTERVAL_MS, SNAPSHOT_SERVE } = require("../../../shared/constants");
 const { createRejectionSink } = require("./tx-rejection-sink");
+const { certRetainRounds } = require("./cert-window");
 const { createShadowDecider, waveOfRound } = require("./shadow-decide");
 const { activeAtRound, activationWave, canDecideWave, bindingWave, bindingRound } = require("./deterministic-commit");
 
@@ -1285,17 +1286,20 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     if (!gcDepth || gcDepth <= 0) return;
 
     // Retention is the larger of the genesis depth and the node-local floor.
-    const retainRounds = Math.max(gcDepth, Number(CONSENSUS.CERT_RETENTION_MIN_ROUNDS || 0));
-    let cutoff = _lastCommittedRound - retainRounds;
+    const retainRounds = certRetainRounds();
+    const cutoff = _lastCommittedRound - retainRounds;
     if (cutoff <= 0) return;
-    // A joiner mid-download still needs every cert after its snapshot's tail.
-    const floor = typeof certRetentionFloor === "function" ? Number(certRetentionFloor() || 0) : 0;
+    // A joiner mid-download still needs every cert after its snapshot's tail. The database
+    // keeps those rounds; memory always goes back to the window.
+    const lowestPin = _lastCommittedRound - SNAPSHOT_SERVE.CERT_PIN_MAX_WINDOWS * retainRounds;
+    const floor = typeof certRetentionFloor === "function" ? Number(certRetentionFloor(lowestPin) || 0) : 0;
+    let storedCutoff = cutoff;
     if (floor > 0 && floor < cutoff) {
       if (floor !== _lastLoggedPinFloor) {
-        log.info(`Cert GC: retention held at round ${floor} for a joiner still catching up (window would be ${cutoff})`);
+        log.info(`Cert GC: retention held at round ${floor} for a joiner still catching up (window is ${cutoff})`);
         _lastLoggedPinFloor = floor;
       }
-      cutoff = floor;
+      storedCutoff = floor;
     } else if (_lastLoggedPinFloor !== 0) {
       _lastLoggedPinFloor = 0;
     }
@@ -1303,7 +1307,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     try {
       if (typeof dag.pruneCertificatesBefore !== "function") return;
       _recordUnorderedBeforePrune(cutoff);
-      const n = dag.pruneCertificatesBefore(cutoff);
+      const n = dag.pruneCertificatesBefore(cutoff, storedCutoff);
       _metrics.gc_runs++;
       if (n > 0) {
         _metrics.certs_pruned += n;
