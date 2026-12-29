@@ -23,6 +23,7 @@ const { key32Rows } = require("../perceptual/key32");
 const { MemoryStore, _computePrevFor, _computeExpectedOwnerHead, _noteSealedTx } = require("../dag");
 const { subjectTipId } = require("../tx-attribution");
 const { certRetainRounds, CERT_PAGE_ROUNDS, CERT_LOAD_MARGIN_ROUNDS } = require("../consensus/cert-window");
+const { activationWave } = require("../consensus/deterministic-commit");
 const { nowMs } = require("../../../shared/time");
 const { canonicalJson } = require("../../../shared/crypto");
 const { SNAPSHOT_BULK_CHUNK_ROWS, BULK_INSERT_CHUNK_ROWS, UPLOAD_SESSION_STATE, TEXT_LSH, DOCUMENT_MATCH } = require("../../../shared/constants");
@@ -464,15 +465,26 @@ class KnexAdapter {
     this._certMirrorFrom = lo;
     if (hi === 0) return;
     // Commits can lag far behind the stored certificates; those in between are still to be ordered.
-    const applied = await this.knex("consensus_meta").where({ key: "det_last_applied_wave" }).first();
-    const wave = applied && applied.value !== "" ? Number(applied.value) : NaN;
-    const committed = Number.isSafeInteger(wave) ? Math.min(hi, 2 * wave + 2) : hi;
+    const committed = Math.min(hi, await this._resumeRound(hi));
     const from = Math.max(lo, committed - certRetainRounds() - CERT_LOAD_MARGIN_ROUNDS);
     for (let r = from; r <= hi; r += CERT_PAGE_ROUNDS) {
       for (const cert of await this._certPage(r, Math.min(hi, r + CERT_PAGE_ROUNDS - 1))) this.mirror._certs.set(cert.hash, cert);
     }
     this._certMirrorFrom = from;
     if (from > lo) this.log.info(`KnexAdapter: certificates loaded from round ${from}; rounds ${lo}-${from - 1} stay in the database`);
+  }
+
+  // The round the commits go on from after a start, as _initDeterministicCursor in
+  // consensus/bullshark.js finds it; `latest` when a start counts every stored round as committed.
+  async _resumeRound(latest) {
+    const first = activationWave();
+    if (!Number.isFinite(first)) return latest;
+    const rows = await this.knex("consensus_meta").whereIn("key", ["det_last_applied_wave", "det_last_applied_anchor", "det_prev_anchor", "det_prev_anchor_round"]);
+    const meta = new Map(rows.map(row => [row.key, row.value]));
+    const wave = Number(meta.get("det_last_applied_wave"));
+    if (Number.isSafeInteger(wave) && wave >= first && meta.get("det_last_applied_anchor")) return 2 * wave + 2;
+    const round = Number(meta.get("det_prev_anchor_round"));
+    return meta.get("det_prev_anchor") && Number.isSafeInteger(round) ? round : latest;
   }
 
   // Certificates of rounds [from, to] read from the database, in canonical order.

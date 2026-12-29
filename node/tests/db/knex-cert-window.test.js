@@ -148,9 +148,8 @@ describe.each(backends)("certificate window on %s", (_name, driver) => {
     let store = await connect();
     const pin = { floor: 1 };
     const net = chain(store, pin);
-    net.runTo(20);
+    net.runTo(5 * WINDOW);
     const stateRoot = computeStateMerkleRoot(store);
-    for (let r = 21; r <= 5 * WINDOW; r++) store.saveCertificate(makeCert(r));
     await close(store);
 
     store = await connect();
@@ -170,14 +169,39 @@ describe.each(backends)("certificate window on %s", (_name, driver) => {
   }, 120000);
 
   test("commits far behind the stored certificates: everything still to be ordered is loaded", async () => {
-    let store = await connect();
-    for (let r = 1; r <= 4 * WINDOW; r++) store.saveCertificate(makeCert(r));
-    store.setConsensusMeta("det_last_applied_wave", WINDOW);   // its votes are in round 2 * WINDOW + 2
-    await close(store);
+    process.env.TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND = "1";
+    try {
+      let store = await connect();
+      for (let r = 1; r <= 4 * WINDOW; r++) store.saveCertificate(makeCert(r));
+      store.setConsensusMeta("det_last_applied_wave", WINDOW);   // its votes are in round 2 * WINDOW + 2
+      store.setConsensusMeta("det_last_applied_anchor", hashOf(2 * WINDOW + 1));
+      await close(store);
 
-    store = await connect();
-    expect(store.getEarliestCertRound()).toBeLessThanOrEqual(WINDOW + 2);
-    expect(store.getEarliestCertRound()).toBeGreaterThan(1);
+      store = await connect();
+      expect(store.getEarliestCertRound()).toBeLessThanOrEqual(WINDOW + 2);
+      expect(store.getEarliestCertRound()).toBeGreaterThan(1);
+      const after = createBullshark({ dag: store, getNodeIds: () => [NODE_ID], onOrderedTxs: () => { } });
+      expect(after.lastCommittedRound()).toBe(2 * WINDOW + 2);
+    } finally { delete process.env.TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND; }
+  }, 120000);
+
+  test("before the new commit rule starts, commits far behind are resumed where they stopped", async () => {
+    process.env.TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND = "1000001";
+    try {
+      let store = await connect();
+      const net = chain(store, { floor: 0 });
+      net.runTo(200);
+      const committed = net.bullshark.lastCommittedRound();
+      expect(Number(store.getConsensusMeta("det_prev_anchor_round"))).toBe(committed);
+      // rounds go on without a commit, for longer than one window
+      for (let r = 201; r <= 4 * WINDOW; r++) store.saveCertificate(makeCert(r));
+      await close(store);
+
+      store = await connect();
+      const after = createBullshark({ dag: store, getNodeIds: () => [NODE_ID], onOrderedTxs: () => { } });
+      expect(after.lastCommittedRound()).toBe(committed);
+      expect(store.getCertificatesByRound(committed + 1)).toHaveLength(1);
+    } finally { delete process.env.TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND; }
   }, 120000);
 
   test("once nothing is kept for a joiner the rows go too, and a late request starts from a snapshot", async () => {
