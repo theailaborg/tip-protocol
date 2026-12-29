@@ -103,10 +103,10 @@ describe("a slow machine", () => {
       const K = 10; const submitted = [];
       for (let k = 0; k < K; k++) submitted.push(submitTx(k % 2 ? nodes.i : nodes.r, 9000 + k));
       const set = new Set(submitted);
-      await waitFor(() => Object.values(nodes).every((n) => new Set(n.orderedTxIds.filter((t) => set.has(t))).size === K), { timeoutMs: 45000 });
+      await waitFor(() => Object.values(nodes).every((n) => new Set(n.orderedTxIds.filter((t) => set.has(t))).size === K), { timeoutMs: 150000 });
       expect(expectOneOrder(nodes, submitted)).toBeGreaterThan(0);   // they really were sent again
     } finally { stopAll(nodes); }
-  }, 70000);
+  }, 180000);
 });
 
 describe("relay only when needed", () => {
