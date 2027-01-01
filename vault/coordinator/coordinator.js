@@ -375,13 +375,42 @@ export async function createCoordinator(cfg) {
     if (!linksOn()) throw HTTPError(403, OFF);
     const l = LINK_ID_RE.test(id ?? "") ? repo.links.get(id) : null;
     if (!l) throw HTTPError(404, "This link does not exist.");
-    return { link_id: l.id, state: await linkState(l), password: !!l.check, expires_at: l.expires_at, downloads_left: l.max_downloads == null ? null : Math.max(0, l.max_downloads - l.downloads) };
+    let state = await linkState(l), resumes = null;
+    if (state === "open") { const o = await load(l.object_id); resumes = linkPausedUntil(o); if (resumes) { state = "paused"; await tellLinksPaused(o, resumes); } }
+    return { link_id: l.id, state, password: !!l.check, expires_at: l.expires_at, downloads_left: l.max_downloads == null ? null : Math.max(0, l.max_downloads - l.downloads), ...(resumes ? { resumes_at: resumes } : {}) };
   }
   async function linkState(l) {
     if (l.disabled_at || linkBlocked(l.owner)) return "disabled"; if (l.revoked_at) return "revoked";
     if (now() >= l.expires_at) return "expired";
     if (l.max_downloads != null && l.downloads >= l.max_downloads) return "used_up";
     return linkLive(await load(l.object_id)) ? "open" : "gone";
+  }
+  // Link downloads of an account on free storage (SPEC section 20): what every link to the files it
+  // pays for may send out in one UTC month, together. An opening counts the file's size, the size it
+  // is billed at. Paid storage, a gift or a node's storage has no such limit, checked at each opening.
+  const FREE_LINK_BYTES = cfg.freeLinkBytes ?? 0, FREE_LINK_FROM = cfg.freeLinkFrom ?? 0;
+  const freeLinkMonth = (t) => new Date(t).toISOString().slice(0, 7);
+  const onFreeLinks = (tip) => FREE_LINK_BYTES > 0 && billing.allowanceOf(tip).plan === "closed-test";
+  const linkUse = (tip, t = now()) => { const d = repo.docs.get("link-bytes", tip, null); return d?.month === freeLinkMonth(t) ? d : { month: freeLinkMonth(t), bytes: 0, told: false }; };
+  const linkSize = (o) => billing.addOf(billId(o))?.bytes ?? (o.bill?.rb ? billedBytes(o.bill.rb).bytes : 0);
+  const monthEnds = (t) => { const d = new Date(t); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1); };
+  function freeLinksOf(tip) {
+    if (!onFreeLinks(tip)) return null;
+    const t = now();
+    return { limit_bytes: FREE_LINK_BYTES, used_bytes: linkUse(tip, t).bytes, from: FREE_LINK_FROM, resets_at: monthEnds(Math.max(t, FREE_LINK_FROM)) };
+  }
+  // When the file no longer fits in this month's link downloads: when they start again, else null.
+  function linkPausedUntil(o) {
+    const t = now(), tip = billedTo(o);
+    if (t < FREE_LINK_FROM || !onFreeLinks(tip)) return null;
+    return linkUse(tip, t).bytes + linkSize(o) > FREE_LINK_BYTES ? monthEnds(t) : null;
+  }
+  // The account hears once a month that a link is paused. Marked before the notice is written, so
+  // openings at the same moment send one.
+  async function tellLinksPaused(o, until) {
+    const tip = billedTo(o), u = linkUse(tip); if (u.told) return;
+    repo.docs.put("link-bytes", tip, { ...u, told: true });
+    await addNotice(tip, { id: `vault-links-paused:${u.month}`, kind: "links_paused", object_id: o.object_id, by: tip, about: null, at: now(), until });
   }
   const LINK_STATE_TEXT = { disabled: "This link was switched off by The AI Lab.", revoked: "The person who shared this link took it back.", expired: "This link has expired.", used_up: "This link has been used as many times as it allows.", gone: "This file is no longer kept." };
   // Public: open a link. A wrong password counts against the link (at most 10 an hour, and 100 in
@@ -410,7 +439,13 @@ export async function createCoordinator(cfg) {
         const got = Buffer.from(String(body?.check ?? "")), want = Buffer.from(l.check);
         if (got.length !== want.length || !timingSafeEqual(got, want)) { l.fails.push(t); l.fails_total = (l.fails_total ?? 0) + 1; repo.links.put(l); throw HTTPError(403, "That password is not right."); }
       }
-      const passes = await linkPasses(l, await load(l.object_id), t);
+      const o = await load(l.object_id), passes = await linkPasses(l, o, t);
+      // Checked and counted with nothing waited for in between, so openings of different links at
+      // the same moment cannot go over the month's link downloads together.
+      const until = linkPausedUntil(o);
+      if (until) { await tellLinksPaused(o, until); throw Object.assign(HTTPError(429, "This link has reached its downloads for this month."), { extra: { state: "paused", resumes_at: until } }); }
+      const payer = billedTo(o);
+      if (t >= FREE_LINK_FROM && onFreeLinks(payer)) { const u = linkUse(payer); repo.docs.put("link-bytes", payer, { ...u, bytes: u.bytes + linkSize(o) }); }
       // One opening: a download counted, and a session that renews passes for up to 6 hours.
       const session = b64(randomBytes(18));
       l.sessions = [...(l.sessions ?? []).filter((x) => x.until > t).slice(-49), { h: createHash("sha256").update(session).digest("base64url"), until: t + LINK_SESSION_MS }];
@@ -1856,7 +1891,7 @@ export async function createCoordinator(cfg) {
       const body = req.method === "GET" ? new Uint8Array(0) : await readBody(req);
       const v = await ownerAuth(req, url.pathname + url.search, body);
       // The signed-in account's allowance statement, for the page to attach to uploads.
-      if (req.method === "GET" && url.pathname === "/v1/coord/allowance") return send(200, { allowance: allowanceFor(v.tipId) });
+      if (req.method === "GET" && url.pathname === "/v1/coord/allowance") { const link_downloads = freeLinksOf(v.tipId); return send(200, { allowance: allowanceFor(v.tipId), ...(link_downloads ? { link_downloads } : {}) }); }
       // Folders and logical files (SPEC section 18).
       if (seg[0] === "v2" && seg[1] === "coord") {
         rateLimit("res|" + v.tipId, cfg.resourcePerMinute ?? 600);
@@ -2056,10 +2091,13 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     billingPub: env.VAULT_BILLING_PUB ? keyBytes(env.VAULT_BILLING_PUB) : undefined, billingDeletions: { dryRun: env.VAULT_BILLING_DELETE_LIVE !== "1" },
     usage: env.VAULT_USAGE_URL ? { url: env.VAULT_USAGE_URL, token: env.VAULT_USAGE_TOKEN, source: env.VAULT_USAGE_SOURCE ?? "audit" } : undefined,
     allowShare: env.VAULT_SHARING === "on", allowOwners: env.VAULT_OWNERS === "on", allowLinks: env.VAULT_LINKS === "on", allowComments: env.VAULT_COMMENTS === "on", allowEditors: env.VAULT_FOLDER_EDITORS === "on", notifyUrl: env.VAULT_NOTIFY_URL || null, notifyToken: env.VAULT_NOTIFY_TOKEN || null, trustCfIp: env.VAULT_TRUST_CF_IP === "on", requireTicket: env.VAULT_REQUIRE_TICKET === "1", ...(env.VAULT_ERASE_CHECK_FROM ? { eraseFrom: eraseFromEnv(env.VAULT_ERASE_CHECK_FROM) } : {}),
+    freeLinkBytes: env.VAULT_FREE_LINK_BYTES ? wholeFromEnv("VAULT_FREE_LINK_BYTES", env.VAULT_FREE_LINK_BYTES) : undefined, freeLinkFrom: env.VAULT_FREE_LINK_FROM ? dateFromEnv("VAULT_FREE_LINK_FROM", env.VAULT_FREE_LINK_FROM) : undefined,
     closedTestBytes: env.VAULT_CLOSED_TEST_BYTES ? Number(env.VAULT_CLOSED_TEST_BYTES) : undefined, paidSafetyCapBytes: env.VAULT_PAID_SAFETY_CAP_BYTES ? Number(env.VAULT_PAID_SAFETY_CAP_BYTES) : undefined, signedCapMaxBytes: env.VAULT_SIGNED_CAP_MAX_BYTES ? Number(env.VAULT_SIGNED_CAP_MAX_BYTES) : undefined, log: (...a) => console.log("[vault audit]", ...a) });
   console.log(`[vault audit] listening on ${c.port}, ${places.length} places`);
 }
 
 // VAULT_ERASE_CHECK_FROM: when the fresh check to delete for good starts (SPEC section 13a), as an
 // ISO date or milliseconds. Set the same value on every place and the audit service.
+function dateFromEnv(name, v) { const t = Date.parse(v); if (!/^\d{4}-\d{2}-\d{2}/.test(v) || !Number.isSafeInteger(t)) throw new Error(name + " must be an ISO date."); return t; }
+function wholeFromEnv(name, v) { const n = Number(v); if (!Number.isSafeInteger(n) || n < 0) throw new Error(name + " must be a whole number of bytes."); return n; }
 function eraseFromEnv(v) { const t = /^\d+$/.test(v) ? Number(v) : Date.parse(v); if (!Number.isSafeInteger(t) || t <= 0) throw new Error("VAULT_ERASE_CHECK_FROM must be an ISO date or milliseconds."); return t; }

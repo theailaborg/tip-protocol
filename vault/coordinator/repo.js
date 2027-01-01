@@ -419,7 +419,7 @@ export function openRepo(dir) {
       }
       run("DELETE FROM resources WHERE creator = ?", tip);
       run("DELETE FROM person_docs WHERE kind = 'editor-items' AND substr(tip, -length(?)) = ?", "|" + tip, "|" + tip);
-      for (const kind of ["prefs", "shares-sent", "shares-received", "comment-adds", "invites-received", "res-day", "space"]) st.docDel.run(kind, tip);
+      for (const kind of ["prefs", "shares-sent", "shares-received", "comment-adds", "invites-received", "res-day", "space", "link-bytes"]) st.docDel.run(kind, tip);
       st.docDel.run("notices-h", noticeHash(tip));
     },
     // The same for the files an earlier version kept its records in, which stay on disk after the
