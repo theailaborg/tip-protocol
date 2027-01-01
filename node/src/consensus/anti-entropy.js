@@ -25,6 +25,10 @@
  *       otherwise
  *         → no-op (self equal or ahead, nothing to do)
  *
+ *   A joining (syncing) node also asks for the state root the peer had at the
+ *   joining node's own round. The same root there: only behind, so it pulls
+ *   certificates; anything else: a snapshot (held-history.js).
+ *
  * Trust model: we only query authorized peers (TIP handshake completed,
  * in `_authorizedPeers`). An RPC reply from an unauthorized peer is
  * impossible — gossipsub / stream handlers gate on authorization.
@@ -49,6 +53,7 @@ const { nowMs } = require("../../../shared/time");
 const { encode, decode, bytesToHex, hexToBytes } = require("../network/proto");
 const { dialKnownPeers } = require("../network/peer-discovery");
 const { bftHaltThreshold } = require("./certificate");
+const { peerHoldsOurHistory, withinCatchUpTolerance } = require("./held-history");
 const { getLogger } = require("../logger");
 
 const log = getLogger("tip.anti-entropy");
@@ -62,10 +67,11 @@ const log = getLogger("tip.anti-entropy");
  * @param {Object} options.syncHandler      Sync handler (syncFromPeer for gap pulls)
  * @param {Function} options.getSelfNodeId  () => our TIP node_id
  * @param {Function} options.getConsensusState  () => { round, committed_round, consensus_index, state_merkle_root, txs_merkle_root, cert_merkle_root }
+ * @param {Function} [options.getStateRootAt]  (round) => our state root at that round, "" if there is no commit yet
  * @param {Object} [options.log]            Override logger (for tests)
  * @returns {Object} { start, stop, getStatus, queryPeer, checkAndReconcile, registerProtocol, _handleIncomingSyncStatus, _metrics }
  */
-function createAntiEntropy({ network, syncHandler, snapshotHandler, narwhal, getSelfNodeId, getConsensusState, isAuthorizedPeer, cancelPendingCommit: cancelPendingCommitCb = null, log: customLog } = {}) {
+function createAntiEntropy({ network, syncHandler, snapshotHandler, narwhal, getSelfNodeId, getConsensusState, getStateRootAt = null, isAuthorizedPeer, cancelPendingCommit: cancelPendingCommitCb = null, log: customLog } = {}) {
   const _log = customLog || log;
   const _isAuthorizedPeer = typeof isAuthorizedPeer === "function" ? isAuthorizedPeer : null;
   const _metrics = {
@@ -116,6 +122,22 @@ function createAntiEntropy({ network, syncHandler, snapshotHandler, narwhal, get
     _lastInconsistentResyncAt = nowMs();
     _log.warn(`anti-entropy: state inconsistent with own attested head under install marker , snapshot resync`);
     return await triggerSnapshotResync(selfCommitted, 0);
+  }
+
+  // Syncing and behind: certificates or a snapshot? Certificates as long as our state is the one a
+  // ready peer had at our round (we are behind, not different) and pulls bring commits. "" = snapshot.
+  const CERT_PULLS_WITHOUT_COMMIT_MAX = 3;
+  let _certPulls = { committed: 0, count: 0 };   // pulls made at the same committed round
+  function _certCatchUpStep(peerStatus, selfState) {
+    const committed = Number(selfState.committed_round || 0);
+    const installing = snapshotHandler && typeof snapshotHandler.isInstalling === "function" && snapshotHandler.isInstalling();
+    if (installing || !syncHandler || !peerHoldsOurHistory(peerStatus, committed, selfState.state_merkle_root, selfState.ordering_base_round)) return "";
+    if (withinCatchUpTolerance(Number(peerStatus.committed_round || 0) - committed)) return "ready";
+    // One pull at a time: a second one would send the same tail again over a slow link.
+    const pullingSince = typeof syncHandler.oldestPullAt === "function" ? syncHandler.oldestPullAt() : 0;
+    if (pullingSince) return nowMs() - pullingSince <= CONSENSUS.SELF_SYNC_DIVERGENCE_GRACE_MS ? "wait" : "";
+    if (_certPulls.committed !== committed) _certPulls = { committed, count: 0 };
+    return _certPulls.count < CERT_PULLS_WITHOUT_COMMIT_MAX ? "pull" : "";
   }
 
   // Any cached peer whose attested commit is newer than ours: the LOG can be
@@ -216,8 +238,11 @@ function createAntiEntropy({ network, syncHandler, snapshotHandler, narwhal, get
         return;
       }
 
-      // Read the request (empty payload; we only care that the peer asked).
-      for await (const _chunk of stream.source) {
+      // Read the request: empty for the plain probe, or a joining node's at_round.
+      let atRound = 0;
+      for await (const chunk of stream.source) {
+        try { atRound = Number(decode("SyncStatusRequest", chunk.subarray ? chunk.subarray() : chunk).atRound || 0); }
+        catch { /* not a request we know: answer it as the plain probe */ }
         break;  // one message is enough
       }
 
@@ -259,6 +284,10 @@ function createAntiEntropy({ network, syncHandler, snapshotHandler, narwhal, get
         joinState: _selfJoinState,
         attestedHeadRound: state.attested_head_round || 0,
         attestedHeadRoot: hexToBytes(state.attested_head_root || ""),
+        ...(atRound > 0 && atRound <= Number(state.committed_round || 0) && getStateRootAt ? {
+          atRound,
+          atStateRoot: hexToBytes(getStateRootAt(atRound) || ""),
+        } : {}),
       });
 
       try { await stream.sink([response]); }
@@ -288,9 +317,11 @@ function createAntiEntropy({ network, syncHandler, snapshotHandler, narwhal, get
    * Ask a peer for its current sync status. Bounded by ANTI_ENTROPY_PEER_TIMEOUT_MS.
    *
    * @param {string} peerId  libp2p peer ID string
+   * @param {Object} [opts]
+   * @param {number} [opts.atRound]  also ask for the peer's state root at this round
    * @returns {Promise<Object|null>} parsed status or null on error/timeout
    */
-  async function queryPeer(peerId) {
+  async function queryPeer(peerId, { atRound = 0 } = {}) {
     if (!network || typeof network.openStream !== "function") return null;
     _metrics.peers_queried++;
 
@@ -307,8 +338,8 @@ function createAntiEntropy({ network, syncHandler, snapshotHandler, narwhal, get
     try {
       stream = await network.openStream(peerId, SYNC_STATUS_PROTOCOL, { signal: abort.signal });
 
-      // Send empty request.
-      const request = encode("SyncStatusRequest", {});
+      // Empty unless a round is asked about.
+      const request = encode("SyncStatusRequest", atRound > 0 ? { atRound } : {});
       try { await stream.sink([request]); }
       catch (err) {
         throw new Error(`send failed: ${err.message}`);
@@ -406,6 +437,8 @@ function createAntiEntropy({ network, syncHandler, snapshotHandler, narwhal, get
         join_state: String(msg.joinState || "ready"),
         attested_head_round: Number(msg.attestedHeadRound || 0),
         attested_head_root: bytesToHex(msg.attestedHeadRoot || Buffer.alloc(0)),
+        at_round: Number(msg.atRound || 0),
+        at_state_root: bytesToHex(msg.atStateRoot || Buffer.alloc(0)),
         checked_at: nowMs(),
       };
     } catch (err) {
@@ -1149,13 +1182,18 @@ function createAntiEntropy({ network, syncHandler, snapshotHandler, narwhal, get
       // ignores incoming certs while syncing. Call exitSyncMode to return to
       // ready so the next AE tick can pull the gap or escalate to snapshot.
       const _joinStBehind = narwhal && typeof narwhal.joinState === "function" ? narwhal.joinState() : "ready";
-      if (_joinStBehind === "syncing" && !_snapshotResyncInFlight) {
+      // While the network commits, an older state never has the peer's live root. When the peer had
+      // our state at our round we are only behind: certificates close that, a snapshot is not needed.
+      const certStep = _joinStBehind === "syncing" && !_snapshotResyncInFlight && selfRoot && peerRoot && selfRoot !== peerRoot
+        ? _certCatchUpStep(peerStatus, selfState) : null;
+      if (certStep === "wait") return "behind";
+      if (_joinStBehind === "syncing" && !_snapshotResyncInFlight && certStep !== "pull") {
         // Escape to ready ONLY with matching state. A fresh joiner cert-syncs its
         // round counter to the frontier while its dag is still genesis; escaping on
         // the counter alone goes live with wrong state (resync instead).
         const selfRoot = (selfState && selfState.state_merkle_root) || "";
         const peerRoot = (peerStatus && peerStatus.state_merkle_root) || "";
-        if (selfRoot && peerRoot && selfRoot !== peerRoot) {
+        if (selfRoot && peerRoot && selfRoot !== peerRoot && certStep !== "ready") {
           _log.warn(
             `anti-entropy: behind peer ${peerStatus.node_id || peerId.slice(0, 12)} AND state diverges ` +
             `(self=${selfRoot.slice(0, 12)} peer=${peerRoot.slice(0, 12)}) , snapshot resync, NOT exitSyncMode ` +
@@ -1173,10 +1211,17 @@ function createAntiEntropy({ network, syncHandler, snapshotHandler, narwhal, get
           );
           return "behind";
         }
-        _log.warn(
-          `anti-entropy: behind peer ${peerStatus.node_id || peerId.slice(0, 12)} but joinState=syncing ` +
-          `(no byz halt, no resync in flight, state matches) , calling exitSyncMode(${selfCommitted}) to escape stuck-syncing`
-        );
+        if (certStep === "ready") {
+          _log.notice(
+            `anti-entropy: ${peerStatus.node_id || peerId.slice(0, 12)} had our state at round ${selfCommitted} ` +
+            `and is ${peerCommitted - selfCommitted} rounds ahead , caught up with certificates, no snapshot needed`
+          );
+        } else {
+          _log.warn(
+            `anti-entropy: behind peer ${peerStatus.node_id || peerId.slice(0, 12)} but joinState=syncing ` +
+            `(no byz halt, no resync in flight, state matches) , calling exitSyncMode(${selfCommitted}) to escape stuck-syncing`
+          );
+        }
         if (narwhal && typeof narwhal.exitSyncMode === "function") {
           const resolved = await _resolveStaleInstallMarker();
           if (_markerNeedsResync(resolved)) {
@@ -1208,7 +1253,14 @@ function createAntiEntropy({ network, syncHandler, snapshotHandler, narwhal, get
       // starts at our next-uncommitted round so we only fetch the delta.
       _log.info(`anti-entropy: behind peer ${peerStatus.node_id || peerId.slice(0, 12)} by ${peerCommitted - selfCommitted} rounds — pulling gap`);
 
-      const fromRound = selfCommitted + 1;
+      let fromRound = selfCommitted + 1;
+      if (certStep === "pull") {
+        _certPulls.count++;
+        // The rounds just before we stopped may be incomplete here, and an anchor may already wait
+        // for a certificate from further back: start below both.
+        const gap = Number(selfState.parked_gap_round || 0);
+        fromRound = Math.max(1, (gap > 0 ? Math.min(gap, selfCommitted) : selfCommitted) - 1);
+      }
       let syncResult = null;
       try {
         if (syncHandler && typeof syncHandler.syncFromPeer === "function") {
@@ -1592,11 +1644,14 @@ function createAntiEntropy({ network, syncHandler, snapshotHandler, narwhal, get
     // every other peer. Per-peer timeout inside queryPeer bounds each
     // leg independently. If _running flips to false mid-cycle we stop
     // scheduling subsequent cycles; in-flight probes complete naturally.
+    // Only a joining node asks what state the peers had at its own committed round.
+    const joining = narwhal && typeof narwhal.joinState === "function" && narwhal.joinState() === "syncing";
+    const atRound = joining ? Number(selfState.committed_round || 0) : 0;
     await Promise.all(peerEntries.map(async ([peerId]) => {
       if (!_running) return;
       _metrics.checks_total++;
       try {
-        const status = await queryPeer(peerId);
+        const status = await queryPeer(peerId, { atRound });
         if (!_running) return;   // don't mutate _lastStatus after shutdown
         if (status) await checkAndReconcile(peerId, status, selfState);
       } catch (err) {

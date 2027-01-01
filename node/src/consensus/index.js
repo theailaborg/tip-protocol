@@ -25,6 +25,7 @@ const { createCommitHandler } = require("./commit-handler");
 const { createSyncHandler } = require("../sync/sync-handler");
 const { createCertGate } = require("./cert-gate");
 const { parentQuorumRefusal } = require("./parent-quorum");
+const { activeAtRound } = require("./deterministic-commit");
 const { createBackfill } = require("./backfill");
 const { createCryptoPool } = require("../lib/crypto-pool");
 const { collectTxSignatureInputs } = require("../schemas/_common");
@@ -295,7 +296,12 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
       }) : null,
     } : null,
   });
-  _driveCommitAfterSync = (round) => bullshark.driveCommit(round);
+  // Under the deterministic commit rule an anchor parked for a certificate that this sync brought
+  // commits before the later ones.
+  _driveCommitAfterSync = (round) => {
+    if (activeAtRound(round)) bullshark.recheckParkedAnchor();
+    return bullshark.driveCommit(round);
+  };
 
   // Deferred AE ref — narwhal needs to call AE's isPeerDivergent at batch-
   // ack time, but AE is constructed AFTER narwhal (it takes narwhal as a
@@ -472,6 +478,8 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
     getConsensusState: () => ({
       round: narwhal.currentRound(),
       committed_round: bullshark.lastCommittedRound(),
+      ordering_base_round: bullshark.orderingBaseRound(),
+      parked_gap_round: bullshark.parkedAnchorGap()?.round || 0,   // an anchor waits for a certificate of this round
       consensus_index: bullshark.stats().consensusIndex || 0,
       // Live-computed from the in-memory canonical state, NOT cached from
       // the latest commit row. Reading from the commit row only refreshes
@@ -499,6 +507,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
         };
       })(),
     }),
+    getStateRootAt: (round) => dag.getCommitAtOrBefore(round)?.state_merkle_root || "",
     // Bug 3: cancel any deferred anchor timer on snapshot install failure.
     // On success, onSnapshotInstalled (in snapshotHandler) calls cancelPendingCommit.
     // On failure, nothing did — the stale timer could fire later and trigger another

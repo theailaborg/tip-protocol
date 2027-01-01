@@ -355,8 +355,10 @@ message P2pBindingList {
 // in a single libp2p message, so no length-prefixed framing is needed.
 
 message SyncStatusRequest {
-  // No fields — stateless probe. Kept as a message so we can version-extend
-  // later (e.g. request-specific filters) without breaking the wire.
+  // Asked by a joining node only: "what was your state at this round?", its own
+  // committed round. Answered in at_round and at_state_root below. 0 or absent
+  // = the plain probe, which is what every node sent before this field.
+  uint64 at_round = 1;
 }
 
 message SyncStatusResponse {
@@ -389,6 +391,13 @@ message SyncStatusResponse {
   // decisions. 0/empty = legacy peer (fall back to counter semantics).
   uint64 attested_head_round = 11;
   bytes attested_head_root = 12;
+  // Answer to the request's at_round: that round, and this node's state root at
+  // it (its last commit at or before that round). The asking node having the
+  // same root there means its history is a prefix of this node's, so it needs
+  // certificates and no snapshot. at_round 0 = not asked, this node has not
+  // committed that far, or a node that does not know the question.
+  uint64 at_round = 13;
+  bytes at_state_root = 14;
 }
 
 // ─── Peer Announce Protocol (#48 forward-on-authorize push) ──────────────────

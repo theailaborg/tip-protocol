@@ -2219,7 +2219,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     _catchUpTarget = Math.max(0, peerCommittedRound || round);
     log.notice(`Snapshot installed at round ${round}; catching up to peer head ${_catchUpTarget}`);
     // A split can be found long after it began: look back as far as certificates are kept.
-    _rehydrateSealedAwaiting(Math.max(_rehydrateWindowRounds(), Number(CONSENSUS.CERT_RETENTION_MIN_ROUNDS || 0)));
+    _rehydrateSealedAwaiting(Math.max(_rehydrateWindowRounds(), CONSENSUS.GC_DEPTH, Number(CONSENSUS.CERT_RETENTION_MIN_ROUNDS || 0)));
     _resetTailWatch();
     _startWatchdog();
   }
