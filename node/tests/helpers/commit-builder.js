@@ -71,8 +71,10 @@ function buildCommittedDag({
   // away from its genesis default for snapshot drift-guard tests).
   // Receives the source DAG; return value ignored.
   preCommitMutate = null,
+  // ":memory:" is the in-memory store. A file path gives the SQLite store.
+  dbPath = ":memory:",
 } = {}) {
-  const sourceDag = initDAG({ dbPath: ":memory:" });
+  const sourceDag = initDAG({ dbPath });
 
   // Register committee nodes. Public key in the nodes table must match the
   // keypair used to sign acks — that's what lets a client later verify
