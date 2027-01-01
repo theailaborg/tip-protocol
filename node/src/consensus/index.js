@@ -227,7 +227,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
     // Keep the cert-DAG merkle GC-aligned: re-source the sync-handler tree when
     // bullshark prunes old certs, so all nodes' roots reflect the same live set.
     onCertsPruned: () => { try { syncHandler.onCertsPruned(); } catch { /* ignore */ } },
-    certRetentionFloor: () => (snapshotHandlerForRetention ? snapshotHandlerForRetention.certRetentionFloor() : 0),
+    certRetentionFloor: (lowestPin) => (snapshotHandlerForRetention ? snapshotHandlerForRetention.certRetentionFloor(lowestPin) : 0),
     onMissingCertsTimeout: (voteRound, missingCount) => {
       if (antiEntropyForResync && typeof antiEntropyForResync.triggerSnapshotResync === "function") {
         // Stagger resync by node_id so all nodes don't simultaneously enter
@@ -432,6 +432,9 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
       || (typeof snapshotHandler.isServingTo === "function" && snapshotHandler.isServingTo(peerId))
       || (typeof syncHandler.isServingTo === "function" && syncHandler.isServingTo(peerId)));
   }
+  if (network && typeof network.onPeerDisconnected === "function") {
+    network.onPeerDisconnected((peerId) => snapshotHandler.joinerDisconnected(peerId));
+  }
   if (network && typeof network.setStaleGossipCheck === "function") {
     network.setStaleGossipCheck((topic, data) => narwhal.isStaleGossip(topic, data));
   }
@@ -547,6 +550,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
   if (network) {
     // Auto-sync after handshake completes
     network.onPeerAuthorized(async (peerId, tipNodeId) => {
+      snapshotHandler.joinerConnected(peerId);
       await onPeerAuthorized(peerId, tipNodeId, {
         syncHandler, snapshotHandler, commitHandler, dag, narwhal, bullshark, nodeId,
         queryPeerStatus: antiEntropy.queryPeer,

@@ -56,6 +56,11 @@ describe("liveness has one owner", () => {
     expect(block[0]).toMatch(/abortConnectionOnPingFailure:\s*false/);
   });
 
+  test("the certificates kept for a joiner follow its connection", () => {
+    expect(consSrc).toMatch(/network\.onPeerDisconnected\(\(peerId\) => snapshotHandler\.joinerDisconnected\(peerId\)\)/);
+    expect(consSrc).toMatch(/network\.onPeerAuthorized\(async \(peerId, tipNodeId\) => \{\s*snapshotHandler\.joinerConnected\(peerId\)/);
+  });
+
   test("stream negotiation is bounded by our knob, not libp2p's 10s LAN default", () => {
     expect(netSrc).toMatch(/inboundStreamProtocolNegotiationTimeout: CONSENSUS\.STREAM_NEGOTIATION_TIMEOUT_MS/);
     expect(netSrc).toMatch(/outboundStreamProtocolNegotiationTimeout: CONSENSUS\.STREAM_NEGOTIATION_TIMEOUT_MS/);

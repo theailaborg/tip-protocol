@@ -475,7 +475,9 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
     // that gap and triggered deferred-commit/forced-partial-commit divergence.
     const certFromRound = Math.max(1, peerCommittedRound - (CONSENSUS.GC_DEPTH || 500));
     const certToRound = peerCommittedRound;
-    _certPins.set(remotePeer, { fromRound: certToRound + 1, since: nowMs() });   // GC keeps the joiner's catch-up range
+    // GC keeps the certificates this snapshot ships, then the joiner's catch-up range.
+    const certPin = { fromRound: certFromRound, since: nowMs() };
+    _certPins.set(remotePeer, certPin);
     _activeServes++;
     _activeServeStreams.set(remotePeer, stream);
     // Serve-side stall guard (mirrors the client's): an abandoned stream leaves
@@ -580,8 +582,8 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
         // 2026-05-02 — see peer-sync.js fix that addressed the related
         // sync-from-snap_round+1 gap).
         const certRoot = createCertsFullRootBuilder();
-        if (typeof dag.iterateCertsByRoundRange === "function") {
-          for (const cert of dag.iterateCertsByRoundRange(certFromRound, certToRound)) {
+        if (typeof dag.streamCertificates === "function") {
+          for await (const cert of dag.streamCertificates(certFromRound, certToRound)) {
             yield _frameFullHistoryRow(K.CERT, "SnapshotCertRow",
               canonicalJson(canonCert(cert)), certRoot);
             certRowsSent++;
@@ -589,6 +591,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
           }
         }
         certsFullRoot = certRoot.finalize();
+        certPin.fromRound = Math.max(certPin.fromRound, certToRound + 1);
         yield _framePhaseEnd(K.CERT, certRowsSent, certsFullRoot);
 
         // Phase F: rotation_participation (#75). Streamed as SnapshotStateRow
@@ -675,13 +678,24 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
   // A slow download outlasts GC_DEPTH; without the pin the source has pruned the
   // joiner's catch-up range and answers snapshot_required, and the joiner loops.
   function _prunePins() {
-    const cutoff = nowMs() - SNAPSHOT_SERVE.CERT_PIN_MAX_MS;
-    for (const [peer, pin] of _certPins) if (pin.since < cutoff) _certPins.delete(peer);
+    const now = nowMs();
+    for (const [peer, pin] of _certPins) {
+      if (pin.since < now - SNAPSHOT_SERVE.CERT_PIN_MAX_MS || (pin.goneAt && pin.goneAt < now - SNAPSHOT_SERVE.CERT_PIN_RECONNECT_MS)) _certPins.delete(peer);
+    }
   }
 
-  /** Lowest round any in-flight joiner still needs; 0 when nothing is pinned. */
-  function certRetentionFloor() {
+  /**
+   * Lowest round any in-flight joiner still needs; 0 when nothing is pinned.
+   * A joiner that needs a round below `lowestPin` is too far behind to wait for: its pin
+   * goes, and its next request is answered with snapshot_required.
+   */
+  function certRetentionFloor(lowestPin = 0) {
     _prunePins();
+    for (const [peer, pin] of _certPins) {
+      if (pin.fromRound >= lowestPin) continue;
+      _certPins.delete(peer);
+      log.warn(`Snapshot: ${peer.slice(0, 12)} still needs certificates from round ${pin.fromRound}, below the limit ${lowestPin}; no longer kept for it`);
+    }
     let floor = 0;
     for (const pin of _certPins.values()) if (floor === 0 || pin.fromRound < floor) floor = pin.fromRound;
     return floor;
@@ -696,6 +710,10 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
   }
 
   function releaseCertPin(peerId) { _certPins.delete(peerId); }
+
+  /** The joiner's last connection closed: its pin goes unless it is back within CERT_PIN_RECONNECT_MS. */
+  function joinerDisconnected(peerId) { const pin = _certPins.get(peerId); if (pin) pin.goneAt = nowMs(); }
+  function joinerConnected(peerId) { const pin = _certPins.get(peerId); if (pin) pin.goneAt = 0; }
 
   function lastInstallSource() { return _lastInstallSource; }
 
@@ -1850,7 +1868,7 @@ function createSnapshotHandler({ dag, network, isAuthorizedPeer = () => false, b
     isServingTo,
     certRetentionFloor,
     advanceCertPin,
-    releaseCertPin,
+    releaseCertPin, joinerDisconnected, joinerConnected,
     lastInstallSource,
     SNAPSHOT_PROTOCOL,
     /** Cumulative counters for /metrics. */

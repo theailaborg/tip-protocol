@@ -982,6 +982,67 @@ describe("§14 cert retention pins: the sender keeps what its joiner will need",
     expect(sourceHandler.certRetentionFloor()).toBe(0);
   });
 
+  test("while the snapshot ships its own certificates, those are kept too", async () => {
+    const fx = buildCommittedDag({ committeeSize: 1 });
+    const destDag = initDAG({ dbPath: ":memory:" });
+    const { server, sourceHandler, destHandler } = makeHandlers({ sourceDag: fx.sourceDag, destDag });
+    let shippedFrom = 0, keptFrom = 0;
+    const stream = fx.sourceDag.streamCertificates;
+    fx.sourceDag.streamCertificates = (from, to) => {
+      shippedFrom = from;
+      keptFrom = sourceHandler.certRetentionFloor();
+      return stream(from, to);
+    };
+    await Promise.all([
+      sourceHandler._handleIncomingSnapshot(server, "test-client"),
+      destHandler.requestSnapshotFromPeer("test-server", {}),
+    ]);
+    expect(shippedFrom).toBeGreaterThan(0);
+    expect(keptFrom).toBe(shippedFrom);
+  });
+
+  test("a joiner that stays away is given up; one that is back within a minute is not", async () => {
+    const fx = buildCommittedDag({ committeeSize: 1 });
+    const destDag = initDAG({ dbPath: ":memory:" });
+    const { server, sourceHandler, destHandler } = makeHandlers({ sourceDag: fx.sourceDag, destDag });
+    const [, result] = await Promise.all([
+      sourceHandler._handleIncomingSnapshot(server, "test-client"),
+      destHandler.requestSnapshotFromPeer("test-server", {}),
+    ]);
+    const needs = result.peer_committed_round + 1;
+    const start = nowMs();
+    jest.useFakeTimers();
+    try {
+      jest.setSystemTime(start);
+      sourceHandler.joinerDisconnected("test-client");
+      jest.setSystemTime(start + SNAPSHOT_SERVE.CERT_PIN_RECONNECT_MS - 1);
+      expect(sourceHandler.certRetentionFloor()).toBe(needs);
+      sourceHandler.joinerConnected("test-client");
+      jest.setSystemTime(start + 5 * SNAPSHOT_SERVE.CERT_PIN_RECONNECT_MS);
+      expect(sourceHandler.certRetentionFloor()).toBe(needs);
+
+      sourceHandler.joinerDisconnected("test-client");
+      jest.setSystemTime(start + 6 * SNAPSHOT_SERVE.CERT_PIN_RECONNECT_MS + 1);
+      expect(sourceHandler.certRetentionFloor()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("a joiner further behind than the limit is no longer kept for; others are", async () => {
+    const fx = buildCommittedDag({ committeeSize: 1 });
+    const destDag = initDAG({ dbPath: ":memory:" });
+    const { server, sourceHandler, destHandler } = makeHandlers({ sourceDag: fx.sourceDag, destDag });
+    const [, result] = await Promise.all([
+      sourceHandler._handleIncomingSnapshot(server, "test-client"),
+      destHandler.requestSnapshotFromPeer("test-server", {}),
+    ]);
+    const needs = result.peer_committed_round + 1;
+    expect(sourceHandler.certRetentionFloor(needs)).toBe(needs);       // exactly at the limit: kept
+    expect(sourceHandler.certRetentionFloor(needs + 1)).toBe(0);       // past it: dropped
+    expect(sourceHandler.certRetentionFloor()).toBe(0);                // and it stays dropped
+  });
+
   test("a pin outlives the serve but not the leak-guard bound", async () => {
     const fx = buildCommittedDag({ committeeSize: 1 });
     const destDag = initDAG({ dbPath: ":memory:" });

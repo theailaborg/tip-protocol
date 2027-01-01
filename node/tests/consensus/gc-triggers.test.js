@@ -253,6 +253,19 @@ describe("bullshark _maybeRunCertGC honours certRetentionFloor", () => {
     expect(bullshark.stats().metrics.gc_runs).toBe(2);
     expect(dag.getEarliestCertRound()).toBeGreaterThanOrEqual(expectedCutoff);
   });
+
+  test("the source of the floor is told how far behind a joiner may be", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    registerNode(dag);
+    const limits = [];
+    const bullshark = createBullshark({
+      dag, getNodeIds: () => [NODE_ID], onOrderedTxs: () => { },
+      certRetentionFloor: (lowest) => { limits.push(lowest); return 0; },
+    });
+    bullshark.markOrderedUpTo(3 * RETAIN);
+    driveCommits(bullshark, dag, CONSENSUS.GC_INTERVAL_COMMITS);
+    expect(limits).toEqual([bullshark.lastCommittedRound() - 2 * RETAIN]);
+  });
 });
 
 // gc_depth (genesis, 500 rounds) was sized for 2s rounds and covers 3.4 min at

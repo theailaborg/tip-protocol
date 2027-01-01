@@ -229,9 +229,9 @@ function indexCertificates(dag) {
     for (const r of rounds) for (const c of dag.getCertificatesByRound(r)) yield c;
   };
   dag.getCertificatesFromRound = (from) => [...dag.iterateCertsByRoundRange(from, Number.MAX_SAFE_INTEGER)];
-  dag.pruneCertificatesBefore = (cutoff) => {
-    const n = orig.pruneCertificatesBefore(cutoff);
-    for (const r of [...byRound.keys()]) if (r < cutoff) byRound.delete(r);
+  dag.pruneCertificatesBefore = (cutoff, storedCutoff = cutoff) => {
+    const n = orig.pruneCertificatesBefore(cutoff, storedCutoff);
+    for (const r of [...byRound.keys()]) if (r < Math.min(cutoff, storedCutoff)) byRound.delete(r);
     return n;
   };
   for (const h of dag.getAllCertificateHashes()) add(dag.getCertificate(h));

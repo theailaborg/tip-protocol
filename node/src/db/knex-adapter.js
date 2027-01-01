@@ -22,6 +22,8 @@
 const { key32Rows } = require("../perceptual/key32");
 const { MemoryStore, _computePrevFor, _computeExpectedOwnerHead, _noteSealedTx } = require("../dag");
 const { subjectTipId } = require("../tx-attribution");
+const { certRetainRounds, CERT_PAGE_ROUNDS, CERT_LOAD_MARGIN_ROUNDS } = require("../consensus/cert-window");
+const { activationWave } = require("../consensus/deterministic-commit");
 const { nowMs } = require("../../../shared/time");
 const { canonicalJson } = require("../../../shared/crypto");
 const { SNAPSHOT_BULK_CHUNK_ROWS, BULK_INSERT_CHUNK_ROWS, UPLOAD_SESSION_STATE, TEXT_LSH, DOCUMENT_MATCH } = require("../../../shared/constants");
@@ -253,6 +255,10 @@ class KnexAdapter {
   constructor(driver, config, log) {
     this.log = log || { info: () => { }, warn: () => { }, error: () => { } };
     this.mirror = new MemoryStore();
+    // Certificates: memory holds rounds from _certMirrorFrom on, the database from
+    // _certStoredFrom on. The database reaches lower while a joiner is catching up.
+    this._certMirrorFrom = 0;
+    this._certStoredFrom = 0;
 
     // Map driver aliases to Knex client names
     const clientMap = { postgres: "pg", mariadb: "mysql2", mysql: "mysql2", mssql: "mssql", sqlserver: "mssql", oracle: "oracledb" };
@@ -447,6 +453,47 @@ class KnexAdapter {
     this.log.info("KnexAdapter: schema ready, mirror hydrated");
   }
 
+  // Only the window the GC keeps. A joiner's pin, or a node that was down for long, can leave
+  // many windows of certificates in the table; they are not needed to run and may not fit.
+  async _hydrateCertificates() {
+    const span = await this.knex("certificates").min({ lo: "round" }).max({ hi: "round" }).first();
+    const rounds = this._odd.all("certificates").map(row => Number(row.round));
+    if (span && span.hi != null) rounds.push(Number(span.lo), Number(span.hi));
+    const lo = rounds.reduce((a, b) => Math.min(a, b), rounds[0] || 0);
+    const hi = rounds.reduce((a, b) => Math.max(a, b), 0);
+    this._certStoredFrom = lo;
+    this._certMirrorFrom = lo;
+    if (hi === 0) return;
+    // Commits can lag far behind the stored certificates; those in between are still to be ordered.
+    const committed = Math.min(hi, await this._resumeRound(hi));
+    const from = Math.max(lo, committed - certRetainRounds() - CERT_LOAD_MARGIN_ROUNDS);
+    for (let r = from; r <= hi; r += CERT_PAGE_ROUNDS) {
+      for (const cert of await this._certPage(r, Math.min(hi, r + CERT_PAGE_ROUNDS - 1))) this.mirror._certs.set(cert.hash, cert);
+    }
+    this._certMirrorFrom = from;
+    if (from > lo) this.log.info(`KnexAdapter: certificates loaded from round ${from}; rounds ${lo}-${from - 1} stay in the database`);
+  }
+
+  // The round the commits go on from after a start, as _initDeterministicCursor in
+  // consensus/bullshark.js finds it; `latest` when a start counts every stored round as committed.
+  async _resumeRound(latest) {
+    const first = activationWave();
+    if (!Number.isFinite(first)) return latest;
+    const rows = await this.knex("consensus_meta").whereIn("key", ["det_last_applied_wave", "det_last_applied_anchor", "det_prev_anchor", "det_prev_anchor_round"]);
+    const meta = new Map(rows.map(row => [row.key, row.value]));
+    const wave = Number(meta.get("det_last_applied_wave"));
+    if (Number.isSafeInteger(wave) && wave >= first && meta.get("det_last_applied_anchor")) return 2 * wave + 2;
+    const round = Number(meta.get("det_prev_anchor_round"));
+    return meta.get("det_prev_anchor") && Number.isSafeInteger(round) ? round : latest;
+  }
+
+  // Certificates of rounds [from, to] read from the database, in canonical order.
+  async _certPage(from, to) {
+    const rows = await this.knex("certificates").where("round", ">=", from).andWhere("round", "<=", to).select("*");
+    rows.push(...this._odd.all("certificates").filter(row => row.round >= from && row.round <= to));
+    return rows.map(_parseCertRow).sort((a, b) => a.round - b.round || (a.author_node_id < b.author_node_id ? -1 : a.author_node_id > b.author_node_id ? 1 : 0));
+  }
+
   async _allRows(table) {
     return [...await this.knex(table).select("*"), ...this._odd.all(table)];
   }
@@ -607,11 +654,7 @@ class KnexAdapter {
     }
 
     // Certificates
-    const certRows = await this._allRows("certificates");
-    for (const row of certRows) {
-      const cert = _parseCertRow(row);
-      this.mirror._certs.set(cert.hash, cert);
-    }
+    await this._hydrateCertificates();
 
     // Owner-chain heads: without hydration a restarted node boots with empty
     // heads while peers hold the real ones, forking commit validation.
@@ -1963,6 +2006,7 @@ class KnexAdapter {
 
   saveCertificate(cert) {
     this.mirror.saveCertificate(cert);
+    if (this._certStoredFrom === 0 || cert.round < this._certStoredFrom) this._certStoredFrom = cert.round;
     const row = {
       hash: cert.hash,
       round: cert.round,
@@ -1985,15 +2029,42 @@ class KnexAdapter {
   getCertificatesFromRound(from) { return this.mirror.getCertificatesFromRound(from); }
   // §14/#49 — certs-in-range iterator used by snapshot streaming. Mirrors
   // the SQLiteStore generator. Delegates to the in-memory mirror, which has
-  // the full cert window post-_hydrate.
+  // the cert window; streamCertificates also reads the rounds below it.
   *iterateCertsByRoundRange(from, to) { yield* this.mirror.iterateCertsByRoundRange(from, to); }
+  // Lowest round a peer can still be served: below the mirror while a joiner is catching up.
+  getEarliestStoredCertRound() {
+    return this.mirror.certificateCount() === 0 ? this._certStoredFrom : Math.min(this._certStoredFrom, this.mirror.getEarliestCertRound());
+  }
+  // Rounds below the mirror come from the database a page at a time, the rest from memory.
+  // A round dropped while the peer was reading is an error, never a silent gap.
+  async *streamCertificates(from, to) {
+    const first = Math.max(from, this.getEarliestStoredCertRound());
+    for (let r = first; r <= to;) {
+      let last = Math.min(to, r + CERT_PAGE_ROUNDS - 1);
+      let certs;
+      if (r < this._certMirrorFrom) {
+        last = Math.min(last, this._certMirrorFrom - 1);
+        await this._ffChain;   // a certificate can leave memory before its row is written
+        certs = await this._certPage(r, last);
+      } else {
+        certs = [...this.mirror.iterateCertsByRoundRange(r, last)];
+      }
+      if (this._certStoredFrom > r) throw new Error(`certificates of round ${r} are no longer stored`);
+      yield* certs;
+      r = last + 1;
+    }
+  }
   certificateCount() { return this.mirror.certificateCount(); }
   transactionCount() { return this.mirror.transactionCount(); }
   getAllCertificateHashes() { return this.mirror.getAllCertificateHashes(); }
 
-  pruneCertificatesBefore(cutoffRound) {
+  // Memory goes back to the window every time; `storedCutoff` keeps the rows a joiner still needs.
+  pruneCertificatesBefore(cutoffRound, storedCutoff = cutoffRound) {
+    const below = Math.min(cutoffRound, storedCutoff);
     const n = this.mirror.pruneCertificatesBefore(cutoffRound);
-    this._ffOp(() => this._dropRows("certificates", (q) => q.where("round", "<", cutoffRound), (r) => r.round < cutoffRound));
+    this._certMirrorFrom = Math.max(this._certMirrorFrom, cutoffRound);
+    this._certStoredFrom = Math.max(this._certStoredFrom, below);
+    this._ffOp(() => this._dropRows("certificates", (q) => q.where("round", "<", below), (r) => r.round < below));
     return n;
   }
 

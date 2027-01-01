@@ -141,9 +141,14 @@ const SNAPSHOT_REQUEST = Object.freeze({
 });
 
 // Sender-side snapshot bookkeeping. The pin bound is a leak guard for a joiner
-// that vanished mid-transfer (~10KB/round), never the working limit.
+// that vanished mid-transfer, never the working limit. Pinned rounds below the
+// normal window cost disk, not memory. A joiner further behind than this many
+// windows gets snapshot_required and starts from a fresh snapshot.
 const SNAPSHOT_SERVE = Object.freeze({
   CERT_PIN_MAX_MS: 2 * 60 * 60_000,
+  CERT_PIN_MAX_WINDOWS: 2,
+  // A node rebuilds a congested connection within seconds; only a joiner that stays away is given up.
+  CERT_PIN_RECONNECT_MS: 60_000,
   // "sent" = handed to the kernel; the tail drains at the serve's own rate.
   INFLIGHT_BOUND_BYTES: 16 * 1024 * 1024,   // Linux tcp_wmem autotuning maximum
   DRAIN_GRACE_MIN_MS: 30_000,
