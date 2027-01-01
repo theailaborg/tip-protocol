@@ -97,7 +97,8 @@ function createTopologyNet({ links, rule }) {
   return { adapterFor, setTopicHandlers: (id, h) => topicHandlers.set(id, h), stats, linked, down: (id) => down.add(id) };
 }
 
-function makeNode(nodeId, kp, registered, committeeIds, net) {
+/** @param {number} [firstCommitRound]  hold every commit until this round: what a slow machine does by chance */
+function makeNode(nodeId, kp, registered, committeeIds, net, { firstCommitRound = 0 } = {}) {
   const dag = initDAG({ dbPath: ":memory:" });
   for (const m of registered) dag.saveNode({ node_id: m.nodeId, name: m.nodeId, public_key: m.publicKey, status: "active", registered_at: T0 });
   const config = { nodeId, nodeRegisteredId: nodeId, nodePrivateKey: kp.privateKey, nodePublicKey: kp.publicKey };
@@ -121,7 +122,7 @@ function makeNode(nodeId, kp, registered, committeeIds, net) {
     getNodeKey: (nId) => getNodeKey(dag, nId),
     getNodeCount: () => participants.getNodeCount(dag),
     getCommittee,
-    onCommit: (certificates, round) => bullshark.onRoundComplete(certificates, round),
+    onCommit: (certificates, round) => (round < firstCommitRound ? undefined : bullshark.onRoundComplete(certificates, round)),
     onCertSaved: (cert) => { if (typeof bullshark.onCertSaved === "function") bullshark.onCertSaved(cert.hash); },
     isPeerDivergent: () => false, peerJoinState: () => "ready", divergentPeers: () => [],
   });
@@ -152,6 +153,29 @@ function waitFor(predicate, { timeoutMs = 30000, intervalMs = 100 } = {}) {
 }
 
 
+/**
+ * Every node ordered all of `ids`, in one and the same order.
+ *
+ * A record whose certificate waits 30 rounds for a commit is sent again by its own node. When the
+ * first commit comes that late it is ordered a second time, and the commit handler applies it once.
+ * Such a second copy is accepted only when a node reports that it sent the record again. Nodes may
+ * be a commit apart when we look, so a shorter list must be the beginning of the longest one.
+ */
+function expectOneOrder(nodes, ids) {
+  const wanted = new Set(ids);
+  const all = Object.values(nodes);
+  const lists = all.map((n) => n.orderedTxIds.filter((t) => wanted.has(t)));
+  const longest = lists.reduce((a, b) => (b.length > a.length ? b : a));
+  for (const list of lists) {
+    expect(new Set(list).size).toBe(wanted.size);
+    expect(list).toEqual(longest.slice(0, list.length));
+  }
+  const sentAgain = all.map((n) => n.narwhal.stats().metrics)
+    .reduce((sum, m) => sum + m.sealed_txs_requeued + m.sealed_unreachable_txs_requeued, 0);
+  expect(longest.length).toBeLessThanOrEqual(wanted.size + sentAgain);
+  return sentAgain;
+}
+
 async function init() { await initCrypto(); await loadTypes(); }
 
-module.exports = { init, createTopologyNet, makeNode, waitFor, generateMLDSAKeypair, shake256, computeTxId, nowMs };
+module.exports = { init, createTopologyNet, makeNode, waitFor, expectOneOrder, generateMLDSAKeypair, shake256, computeTxId, nowMs };

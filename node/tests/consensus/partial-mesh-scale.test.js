@@ -70,8 +70,7 @@ async function runAgreement({ nodes, K, seed, timeoutMs }) {
   const set = new Set(submitted);
   const t0 = H.nowMs();
   await H.waitFor(() => Object.values(nodes).every((n) => new Set(n.orderedTxIds.filter((t) => set.has(t))).size === K), { timeoutMs });
-  const seqs = Object.values(nodes).map((n) => n.orderedTxIds.filter((t) => set.has(t)));
-  for (const s of seqs) { expect(s.length).toBe(K); expect(new Set(s).size).toBe(K); expect(s).toEqual(seqs[0]); }
+  H.expectOneOrder(nodes, submitted);
   return H.nowMs() - t0;
 }
 const report = {};
@@ -141,7 +140,7 @@ describe("thin bridge and its failure", () => {
       await H.waitFor(() => ["c2", ...A].every((n) => extraA.every((t) => nodes[n].orderedTxIds.includes(t))), { timeoutMs: 60000 });
       await new Promise((r) => setTimeout(r, 3000));
       for (const n of B) for (const t of extraA) expect(nodes[n].orderedTxIds).not.toContain(t);  // minority stalls
-      const live = Object.entries(nodes).filter(([n]) => n !== "c1").map(([, v]) => v.orderedTxIds);
+      const live = Object.entries(nodes).filter(([n]) => n !== "c1").map(([, v]) => [...new Set(v.orderedTxIds)]);   // a record sent again counts once
       for (let x = 0; x < live.length; x++) for (let y = x + 1; y < live.length; y++) {
         const common = live[x].filter((t) => live[y].includes(t));
         expect(live[y].filter((t) => common.includes(t))).toEqual(common);   // never a conflicting order
