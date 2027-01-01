@@ -17,7 +17,8 @@ import { randomBytes } from "../lib/util.js";
 test("key log: reads and writes are counted apart, with more room for reads", async () => {
   const book = identityBook(); const logKey = sig.keygen();
   const dir = await mkdtemp(join(tmpdir(), "tip-vault-rl-"));
-  const D = await createDirectory({ dataDir: dir, logSk: logKey.secretKey, identity: book.resolver, quiet: true, postPerMinute: 3 });
+  const at = Date.now(); // the clock stands still, so no new minute starts in the middle of the count
+  const D = await createDirectory({ dataDir: dir, logSk: logKey.secretKey, identity: book.resolver, quiet: true, postPerMinute: 3, now: () => at });
   const url = `http://127.0.0.1:${D.port}`;
   try {
     for (let i = 0; i < 3; i++) assert.notEqual((await fetch(url + "/v1/dir/keys", { method: "POST", body: "{}" })).status, 429);

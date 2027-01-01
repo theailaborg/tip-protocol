@@ -523,7 +523,8 @@ export async function createGateway(cfg) {
           const open = mine.filter((x) => x.state === "uploading" && x.expires_at > now()).length;
           if (open >= maxConcurrent) throw HTTPError(429, `You can upload ${maxConcurrent} files at a time. Wait for one to finish.`);
         }
-        await store.putMeta(id, { id, owner, ...(payer ? { payer } : {}), header, header_hash: await headerHash(header), first_header: firstHeader, file_state: fileState, log, self_locks: selfLocks, receipt, owner_cert: ownerCert, record, slot, n, stored_len, places: Array.isArray(places) ? places.filter((x) => isStr(x, 64)).slice(0, 16) : [], state: "uploading", created_at: now(), expires_at: now() + uploadTtlMs , ...(!a.service && ((cfg.requireTicket ?? false) || payer) ? { needs_registration: true, unregistered_until: now() + (payer ? Math.min(unregisteredTtlMs, PAYER_UNREGISTERED_MS) : unregisteredTtlMs) } : {})});
+        const madeAt = now(); // one reading, so the waits below are exactly as long as they say
+        await store.putMeta(id, { id, owner, ...(payer ? { payer } : {}), header, header_hash: await headerHash(header), first_header: firstHeader, file_state: fileState, log, self_locks: selfLocks, receipt, owner_cert: ownerCert, record, slot, n, stored_len, places: Array.isArray(places) ? places.filter((x) => isStr(x, 64)).slice(0, 16) : [], state: "uploading", created_at: madeAt, expires_at: madeAt + uploadTtlMs , ...(!a.service && ((cfg.requireTicket ?? false) || payer) ? { needs_registration: true, unregistered_until: madeAt + (payer ? Math.min(unregisteredTtlMs, PAYER_UNREGISTERED_MS) : unregisteredTtlMs) } : {})});
       } finally { release(); }
       return json(res, 201, { ok: true, state: "uploading" });
     }

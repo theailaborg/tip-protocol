@@ -161,7 +161,8 @@ test("The AI Lab can stop one person's links; links switched off stop opening bu
   assert.ok((await open(l)).data.length > 0);
   // A separate audit service with links off, on the same places.
   const dir2 = await mkdtemp(join(tmpdir(), "tip-vault-links-off-"));
-  const c2 = await createCoordinator({ dataDir: dir2, copies: 2, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, allowLinks: false, trustCfIp: true, linkPerMinute: 2 });
+  const at = Date.now(); // the clock stands still, so no new minute starts in the middle of the count
+  const c2 = await createCoordinator({ dataDir: dir2, copies: 2, places: placesCfg, sigSk: auditSig.secretKey, sigPub: auditSig.publicKey, kemSk: auditKem.secretKey, kemPub: auditKem.publicKey, identity: book.resolver, quiet: true, allowLinks: false, trustCfIp: true, linkPerMinute: 2, now: () => at });
   try {
     const C2 = { url: `http://127.0.0.1:${c2.port}`, aud: "audit" };
     const f2 = await (async () => { const d = randomBytes(3000); const up = await ana.client.upload({ place: net.places[0], slot: 0, length: d.length, readData: rd(d), recipients: [ana.session.owner], meta: { name: "q" } }); await ana.client.call(C2, "POST", "/v1/coord/objects", { object_id: up.object_id, primary: { place_id: "place-0", slot: 0 }, want: 2, seal_keys: await wrapSealKeysForAudit(up.sealKeys, auditKem.publicKey, up.object_id, ana.tipId) }); return up.object_id; })();
