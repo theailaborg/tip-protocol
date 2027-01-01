@@ -60,15 +60,14 @@ function resolveIdScheme(country, regNumber) {
   if (normalized.startsWith(LAB_ORG_ID.PREFIX)) {
     throw new Error(`"${regNumber}" is a Lab-issued org ID, not a registry number.`);
   }
-  // encodeGovId truncates past this bound. Two companies sharing the first
-  // GOV_ID_MAX_CHARS characters would then collapse into one permanent
-  // identity, so refuse the value rather than silently shortening it.
+  // encodeGovId refuses past this bound too. Here the operator learns which
+  // number is meant and why it cannot be shortened.
   if (normalized.length > GOV_ID_MAX_CHARS) {
     throw new Error(
       `"${regNumber}" normalises to ${normalized.length} characters for ${country}, ` +
       `maximum ${GOV_ID_MAX_CHARS}.\n` +
-      `    Longer values are truncated when hashed, which would merge two distinct\n` +
-      `    companies into a single permanent identity.`);
+      `    A shortened value would merge two distinct companies into a\n` +
+      `    single permanent identity.`);
   }
   const hit = schemes.find(s => s.re.test(normalized) && (!s.check || s.check(normalized)));
   if (!hit) {

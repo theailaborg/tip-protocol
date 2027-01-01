@@ -323,6 +323,7 @@ node scripts/zk-setup.js   # dev only — single contributor
 ### Runtime
 
 **Client (VP SDK)** — `shared/zk.js → generateDedupProof(govId, dob, country)`
+- Refuses an ID with more than 30 letters and digits (`GOV_ID_TOO_LONG`): it does not fit the circuit, and a shortened one could be another holder's
 - Loads `dedup.wasm` and `dedup_final.zkey`
 - Runs Groth16 proof generation in ~1–3 seconds
 - Returns `{ dedup_hash, proof }` — only these are sent to the node
