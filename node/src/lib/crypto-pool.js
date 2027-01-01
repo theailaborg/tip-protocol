@@ -72,6 +72,15 @@ function createCryptoPool({ size, enabled = true } = {}) {
   if (N > 0) log.info(`Crypto pool: ${N} verify worker(s) online`);
   else log.info("Crypto pool: disabled (verify runs on the main thread)");
 
+  // postMessage copies its argument and throws on one it cannot copy (nested
+  // too deep): that task gets `failed` as its answer.
+  function _post(id, failed, w, msg) {
+    try { w.postMessage(msg); } catch (err) {
+      log.warn(`crypto worker task refused: ${err.message}`);
+      _onMessage({ id, result: failed });
+    }
+  }
+
   // Sync-verifies inline when disabled or when a worker dropped the task, so a
   // pool failure can never stall consensus.
   function verifyCert(cert, pubkeyMap, quorum, { batchVerified = false, parentsBound, committee } = {}) {
@@ -83,7 +92,7 @@ function createCryptoPool({ size, enabled = true } = {}) {
     const w = workers[rr++ % N];
     return new Promise((resolve) => {
       pending.set(id, { resolve });
-      w.postMessage({ id, type: "verifyCert", cert, pubkeyMap, quorum, batchVerified: opts.batchVerified, parentsBound: opts.parentsBound, committee: opts.committee });
+      _post(id, { valid: false, error: "Certificate cannot be handed to a worker" }, w, { id, type: "verifyCert", cert, pubkeyMap, quorum, batchVerified: opts.batchVerified, parentsBound: opts.parentsBound, committee: opts.committee });
     }).then((result) => result || _syncVerify(cert, pubkeyMap, quorum, opts));
   }
 
@@ -95,7 +104,7 @@ function createCryptoPool({ size, enabled = true } = {}) {
     const w = workers[rr++ % N];
     return new Promise((resolve) => {
       pending.set(id, { resolve });
-      w.postMessage({ id, type: "verifyRaw", items });
+      _post(id, null, w, { id, type: "verifyRaw", items });
     }).then((result) => (result === null ? _syncVerifyRaw(items) : result === true));
   }
 

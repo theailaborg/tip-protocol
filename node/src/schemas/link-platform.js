@@ -35,7 +35,7 @@
 "use strict";
 
 const {
-  signPayload, verifyPayload, schemaError, canonicalJson, verifyCosignatures,
+  signPayload, verifyPayload, schemaError, assertStorable, canonicalJson, verifyCosignatures,
 } = require("./_common");
 const {
   TX_TYPES, SIGNATURE_SCOPE, SIGNED_BY_KIND,
@@ -87,6 +87,8 @@ function validateRequest(body, deps) {
   if (typeof body.profile_url !== "string" || !body.profile_url.startsWith("https://")) {
     throw schemaError(400, "profile_url is required (https:// URL)", "profile_url_required");
   }
+  assertStorable("profile_url", body.profile_url);
+  assertStorable("handle", body.vp_oauth_handle);
   if (typeof body.claim_signature !== "string" || body.claim_signature.length === 0) {
     throw schemaError(400, "claim_signature is required", "claim_signature_required");
   }

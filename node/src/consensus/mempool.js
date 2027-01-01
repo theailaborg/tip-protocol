@@ -22,11 +22,18 @@
 const { nowMs } = require("../../../shared/time");
 
 const { CONSENSUS } = require("../../../shared/protocol-constants");
-const { TX_REJECTION_REASON } = require("../../../shared/constants");
+const { TX_REJECTION_REASON, TX_TYPES } = require("../../../shared/constants");
 const { createRejectionSink } = require("./tx-rejection-sink");
+const { recordShapeProblem } = require("../lib/record-shape");
 const { getLogger } = require("../logger");
 
 const log = getLogger("tip.mempool");
+
+// Put back for another node (addLast): a score change with its signature is under 8 KB. It may
+// wait as long as its cause may take (SCORE_CAUSE_WAIT_MS), also behind a node that is always busy.
+const LAST_AGE_MS = 3_600_000;
+const LAST_TX_BYTES_MAX = 32_768;
+const LAST_TXS_MAX = 1_000;
 
 /**
  * @param {Object}  dag               DAG instance (for disk persistence)
@@ -46,8 +53,11 @@ function createMempool(dag, options = {}) {
   // drop site in the codebase produces identically-shaped rows.
   const _persistRejection = createRejectionSink({ dag, nodeId: options.nodeId });
 
-  /** @type {Map<string, { tx: Object, receivedAt: number }>} */
+  /** @type {Map<string, { tx: Object, receivedAt: number, last?: boolean }>} */
   const _pending = new Map();
+
+  // Another node's score change rides after this node's own, however it came back here.
+  const _isLast = (tx) => tx.tx_type === TX_TYPES.SCORE_UPDATE && !!options.nodeId && !!tx.data?.node_id && tx.data.node_id !== options.nodeId;
 
   // Gossip has no drop memory: without tombstones peers re-add dead copies
   // forever (~3.2k foreign drops per peer per burst, 2026-07-12). Pruned
@@ -70,7 +80,7 @@ function createMempool(dag, options = {}) {
       const persisted = dag.getMempoolTxs();
       for (const tx of persisted) {
         if (tx && tx.tx_id) {
-          _pending.set(tx.tx_id, { tx, receivedAt: nowMs() });
+          _pending.set(tx.tx_id, { tx, receivedAt: nowMs(), last: _isLast(tx) });
         }
       }
       if (persisted.length > 0) {
@@ -118,12 +128,17 @@ function createMempool(dag, options = {}) {
       return { added: false, reason: "persistence_backpressure" };
     }
 
-    // Over-budget tx can never ride a valid cert; admitting it would
-    // head-of-line block drain forever (drain always takes the first tx).
-    const txBytes = Buffer.byteLength(JSON.stringify(tx));
-    if (txBytes > _batchByteBudget()) {
+    const problem = recordShapeProblem(tx);
+    if (problem) {
       _counters.rejected_total++;
-      log.warn(`Rejecting oversized tx ${tx.tx_id} (${txBytes} bytes > batch budget)`);
+      log.warn(`Rejecting tx ${tx.tx_id}: ${problem}`);
+      return { added: false, reason: TX_REJECTION_REASON.MEMPOOL_RECORD_SHAPE };
+    }
+
+    const tooLarge = _sizeProblem(tx);
+    if (tooLarge) {
+      _counters.rejected_total++;
+      log.warn(`Rejecting tx ${tx.tx_id}: ${tooLarge}`);
       return { added: false, reason: "tx_too_large" };
     }
 
@@ -141,6 +156,26 @@ function createMempool(dag, options = {}) {
     if (_onTxAdded) _onTxAdded(tx);
 
     return { added: true };
+  }
+
+  const _txBytes = (tx) => Buffer.byteLength(JSON.stringify(tx));
+
+  /** A tx larger than a batch may be can never ride a valid cert, and would hold up all behind it. */
+  function _sizeProblem(tx, bytes = _txBytes(tx)) {
+    return bytes > _batchByteBudget() ? `holds ${bytes} bytes, more than a batch may` : null;
+  }
+
+  function _setAside(txId, tx, problem) {
+    _pending.delete(txId);
+    _counters.rejected_total++;
+    log.warn(`Taking tx ${txId} out of the mempool: ${problem}`);
+    // Without its body, which may be what cannot be stored.
+    _persistRejection({ tx_id: txId, tx_type: tx.tx_type }, TX_REJECTION_REASON.MEMPOOL_RECORD_SHAPE, problem);
+    if (dag && typeof dag.deleteMempoolTxs === "function") {
+      try { dag.deleteMempoolTxs([txId]); } catch (err) {
+        log.warn(`Mempool disk cleanup failed: ${err.message}`);
+      }
+    }
   }
 
   /**
@@ -166,9 +201,7 @@ function createMempool(dag, options = {}) {
     const drainedIds = [];
     let bytes = 0;
 
-    const _take = (txId, entry) => {
-      if (drained.length >= limit) return false;
-      const sz = entry.tx?._wireBytes || Buffer.byteLength(JSON.stringify(entry.tx));
+    const _take = (txId, entry, sz) => {
       if (drained.length > 0 && bytes + sz > byteBudget) return false;
       drained.push(entry.tx);
       drainedIds.push(txId);
@@ -177,9 +210,17 @@ function createMempool(dag, options = {}) {
     };
 
     // No owner-chain: the cert DAG is the order. Drain in insertion order up to
-    // the count + byte budget; consensus fixes the final ordering.
-    for (const [txId, entry] of _pending) {
-      if (!_take(txId, entry)) break;
+    // the count + byte budget, those put back for other nodes last; consensus
+    // fixes the final ordering.
+    const all = [..._pending];
+    const inOrder = all.filter(([, e]) => !e.last).concat(all.filter(([, e]) => e.last));
+    for (const [txId, entry] of inOrder) {
+      if (drained.length >= limit) break;
+      let problem = recordShapeProblem(entry.tx);
+      const sz = problem ? 0 : _txBytes(entry.tx);
+      problem = problem || _sizeProblem(entry.tx, sz);
+      if (problem) { _setAside(txId, entry.tx, problem); continue; }
+      if (!_take(txId, entry, sz)) break;
     }
 
     // Remove from memory
@@ -309,7 +350,7 @@ function createMempool(dag, options = {}) {
     }
     const evicted = [];  // [{ txId, tx }] — keep the body for tx_rejections
     for (const [txId, entry] of _pending) {
-      if (entry.receivedAt < cutoff) {
+      if (entry.receivedAt < cutoff - (entry.last ? LAST_AGE_MS : 0)) {
         _pending.delete(txId);
         evicted.push({ txId, tx: entry.tx });
       }
@@ -406,18 +447,51 @@ function createMempool(dag, options = {}) {
       log.warn(`Mempool full (${maxSize}), rejecting front-load tx ${tx.tx_id}`);
       return { added: false, reason: "mempool_full" };
     }
+    // A record that comes back from a peer's certificate was never measured here.
+    const tooLarge = _sizeProblem(tx);
+    if (tooLarge) {
+      _setAside(tx.tx_id, tx, tooLarge);
+      return { added: false, reason: "tx_too_large" };
+    }
 
     // Rebuild the Map with this entry first to preserve insertion-order
     // semantics for `drain()`. JS Maps don't expose a prepend; pivoting
     // through a fresh Map is the standard pattern.
     const restored = new Map();
-    restored.set(tx.tx_id, { tx, receivedAt: receivedAt || nowMs() });
+    restored.set(tx.tx_id, { tx, receivedAt: receivedAt || nowMs(), last: _isLast(tx) });
     for (const [k, v] of _pending) restored.set(k, v);
     _pending.clear();
     for (const [k, v] of restored) _pending.set(k, v);
 
     _counters.received_total++;
 
+    if (dag && typeof dag.saveMempoolTx === "function") {
+      try { dag.saveMempoolTx(tx); } catch (err) {
+        log.warn(`Mempool persist failed for ${tx.tx_id}: ${err.message}`);
+      }
+    }
+    if (_onTxAdded) _onTxAdded(tx);
+    return { added: true };
+  }
+
+  /**
+   * Put back a tx of another node, which may be gone: it rides when a batch has room after
+   * this node's own, and only so many of them are kept, of so many bytes.
+   * @param {Object} tx
+   * @returns {{ added: boolean, reason?: string }}
+   */
+  function addLast(tx) {
+    if (!tx || !tx.tx_id || _pending.has(tx.tx_id)) return { added: false, reason: "duplicate" };
+    if (_tombstones.has(tx.tx_id)) return { added: false, reason: "tombstoned" };
+    let waiting = 0;
+    for (const e of _pending.values()) if (e.last) waiting++;
+    const bytes = _txBytes(tx);
+    if (bytes > LAST_TX_BYTES_MAX || waiting >= LAST_TXS_MAX || _pending.size >= maxSize) {
+      _counters.rejected_total++;
+      log.warn(`Not keeping tx ${tx.tx_id} (${tx.tx_type}, ${bytes} bytes) for another node, ${waiting} wait already`);
+      return { added: false, reason: "not_kept" };
+    }
+    _pending.set(tx.tx_id, { tx, receivedAt: nowMs(), last: true });
     if (dag && typeof dag.saveMempoolTx === "function") {
       try { dag.saveMempoolTx(tx); } catch (err) {
         log.warn(`Mempool persist failed for ${tx.tx_id}: ${err.message}`);
@@ -443,7 +517,7 @@ function createMempool(dag, options = {}) {
     return null;
   }
 
-  return { add, addFront, drain, remove, has, getAll, size, clear, stats, onTxAdded, peekRotationTx, tombstone, isTombstoned, pauseExpiry, resumeExpiry };
+  return { add, addFront, addLast, drain, remove, has, getAll, size, clear, stats, onTxAdded, peekRotationTx, tombstone, isTombstoned, pauseExpiry, resumeExpiry };
 }
 
 module.exports = { createMempool };

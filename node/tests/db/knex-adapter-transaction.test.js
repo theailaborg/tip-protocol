@@ -55,6 +55,11 @@ describe("#91 KnexAdapter.runInTransaction atomicity (file-SQLite via Knex)", ()
     if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  // A transaction rolled back stops the node (78), so that no later write lands after the hole.
+  let exit;
+  beforeEach(() => { exit = jest.spyOn(process, "exit").mockImplementation(() => {}); });
+  afterEach(() => exit.mockRestore());
+
   // Let the buffered transaction flush (commit or roll back).
   async function drain() {
     await a._ffChain;
@@ -103,6 +108,7 @@ describe("#91 KnexAdapter.runInTransaction atomicity (file-SQLite via Knex)", ()
     await drain();
     const rows = await a.knex("committee_history").where("rotation_number", 9).select("*");
     expect(rows).toHaveLength(0);
+    expect(exit).toHaveBeenCalledWith(78);
   });
 
   test("row updates inside a failed batch roll back too (no raw-pool escape)", async () => {
@@ -127,6 +133,7 @@ describe("#91 KnexAdapter.runInTransaction atomicity (file-SQLite via Knex)", ()
     await drain();
     const row = await a.knex("content").where("tip_ctid", "trx-escape-ct").first();
     expect(row.origin_code).toBe("OH");
+    expect(exit).toHaveBeenCalledWith(78);
   });
 
   test("a nested runInTransaction joins the enclosing one: the outer failure rolls back its writes too", async () => {

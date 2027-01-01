@@ -528,6 +528,15 @@ describe("commit handler", () => {
     expect(fx.dag.getScore(JURORS[0]).score).toBe(before + JURY.JUROR_MAJORITY_BONUS);
   });
 
+  test("the node that signed a waiting score change puts it first, another node last", () => {
+    const fx = _fx();
+    const back = [];
+    const handler = createCommitHandler({ dag: fx.dag, scoring: fx.scoring, config: fx.config, mempool: { addFront: (t) => back.push(["first", t.data.node_id]), addLast: (t) => back.push(["last", t.data.node_id]) } });
+    const su = [0, 1].map((nodeIndex) => _su(fx, { tipId: JURORS[nodeIndex], delta: JURY.JUROR_MAJORITY_BONUS, reason: `Jury majority vote on ${CTID}`, related: shake256("later"), nodeIndex }));
+    expect(handler.commitOrderedTxs(su, 10, { certTimestamp: CERT })).toEqual({ committed: 0, dropped: 0 });
+    expect(back).toEqual([["first", "tip://node/n1"], ["last", "tip://node/n2"]]);
+  });
+
   test("the wait runs out after an hour, and a taken slot never waits", () => {
     const fx = _fx();
     const requeued = [];

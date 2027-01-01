@@ -37,6 +37,7 @@
 "use strict";
 
 const zlib = require("zlib");
+const { valueProblem } = require("../lib/record-shape");
 const {
   payloadHashHex, signPayload, verifyPayload, schemaError, canonicalJson, assertBounded,
 } = require("./_common");
@@ -338,13 +339,9 @@ function validateRequest(body, deps) {
     if (typeof body.fingerprint_commit !== "string" || !/^[0-9a-f]{64}$/.test(body.fingerprint_commit)) {
       throw schemaError(400, "fingerprint_commit must be a 64-char lowercase hex string", "fingerprint_commit_invalid");
     }
-    _validateFingerprintsEnvelope(body.fingerprints);
-    // Bind check: the SIGNED commit must equal the hash of the recovered bytes
-    // (the envelope's own `commit` is only a convenience copy; trust the signed
-    // top-level value).
-    if (fingerprintsCommit(body.fingerprints) !== body.fingerprint_commit) {
-      throw schemaError(400, "fingerprint_commit does not match fingerprints", "fingerprint_commit_mismatch");
-    }
+    // The outside only. The contents are unpacked by openFingerprints, once,
+    // after the signature that covers fingerprint_commit has been checked.
+    _checkFingerprintsEnvelope(body.fingerprints);
   }
 
   // registered_urls (optional): 0 to 16 published URLs, index 0 = canonical.
@@ -769,9 +766,11 @@ function mediaCanonicalHash(media) {
 // Python disagree on float/key formatting, so we hash the received bytes
 // verbatim, never JSON.stringify a parsed object. See docs/NODE_FINGERPRINT_CONTRACT.md.
 
-// Recover the raw fingerprints bytes the client committed over. Returns a
-// Buffer; throws a structured error on a bad envelope / undecodable data.
-function _recoverFingerprintBytes(fingerprints) {
+// The largest set a post can carry, unpacked. Bounds the memory one request can use.
+const FINGERPRINTS_MAX_BYTES = 64 * 1024 * 1024;
+
+// The envelope without its contents: costs nothing, whatever `data` holds.
+function _checkFingerprintsEnvelope(fingerprints) {
   if (!fingerprints || typeof fingerprints !== "object" || Array.isArray(fingerprints)) {
     throw schemaError(400, "fingerprints must be an object", "fingerprints_invalid");
   }
@@ -782,10 +781,21 @@ function _recoverFingerprintBytes(fingerprints) {
   if (!PERCEPTUAL_FINGERPRINTS_ENCODINGS.has(encoding)) {
     throw schemaError(400, "fingerprints.encoding must be gzip+base64 or identity", "fingerprints_encoding_invalid");
   }
+  if (fingerprints.profile !== PERCEPTUAL_FINGERPRINTS_PROFILE) {
+    throw schemaError(400, `fingerprints.profile must be ${PERCEPTUAL_FINGERPRINTS_PROFILE}`, "fingerprints_profile_invalid");
+  }
+}
+
+// Recover the raw fingerprints bytes the client committed over. Returns a
+// Buffer; throws a structured error on undecodable data.
+function _recoverFingerprintBytes({ encoding, data }) {
   if (encoding === "identity") return Buffer.from(data, "utf8");
   try {
-    return zlib.gunzipSync(Buffer.from(data, "base64"));
-  } catch {
+    return zlib.gunzipSync(Buffer.from(data, "base64"), { maxOutputLength: FINGERPRINTS_MAX_BYTES });
+  } catch (err) {
+    if (err.code === "ERR_BUFFER_TOO_LARGE") {
+      throw schemaError(413, `fingerprints unpack to more than ${FINGERPRINTS_MAX_BYTES} bytes`, "fingerprints_too_large");
+    }
     throw schemaError(400, "fingerprints.data failed gzip+base64 decode", "fingerprints_decode_failed");
   }
 }
@@ -797,12 +807,25 @@ function fingerprintsCommit(fingerprints) {
   return shake256(_recoverFingerprintBytes(fingerprints));
 }
 
-// Recover + parse the ordered items[] for ingest. Each item is one content
+/**
+ * Unpack the envelope once: check it against the SIGNED commit (the envelope's own
+ * `commit` is only a convenience copy), then its items. Call it after the signature check.
+ * @returns {Array<Object>|null}  The items, or null when the request carries none
+ */
+function openFingerprints(fingerprints, signedCommit) {
+  if (fingerprints == null) return null;
+  const bytes = _recoverFingerprintBytes(fingerprints);
+  if (shake256(bytes) !== signedCommit) {
+    throw schemaError(400, "fingerprint_commit does not match fingerprints", "fingerprint_commit_mismatch");
+  }
+  return _checkItems(_parseItems(bytes));
+}
+
+// Parse the ordered items[] for ingest. Each item is one content
 // component { kind, role, index?, exact?, perceptual }; `perceptual` is the
 // verbatim tip-content-fingerprint output the index keys off. Throws on a
 // malformed envelope / non-array payload.
-function parseFingerprintItems(fingerprints) {
-  const bytes = _recoverFingerprintBytes(fingerprints);
+function _parseItems(bytes) {
   let items;
   try {
     items = JSON.parse(bytes.toString("utf8"));
@@ -812,20 +835,14 @@ function parseFingerprintItems(fingerprints) {
   if (!Array.isArray(items)) {
     throw schemaError(400, "fingerprints payload must be a JSON array of items", "fingerprints_items_invalid");
   }
+  const shape = valueProblem(items);
+  if (shape) throw schemaError(400, `fingerprints payload ${shape}`, "fingerprints_items_invalid");
   return items;
 }
 
-// Envelope-shape + decoded-item validation (advisory; deep per-modality fields
-// are validated by the ingest layer). Throws a structured schemaError. Returns
-// the parsed items so the caller doesn't decode twice.
-function _validateFingerprintsEnvelope(fingerprints) {
-  if (!fingerprints || typeof fingerprints !== "object" || Array.isArray(fingerprints)) {
-    throw schemaError(400, "fingerprints must be an object", "fingerprints_invalid");
-  }
-  if (fingerprints.profile !== PERCEPTUAL_FINGERPRINTS_PROFILE) {
-    throw schemaError(400, `fingerprints.profile must be ${PERCEPTUAL_FINGERPRINTS_PROFILE}`, "fingerprints_profile_invalid");
-  }
-  const items = parseFingerprintItems(fingerprints); // also validates encoding/decode/JSON-array
+// Item validation (advisory; deep per-modality fields are validated by the ingest
+// layer). Throws a structured schemaError.
+function _checkItems(items) {
   if (items.length === 0) {
     throw schemaError(400, "fingerprints must carry at least one item", "fingerprints_empty");
   }
@@ -981,7 +998,7 @@ module.exports = {
   buildSigningPayload,
   mediaCanonicalHash,
   fingerprintsCommit,
-  parseFingerprintItems,
+  openFingerprints,
   validateDocumentItem: _validateDocumentItem,
   isMinhash: _isMinhash,
   sign,

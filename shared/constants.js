@@ -897,6 +897,7 @@ const TX_REJECTION_REASON = Object.freeze({
   // Site 1 — mempool admission (post-API, pre-batch)
   MEMPOOL_FULL: "mempool_full",
   MEMPOOL_MISSING_TX_ID: "missing_tx_id",
+  MEMPOOL_RECORD_SHAPE: "record_shape_invalid",
   // Site 2 — mempool TTL eviction
   MEMPOOL_TTL_EXPIRED: "mempool_ttl_expired",
   // Site 3 — consensus-layer drops (narwhal handleIncomingBatch)

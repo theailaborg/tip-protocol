@@ -41,7 +41,7 @@
 "use strict";
 
 const {
-  signPayload, verifyPayload, schemaError, canonicalJson, assertBounded,
+  signPayload, verifyPayload, schemaError, assertStorable, canonicalJson, assertBounded,
 } = require("./_common");
 const { ISO_3166_ALPHA2 } = require("../../../shared/constants");
 
@@ -166,6 +166,7 @@ function validateRequest(body, deps) {
         "creator_name_invalid",
       );
     }
+    assertStorable("creator_name", body.creator_name);
   }
   // Organizations MUST attest a display name — orgs without a public
   // name aren't useful (can't claim domains, can't credibly publish).

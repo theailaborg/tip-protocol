@@ -145,6 +145,26 @@ describe("mempool.drain — byte budget (oversize-batch halt guard)", () => {
     expect(r.reason).toBe("tx_too_large");
     expect(mempool.size()).toBe(0);
   });
+
+  test("one that comes back is measured too, and one already on disk holds up nothing", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    const large = (id) => makeTx(id, { blob: "z".repeat(CONSENSUS.CERTIFICATE_MAX_BYTES) });
+    dag.saveMempoolTx(large("stored"));
+    dag.saveMempoolTx(makeTx("behind"));
+    const mempool = createMempool(dag);
+    expect(mempool.size()).toBe(2);
+    expect(mempool.addFront(large("back"), nowMs())).toEqual({ added: false, reason: "tx_too_large" });
+    expect(mempool.drain(10).map((t) => t.tx_id)).toEqual(["behind"]);
+    expect([mempool.size(), dag.getMempoolTxs().length]).toEqual([0, 0]);
+    for (const id of ["stored", "back"]) expect(dag.getTxRejection(id)).toMatchObject({ reason: TX_REJECTION_REASON.MEMPOOL_RECORD_SHAPE });
+  });
+
+  test("a size the record itself names counts for nothing", () => {
+    const mempool = createMempool(initDAG({ dbPath: ":memory:" }));
+    const half = "w".repeat(Math.floor(CONSENSUS.CERTIFICATE_MAX_BYTES * 0.5));
+    for (const id of ["A", "B"]) mempool.addFront({ ...makeTx(id, { blob: half }), _wireBytes: 1 }, nowMs());
+    expect(mempool.drain(10)).toHaveLength(1);
+  });
 });
 
 describe("mempool.addFront — happy path", () => {
@@ -497,6 +517,78 @@ describe("mempool — exported surface", () => {
     for (const name of ["add", "addFront", "drain", "remove", "has", "getAll", "size", "clear", "stats", "onTxAdded"]) {
       expect(typeof mempool[name]).toBe("function");
     }
+  });
+});
+
+describe("a record no batch can carry", () => {
+  const nested = (n) => JSON.parse('{"d":'.repeat(n) + "1" + "}".repeat(n));
+
+  test("is refused when it is added", () => {
+    const mempool = createMempool(null, {});
+    for (const payload of [nested(100), nested(5000), { a: Infinity }]) {
+      expect(mempool.add(makeTx("bad", { payload }))).toEqual({ added: false, reason: TX_REJECTION_REASON.MEMPOOL_RECORD_SHAPE });
+    }
+    expect(mempool.add(makeTx("good", { payload: nested(20) })).added).toBe(true);
+    expect(mempool.size()).toBe(1);
+  });
+
+  test("leaves the mempool and the disk when it was there from before a restart, and holds up nothing", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    for (const tx of [makeTx("a"), makeTx("bad", { tx_type: "TEST", payload: nested(2000) }), makeTx("b")]) dag.saveMempoolTx(tx);
+    const mempool = createMempool(dag, {});
+    expect(mempool.size()).toBe(3);
+    expect(ids(mempool.drain(10))).toEqual(["a", "b"]);
+    expect([mempool.size(), dag.getMempoolTxs().length]).toEqual([0, 0]);
+    expect(dag.getTxRejection("bad")).toMatchObject({ reason: TX_REJECTION_REASON.MEMPOOL_RECORD_SHAPE });
+  });
+});
+
+describe("mempool.addLast: what waits for the sake of another node", () => {
+  test("rides after this node's own, also after what came later, and is on disk", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    const mempool = createMempool(dag);
+    expect(mempool.addLast(makeTx("kept"))).toEqual({ added: true });
+    expect(mempool.addLast(makeTx("kept"))).toEqual({ added: false, reason: "duplicate" });
+    mempool.add(makeTx("own1"));
+    mempool.add(makeTx("own2"));
+    expect(dag.getMempoolTxs().map((t) => t.tx_id).sort()).toEqual(["kept", "own1", "own2"]);
+    expect(mempool.drain(2).map((t) => t.tx_id)).toEqual(["own1", "own2"]);
+    expect(mempool.drain(2).map((t) => t.tx_id)).toEqual(["kept"]);
+    expect(dag.getMempoolTxs()).toEqual([]);
+  });
+
+  test("stays last when its batch comes back and after a restart, and waits longer than the rest", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    const open = () => createMempool(dag, { nodeId: "me", maxTxAgeSec: 1 });
+    const score = (id, node) => ({ ...makeTx(id), tx_type: "SCORE_UPDATE", data: { node_id: node } });
+    let mempool = open();
+    mempool.add(makeTx("own"));
+    mempool.addLast(score("other", "you"));
+    const [own, other] = mempool.drain(2);
+    for (const tx of [own, score("mine", "me"), other]) mempool.addFront(tx);
+    expect(mempool.drain(2).map((t) => t.tx_id)).toEqual(["mine", "own"]);
+    for (const tx of [own, other]) mempool.addFront(tx);
+    mempool = open();
+    expect(mempool.drain(2).map((t) => t.tx_id)).toEqual(["own", "other"]);
+    mempool.addFront(own, nowMs() - 5_000);
+    mempool.addFront(other, nowMs() - 5_000);
+    expect(mempool.drain(2).map((t) => t.tx_id)).toEqual(["other"]);
+    mempool.addFront(other, nowMs() - 3_700_000);
+    expect(mempool.drain(2)).toEqual([]);
+    mempool.tombstone("gone");
+    expect(mempool.addLast(score("gone", "you"))).toEqual({ added: false, reason: "tombstoned" });
+  });
+
+  test("only so many, and only small ones; this node's own always find room", () => {
+    const mempool = createMempool(initDAG({ dbPath: ":memory:" }));
+    expect(mempool.addLast(makeTx("large", { blob: "x".repeat(33_000) })).added).toBe(false);
+    for (let i = 0; i < 1_000; i++) expect(mempool.addLast(makeTx(`k${i}`)).added).toBe(true);
+    expect(mempool.addLast(makeTx("one more")).added).toBe(false);
+    expect(mempool.add(makeTx("own")).added).toBe(true);
+    expect(mempool.addFront(makeTx("own back"), nowMs()).added).toBe(true);
+    const small = createMempool(initDAG({ dbPath: ":memory:" }), { maxSize: 1 });
+    small.add(makeTx("own"));
+    expect(small.addLast(makeTx("k")).added).toBe(false);
   });
 });
 

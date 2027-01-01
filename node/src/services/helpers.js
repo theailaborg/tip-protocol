@@ -16,7 +16,7 @@ const {
   ORIGIN, PRESCAN_TIERS,
   CONFIDENCE_LABELS, PRESCAN_ACTIONS,
   PRESCAN_CONSEQUENCES, PRESCAN_NEXT_STEPS,
-  TIP_ID_TYPES, ORG_ID_BASIS,
+  TIP_ID_TYPES, ORG_ID_BASIS, TX_REJECTION_REASON,
 } = require("../../../shared/constants");
 const { log } = require("../logger");
 
@@ -252,6 +252,9 @@ function preScanContent(content, originCode, creatorHistory, contentType = null)
  * @returns {{ submitTx: Function, submitBatch: Function }}
  */
 function createTxSubmitter(consensusRef) {
+  // A record refused for its shape stays refused, so the caller must not try it again.
+  const statusOf = (reason) => (reason === TX_REJECTION_REASON.MEMPOOL_RECORD_SHAPE ? 400 : 503);
+
   /**
    * Submit a single tx to consensus mempool.
    * @param {Object} tx  Validated tx with tx_id
@@ -260,7 +263,7 @@ function createTxSubmitter(consensusRef) {
   function submitTx(tx) {
     if (!consensusRef?.current) throw { status: 503, error: "Consensus not available" };
     const result = consensusRef.current.addTx(tx);
-    if (!result.added) throw { status: 503, error: `Transaction not accepted: ${result.reason}` };
+    if (!result.added) throw { status: statusOf(result.reason), error: `Transaction not accepted: ${result.reason}` };
     return { tx_id: tx.tx_id };
   }
 
@@ -281,7 +284,7 @@ function createTxSubmitter(consensusRef) {
       if (!result.added) {
         // Rollback: remove already-added txs from this batch
         for (const addedId of txIds) consensusRef.current.mempool.remove([addedId]);
-        throw { status: 503, error: `Batch rejected: tx ${tx.tx_id?.slice(0, 16)}: ${result.reason}` };
+        throw { status: statusOf(result.reason), error: `Batch rejected: tx ${tx.tx_id?.slice(0, 16)}: ${result.reason}` };
       }
       txIds.push(tx.tx_id);
     }

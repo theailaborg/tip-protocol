@@ -46,6 +46,33 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+**Node 2.10.1** (no consensus change, no migration, no activation date; nodes can be upgraded one at a time beside 2.10.0)
+
+- The next three entries. Before going back to 2.10.0, and before moving forward again after that, check that `odd_rows` is empty.
+
+**Mempool: every record is measured before it goes in a batch** (node-local; no consensus change)
+
+- A record that goes back to the mempool is measured like a new one, and one on disk from before is measured when a batch is made. One larger than a batch may be leaves the mempool with the reason `record_shape_invalid`.
+- A score change that waits for its cause goes back first on the node that signed it. Other nodes keep it too, after their own records, a limited number of small ones.
+
+**One fixed limit on the shape of a record** (API, mempool and worker pool; no consensus change, no activation date)
+
+- Request bodies nest at most 56 levels and records 64, and hold finite numbers only (`node/src/lib/record-shape.js`). The API answers 400 `body_shape_invalid`; the mempool refuses with `record_shape_invalid`, and a record already waiting that breaks the limit leaves it with that reason.
+- A certificate that cannot be handed to a verify worker is refused with a reason instead of an exception.
+
+**Stored records read back exactly as they were, on every database** (node-local storage, API and mempool; no consensus change, no migration)
+
+- A row its table cannot hold as it is (a longer text, a character the database refuses, another type) is kept whole in a new node-local table, `odd_rows`, and read back from there, so memory, disk and the state root agree after a restart. What a column holds is read from the database at boot (`node/src/db/odd-rows.js`). Ordinary rows are stored as before.
+- `odd_rows` is made at startup, not by a migration, so a node can go back to the release before. Before going back, check that it is empty.
+- A node on the built-in SQLite store has no `odd_rows`. It writes a text SQLite cannot store exactly with a mark in front, and 2.10.0 reads that mark as part of the text. Before going back, search a dump of the database for the id in the table `text_mark`: it must be found there and nowhere else.
+- The API answers 400 for a text that cannot be stored in a profile link, handle, display name or review note, and the mempool refuses the record. A record refused for its shape is answered with 400 instead of 503.
+- Search index writes have a queue of their own, bounded in writes and rows, with a time limit each. A row the database refuses is skipped with a warning (`... write skipped`). A snapshot install waits for the state writes only. The connection pool has at least two connections.
+- A round whose database transaction is rolled back stops the node (exit 78), as any other lost write does, so the restart goes on from the round before.
+- A row that conflicts on another unique index than its key is left out alone, without the rows written with it.
+- A number in a peer's batch or snapshot that is too large to hold reads as null, on every node alike (`parsePeerJson` in `node/src/lib/record-shape.js`).
+- Rejection notes are cut and cleaned to fit their columns.
+- A fingerprint envelope is unpacked once, after the signature check, to at most 64 MB (413 `fingerprints_too_large`). A declared mime type is at most 128 characters.
+
 **Late gossip that consensus drops as stale is no longer forwarded** (network path only, no consensus change, no activation date)
 
 - A batch older than the stale horizon (`VOTES_RETENTION_ROUNDS`), or a certificate the node already stores from `GOSSIP_STALE_CERT_ROUNDS` (50) or more rounds below its own, is ignored at the gossip check instead of being forwarded to every peer and dropped afterwards. A copy that arrives after gossipsub's 2-minute seen window counted as new, so a slow link draining its queue re-flooded old batches through the whole network: every node got busier, and the one with the least headroom stopped.

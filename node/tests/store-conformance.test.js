@@ -291,6 +291,23 @@ describe.each(STORES)("store contract: %s", (storeName, makeDag, caps) => {
 
   // SQLite re-saves with INSERT OR REPLACE and an explicit column list, so a
   // column missing there is silently reset by the next sparse update.
+  test("text a column cannot hold as it stands reads back unchanged", async () => {
+    const dag = await makeDag();
+    for (const s of ["nul \u0000 inside", "cut \ud83d", "\u0001json:x", "\ud83d\ude00"]) {
+      const id = uniq("tip://id/US");
+      dag.saveIdentity(identityRec(id, { creator_name: s }));
+      dag.savePlatformLink({ id: `${id}::github`, tip_id: id, platform: "github", handle: s, profile_url: s, status: "active",
+        linked_at: T0, verified_at: T0, unlinked_at: null, unlink_tx_id: null, node_id: "n", tx_id: "t" });
+      await dag.flush();
+      expect(dag.getIdentity(id).creator_name).toBe(s);
+      expect(dag.getPlatformLink(id, "github")).toMatchObject({ handle: s, profile_url: s });
+      if (dag._store && dag._store.knex) {
+        const row = (await dag._store._allRows("platform_links")).find((r) => r.tip_id === id);
+        expect([row.handle, row.profile_url]).toEqual([s, s]);
+      }
+    }
+  });
+
   test("org_id_basis round-trips and survives a later re-save of the row", async () => {
     const dag = await makeDag();
     const tipId = uniq("US-id-lab");

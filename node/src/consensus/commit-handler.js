@@ -509,9 +509,11 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
     }
 
     // A score change whose cause is not on chain yet (a later certificate, a
-    // split batch) goes back to the mempool until its wait runs out.
+    // split batch) goes back to the mempool until its wait runs out. The node that
+    // signed it puts it first; the others keep it too, should that node be gone.
     for (const tx of scoreWaiting) {
-      if (mempool && typeof mempool.addFront === "function") mempool.addFront(tx);
+      if (mempool && typeof mempool.addLast === "function" && tx.data?.node_id !== droppingNodeId) mempool.addLast(tx);
+      else if (mempool && typeof mempool.addFront === "function") mempool.addFront(tx);
       else if (mempool && typeof mempool.add === "function") mempool.add(tx);
       else dag.saveMempoolTx(tx);
     }

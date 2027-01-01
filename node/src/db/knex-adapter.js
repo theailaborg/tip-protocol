@@ -25,6 +25,8 @@ const { subjectTipId } = require("../tx-attribution");
 const { nowMs } = require("../../../shared/time");
 const { canonicalJson } = require("../../../shared/crypto");
 const { SNAPSHOT_BULK_CHUNK_ROWS, BULK_INSERT_CHUNK_ROWS, UPLOAD_SESSION_STATE, TEXT_LSH, DOCUMENT_MATCH } = require("../../../shared/constants");
+const { noteText } = require("../lib/db-text");
+const { OddRows } = require("./odd-rows");
 const { DB_WRITE_BACKPRESSURE_MS, DB_WRITE_STALL_FAIL_STOP_MS, DB_WATCHDOG_TICK_MS, DB_PARITY_PROBE_INTERVAL_MS } = require("../../../shared/local-config");
 
 // ─── BIGINT → JS Number coercion (driver-agnostic, every Knex backend) ───────
@@ -85,9 +87,24 @@ try {
 // declared as `t.bigInteger(...)` in the Knex schema.
 const BIGINT_COLUMN_PATTERN = /^(timestamp|cert_timestamp|last_updated|.+_at|.+_at_ms)$/;
 const BIGINT_COLUMN_NAMES = new Set([
-  // Reserved for explicit additions that don't match the pattern (none
-  // today — all current bigInteger columns are timestamps).
+  // bigInteger columns the pattern does not name
+  "valid_from_ts", "valid_to_ts",
 ]);
+
+const NOTE_CHARS = 2000;
+const ADVISORY_QUEUE_MAX = 10000;        // writes, and
+const ADVISORY_QUEUE_MAX_ROWS = 250_000; // rows of the writes that wait behind the first
+const ADVISORY_WRITE_TIMEOUT_MS = 60_000;
+
+// Every table read into memory at boot (see _hydrate).
+const HYDRATED_TABLES = [
+  "transactions", "identities", "content", "scores", "prescan_jobs",
+  "upload_sessions", "dedup_registry", "revocations", "verification_providers", "nodes",
+  "entity_keys", "certificates", "owner_heads", "commits", "votes_seen",
+  "mempool", "tx_rejections", "dispute_details", "domain_bindings", "platform_links",
+  "org_members", "pending_domain_claims", "consensus_meta", "committee_history", "interests_registry",
+  "protocol_params", "rotation_participation", "prescan_reviews",
+];
 
 function _isBigintColumn(key) {
   return BIGINT_COLUMN_PATTERN.test(key) || BIGINT_COLUMN_NAMES.has(key);
@@ -287,7 +304,8 @@ class KnexAdapter {
       useNullAsDefault: client === "better-sqlite3",
       pool: {
         min: config.dbPoolMin != null ? config.dbPoolMin : Number(process.env.DB_POOL_MIN || 2),
-        max: config.dbPoolMax != null ? config.dbPoolMax : Number(process.env.DB_POOL_MAX || 10),
+        // Two at least: the search index has a connection of its own beside the state's.
+        max: Math.max(2, config.dbPoolMax != null ? config.dbPoolMax : Number(process.env.DB_POOL_MAX || 10)),
       },
       acquireConnectionTimeout: 10000,
       // Universal BIGINT → Number fallback. Runs after the driver-level
@@ -306,6 +324,10 @@ class KnexAdapter {
     // SQL Server also doesn't support Knex's .onConflict() — use INSERT + catch duplicate-key
     this._noOnConflict = this._isOracleDB || driver === "mssql" || driver === "sqlserver";
 
+    this._odd = new OddRows();   // rows their table cannot hold exactly
+    this._advisoryChain = Promise.resolve();
+    this._advisoryDepth = 0;
+    this._advisoryRows = 0;
     this._ffPendingSince = [];
     this._ffLastSettledMs = nowMs();
     this._parityLastOkMs = 0;
@@ -375,9 +397,10 @@ class KnexAdapter {
 
   async _parityMismatches(expected) {
     const bad = [];
+    const odd = await this._odd.counts((t) => this._k(t));
     for (const [table, want] of Object.entries(expected)) {
       const row = await this._k(table).count({ n: "*" }).first();
-      const got = Number(row && row.n);
+      const got = Number(row && row.n) + (odd[table] || 0);
       if (got !== want) bad.push(`${table}(mirror=${want} db=${got})`);
     }
     return bad;
@@ -419,13 +442,18 @@ class KnexAdapter {
 
   async migrate() {
     await this.knex.migrate.latest();
+    await this._odd.load(this.knex, HYDRATED_TABLES);
     await this._hydrate();
     this.log.info("KnexAdapter: schema ready, mirror hydrated");
   }
 
+  async _allRows(table) {
+    return [...await this.knex(table).select("*"), ...this._odd.all(table)];
+  }
+
   async _hydrate() {
     // Transactions
-    const txRows = await this.knex("transactions").select("*");
+    const txRows = await this._allRows("transactions");
     for (const row of txRows) {
       const tx = _parseTxRow(row);
       const subj = row.subject_tip_id || subjectTipId(tx) || null;
@@ -433,7 +461,7 @@ class KnexAdapter {
     }
 
     // Identities
-    const idRows = await this.knex("identities").select("*");
+    const idRows = await this._allRows("identities");
     for (const row of idRows) {
       let interests = [];
       if (typeof row.interests === "string" && row.interests.length > 0) {
@@ -455,7 +483,7 @@ class KnexAdapter {
       if (typeof s !== "string" || !s.length) return fallback;
       try { return JSON.parse(s); } catch { return fallback; }
     };
-    const contentRows = await this.knex("content").select("*");
+    const contentRows = await this._allRows("content");
     for (const row of contentRows) {
       const urls = _decodeJson(row.registered_urls, []);
       const authors = _decodeJson(row.authors, []);
@@ -472,14 +500,14 @@ class KnexAdapter {
         extras: (extras && typeof extras === "object" && !Array.isArray(extras)) ? extras : {},
         media: Array.isArray(media) ? media : [],
         media_canonical_hash: typeof row.media_canonical_hash === "string" ? row.media_canonical_hash : null,
-        parent_url: typeof row.parent_url === "string" ? row.parent_url : null,
+        parent_url: row.parent_url ?? null,
       };
       delete mapped.tip_ctid;
       this.mirror._content.set(mapped.ctid, mapped);
     }
 
     // Scores
-    const scoreRows = await this.knex("scores").select("*");
+    const scoreRows = await this._allRows("scores");
     for (const row of scoreRows) {
       this.mirror._scores.set(row.tip_id, { score: row.score, offense_count: row.offense_count, last_updated: row.last_updated });
     }
@@ -489,7 +517,7 @@ class KnexAdapter {
     // any claimed/queued jobs that survived a restart become invisible
     // to claimPrescanJob() and the queue's stuck-claim recovery never
     // fires — orphans sit forever.
-    const prescanJobRows = await this.knex("prescan_jobs").select("*");
+    const prescanJobRows = await this._allRows("prescan_jobs");
     for (const row of prescanJobRows) {
       this.mirror._prescanJobs.set(row.job_id, {
         job_id: row.job_id,
@@ -511,7 +539,7 @@ class KnexAdapter {
 
     // Upload sessions — node-local ephemeral chunked-upload state.
     // Hydrating the mirror lets reads stay sync while writes are async.
-    const uploadSessionRows = await this.knex("upload_sessions").select("*");
+    const uploadSessionRows = await this._allRows("upload_sessions");
     for (const row of uploadSessionRows) {
       this.mirror._uploadSessions.set(row.session_id, {
         session_id: row.session_id,
@@ -534,7 +562,7 @@ class KnexAdapter {
     }
 
     // Dedup registry
-    const dedupRows = await this.knex("dedup_registry").select("*");
+    const dedupRows = await this._allRows("dedup_registry");
     if (!this.mirror._dedupCreated) this.mirror._dedupCreated = new Map();
     if (!this.mirror._dedupTipId) this.mirror._dedupTipId = new Map();
     for (const row of dedupRows) {
@@ -544,25 +572,25 @@ class KnexAdapter {
     }
 
     // Revocations
-    const revocRows = await this.knex("revocations").select("*");
+    const revocRows = await this._allRows("revocations");
     for (const row of revocRows) {
       this.mirror._revocations.set(row.tip_id, { ...row });
     }
 
     // Verification providers
-    const vpRows = await this.knex("verification_providers").select("*");
+    const vpRows = await this._allRows("verification_providers");
     for (const row of vpRows) {
       this.mirror._vps.set(row.vp_id, { ...row });
     }
 
     // Nodes
-    const nodeRows = await this.knex("nodes").select("*");
+    const nodeRows = await this._allRows("nodes");
     for (const row of nodeRows) {
       this.mirror._nodes.set(row.node_id, { ...row });
     }
 
     // GH #60 — entity_keys (single source of truth for keys across all time)
-    const keyRows = await this.knex("entity_keys").select("*");
+    const keyRows = await this._allRows("entity_keys");
     for (const row of keyRows) {
       this.mirror._entityKeys.set(
         `${row.entity_type}:${row.entity_id}:${row.valid_from_ts}`,
@@ -571,15 +599,15 @@ class KnexAdapter {
           entity_id: row.entity_id,
           public_key: row.public_key,
           algorithm: row.algorithm || "ml-dsa-65",
-          valid_from_ts: Number(row.valid_from_ts),
-          valid_to_ts: row.valid_to_ts == null ? null : Number(row.valid_to_ts),
+          valid_from_ts: row.valid_from_ts,
+          valid_to_ts: row.valid_to_ts ?? null,
           source_tx_id: row.source_tx_id,
         },
       );
     }
 
     // Certificates
-    const certRows = await this.knex("certificates").select("*");
+    const certRows = await this._allRows("certificates");
     for (const row of certRows) {
       const cert = _parseCertRow(row);
       this.mirror._certs.set(cert.hash, cert);
@@ -587,78 +615,78 @@ class KnexAdapter {
 
     // Owner-chain heads: without hydration a restarted node boots with empty
     // heads while peers hold the real ones, forking commit validation.
-    const ownerHeadRows = await this.knex("owner_heads").select("*");
+    const ownerHeadRows = await this._allRows("owner_heads");
     for (const row of ownerHeadRows) {
       this.mirror._ownerHeads.set(row.entity_key, row.tx_id);
     }
 
     // Commits
-    const commitRows = await this.knex("commits").select("*");
+    const commitRows = await this._allRows("commits");
     for (const row of commitRows) {
       const commit = _parseCommitRow(row);
       this.mirror._commits.set(commit.round, commit);
     }
 
     // Votes seen
-    const voteRows = await this.knex("votes_seen").select("*");
+    const voteRows = await this._allRows("votes_seen");
     if (!this.mirror._votes) this.mirror._votes = new Map();
     for (const row of voteRows) {
       this.mirror._votes.set(`${row.round}:${row.author}`, { round: row.round, author: row.author, batch_hash: row.batch_hash });
     }
 
     // Mempool
-    const mempoolRows = await this.knex("mempool").select("*");
+    const mempoolRows = await this._allRows("mempool");
     for (const row of mempoolRows) {
       const tx = _j(row.tx_data) || {};
       this.mirror._mempool.set(row.tx_id, { tx, subject_tip_id: row.subject_tip_id });
     }
 
     // Tx rejections
-    const rejRows = await this.knex("tx_rejections").select("*");
+    const rejRows = await this._allRows("tx_rejections");
     for (const row of rejRows) {
       this.mirror._txRejections.set(row.tx_id, { ...row });
     }
 
     // Dispute details (off-chain dispute body)
-    const detailRows = await this.knex("dispute_details").select("*");
+    const detailRows = await this._allRows("dispute_details");
     for (const row of detailRows) {
       this.mirror._disputeDetails.set(row.evidence_hash, { ...row });
     }
 
     // Domain bindings (canonical)
-    const bindingRows = await this.knex("domain_bindings").select("*");
+    const bindingRows = await this._allRows("domain_bindings");
     for (const row of bindingRows) {
       this.mirror._domainBindings.set(row.domain, { ...row });
     }
 
     // Platform links (canonical)
-    const plRows = await this.knex("platform_links").select("*");
+    const plRows = await this._allRows("platform_links");
     if (!this.mirror._platformLinks) this.mirror._platformLinks = new Map();
     for (const row of plRows) {
       this.mirror._platformLinks.set(row.id, { ...row });
     }
 
     // Org members (canonical)
-    const omRows = await this.knex("org_members").select("*");
+    const omRows = await this._allRows("org_members");
     for (const row of omRows) {
       this.mirror._orgMembers.set(row.invite_tx_id, { ...row });
     }
 
     // Pending domain claims (per-node local)
-    const pendingRows = await this.knex("pending_domain_claims").select("*");
+    const pendingRows = await this._allRows("pending_domain_claims");
     for (const row of pendingRows) {
       this.mirror._domainPending.set(row.domain, { ...row });
     }
 
     // Consensus meta
-    const metaRows = await this.knex("consensus_meta").select("*");
+    const metaRows = await this._allRows("consensus_meta");
     if (!this.mirror._consensusMeta) this.mirror._consensusMeta = new Map();
     for (const row of metaRows) {
       this.mirror._consensusMeta.set(row.key, row.value);
     }
 
     // Committee history
-    const rotRows = await this.knex("committee_history").select("*");
+    const rotRows = await this._allRows("committee_history");
     if (!this.mirror._committeeHistory) this.mirror._committeeHistory = new Map();
     for (const row of rotRows) {
       this.mirror._committeeHistory.set(row.rotation_number, {
@@ -674,14 +702,14 @@ class KnexAdapter {
     }
 
     // Interests registry
-    const interestRows = await this.knex("interests_registry").select("*");
+    const interestRows = await this._allRows("interests_registry");
     if (!this.mirror._interestsRegistry) this.mirror._interestsRegistry = new Map();
     for (const row of interestRows) {
       this.mirror._interestsRegistry.set(row.slug, {
         slug: row.slug,
         label: row.label,
         category: row.category,
-        registered_at: Number(row.registered_at),
+        registered_at: row.registered_at,
         registered_by_vp_id: row.registered_by_vp_id || null,
         tx_id: row.tx_id || null,
       });
@@ -691,7 +719,7 @@ class KnexAdapter {
     // string; the mirror's saveProtocolParam re-canonicalises, so we parse
     // back to the raw scalar before handing it in (parse → save → identical
     // string), keeping the mirror byte-identical to the DB.
-    const ppRows = await this.knex("protocol_params").select("*");
+    const ppRows = await this._allRows("protocol_params");
     for (const row of ppRows) {
       this.mirror.saveProtocolParam({
         param_key: row.param_key,
@@ -702,7 +730,7 @@ class KnexAdapter {
     }
 
     // Rotation participation
-    const rpRows = await this.knex("rotation_participation").select("*");
+    const rpRows = await this._allRows("rotation_participation");
     if (!this.mirror._rotationParticipation) this.mirror._rotationParticipation = new Map();
     for (const row of rpRows) {
       this.mirror._rotationParticipation.set(`${row.node_id}|${row.rotation_number}|${row.bucket ?? 0}`, row.count);
@@ -711,7 +739,7 @@ class KnexAdapter {
     // Prescan reviews. tip_ctid → ctid translation on hydrate (same
     // pattern as the content table — tip_ctid used because PostgreSQL
     // reserves "ctid" as a system column).
-    const prRows = await this.knex("prescan_reviews").select("*");
+    const prRows = await this._allRows("prescan_reviews");
     if (!this.mirror._prescanReviews) this.mirror._prescanReviews = new Map();
     for (const row of prRows) {
       this.mirror._prescanReviews.set(row.review_id, {
@@ -720,10 +748,10 @@ class KnexAdapter {
         creator_tip_id: row.creator_tip_id,
         assigned_reviewer: row.assigned_reviewer || null,
         triggered_at_round: row.triggered_at_round,
-        triggered_at_ms: row.triggered_at_ms == null ? null : Number(row.triggered_at_ms),
+        triggered_at_ms: row.triggered_at_ms ?? null,
         decided_at_round: row.decided_at_round == null ? null : row.decided_at_round,
         confirmed_at_round: row.confirmed_at_round == null ? null : row.confirmed_at_round,
-        confirmed_at_ms: row.confirmed_at_ms == null ? null : Number(row.confirmed_at_ms),
+        confirmed_at_ms: row.confirmed_at_ms ?? null,
         state: row.state,
         decision_note: row.decision_note || null,
         suggested_origin: row.suggested_origin || null,
@@ -767,23 +795,54 @@ class KnexAdapter {
     this._chainWrite(fn);
   }
 
+  _advisory(table) {
+    return this.knex(table).timeout(ADVISORY_WRITE_TIMEOUT_MS, { cancel: !!this.knex.client.canCancelQuery });
+  }
+
+  // An update or a delete. Unlike an insert it is never buffered by a bulk install, so there
+  // it takes its place in the chain after the rows buffered before it.
+  _ffOp(fn) {
+    if (this._bulkInstall) { this._chainBulkPass(); this._chainWrite(fn); return; }
+    this._ff(fn);
+  }
+
   _chainWrite(fn) {
     this._ffPendingSince.push(nowMs());
     this._ffChain = (this._ffChain || Promise.resolve())
       .then(() => fn())
       .catch(err => {
         if (_isDuplicateKeyError(err)) return;   // idempotent re-write, benign
-        // A lost persistence write means this node rebuilds DIVERGENT state
-        // at its next restart (live incident 2026-07-04: disk-full dropped
-        // rows silently, node forked after restart). Fail-stop: crash loudly
-        // now; restart + anti-entropy resync self-heal from peers.
-        this.log.error(`KnexAdapter write failed , persistence lost, fail-stop: ${err.message}`);
-        process.exit(78);
+        this._failStop("write failed", err);
       })
       .finally(() => {
         this._ffPendingSince.shift();
         this._ffLastSettledMs = nowMs();
       });
+  }
+
+  // A lost persistence write means this node rebuilds DIVERGENT state
+  // at its next restart (live incident 2026-07-04: disk-full dropped
+  // rows silently, node forked after restart). Fail-stop: crash loudly
+  // now; restart + anti-entropy resync self-heal from peers.
+  _failStop(what, err) {
+    this.log.error(`KnexAdapter ${what} , persistence lost, fail-stop: ${err.message}`);
+    process.exit(78);
+  }
+
+  // The perceptual index is an advisory, node-local search aid: a row it cannot hold is
+  // left out with a warning, never a reason to stop the node. Its writes have a queue and a
+  // connection of their own, with a time limit each, so a slow one holds nothing else up.
+  _advisoryWrite(table, fn, rows = 1) {
+    if (this._advisoryDepth >= ADVISORY_QUEUE_MAX || (this._advisoryDepth > 0 && this._advisoryRows + rows > ADVISORY_QUEUE_MAX_ROWS)) {
+      this.log.warn(`${table} write skipped (search may miss this item): the queue is full`);
+      return;
+    }
+    this._advisoryDepth++;
+    this._advisoryRows += rows;
+    this._advisoryChain = this._advisoryChain
+      .then(fn)
+      .catch((err) => this.log.warn(`${table} write skipped (search may miss this item): ${err.message}`))
+      .finally(() => { this._advisoryDepth--; this._advisoryRows -= rows; });
   }
 
   // Active connection for writes: the running transaction (during a
@@ -810,21 +869,82 @@ class KnexAdapter {
       buf.rows.push(row);
       return undefined;
     }
-    return this._dbInsertNow(table, pkCols, row, onConflict);
+    return this._putRow(table, pkCols, row, onConflict);
   }
 
-  async _dbInsertNow(table, pkCols, row, onConflict) {
+  // One row, into its table or, when the table cannot hold it exactly, into odd_rows.
+  async _putRow(table, pkCols, row, onConflict) {
+    const pks = Array.isArray(pkCols) ? pkCols : [pkCols];
+    const fits = !this._odd.misfit(table, row);
+    if (fits && !this._odd.has(table)) return this._dbInsertNow(table, pkCols, row, onConflict);
+
+    const key = OddRows.key(pks, row);
+    const pk = Object.fromEntries(pks.map((c) => [c, row[c]]));
+    const pkFits = !this._odd.misfit(table, pk);
+    const odd = this._odd.get(table, key);
+    if (fits && !odd) return this._dbInsertNow(table, pkCols, row, onConflict);
+    const write = async (k) => {
+      const held = odd || (pkFits ? await k(table).where(pk).first() : null);
+      if (onConflict !== "merge" && held) return;
+      const full = { ...held, ...row };
+      const column = this._odd.misfit(table, full, !!odd);
+      if (column) {
+        if (!odd) this.log.info(`a ${table} row is kept in odd_rows: its ${column} does not fit the column`);
+        await this._odd.put(k, table, key, full);
+        if (held && !odd) await k(table).where(pk).del();
+      } else {
+        await this._dbInsertNow(table, pkCols, full, "merge", k);
+        await this._odd.remove(k, table, key);
+      }
+    };
+    // All of it or none: a row must never be in both tables, or in neither.
+    if (this._activeTrx) return write((t) => this._k(t));
+    return this.knex.transaction((trx) => write((t) => trx(t)));
+  }
+
+  // Changes some columns of one row, found by its primary key.
+  async _patchRow(table, pk, patch) {
+    const pks = Object.keys(pk);
+    const change = typeof patch === "function" ? patch : () => patch;
+    const odd = this._odd.has(table) ? this._odd.get(table, OddRows.key(pks, pk)) : null;
+    if (odd) return this._putRow(table, pks, { ...odd, ...change(odd) }, "merge");
+    if (this._odd.misfit(table, pk)) return;   // no row can be there
+    if (typeof patch !== "function" && !this._odd.misfit(table, patch)) return this._k(table).where(pk).update(patch);
+    const held = await this._k(table).where(pk).first();
+    if (held) return this._putRow(table, pks, { ...held, ...change(held) }, "merge");
+  }
+
+  // Deletes from the table and from odd_rows alike: `narrow` picks the rows in SQL, `test` in memory.
+  async _dropRows(table, narrow, test) {
+    await this._odd.removeWhere((t) => this._k(t), table, test);
+    await narrow(this._k(table)).del();
+  }
+
+  // `where` is the row's whole primary key.
+  async _dropRow(table, where) {
+    await this._odd.remove((t) => this._k(t), table, OddRows.key(Object.keys(where), where));
+    if (!this._odd.misfit(table, where)) await this._k(table).where(where).del();
+  }
+
+  async _dropByIds(table, col, ids) {
+    const set = new Set(ids);
+    const sql = ids.filter((id) => !this._odd.misfit(table, { [col]: id }));
+    await this._odd.removeWhere((t) => this._k(t), table, (r) => set.has(r[col]));
+    for (let i = 0; i < sql.length; i += SNAPSHOT_BULK_CHUNK_ROWS) {
+      await this._k(table).whereIn(col, sql.slice(i, i + SNAPSHOT_BULK_CHUNK_ROWS)).del();
+    }
+  }
+
+  async _dbInsertNow(table, pkCols, row, onConflict, k = (t) => this._k(t)) {
     if (!this._noOnConflict) {
       const pks = Array.isArray(pkCols) ? pkCols : [pkCols];
-      const q = this._k(table).insert(row).onConflict(pks.length === 1 ? pks[0] : pks);
-      const promise = onConflict === "merge" ? q.merge() : q.ignore();
+      const q = k(table).insert(row);
+      const promise = onConflict === "merge" ? q.onConflict(pks.length === 1 ? pks[0] : pks).merge() : q.onConflict().ignore();
       // Some tables carry MULTIPLE unique constraints (e.g. commits has PK
       // on round AND a unique index on consensus_index). ON CONFLICT(col)
-      // only catches conflicts on `col`; a violation of any OTHER unique
-      // index still bubbles up. For "ignore" mode we want to swallow ALL
-      // duplicate-key errors — the mirror already has the row and the
-      // DB constraint is just preventing a stale rewrite. Catch the
-      // generic duplicate-key error here too.
+      // only catches conflicts on `col`, and an error from any OTHER unique
+      // index would undo the whole transaction it happens in. "ignore" names
+      // no column, so a conflict on any of them just leaves the row out.
       return promise.catch(err => {
         if (onConflict === "ignore" && _isDuplicateKeyError(err)) return;
         throw err;
@@ -837,15 +957,15 @@ class KnexAdapter {
       if (nonPk.length > 0) {
         const updates = {};
         nonPk.forEach(k => { updates[k] = row[k]; });
-        let q = this._k(table);
+        let q = k(table);
         pks.forEach(pk => { q = q.where(pk, row[pk]); });
         const affected = await q.update(updates);
         if (affected === 0) {
-          await this._k(table).insert(row).catch(async err => {
+          await k(table).insert(row).catch(async err => {
             if (!_isDuplicateKeyError(err)) throw err;
             // Concurrent writer inserted between our 0-row UPDATE and INSERT;
             // re-apply our update so our value wins.
-            let q2 = this._k(table);
+            let q2 = k(table);
             pks.forEach(pk => { q2 = q2.where(pk, row[pk]); });
             return q2.update(updates);
           });
@@ -854,7 +974,7 @@ class KnexAdapter {
       }
     }
     // 'ignore' or no non-PK columns to update: INSERT and swallow duplicate
-    return this._k(table).insert(row).catch(err => {
+    return k(table).insert(row).catch(err => {
       if (!_isDuplicateKeyError(err)) throw err;
     });
   }
@@ -979,7 +1099,7 @@ class KnexAdapter {
   *iterateEntityKeys() { yield* this.mirror.iterateEntityKeys(); }
   clearEntityKeys() {
     this.mirror.clearEntityKeys();
-    this._ff(() => this._k("entity_keys").del());
+    this._ffOp(() => this._dropRows("entity_keys", (q) => q, () => true));
   }
 
   // ── Content ────────────────────────────────────────────────────────────────
@@ -1017,7 +1137,7 @@ class KnexAdapter {
       media: JSON.stringify(Array.isArray(rec.media) ? rec.media : []),
       media_canonical_hash: typeof rec.media_canonical_hash === "string" ? rec.media_canonical_hash : null,
       tx_id: rec.tx_id || null,
-      parent_url: typeof rec.parent_url === "string" ? rec.parent_url : null,
+      parent_url: rec.parent_url ?? null,
     };
     this._ff(() => this._dbInsert("content", "tip_ctid", row, "merge"));
   }
@@ -1059,7 +1179,7 @@ class KnexAdapter {
   deleteDisputeDetails(hash) {
     const removed = this.mirror.deleteDisputeDetails(hash);
     if (removed) {
-      this._ff(() => this._k("dispute_details").where("evidence_hash", hash).del());
+      this._ffOp(() => this._dropRow("dispute_details", { evidence_hash: hash }));
     }
     return removed;
   }
@@ -1096,38 +1216,36 @@ class KnexAdapter {
   // exactly like content / prescan_jobs.
   savePerceptualFingerprint(rec) {
     const { ctid, ...rest } = rec;
-    this._ff(() => this._dbInsert("perceptual_fingerprint", ["tip_ctid", "component_idx"], { tip_ctid: ctid, ...rest }, "merge"));
+    this._advisoryWrite("perceptual_fingerprint", () => this._dbInsertNow("perceptual_fingerprint", ["tip_ctid", "component_idx"], { tip_ctid: ctid, ...rest }, "merge", (t) => this._advisory(t)));
   }
   // One statement per chunk: a full perceptual set as a single insert exceeds
   // per-statement limits (Postgres 65535 bind params; SQLite 500 UNION ALL
   // terms), failing the whole write and fail-stopping the node.
   async _chunkedInsertIgnore(table, rows, conflictCols) {
     for (let i = 0; i < rows.length; i += BULK_INSERT_CHUNK_ROWS) {
-      await this._k(table).insert(rows.slice(i, i + BULK_INSERT_CHUNK_ROWS)).onConflict(conflictCols).ignore();
+      await this._advisory(table).insert(rows.slice(i, i + BULK_INSERT_CHUNK_ROWS)).onConflict(conflictCols).ignore();
     }
   }
   saveMinhashBands(rows) {
     if (!rows || !rows.length) return;
     const mapped = rows.map(({ ctid, ...rest }) => ({ tip_ctid: ctid, ...rest }));
-    this._ff(() => this._chunkedInsertIgnore("minhash_band", mapped,
-      ["profile", "band_idx", "band_hash", "tip_ctid"]));
+    this._advisoryWrite("minhash_band", () => this._chunkedInsertIgnore("minhash_band", mapped,
+      ["profile", "band_idx", "band_hash", "tip_ctid"]), mapped.length);
   }
   savePhashCodes(rows) {
     if (!rows || !rows.length) return;
     const mapped = rows.map(({ ctid, ...rest }) => ({ tip_ctid: ctid, ...rest }));
     // INSERT OR IGNORE on (tip_ctid, component_idx, frame): a re-ingest of the
     // same content (frames fixed per ctid) is skipped, not duplicated.
-    this._ff(() => this._chunkedInsertIgnore("phash_code", mapped,
-      ["tip_ctid", "component_idx", "frame"]));
+    this._advisoryWrite("phash_code", () => this._chunkedInsertIgnore("phash_code", mapped,
+      ["tip_ctid", "component_idx", "frame"]), mapped.length);
     const keys = key32Rows(rows.map(({ ctid, ...rest }) => ({ tip_ctid: ctid, ...rest })));
     if (keys.length) {
       // Advisory, node-local index: never on the fail-stop persistence chain.
-      // Written once the chain has saved the codes above; a failure only warns
+      // Written after the codes above; a failure only warns
       // (the record is still found by the register-time check and /similar).
-      const after = this._ffChain || Promise.resolve();
-      after.then(() => this._chunkedInsertIgnore("phash_key32", keys,
-        ["profile", "modality", "key", "tip_ctid", "component_idx", "frame"]))
-        .catch((err) => this.log.warn(`phash_key32 write failed (lookups may miss ${keys.length / 8} codes): ${err.message}`));
+      this._advisoryWrite("phash_key32", () => this._chunkedInsertIgnore("phash_key32", keys,
+        ["profile", "modality", "key", "tip_ctid", "component_idx", "frame"]), keys.length);
     }
   }
   // 32-bit key candidate-gen for public lookups (see perceptual/key32.js): one
@@ -1252,13 +1370,13 @@ class KnexAdapter {
   }
   saveDocumentText(row) {
     const { ctid, ...rest } = row;
-    this._ff(() => this._k("document_text").insert({ tip_ctid: ctid, ...rest }).onConflict(["tip_ctid", "component_idx"]).ignore());
+    this._advisoryWrite("document_text", () => this._advisory("document_text").insert({ tip_ctid: ctid, ...rest }).onConflict(["tip_ctid", "component_idx"]).ignore());
   }
   saveDocumentPassages(rows) {
     if (!rows || !rows.length) return;
     const mapped = rows.map(({ ctid, ...rest }) => ({ tip_ctid: ctid, ...rest }));
-    this._ff(() => this._chunkedInsertIgnore("document_passage", mapped,
-      ["profile", "passage_key", "owner", "tip_ctid", "component_idx"]));
+    this._advisoryWrite("document_passage", () => this._chunkedInsertIgnore("document_passage", mapped,
+      ["profile", "passage_key", "owner", "tip_ctid", "component_idx"]), mapped.length);
   }
   async findDocumentsByTextHash(profile, textHash) {
     const rows = await this.knex("document_text").where({ profile, text_hash: textHash }).select("tip_ctid", "component_idx");
@@ -1348,8 +1466,8 @@ class KnexAdapter {
   }
   saveAudioLandmarks(rows) {
     if (!rows || !rows.length) return;
-    this._ff(() => this._chunkedInsertIgnore("audio_landmark", rows,
-      ["profile", "hash", "clip_id", "t"]));
+    this._advisoryWrite("audio_landmark", () => this._chunkedInsertIgnore("audio_landmark", rows,
+      ["profile", "hash", "clip_id", "t"]), rows.length);
   }
   async findAudioCandidates(profile, hashes, limit, opts = {}) {
     if (!hashes || !hashes.length) return [];
@@ -1377,47 +1495,39 @@ class KnexAdapter {
   claimPrescanJob(opts) {
     const claimed = this.mirror.claimPrescanJob(opts);
     if (claimed) {
-      this._ff(() => this._k("prescan_jobs")
-        .where("job_id", claimed.job_id)
-        .update({
-          status: "claimed",
-          claimed_at: claimed.claimed_at,
-          claimed_by: claimed.claimed_by,
-        }));
+      this._ffOp(() => this._patchRow("prescan_jobs", { job_id: claimed.job_id }, {
+        status: "claimed",
+        claimed_at: claimed.claimed_at,
+        claimed_by: claimed.claimed_by,
+      }));
     }
     return claimed;
   }
   markPrescanJobDone(jobId, opts) {
     const changed = this.mirror.markPrescanJobDone(jobId, opts);
     if (changed) {
-      this._ff(() => this._k("prescan_jobs").where("job_id", jobId).del());
+      this._ffOp(() => this._dropRow("prescan_jobs", { job_id: jobId }));
     }
     return changed;
   }
   markPrescanJobFailed(jobId, opts) {
     const changed = this.mirror.markPrescanJobFailed(jobId, opts);
     if (changed) {
-      this._ff(() => this._k("prescan_jobs")
-        .where("job_id", jobId)
-        .update({ status: "failed", completed_at: opts.completedAt, last_error: opts.lastError || null }));
+      this._ffOp(() => this._patchRow("prescan_jobs", { job_id: jobId }, { status: "failed", completed_at: opts.completedAt, last_error: noteText(opts.lastError || null, NOTE_CHARS) }));
     }
     return changed;
   }
   releasePrescanJobForRetry(jobId, opts) {
     const changed = this.mirror.releasePrescanJobForRetry(jobId, opts);
     if (changed) {
-      this._ff(() => this._k("prescan_jobs")
-        .where("job_id", jobId)
-        .update({
-          status: "queued",
-          claimed_at: null,
-          claimed_by: null,
-          last_error: opts.lastError || null,
-          retry_after: opts.retryAfter || 0,
-        })
-        .then(() => this._k("prescan_jobs")
-          .where("job_id", jobId)
-          .increment("retries", 1)));
+      this._ffOp(() => this._patchRow("prescan_jobs", { job_id: jobId }, (r) => ({
+        status: "queued",
+        claimed_at: null,
+        claimed_by: null,
+        last_error: noteText(opts.lastError || null, NOTE_CHARS),
+        retry_after: opts.retryAfter || 0,
+        retries: r.retries + 1,
+      })));
     }
     return changed;
   }
@@ -1425,25 +1535,21 @@ class KnexAdapter {
     const changed = this.mirror.setPrescanJobClassifierRef(jobId, opts);
     if (changed) {
       const row = this.mirror.getPrescanJob(jobId);
-      this._ff(() => this._k("prescan_jobs")
-        .where("job_id", jobId)
-        .update({ classifier_job_id: row.classifier_job_id || null, classifier_job_at: row.classifier_job_at ?? null }));
+      this._ffOp(() => this._patchRow("prescan_jobs", { job_id: jobId }, { classifier_job_id: row.classifier_job_id || null, classifier_job_at: row.classifier_job_at ?? null }));
     }
     return changed;
   }
   deferPrescanJobForPoll(jobId, opts) {
     const changed = this.mirror.deferPrescanJobForPoll(jobId, opts);
     if (changed) {
-      this._ff(() => this._k("prescan_jobs")
-        .where("job_id", jobId)
-        .update({
-          status: "queued",
-          claimed_at: null,
-          claimed_by: null,
-          last_error: opts.note || null,
-          classifier_polls: opts.polls,
-          retry_after: opts.retryAfter || 0,
-        }));
+      this._ffOp(() => this._patchRow("prescan_jobs", { job_id: jobId }, {
+        status: "queued",
+        claimed_at: null,
+        claimed_by: null,
+        last_error: noteText(opts.note || null, NOTE_CHARS),
+        classifier_polls: opts.polls,
+        retry_after: opts.retryAfter || 0,
+      }));
     }
     return changed;
   }
@@ -1451,7 +1557,7 @@ class KnexAdapter {
   wakePrescanJob(jobId) {
     const changed = this.mirror.wakePrescanJob(jobId);
     if (changed) {
-      this._ff(() => this._k("prescan_jobs").where("job_id", jobId).update({ retry_after: 0 }));
+      this._ffOp(() => this._patchRow("prescan_jobs", { job_id: jobId }, { retry_after: 0 }));
     }
     return changed;
   }
@@ -1477,7 +1583,7 @@ class KnexAdapter {
       expires_at: session.expires_at,
     };
     this.mirror.createUploadSession(session);
-    this._ff(() => this._k("upload_sessions").insert(row));
+    this._ff(() => this._dbInsert("upload_sessions", "session_id", row, "ignore"));
     return session;
   }
   getUploadSession(sessionId) {
@@ -1493,18 +1599,18 @@ class KnexAdapter {
       if (patch.state !== undefined) updates.state = patch.state;
       if (patch.result !== undefined) updates.result_json = patch.result ? JSON.stringify(patch.result) : null;
       if (Object.keys(updates).length > 0) {
-        this._ff(() => this._k("upload_sessions").where("session_id", sessionId).update(updates));
+        this._ffOp(() => this._patchRow("upload_sessions", { session_id: sessionId }, updates));
       }
     }
     return updated;
   }
   deleteUploadSession(sessionId) {
     this.mirror.deleteUploadSession(sessionId);
-    this._ff(() => this._k("upload_sessions").where("session_id", sessionId).del());
+    this._ffOp(() => this._dropRow("upload_sessions", { session_id: sessionId }));
   }
   cleanupExpiredUploadSessions(beforeMs = nowMs()) {
     const removed = this.mirror.cleanupExpiredUploadSessions(beforeMs);
-    this._ff(() => this._k("upload_sessions").where("expires_at", "<", beforeMs).del());
+    this._ffOp(() => this._dropRows("upload_sessions", (q) => q.where("expires_at", "<", beforeMs), (r) => r.expires_at < beforeMs));
     return removed;
   }
   listExpiredUploadSessions(beforeMs = nowMs()) {
@@ -1520,24 +1626,26 @@ class KnexAdapter {
 
   updateContentStatus(ctid, status) {
     this.mirror.updateContentStatus(ctid, status);
-    this._ff(() => this._k("content").where("tip_ctid", ctid).update({ status }));
+    this._ffOp(() => this._patchRow("content", { tip_ctid: ctid }, { status }));
   }
 
   updateContentOrigin(ctid, originCode, status) {
     this.mirror.updateContentOrigin(ctid, originCode, status);
-    this._ff(() => this._k("content").where("tip_ctid", ctid).update({ origin_code: originCode, status }));
+    this._ffOp(() => this._patchRow("content", { tip_ctid: ctid }, { origin_code: originCode, status }));
   }
 
   updateContentUrls(ctid, registeredUrls) {
     this.mirror.updateContentUrls(ctid, registeredUrls);
     const urls = Array.isArray(registeredUrls) ? registeredUrls : [];
-    this._ff(() => this._k("content").where("tip_ctid", ctid).update({ registered_urls: JSON.stringify(urls) }));
+    this._ffOp(() => this._patchRow("content", { tip_ctid: ctid }, { registered_urls: JSON.stringify(urls) }));
   }
 
   incrementContentCounter(ctid, field) {
     if (field !== "verification_count" && field !== "dispute_count") return;
     this.mirror.incrementContentCounter(ctid, field);
-    this._ff(() => this._k("content").where("tip_ctid", ctid).increment(field, 1));
+    this._ffOp(() => (this._odd.has("content")
+      ? this._patchRow("content", { tip_ctid: ctid }, (r) => ({ [field]: (Number(r[field]) || 0) + 1 }))
+      : this._k("content").where("tip_ctid", ctid).increment(field, 1)));
   }
 
   // ── Scores ─────────────────────────────────────────────────────────────────
@@ -1556,7 +1664,9 @@ class KnexAdapter {
 
   addDedupHash(hash, createdAt, tipId) {
     this.mirror.addDedupHash(hash, createdAt, tipId);
-    this._ff(() => this._dbInsert("dedup_registry", "dedup_hash", { dedup_hash: hash, created_at: createdAt, tip_id: tipId || null }, "ignore"));
+    // A snapshot brings the time as text; the column holds a number.
+    const at = typeof createdAt === "string" && String(Number(createdAt)) === createdAt ? Number(createdAt) : createdAt;
+    this._ff(() => this._dbInsert("dedup_registry", "dedup_hash", { dedup_hash: hash, created_at: at, tip_id: tipId || null }, "ignore"));
   }
 
   hasDedupHash(h) { return this.mirror.hasDedupHash(h); }
@@ -1609,8 +1719,8 @@ class KnexAdapter {
       "protocol_params", // #39 — canonical state, cleared + rebuilt on install
       "owner_heads",
     ];
-    this._ff(async () => {
-      for (const t of CANONICAL_TABLES) await this._k(t).delete();
+    this._ffOp(async () => {
+      for (const t of CANONICAL_TABLES) await this._dropRows(t, (q) => q, () => true);
     });
   }
 
@@ -1644,17 +1754,17 @@ class KnexAdapter {
   deleteCanonicalRow(table, row) {
     const removed = this.mirror.deleteCanonicalRow(table, row);
     const where = this._canonicalWhere(table, row);
-    if (where) this._ff(() => this._k(table).where(where).del());
+    if (where) this._ffOp(() => this._dropRow(table, where));
     return removed;
   }
 
   pruneCanonicalStateExcept(keepByTable) {
     const doomed = this.mirror.pruneCanonicalStateExcept(keepByTable);
     if (doomed.length > 0) {
-      this._ff(async () => {
+      this._ffOp(async () => {
         for (const { table, row } of doomed) {
           const where = this._canonicalWhere(table, row);
-          if (where) await this._k(table).where(where).del();
+          if (where) await this._dropRow(table, where);
         }
       });
     }
@@ -1670,7 +1780,7 @@ class KnexAdapter {
     // reflects the same state as the in-memory mirror (which tracks revocations
     // separately). Without this, nodes that didn't originate the REVOKE_* tx
     // would show status='active' even after a revocation committed.
-    this._ff(() => this._k("identities").where({ tip_id: id }).update({ status: "revoked" }));
+    this._ffOp(() => this._patchRow("identities", { tip_id: id }, { status: "revoked" }));
   }
 
   isRevoked(id) { return this.mirror.isRevoked(id); }
@@ -1725,7 +1835,7 @@ class KnexAdapter {
 
   updatePlatformLinkStatus(tipId, platform, update) {
     this.mirror.updatePlatformLinkStatus(tipId, platform, update);
-    this._ff(() => this._k("platform_links").where({ tip_id: tipId, platform }).update(update));
+    this._ffOp(() => this._patchRow("platform_links", { id: `${tipId}::${platform}` }, update));
   }
 
   getPlatformLink(tipId, platform) { return this.mirror.getPlatformLink(tipId, platform); }
@@ -1777,7 +1887,7 @@ class KnexAdapter {
   deletePendingDomainClaim(domain) {
     const removed = this.mirror.deletePendingDomainClaim(domain);
     if (removed) {
-      this._ff(() => this._k("pending_domain_claims").where("domain", domain).del());
+      this._ffOp(() => this._dropRow("pending_domain_claims", { domain }));
     }
     return removed;
   }
@@ -1840,7 +1950,7 @@ class KnexAdapter {
 
   updateNodeEndpoint(nodeId, apiEndpoint, timestamp) {
     this.mirror.updateNodeEndpoint(nodeId, apiEndpoint, timestamp);
-    this._ff(() => this._k("nodes").where({ node_id: nodeId }).update({
+    this._ffOp(() => this._patchRow("nodes", { node_id: nodeId }, {
       api_endpoint: apiEndpoint || null,
       updated_at: timestamp ?? null,
     }));
@@ -1883,7 +1993,7 @@ class KnexAdapter {
 
   pruneCertificatesBefore(cutoffRound) {
     const n = this.mirror.pruneCertificatesBefore(cutoffRound);
-    this._ff(() => this._k("certificates").where("round", "<", cutoffRound).delete());
+    this._ffOp(() => this._dropRows("certificates", (q) => q.where("round", "<", cutoffRound), (r) => r.round < cutoffRound));
     return n;
   }
 
@@ -1901,9 +2011,9 @@ class KnexAdapter {
   // can land ahead of the delete, and local rows cannot collide with it on consensus_index.
   async clearCommits() {
     this.mirror.clearCommits();
-    await this.flush();
+    await this.flushState();
     try {
-      await this._k("commits").del();
+      await this._dropRows("commits", (q) => q, () => true);
     } catch (err) {
       this.log.error(`KnexAdapter commit history clear failed , persistence lost, fail-stop: ${err.message}`);
       process.exit(78);
@@ -1959,7 +2069,7 @@ class KnexAdapter {
 
   pruneVotesSeenBefore(cutoffRound) {
     const n = this.mirror.pruneVotesSeenBefore(cutoffRound);
-    this._ff(() => this._k("votes_seen").where("round", "<", cutoffRound).delete());
+    this._ffOp(() => this._dropRows("votes_seen", (q) => q.where("round", "<", cutoffRound), (r) => r.round < cutoffRound));
     return n;
   }
 
@@ -1981,20 +2091,20 @@ class KnexAdapter {
 
   deleteMempoolTx(txId) {
     this.mirror.deleteMempoolTx(txId);
-    this._ff(() => this._k("mempool").where("tx_id", txId).delete());
+    this._ffOp(() => this._dropRow("mempool", { tx_id: txId }));
   }
 
   pruneSupersededContentTxs() {
     const ids = this.mirror.pruneSupersededContentTxs();
-    if (ids.length > 0) this._ff(() => this._k("transactions").whereIn("tx_id", ids).delete());
+    if (ids.length > 0) this._ffOp(() => this._dropByIds("transactions", "tx_id", ids));
     return ids;
   }
   async pruneCommitteeRotationsAfter(rotationNumber) {
     const removed = this.mirror.pruneCommitteeRotationsAfter(rotationNumber);
     if (removed.length === 0) return removed;
-    await this.flush();
+    await this.flushState();
     try {
-      await this._k("committee_history").where("rotation_number", ">", rotationNumber).delete();
+      await this._dropRows("committee_history", (q) => q.where("rotation_number", ">", rotationNumber), (r) => r.rotation_number > rotationNumber);
     } catch (err) {
       this.log.error(`KnexAdapter rotation history prune failed , persistence lost, fail-stop: ${err.message}`);
       process.exit(78);
@@ -2003,11 +2113,9 @@ class KnexAdapter {
   }
   async pruneTransactionsExcept(keepIds) {
     const ids = this.mirror.pruneTransactionsExcept(keepIds);
-    await this.flush();
+    await this.flushState();
     try {
-      for (let i = 0; i < ids.length; i += SNAPSHOT_BULK_CHUNK_ROWS) {
-        await this._k("transactions").whereIn("tx_id", ids.slice(i, i + SNAPSHOT_BULK_CHUNK_ROWS)).delete();
-      }
+      await this._dropByIds("transactions", "tx_id", ids);
     } catch (err) {
       this.log.error(`KnexAdapter tx history prune failed , persistence lost, fail-stop: ${err.message}`);
       process.exit(78);
@@ -2017,13 +2125,13 @@ class KnexAdapter {
   deleteMempoolTxs(txIds) {
     this.mirror.deleteMempoolTxs(txIds);
     if (txIds.length > 0) {
-      this._ff(() => this._k("mempool").whereIn("tx_id", txIds).delete());
+      this._ffOp(() => this._dropByIds("mempool", "tx_id", txIds));
     }
   }
 
   clearStaleMempoolTxs(beforeUnixSec) {
     // MemoryStore is a no-op; for DB we clean expired rows
-    this._ff(() => this._k("mempool").where("received_at", "<", beforeUnixSec).delete());
+    this._ffOp(() => this._dropRows("mempool", (q) => q.where("received_at", "<", beforeUnixSec), (r) => r.received_at < beforeUnixSec));
   }
 
   mempoolCount() { return this.mirror.mempoolCount(); }
@@ -2036,7 +2144,7 @@ class KnexAdapter {
       const at = rec.rejected_at_ms != null ? rec.rejected_at_ms : nowMs();
       const txData = rec.tx_data == null ? null
         : (typeof rec.tx_data === "string" ? rec.tx_data : JSON.stringify(rec.tx_data));
-      const subj = rec.tx_data && typeof rec.tx_data === "object" ? subjectTipId(rec.tx_data) : null;
+      const subj = rec.tx_data && typeof rec.tx_data === "object" ? noteText(subjectTipId(rec.tx_data), 512) : null;
       this._ff(() => this._dbInsert("tx_rejections", "tx_id", {
         tx_id: rec.tx_id,
         reason: rec.reason,
@@ -2097,7 +2205,9 @@ class KnexAdapter {
             this._activeTrx = prevTrx;
           }
         }))
-        .catch(err => this.log.warn(`KnexAdapter transaction rolled back: ${err.message}`))
+        // The whole round is missing on disk. Rounds written after it would leave a hole that a
+        // restart cannot see; stopping here, the restart goes on from the round before.
+        .catch(err => this._failStop("transaction rolled back", err))
         .finally(() => {
           this._ffPendingSince.shift();
           this._ffLastSettledMs = nowMs();
@@ -2121,19 +2231,19 @@ class KnexAdapter {
     const nullTxs = await this.knex("transactions").select("tx_id", "tx_type", "data").whereNull("subject_tip_id");
     for (const row of nullTxs) {
       const subj = subjectTipId({ tx_type: row.tx_type, data: _j(row.data) || {} });
-      if (subj) await this.knex("transactions").where("tx_id", row.tx_id).update({ subject_tip_id: subj });
+      if (subj && !this._odd.misfit("transactions", { subject_tip_id: subj })) await this.knex("transactions").where("tx_id", row.tx_id).update({ subject_tip_id: subj });
     }
     const nullMp = await this.knex("mempool").select("tx_id", "tx_data").whereNull("subject_tip_id");
     for (const row of nullMp) {
       const tx = _j(row.tx_data) || {};
       const subj = subjectTipId(tx);
-      if (subj) await this.knex("mempool").where("tx_id", row.tx_id).update({ subject_tip_id: subj });
+      if (subj && !this._odd.misfit("mempool", { subject_tip_id: subj })) await this.knex("mempool").where("tx_id", row.tx_id).update({ subject_tip_id: subj });
     }
     const nullRej = await this.knex("tx_rejections").select("tx_id", "tx_data").whereNull("subject_tip_id");
     for (const row of nullRej) {
       const tx = _j(row.tx_data) || {};
       const subj = subjectTipId(tx);
-      if (subj) await this.knex("tx_rejections").where("tx_id", row.tx_id).update({ subject_tip_id: subj });
+      if (subj && !this._odd.misfit("tx_rejections", { subject_tip_id: subj })) await this.knex("tx_rejections").where("tx_id", row.tx_id).update({ subject_tip_id: subj });
     }
   }
 
@@ -2250,7 +2360,7 @@ class KnexAdapter {
 
   pruneRotationParticipationBefore(n) {
     const removed = this.mirror.pruneRotationParticipationBefore(n);
-    this._ff(() => this._k("rotation_participation").where("rotation_number", "<", n).delete());
+    this._ffOp(() => this._dropRows("rotation_participation", (q) => q.where("rotation_number", "<", n), (r) => r.rotation_number < n));
     return removed;
   }
 
@@ -2265,7 +2375,7 @@ class KnexAdapter {
 
   deleteRotationParticipationByRotation(rotationNumber) {
     const removed = this.mirror.deleteRotationParticipationByRotation(rotationNumber);
-    this._ff(() => this._k("rotation_participation").where("rotation_number", rotationNumber).delete());
+    this._ffOp(() => this._dropRows("rotation_participation", (q) => q.where({ rotation_number: rotationNumber }), (r) => r.rotation_number === rotationNumber));
     return removed;
   }
 
@@ -2285,6 +2395,11 @@ class KnexAdapter {
    * for the claim-timeout safety net to recover.
    */
   async flush() {
+    await this.flushState();
+    await this._advisoryChain;   // each of its writes has a time limit
+  }
+
+  async flushState() {
     this._chainBulkPass();
     if (this._ffChain) {
       try { await this._ffChain; } catch { /* per-write errors already logged */ }
@@ -2329,23 +2444,31 @@ class KnexAdapter {
     const pks = Array.isArray(pkCols) ? pkCols : [pkCols];
     const conflictTarget = pks.length === 1 ? pks[0] : pks;
     // Postgres rejects one upsert statement touching a key twice; collapse
-    // merge buffers to the last write per key (same as applying in order).
-    let rowsOut = rows;
-    if (onConflict === "merge") {
-      const byPk = new Map();
-      for (const r of rows) byPk.set(JSON.stringify(pks.map(c => r[c])), r);
-      rowsOut = [...byPk.values()];
+    // the buffer to one row per key (same as applying in order): the last for
+    // "merge", the first for "ignore".
+    const byPk = new Map();
+    for (const r of rows) {
+      const key = JSON.stringify(pks.map(c => r[c]));
+      if (onConflict === "merge" || !byPk.has(key)) byPk.set(key, r);
     }
+    let rowsOut = [...byPk.values()];
     try {
+      // One key, one row here, so the few that go through odd_rows can be written first.
+      const special = new Set(rowsOut.filter((r) => this._odd.misfit(table, r)
+        || (this._odd.has(table) && this._odd.get(table, OddRows.key(pks, r)))));
+      if (special.size > 0) {
+        for (const r of special) await this._putRow(table, pkCols, r, onConflict);
+        rowsOut = rowsOut.filter((r) => !special.has(r));
+      }
       for (let i = 0; i < rowsOut.length; i += SNAPSHOT_BULK_CHUNK_ROWS) {
         const chunk = rowsOut.slice(i, i + SNAPSHOT_BULK_CHUNK_ROWS);
-        const q = this._k(table).insert(chunk).onConflict(conflictTarget);
-        await (onConflict === "merge" ? q.merge() : q.ignore())
+        // "ignore" names no column: a conflict on another unique index must not lose the chunk.
+        const q = this._k(table).insert(chunk);
+        await (onConflict === "merge" ? q.onConflict(conflictTarget).merge() : q.onConflict().ignore())
           .catch(err => { if (!_isDuplicateKeyError(err)) throw err; });
       }
     } catch (err) {
-      this.log.error(`KnexAdapter bulk install failed on ${table} , persistence lost, fail-stop: ${err.message}`);
-      process.exit(78);
+      this._failStop(`bulk install failed on ${table}`, err);
     }
   }
 

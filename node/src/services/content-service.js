@@ -81,9 +81,9 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
   // an unreachable billing service lets it through. The code must never be
   // fingerprint_kind_invalid, which clients answer by re-sending without
   // document items, as for a node that predates documents.
-  async function _checkDocumentPages(fingerprints, signerTipId) {
-    if (!mediaQuota || !mediaQuota.enabled || fingerprints == null) return;
-    const pages = maxDocumentPages(contentRegisterSchema.parseFingerprintItems(fingerprints));
+  async function _checkDocumentPages(items, signerTipId) {
+    if (!mediaQuota || !mediaQuota.enabled || items == null) return;
+    const pages = maxDocumentPages(items);
     if (!pages) return;
     const answer = await mediaQuota.checkDocPages({ tip_id: signerTipId, pages });
     if (answer && answer.allowed === false) {
@@ -234,12 +234,11 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
   }
 
   // Ingest the client's perceptual fingerprints envelope into the off-DAG
-  // near-dup index, locally on this node. The envelope was already shape- and
-  // commit-verified in validateRequest. Recover the ordered items[] and ingest
-  // each component's `perceptual` object keyed by position. Per-component
+  // near-dup index, locally on this node: the ordered items[] openFingerprints
+  // returned, each component's `perceptual` object keyed by position. Per-component
   // fire-and-forget (async, off-DAG, advisory) — a failure must not affect the
   // registration. No-op when the request carried no fingerprints.
-  function _ingestRequestFingerprints(ctid, fingerprints, createdAt, mediaCount, owner, email = false) {
+  function _ingestRequestFingerprints(ctid, items, createdAt, mediaCount, owner, email = false) {
     // A media registration that lands with fewer media fingerprints than media
     // items is invisible to near-duplicate matching, and today it fails
     // silently — the only way to notice is joining content against phash_code
@@ -247,17 +246,10 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     // reject-tier component is a legitimate answer, and the blob never rides
     // the tx so consensus could not enforce it anyway. So: report it. See #262
     // for the counter this warn is a stand-in for.
-    if (fingerprints == null) {
+    if (items == null) {
       if (mediaCount > 0) {
         log.warn(`perceptual: ${ctid} has ${mediaCount} media but sent NO fingerprints envelope — not near-dup indexable`);
       }
-      return;
-    }
-    let items;
-    try {
-      items = contentRegisterSchema.parseFingerprintItems(fingerprints);
-    } catch (err) {
-      log.warn(`perceptual ingest: recover failed for ${ctid}: ${err.error || err.message}`);
       return;
     }
     if (email) items = _withoutTextItems(items);
@@ -314,7 +306,7 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
   // Advisory two-layer near-dup lookup: step 0 exact content_hash (committed +
   // mempool-pending), step 1 perceptual via the request's fingerprint envelope.
   // Never blocks: every failure degrades to "no warning".
-  async function _findNearDuplicates({ ctid, contentHash, fingerprints, owner, email = false }) {
+  async function _findNearDuplicates({ ctid, contentHash, fingerprintItems, owner, email = false }) {
     const out = [];
     const seen = new Set([ctid]); // never report the registration itself
     // step 0a , committed exact matches (indexed content_hash lookup;
@@ -360,10 +352,9 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
       log.warn(`near-dup mempool check failed for ${ctid}: ${err.message || err}`);
     }
     // step 1 , perceptual near-dups from the request's own envelope.
-    if (fingerprints != null) {
+    if (fingerprintItems != null) {
       try {
-        const parsed = contentRegisterSchema.parseFingerprintItems(fingerprints);
-        const items = email ? _withoutTextItems(parsed) : parsed;
+        const items = email ? _withoutTextItems(fingerprintItems) : fingerprintItems;
         const hits = await matchFingerprintItems(dag, items, { excludeCtid: ctid, owner });
         for (const hit of hits) {
           // An exact hit is the stronger signal , don't double-report.
@@ -476,6 +467,7 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     if (!contentRegisterSchema.verifySignature(canonicalPayload, signature, identity.public_key)) {
       throw schemaError(403, "Content signature verification failed", "signature_invalid");
     }
+    const fingerprintItems = contentRegisterSchema.openFingerprints(body.fingerprints, canonicalPayload.fingerprint_commit);
     // Email registration, read from the signed extras (shape checked in
     // validateRequest). Any text was needed above for content_hash; from
     // here on it reaches no classifier, index, table or tx.
@@ -537,7 +529,7 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     // Signed and otherwise registrable: only now ask whether the signer's plan
     // fingerprints a document this long, so nobody can probe plans unsigned.
     // Before the website reservation, which counts the page.
-    await _checkDocumentPages(body.fingerprints, signer_tip_id);
+    await _checkDocumentPages(fingerprintItems, signer_tip_id);
 
     // Signed emails a UTC month by plan (node 2.9.8). Same place and reason
     // as the page check: signed and registrable first, so plans cannot be probed.
@@ -633,18 +625,18 @@ function createContentService({ dag, scoring, config, submitTx, prescanJobs, med
     // The record's owner as commit-handler will store it (primary byline, else signer).
     const owner = (canonicalPayload.authors[0] && canonicalPayload.authors[0].tip_id) || signer_tip_id;
     const nearDuplicates = await _findNearDuplicates({
-      ctid, contentHash: contentHashFull, fingerprints: body.fingerprints, owner, email,
+      ctid, contentHash: contentHashFull, fingerprintItems, owner, email,
     });
     if (nearDuplicates.length > 0) {
       log.info(`Near-duplicate warning for ${ctid}: ${nearDuplicates.length} match(es), best: ${nearDuplicates[0].ctid} (${nearDuplicates[0].match_type})`);
     }
 
     // Perceptual fingerprints: ingest locally into the off-DAG index. The blob
-    // lives only in the request body (validated + commit-checked in
-    // validateRequest), never on tx.data — so only this receiving node indexes
+    // lives only in the request body (validated and commit-checked by
+    // openFingerprints), never on tx.data — so only this receiving node indexes
     // it for now. Fire-and-forget: advisory, must not delay the response;
     // reject-tier items skip themselves in buildIngestRows.
-    _ingestRequestFingerprints(ctid, body.fingerprints, registeredAt, resolvedMedia.length, owner, email);
+    _ingestRequestFingerprints(ctid, fingerprintItems, registeredAt, resolvedMedia.length, owner, email);
 
     _enqueuePrescanJob({
       ctid, content, origin_code, signer_tip_id, ctypeResolution,

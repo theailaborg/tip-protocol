@@ -36,6 +36,7 @@ const { createSMT } = require("../../shared/smt");
 const { STATE_PK, stateLeafKey } = require("./consensus/state-root");
 const { nowMs } = require("../../shared/time");
 const monthBuckets = require("./lib/month-buckets");
+const { noteText, markStatement } = require("./lib/db-text");
 const { TX_TYPES, PRESCAN_REVIEW_STATES, PENDING_OWNER_HEAD_TTL_MS, UPLOAD_SESSION_STATE, TEXT_LSH, DOCUMENT_MATCH } = require("../../shared/constants");
 const { SCORE, CONTENT_GRACE, REVIEWER, CONSENSUS } = require("../../shared/protocol-constants");
 const { subjectTipId, subjectTipIds } = require("./tx-attribution");
@@ -2343,7 +2344,7 @@ class MemoryStore {
     // subject_tip_id from the tx body (when given), so getTxRejectionsByTipId
     // can mirror SQLiteStore's indexed-column lookup.
     const subj = rec.tx_data && typeof rec.tx_data === "object"
-      ? subjectTipId(rec.tx_data)
+      ? noteText(subjectTipId(rec.tx_data), 512)
       : null;
     this._txRejections.set(rec.tx_id, {
       tx_id: rec.tx_id,
@@ -2885,7 +2886,17 @@ class SQLiteStore {
     }
 
     this._migrate();
+    this._markText();
     this._prepare();
+  }
+
+  // From here on every statement reads and writes any text exactly (see lib/db-text.js).
+  _markText() {
+    this.db.exec("CREATE TABLE IF NOT EXISTS text_mark (id INTEGER PRIMARY KEY CHECK (id = 1), mark TEXT NOT NULL)");
+    this.db.prepare("INSERT OR IGNORE INTO text_mark (id, mark) VALUES (1, ?)").run(`\u0001${randomUUID()}:`);
+    const { mark } = this.db.prepare("SELECT mark FROM text_mark").get();
+    const prepare = this.db.prepare.bind(this.db);
+    this.db.prepare = (sql) => markStatement(prepare(sql), mark);
   }
 
   /**
@@ -4963,7 +4974,7 @@ class SQLiteStore {
     // activity feed can merge a user's rejected txs into their feed
     // without re-parsing JSON per row at read time.
     const subj = rec.tx_data && typeof rec.tx_data === "object"
-      ? subjectTipId(rec.tx_data)
+      ? noteText(subjectTipId(rec.tx_data), 512)
       : null;
     const res = this._stmts.saveTxRejection.run(
       rec.tx_id,
@@ -5812,6 +5823,8 @@ function _buildDagHandle(store, config) {
     runInTransaction: (fn) => store.runInTransaction(fn),
 
     flush: () => store.flush(),
+    /** The state only, without the queue of the search index. */
+    flushState: () => (store.flushState ? store.flushState() : store.flush()),
     close: () => store.close(),
   };
 
