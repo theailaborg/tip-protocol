@@ -402,13 +402,14 @@ function narwhalSection(s) {
     counter("tip_narwhal_certs_parked_total", "Certs parked on missing-parent waiter", nm.certs_parked),
     counter("tip_narwhal_own_batch_uncertified_total", "Rounds where this node's own batch failed to certify, empty or not. A registered non-committee node carries no traffic, so this is the only visible signal that it cannot earn its way into the committee", nm.my_batches_uncertified),
     counter("tip_narwhal_own_certs_sealed_total", "Rounds where this node did seal its own certificate. Divided by rounds advanced this is the seal rate, which decides whether a registered node can earn committee admission", nm.own_certs_sealed),
+    counter("tip_narwhal_batch_cuts_failed_total", "Rounds whose batch went out empty because none could be made from the mempool's records", nm.batch_cuts_failed),
     counter("tip_narwhal_own_batch_orphaned_total", "Subset of the above where the uncertified batch carried transactions (delay, not loss: they are requeued)", nm.my_batches_orphaned),
     counter("tip_narwhal_sealed_txs_requeued_total", "Txs from this node's own certificates that no committed anchor reached, put back in the mempool. Rising means this node's certificates often land too late to be linked", nm.sealed_txs_requeued),
     counter("tip_narwhal_sealed_requeue_before_activation_total", "Txs that were due for requeue before the activation and were left alone", nm.sealed_requeue_before_activation),
     counter("tip_narwhal_sealed_requeue_budget_spent_total", "Txs left alone after the requeue budget; the cert GC sweep records them if they never commit", nm.sealed_requeue_budget_spent),
     counter("tip_narwhal_sealed_certs_unreachable_total", "Own certificates no other committee member's certificate reaches, 3 rounds after their round (deterministic commit rule); their txs go back to the mempool at once. Rising means this node's certificates land too late to be named", nm.sealed_certs_unreachable),
     counter("tip_narwhal_sealed_unreachable_txs_requeued_total", "Txs put back in the mempool from own certificates no other member reaches", nm.sealed_unreachable_txs_requeued),
-    counter("tip_narwhal_sealed_unreachable_budget_spent_total", "Txs left alone after 64 such requeues", nm.sealed_unreachable_budget_spent),
+    counter("tip_narwhal_sealed_unreachable_budget_spent_total", "Txs past 64 such requeues, from then on requeued every 30 rounds", nm.sealed_unreachable_budget_spent),
     counter("tip_narwhal_certs_unblocked_total", "Parked certs unblocked when parents arrived", nm.certs_unblocked),
     counter("tip_narwhal_certs_rejected_parents_total", "Peer certs refused for referencing fewer than a quorum of the previous round's committee (deterministic commit rule)", nm.certs_rejected_parents),
     counter("tip_narwhal_seals_waiting_parents_total", "Own batches held because fewer than a quorum of previous-round committee parents were stored", nm.seals_waiting_parents),
@@ -417,6 +418,9 @@ function narwhalSection(s) {
     counter("tip_narwhal_batches_unparked_total", "Peer batches released once every parent they name was stored (deterministic commit rule)", nm.batches_unparked),
     counter("tip_narwhal_batches_parked_dropped_total", "Peer batches held for parents and dropped: too far ahead, or the bounded hold was full", nm.batches_parked_dropped),
     counter("tip_narwhal_own_batches_resent_total", "Own batches sent again after a restart in the same round (deterministic commit rule)", nm.own_batches_resent),
+    counter("tip_narwhal_parent_fetches_total", "Requests to a batch's author for parents it names that gossip had not brought (deterministic commit)", nm.parent_fetches),
+    counter("tip_narwhal_messages_unreadable_total", "Batches and certificates refused before they were decoded, for holding too many fields", nm.messages_unreadable),
+    counter("tip_narwhal_writes_refused_total", "Tries to store a vote or an own batch again that the database refused (busy; deterministic commit)", nm.writes_refused),
     counter("tip_narwhal_batches_waiting_late_parent_total", "Own batches that waited for a late previous-round certificate (deterministic commit rule)", nm.batches_waiting_late_parent),
     counter("tip_narwhal_own_batch_superseded_total", "Own batches superseded by an own certificate already sealed at the round; their txs go back to the mempool", nm.my_batches_superseded),
     counter("tip_narwhal_batches_rejected_too_old_total", "Peer batches not signed: older than the late-batch horizon or below the stored votes floor", nm.batches_rejected_too_old),
@@ -436,6 +440,7 @@ function bullsharkSection(s) {
   const bm = b.metrics || {};
   return [
     gauge("tip_bullshark_last_committed_round", "Last round where an anchor was committed", b.lastCommittedRound),
+    gauge("tip_bullshark_commit_waiting_seconds", "How long the commit has waited for a certificate this node does not have (0 when it waits for none). More than 30 needs a look: rounds go on while nothing is committed.", Math.round((b.commitWaitingMs || 0) / 1000)),
     gauge("tip_bullshark_ordered_certificates", "Certs marked ordered (bounded cache, see ORDERED_HASH_CACHE_SIZE)", b.orderedCertificates),
     gauge("tip_bullshark_consensus_index", "Monotonic commit counter (§15) — advances on every real activity-commit", b.consensusIndex),
     counter("tip_bullshark_anchors_committed_total", "Total anchor certs committed by Bullshark", bm.anchors_committed),
@@ -450,6 +455,7 @@ function bullsharkSection(s) {
     counter("tip_commit_score_cause_mismatches_total", "Score changes in live rounds that did not match the record that caused them", Number(s.commitHandler?.metrics?.score_cause_mismatches || 0)),
     counter("tip_commit_score_cause_rejected_total", "Score changes refused because they did not match the record that caused them", Number(s.commitHandler?.metrics?.score_cause_rejected || 0)),
     counter("tip_commit_in_anchor_duplicates_skipped_total", "Second copies of one tx_id inside a single anchor, skipped by commit-handler (from the sealed-requeue activation)", Number(s.commitHandler?.metrics?.in_anchor_duplicates_skipped || 0)),
+    counter("tip_commit_copies_passed_over_total", "Copies of a record with a wrong id or signature, passed over at commit (from the records round)", Number(s.commitHandler?.metrics?.copies_passed_over || 0)),
   ].join("\n");
 }
 

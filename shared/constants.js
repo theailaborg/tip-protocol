@@ -208,6 +208,9 @@ const BATCH_TX_SOFT_CAP = 250;
 // cleared on verified go-live or by resolveStaleInstallMarker. Still
 // in_progress at boot means mixed state: keep it and re-enter syncing.
 const SNAPSHOT_INSTALL_MARKER_KEY = "snapshot_install_state";
+// Set to "1" with that marker, cleared once narwhal holds this node's own
+// records the install removed, to put them back.
+const REPLAY_DUE_META_KEY = "narwhal_replay_due";
 
 // ─── Prescan tiers ──────────────────────────────────────────────────────────
 // Vocabulary enum for the 4-tier categorical model. Threshold values that
@@ -931,6 +934,14 @@ const TX_REJECTION_REASON = Object.freeze({
   TX_DECODE_FAILED: "tx_decode_failed",
 });
 
+// Dropped without the record itself being judged: it can still commit, and a judgment later takes the row's place.
+const TX_REJECTION_UNJUDGED = new Set([
+  TX_REJECTION_REASON.MEMPOOL_FULL, TX_REJECTION_REASON.MEMPOOL_TTL_EXPIRED,
+  TX_REJECTION_REASON.BATCH_BEYOND_HORIZON, TX_REJECTION_REASON.BATCH_SIG_INVALID,
+  TX_REJECTION_REASON.BATCH_AUTHOR_UNREGISTERED, TX_REJECTION_REASON.BATCH_EQUIVOCATION,
+  TX_REJECTION_REASON.BATCH_DECODE_FAILED, TX_REJECTION_REASON.SEALED_NEVER_COMMITTED,
+]);
+
 // ─── Media size limits (node-local; TIP_MAX_*_BYTES env overrides) ───────────
 // Operator storage policy, not protocol: media bytes live only on the receiving
 // node and never enter consensus, so nodes may differ. Genesis content_limits
@@ -1379,6 +1390,8 @@ const KEY_ROTATION_MAX_LEAD_MS = 24 * 60 * 60 * 1000;
 // below the gap (the catch-up sync request), checked every BACKFILL_INTERVAL_MS.
 const BACKFILL_AFTER_MS = 3000;
 const BACKFILL_INTERVAL_MS = 5000;
+// A pull still open after this long no longer keeps the back-fill from asking another peer.
+const BACKFILL_SLOW_MS = 30000;
 // Deterministic commit (Phase 1): from this DAG round (a propose round) every
 // node commits anchors by the same rule from the certificates alone (direct
 // commit at V votes, earlier anchors through paths, oldest first), seals only
@@ -1386,7 +1399,7 @@ const BACKFILL_INTERVAL_MS = 5000;
 // committee, and numbers anchors by wave. A round, not a time: rounds are
 // carried in certificates, so every node crosses it at the same point. Set at
 // release to a round reached after every node runs the release; never means off.
-const DETERMINISTIC_COMMIT_ACTIVATION_ROUND = 32365237;   // mainnet: never before 2026-12-31 00:00 UTC, about 2027-01-01 08:30 UTC
+const DETERMINISTIC_COMMIT_ACTIVATION_ROUND = 37000001;   // mainnet: about 2027-01-24
 // From the same round an acker signs a batch only if the batch's time is at most this far
 // ahead of its own clock. No lower bound: a resent or late batch keeps its time, and anchor
 // time never moves back.
@@ -1486,6 +1499,7 @@ module.exports = {
   SCORE_CAUSE_CHECK_ACTIVATION_MS,
   BACKFILL_AFTER_MS,
   BACKFILL_INTERVAL_MS,
+  BACKFILL_SLOW_MS,
   DETERMINISTIC_COMMIT_ACTIVATION_ROUND,
   BATCH_TIME_MAX_AHEAD_MS,
   ENDPOINT_ANNOUNCE_RETRY_FIRST_MS,
@@ -1529,6 +1543,7 @@ module.exports = {
   GOSSIP_STALE_CERT_ROUNDS,
   SNAPSHOT_FRAME_KIND,
   SNAPSHOT_INSTALL_MARKER_KEY,
+  REPLAY_DUE_META_KEY,
   SNAPSHOT_INSTALL_BATCH_ROWS,
   SNAPSHOT_BULK_CHUNK_ROWS,
   BULK_INSERT_CHUNK_ROWS,
@@ -1581,6 +1596,7 @@ module.exports = {
   DISPUTE_EPISODE_TX_TYPES,
   DISPUTE_EVENT_PRIORITY,
   TX_REJECTION_REASON,
+  TX_REJECTION_UNJUDGED,
   OWNER_HEAD_STALE_MAX_RETRIES,
   PENDING_OWNER_HEAD_TTL_MS,
   SCORE_DISPLAY,

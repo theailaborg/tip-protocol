@@ -156,8 +156,12 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
   app.use("/v1/zk", express.static(path.resolve(__dirname, "../../circuits")));
   app.use("/download", express.static(path.resolve(__dirname, "../../browser-extension")));
   app.get("/scoring", (req, res) => res.sendFile(path.resolve(__dirname, "public/scoring.html")));
-  // Operator status page: peers, rounds, state root, sync state. Public, no
-  // key; reads only the public endpoints it links to.
+  app.get("/", (req, res) => res.json({
+    ok: true, status: 200,
+    data: { service: "TIP node", status_page: "/status", health: "/health", about: "https://theailab.org" },
+  }));
+  // Status page: rounds, state root, sync state. Public, no key; reads only the
+  // public endpoints it links to.
   app.get("/status", (req, res) => res.sendFile(path.resolve(__dirname, "public/status.html")));
 
   // Middleware
@@ -221,7 +225,8 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
       });
     },
   });
-  app.use("/v1/", limiter);
+  // /node/* and /constants also answer without the /v1 prefix.
+  app.use(["/v1/", "/node", "/constants"], limiter);
 
   // TIP HTTP headers on all responses
   app.use((req, res, next) => {
@@ -235,7 +240,12 @@ function createApp({ dag, scoring, config, consensus: consensusRef = null, netwo
     res.json = (body) => {
       // Don't double-wrap if already wrapped (by errorHandler)
       if (body && body.ok !== undefined) return _json(body);
-      return _json({ ok: true, status: res.statusCode, data: body });
+      const answer = { ok: true, status: res.statusCode, data: body };
+      // "Accepted" is said once the record is on disk: a node that stops before that has not said it.
+      const stored = res.statusCode === 202 && typeof dag.stored === "function" ? dag.stored() : null;
+      if (!stored) return _json(answer);
+      stored.then(() => _json(answer)).catch(next);
+      return res;
     };
 
     next();

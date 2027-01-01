@@ -88,6 +88,7 @@ function createBus() {
   let tick = 0;
   let jitter = null;               // (from, to) => extra ticks for one message
   const transforms = new Map();    // nodeId -> (topic, buf, toId) => buf | null (null drops it)
+  const certServers = new Map();   // nodeId -> (hashes) => encoded certificates it holds
   const taps = new Map();          // nodeId -> (channel, buf, fromId) => void, sees every message it receives
 
   const fakeStream = (buf) => ({
@@ -194,6 +195,17 @@ function createBus() {
         return fn(buf);
       });
     },
+    setCertServer: (nodeId, fn) => certServers.set(nodeId, fn),
+    // Certificates asked for by hash (sync-handler's fetchCertificates): a request, an answer, 5 s at most.
+    fetchCertificates: (selfId, fromId, hashes) => new Promise((resolve) => {
+      const late = setTimeout(() => resolve([]), 5000);
+      if (late && typeof late.unref === "function") late.unref();
+      enqueue(selfId, fromId, () => {
+        const serve = certServers.get(fromId);
+        const bufs = serve ? serve(hashes) : [];
+        enqueue(fromId, selfId, () => { clearTimeout(late); resolve(bufs); });
+      });
+    }),
     certBufs,
     advanceTick: () => { tick += 1; },
     drain,
@@ -272,7 +284,7 @@ function makeNode(nodeId, kp, registered, committeeIds, bus, rejections, mods = 
   };
   const scoring = initScoring(dag, config);
   const mempool = createMempool(dag, { nodeId });
-  const commitHandler = createCommitHandler({ dag, scoring, config, nodeId });
+  const commitHandler = createCommitHandler({ dag, scoring, config, mempool, nodeId });
   const committee = [...committeeIds].sort();
   let narwhal = null;
   const getCommittee = opts.committee === "rotation"
@@ -289,7 +301,7 @@ function makeNode(nodeId, kp, registered, committeeIds, bus, rejections, mods = 
     onMissingCertsTimeout: () => { },
     onOrderedTxs: (orderedTxs, round, certTimestamp, opts = {}) => {
       committedGroups.push({ round, certTimestamp, txIds: orderedTxs.map((t) => t.tx_id) });
-      const res = commitHandler.commitOrderedTxs(orderedTxs, round, { certTimestamp, voidRotations: opts.voidRotations });
+      const res = commitHandler.commitOrderedTxs(orderedTxs, round, { certTimestamp, voidRotations: opts.voidRotations, recordsTime: opts.recordsTime });
       // No-loss bookkeeping: an ordered tx that did NOT persist was explicitly
       // rejected by commit-handler (recorded, not silently lost).
       for (const t of orderedTxs) if (!dag.getTx(t.tx_id)) rejections.add(t.tx_id);
@@ -308,11 +320,14 @@ function makeNode(nodeId, kp, registered, committeeIds, bus, rejections, mods = 
     getCommittee,
     onCommit: (certs, round) => bullshark.onRoundComplete(certs, round),
     onCertSaved: (cert) => { if (typeof bullshark.onCertSaved === "function") bullshark.onCertSaved(cert.hash); },
+    fetchCertificates: (fromId, hashes) => bus.fetchCertificates(nodeId, fromId, hashes),
     isPeerDivergent: () => false,
     peerJoinState: () => "ready",
     divergentPeers: () => [],
   });
 
+  bus.setCertServer(nodeId, (hashes) => hashes.map((h) => dag.getCertificate(h)).filter(Boolean)
+    .map((c) => require("../../src/network/proto").encode("Certificate", require("../../src/consensus/certificate-codec").serializeCertificate(c))));
   network.handle(ACK, async ({ stream }) => {
     const chunks = [];
     for await (const chunk of stream.source) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));

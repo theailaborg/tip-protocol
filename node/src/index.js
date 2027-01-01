@@ -71,9 +71,12 @@ async function main() {
     if (activationProblem) throw new Error(`Deterministic commit: ${activationProblem}`);
     const bindingProblem = dc.checkBindingConfig();
     if (bindingProblem) throw new Error(`Deterministic commit: ${bindingProblem}`);
+    const recordsProblem = dc.checkRecordsConfig();
+    if (recordsProblem) throw new Error(`Deterministic commit: ${recordsProblem}`);
     if (dc.bindingRound() !== dc.activationRound()) {
       log.notice(`Deterministic commit: activation round ${dc.activationRound()}, parents bound from round ${dc.bindingRound()}`);
     }
+    if (dc.recordsRound() !== dc.bindingRound()) log.notice(`Deterministic commit: records bound from round ${dc.recordsRound()}`);
   }
 
   // Load or generate node signing keypair

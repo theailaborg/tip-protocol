@@ -36,6 +36,8 @@ beforeAll(async () => {
 
 beforeEach(() => {
   jest.useFakeTimers({ now: T - 1000 });
+  // Replay only: the receivers wait for nobody.
+  jest.spyOn(CONSENSUS, "PARENT_WAIT_MS", "get").mockReturnValue(0);
   jest.replaceProperty(process, "env", {
     ...process.env, TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND: String(R),
   });

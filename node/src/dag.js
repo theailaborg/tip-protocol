@@ -37,7 +37,7 @@ const { STATE_PK, stateLeafKey } = require("./consensus/state-root");
 const { nowMs } = require("../../shared/time");
 const monthBuckets = require("./lib/month-buckets");
 const { noteText, markStatement } = require("./lib/db-text");
-const { TX_TYPES, PRESCAN_REVIEW_STATES, PENDING_OWNER_HEAD_TTL_MS, UPLOAD_SESSION_STATE, TEXT_LSH, DOCUMENT_MATCH } = require("../../shared/constants");
+const { TX_TYPES, PRESCAN_REVIEW_STATES, PENDING_OWNER_HEAD_TTL_MS, UPLOAD_SESSION_STATE, TEXT_LSH, DOCUMENT_MATCH, TX_REJECTION_UNJUDGED } = require("../../shared/constants");
 const { SCORE, CONTENT_GRACE, REVIEWER, CONSENSUS } = require("../../shared/protocol-constants");
 const { subjectTipId, subjectTipIds } = require("./tx-attribution");
 const { quantizeProbability } = require("../../shared/prescan-probability");
@@ -299,6 +299,7 @@ function _searchHit(c, q) {
 // extras is always JSON.stringify'd by saveContent; json_valid still guards a
 // hand-edited row so one bad cell cannot fail the whole query. CASE (not AND)
 // because SQLite only promises CASE evaluates in order.
+const UNJUDGED_SQL = [...TX_REJECTION_UNJUDGED].map((r) => `'${r}'`).join(",");
 const SQL_IS_EMAIL = "coalesce(CASE WHEN json_valid(extras) THEN json_type(extras, '$.email') = 'object' END, 0)";
 const SQL_TITLE = "coalesce(CASE WHEN json_valid(extras) THEN CASE WHEN json_type(extras, '$.title') = 'text' THEN json_extract(extras, '$.title') END END, '')";
 
@@ -1626,6 +1627,10 @@ class MemoryStore {
       .filter(c => c.round === round)
       .sort((a, b) => cmpBin(a.author_node_id, b.author_node_id));
   }
+  // One pass over the stored certificates, whatever gap lies between their rounds.
+  *iterateCertsByAuthor(authorNodeId) {
+    yield* [...this._certs.values()].filter(c => c.author_node_id === authorNodeId).sort((a, b) => a.round - b.round);
+  }
   getCertificateByAuthorRound(authorNodeId, round) {
     return [...this._certs.values()].find(c => c.author_node_id === authorNodeId && c.round === round) || null;
   }
@@ -2336,13 +2341,14 @@ class MemoryStore {
 
   // ── Tx Rejections (#64 follow-up: no-loss invariant) ──────────────────
   // Per-node observation log for txs that were admitted past the API but
-  // never made it into dag.txs. First observation wins (idempotent on
-  // tx_id) — peer re-broadcast of an already-rejected tx is a no-op.
+  // never made it into dag.txs. One row per tx_id, the latest judgment. One that judged nothing (TX_REJECTION_UNJUDGED) never
+  // takes the place of another. The time tells whether it came after a batch was made.
   // NOT consensus state: each node's drop sites observe their own POV,
   // so this table intentionally diverges across nodes. Excluded from
   // iterateCanonicalState / state_merkle_root.
   saveTxRejection(rec) {
-    if (this._txRejections.has(rec.tx_id)) return false;
+    const before = this._txRejections.get(rec.tx_id);
+    if (before && TX_REJECTION_UNJUDGED.has(rec.reason)) return false;
     // tx_data is held as a JSON string, mirroring SQLite's TEXT column.
     // Reads parse it back on the way out — same pipeline both stores.
     const txData = rec.tx_data == null
@@ -2374,6 +2380,8 @@ class MemoryStore {
   getTxRejection(txId) {
     return this._parseRejectionRow(this._txRejections.get(txId));
   }
+  /** Of a tx accepted since. Returns true if there was one. */
+  deleteTxRejection(txId) { return this._txRejections.delete(txId); }
   getTxRejectionsByReason(reason, opts = {}) {
     const since = opts.since != null ? opts.since : 0;
     const limit = opts.limit != null ? opts.limit : Infinity;
@@ -3391,6 +3399,7 @@ class SQLiteStore {
       getAllCertHashes: this.db.prepare("SELECT hash FROM certificates"),
       getCertsByRound: this.db.prepare("SELECT * FROM certificates WHERE round=? ORDER BY author_node_id"),
       getCertsByAuthorRound: this.db.prepare("SELECT * FROM certificates WHERE author_node_id=? AND round=?"),
+      getCertsByAuthor: this.db.prepare("SELECT * FROM certificates WHERE author_node_id=? ORDER BY round ASC"),
       getLatestRound: this.db.prepare("SELECT MAX(round) AS latest FROM certificates"),
       getEarliestCertRound: this.db.prepare("SELECT MIN(round) AS earliest FROM certificates"),
       getCertsFromRound: this.db.prepare("SELECT * FROM certificates WHERE round>=? ORDER BY round ASC, author_node_id ASC"),
@@ -3657,15 +3666,20 @@ class SQLiteStore {
       clearMempoolBefore: this.db.prepare("DELETE FROM mempool WHERE received_at < ?"),
       countMempool: this.db.prepare("SELECT COUNT(*) AS n FROM mempool"),
 
-      // Tx rejections — #64 follow-up no-loss invariant. INSERT OR IGNORE
-      // on tx_id PK so peer re-broadcast of an already-rejected tx is a
-      // silent no-op; the original (most-informative) reason wins.
+      // Tx rejections — #64 follow-up no-loss invariant. One row per
+      // tx_id: the latest judgment, and one that judged nothing never replaces another.
       saveTxRejection: this.db.prepare(
-        `INSERT OR IGNORE INTO tx_rejections
+        `INSERT INTO tx_rejections
            (tx_id,reason,reason_detail,rejected_at_ms,rejected_at_round,dropper_node_id,tx_type,origin_node_id,tx_data,subject_tip_id)
-         VALUES (?,?,?,?,?,?,?,?,?,?)`
+         VALUES (?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(tx_id) DO UPDATE SET
+           reason=excluded.reason, reason_detail=excluded.reason_detail, rejected_at_ms=excluded.rejected_at_ms,
+           rejected_at_round=excluded.rejected_at_round, dropper_node_id=excluded.dropper_node_id, tx_type=excluded.tx_type,
+           origin_node_id=excluded.origin_node_id, tx_data=excluded.tx_data, subject_tip_id=excluded.subject_tip_id
+         WHERE excluded.reason NOT IN (${UNJUDGED_SQL})`
       ),
       getTxRejection: this.db.prepare("SELECT * FROM tx_rejections WHERE tx_id=?"),
+      deleteTxRejection: this.db.prepare("DELETE FROM tx_rejections WHERE tx_id=?"),
       // Reverse-chronological so dashboards / outcome endpoint see most
       // recent first. Cap with LIMIT at the call site.
       getTxRejectionsByReason: this.db.prepare(
@@ -4427,6 +4441,9 @@ class SQLiteStore {
   getCertificatesByRound(round) {
     return this._stmts.getCertsByRound.all(round).map(r => this._parseCert(r));
   }
+  *iterateCertsByAuthor(authorNodeId) {
+    for (const row of this._stmts.getCertsByAuthor.iterate(authorNodeId)) yield this._parseCert(row);
+  }
   getCertificateByAuthorRound(authorNodeId, round) {
     const row = this._stmts.getCertsByAuthorRound.get(authorNodeId, round);
     return row ? this._parseCert(row) : null;
@@ -4698,8 +4715,8 @@ class SQLiteStore {
 
   // #44 — consensus_meta singleton kv (currently used to persist
   // consensus_index across restarts on idle federations).
-  setConsensusMeta(key, value) {
-    this._stmts.setConsensusMeta.run(key, String(value));
+  setConsensusMeta(key, value, first = false) {
+    this._synced(first, () => this._stmts.setConsensusMeta.run(key, String(value)));
   }
   getConsensusMeta(key) {
     const row = this._stmts.getConsensusMeta.get(key);
@@ -4917,9 +4934,16 @@ class SQLiteStore {
   // recordSeenVote returns `true` if we inserted a new row, `false` if a row
   // for (round, author) already existed (the caller should then check the
   // stored batch_hash via getSeenVote before signing anything).
-  recordSeenVote(round, author, batchHash) {
-    const res = this._stmts.saveSeenVote.run(round, author, batchHash);
+  recordSeenVote(round, author, batchHash, first = false) {
+    const res = this._synced(first, () => this._stmts.saveSeenVote.run(round, author, batchHash));
     return res.changes > 0;
+  }
+  // With synchronous = NORMAL the last commits can be lost when the power goes. A vote or a batch about to be
+  // sent is flushed to the disk, and with it all that was written before it (one log file).
+  _synced(first, write) {
+    if (!first || this.db.inTransaction) return write();
+    this.db.pragma("synchronous = FULL");
+    try { return write(); } finally { this.db.pragma("synchronous = NORMAL"); }
   }
   getSeenVote(round, author) {
     return this._stmts.getSeenVote.get(round, author) || null;
@@ -4981,9 +5005,8 @@ class SQLiteStore {
   }
 
   // ── Tx Rejections (#64 follow-up — no-loss invariant) ─────────────────────
-  // Mirrors MemoryStore.saveTxRejection — INSERT OR IGNORE so the first
-  // observation wins. Returns true if a new row was inserted, false if
-  // a row for this tx_id already existed.
+  // Mirrors MemoryStore.saveTxRejection. Returns true if the row was
+  // written, false if the one already there stays.
   saveTxRejection(rec) {
     const at = rec.rejected_at_ms != null ? rec.rejected_at_ms : nowMs();
     // tx_data is stored as JSON text. Callers usually pass the tx
@@ -5021,6 +5044,7 @@ class SQLiteStore {
   getTxRejection(txId) {
     return this._parseRejectionRow(this._stmts.getTxRejection.get(txId));
   }
+  deleteTxRejection(txId) { return this._stmts.deleteTxRejection.run(txId).changes > 0; }
   getTxRejectionsByReason(reason, opts = {}) {
     const since = opts.since != null ? opts.since : 0;
     // SQLite has no Infinity; pass -1 to mean "no limit" (LIMIT -1 returns all rows).
@@ -5661,6 +5685,7 @@ function _buildDagHandle(store, config) {
     getCertificate: (hash) => store.getCertificate(hash),
     getAllCertificateHashes: () => store.getAllCertificateHashes(),
     getCertificatesByRound: (round) => store.getCertificatesByRound(round),
+    iterateCertsByAuthor: (author) => store.iterateCertsByAuthor(author),
     getCertificateByAuthorRound: (author, r) => store.getCertificateByAuthorRound(author, r),
     getLatestRound: () => store.getLatestRound(),
     getEarliestCertRound: () => store.getEarliestCertRound(),
@@ -5683,7 +5708,7 @@ function _buildDagHandle(store, config) {
     // appends) the row for `key`. getConsensusMeta returns null when the
     // key is missing — caller decides the fallback (e.g. bullshark falls
     // back to getLatestConsensusIndex() for legacy DBs).
-    setConsensusMeta: (key, value) => store.setConsensusMeta(key, value),
+    setConsensusMeta: (key, value, first) => store.setConsensusMeta(key, value, first),
     getConsensusMeta: (key) => store.getConsensusMeta(key),
     // §14/#49 streaming iterator over all rows in `commits` ordered by
     // round, EXCLUDING the latest (which already rides in SnapshotHeader
@@ -5758,7 +5783,11 @@ function _buildDagHandle(store, config) {
     iterateRotationParticipationForSnapshot: () => store.iterateRotationParticipationForSnapshot(),
 
     // ── Equivocation defense: votes_seen (§1) ────────────────────────────
-    recordSeenVote: (round, author, batchHash) => store.recordSeenVote(round, author, batchHash),
+    recordSeenVote: (round, author, batchHash, first) => store.recordSeenVote(round, author, batchHash, first),
+    // fn runs once every row written with `first` is on disk: at once where a write is, as in SQLite.
+    whenStored: (fn) => (store.whenStored ? store.whenStored(fn) : fn()),
+    // Settles once every waiting record taken so far is on disk; null where a write is there at once.
+    stored: () => (store.stored ? store.stored() : null),
     getSeenVote: (round, author) => store.getSeenVote(round, author),
     pruneVotesSeenBefore: (cutoff) => store.pruneVotesSeenBefore(cutoff),
 
@@ -5783,6 +5812,7 @@ function _buildDagHandle(store, config) {
     // endpoint reads getTxRejection.
     saveTxRejection: (rec) => store.saveTxRejection(rec),
     getTxRejection: (txId) => store.getTxRejection(txId),
+    deleteTxRejection: (txId) => store.deleteTxRejection(txId),
     getTxRejectionsByReason: (reason, opts) => store.getTxRejectionsByReason(reason, opts),
     getTxRejectionsByTipId: (tipId) => store.getTxRejectionsByTipId(tipId),
     countTxRejections: () => store.countTxRejections(),
@@ -5901,7 +5931,7 @@ function initDAG(config) {
 // Used by node/src/index.js. A configured server database is the only store the
 // node may run on: when it cannot be opened this throws, because on another store
 // the node would start a new chain. Without one, initDAG() takes the SQLite file
-// or memory.
+// or memory, and a SQLite file that cannot be opened stops the node too.
 const DB_CONNECT_ATTEMPTS = 15; // with the pauses below: about two minutes
 
 async function initDAGAsync(config) {
@@ -5913,7 +5943,11 @@ async function initDAGAsync(config) {
     if (dbPath && Database) {
       await _runSqliteMigrations(dbPath);
     }
-    return initDAG(config);
+    const dag = initDAG(config);
+    if (config.dbPath && !config.dbPath.startsWith(":memory") && !(dag._store instanceof SQLiteStore)) {
+      throw new Error(`The SQLite database ${config.dbPath} could not be opened`);
+    }
+    return dag;
   }
 
   const driver = resolveDriver(config);

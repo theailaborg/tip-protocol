@@ -12,18 +12,32 @@
 ### Health and Node Info
 
 #### `GET /health`
-Returns node health status.
+Returns node health status. The public answer is built at most once a second.
 
-**Response 200:**
+**Response 200** (`503` with `"status": "halted"` or `"degraded"` otherwise):
 ```json
 {
   "status": "ok",
-  "version": "2.0.0",
-  "chain_id": "tip-mainnet-v2",
+  "node_id": "tip://node/0123456789abcdef",
+  "node_type": "full",
   "dag_count": 1842,
-  "uptime_seconds": 86400
+  "version": "2.11.1",
+  "protocol": "2.0.0",
+  "peers": { "connected": 7 },
+  "p2p": { "bootstrap_addr": "/ip4/203.0.113.7/tcp/4001/p2p/12D3Koo..." },
+  "consensus": {
+    "narwhal": { "round": 31600000, "running": true, "joinState": "ready", "quorum": 4 },
+    "halt": { "halted": false }
+  }
 }
 ```
+
+#### Operator view
+With `Authorization: Bearer <TIP_METRICS_TOKEN>`, `/health` and `/v1/stats` also
+give memory, peers, timings and counters. `GET /v1/node/peers`,
+`GET /v1/stats/consensus` and `GET /v1/debug/*` answer `401` with
+`code: "OPERATOR_ONLY"` without it. A node in development without a token shows
+everything; a production node without one shows the public view only.
 
 #### `GET /v1/node/info`
 Returns full node metadata.
@@ -41,7 +55,7 @@ Returns full node metadata.
 ```
 
 #### `GET /v1/node/peers`
-Returns known peer nodes.
+Returns connected peer nodes. Operator token required.
 
 **Response 200:**
 ```json
@@ -528,8 +542,8 @@ returns that window of each list plus
 
 ## Rate Limits
 
-One limiter covers every `/v1/*` route. `/health`, `/ready` and `/metrics`
-are never limited.
+One limiter covers every `/v1/*` and `/node/*` route and `/constants`.
+`/health`, `/ready` and `/metrics` are never limited.
 
 | Caller | Limit per window (`TIP_RATE_LIMIT_WINDOW_MS`, default 60 s) | Bucket |
 |---|---|---|

@@ -21,7 +21,7 @@ const NEVER = Number.MAX_SAFE_INTEGER;
 /** Activation round R*, always odd; NEVER when off. Read on every call (tests change the env). */
 function activationRound() {
   const raw = process.env.TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND;
-  let r = (raw != null && raw !== "") ? Number(raw) : DETERMINISTIC_COMMIT_ACTIVATION_ROUND;
+  let r = (raw != null && String(raw).trim() !== "") ? Number(raw) : DETERMINISTIC_COMMIT_ACTIVATION_ROUND;
   if (!Number.isSafeInteger(r) || r < 1) return NEVER;
   if (r >= NEVER) return NEVER;
   if (r % 2 === 0) r += 1;
@@ -79,9 +79,9 @@ function canDecideWave(w, lastCommittedRound) {
 // the old rule's counter at R*).
 const BINDING_ENV = "TIP_DETERMINISTIC_COMMIT_BINDING_ROUND";
 
-/** The env value as an odd safe integer, null when unset, NaN when unusable. */
-function _bindingEnv() {
-  const raw = process.env[BINDING_ENV];
+/** An env round as an odd safe integer, null when unset, NaN when unusable. */
+function _envRound(name) {
+  const raw = process.env[name];
   if (raw == null || String(raw).trim() === "") return null;
   const s = String(raw).trim();
   if (!/^[0-9]+$/.test(s)) return NaN;
@@ -99,7 +99,7 @@ function _bindingEnv() {
 function bindingRound() {
   const a = activationRound();
   if (a === NEVER) return NEVER;
-  const b = _bindingEnv();
+  const b = _envRound(BINDING_ENV);
   if (b === null || !Number.isSafeInteger(b) || b < a) return a;
   return b;
 }
@@ -122,7 +122,7 @@ function bindingWave() {
  * stored certificate past R* by the bound hash).
  */
 function checkBindingConfig() {
-  const b = _bindingEnv();
+  const b = _envRound(BINDING_ENV);
   if (b === null) return null;
   if (!Number.isSafeInteger(b)) return `${BINDING_ENV}="${process.env[BINDING_ENV]}" is not a round number`;
   const a = activationRound();
@@ -131,8 +131,43 @@ function checkBindingConfig() {
   return null;
 }
 
+// ─── Records round (batches that cover their records whole) ───────────────────
+//
+// From it a batch's hash covers every record as sent and their order
+// (certificate.js recordsDigest), not only the record ids. By default it is the
+// binding round. A network whose stored certificates past the binding round do
+// not cover the records sets TIP_DETERMINISTIC_COMMIT_RECORDS_ROUND to a later
+// round, the same on every node.
+const RECORDS_ENV = "TIP_DETERMINISTIC_COMMIT_RECORDS_ROUND";
+
+/** Records round (odd), NEVER when the rule is off; the binding round unless the env sets a later one. */
+function recordsRound() {
+  const b = bindingRound();
+  if (b === NEVER) return NEVER;
+  const r = _envRound(RECORDS_ENV);
+  return r === null || !Number.isSafeInteger(r) || r < b ? b : r;
+}
+
+/** True when the hash of a batch of round `r` covers its records whole. */
+function recordsBoundAtRound(r) {
+  const x = recordsRound();
+  return x !== NEVER && Number(r) >= x;
+}
+
+/** Startup check: null when the records setting is usable, else the reason. */
+function checkRecordsConfig() {
+  const r = _envRound(RECORDS_ENV);
+  if (r === null) return null;
+  if (!Number.isSafeInteger(r)) return `${RECORDS_ENV}="${process.env[RECORDS_ENV]}" is not a round number`;
+  const b = bindingRound();
+  if (b === NEVER) return `${RECORDS_ENV} is set but no deterministic-commit activation round is`;
+  if (r < b) return `${RECORDS_ENV} ${r} is below the binding round ${b}`;
+  return null;
+}
+
 module.exports = {
   activationRound, activeAtRound, activationWave, canDecideWave,
   checkActivationConfig, bindingRound, bindingActiveAtRound, bindingWave, checkBindingConfig, BINDING_ENV,
+  recordsRound, recordsBoundAtRound, checkRecordsConfig, RECORDS_ENV,
   NEVER,
 };

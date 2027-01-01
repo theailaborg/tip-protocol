@@ -10,6 +10,9 @@
  *   node scripts/compare-history.js https://node.theailab.org https://node2.theailab.org ...
  *   node scripts/compare-history.js --from 1000 --to 90000 <urls...>
  *
+ * The page is for operators: give the nodes' TIP_METRICS_TOKEN in the environment
+ * as TIP_METRICS_TOKEN (one token for all the nodes compared).
+ *
  * Read-only. Each call reads at most 5,000 commit rows on the node.
  *
  * © 2026 The AI Lab Intelligence Unobscured, Inc.
@@ -30,8 +33,12 @@ function parseArgs(argv) {
   return out;
 }
 
+// TIP_METRICS_TOKEN goes to every URL given, so name only nodes that share it.
 async function digest(url, from, to) {
-  const r = await fetch(`${url}/v1/debug/history-digest?from=${from}&to=${to}`, { signal: AbortSignal.timeout(30_000) });
+  const r = await fetch(`${url}/v1/debug/history-digest?from=${from}&to=${to}`, {
+    signal: AbortSignal.timeout(30_000),
+    headers: process.env.TIP_METRICS_TOKEN ? { authorization: `Bearer ${process.env.TIP_METRICS_TOKEN}` } : {},
+  });
   if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
   // The node wraps every answer as { ok, status, data }.
   const j = await r.json();

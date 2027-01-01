@@ -14,6 +14,8 @@
 
 "use strict";
 
+const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const SRC = path.resolve(__dirname, "../../src");
 const SHARED = path.resolve(__dirname, "../../../shared");
@@ -29,6 +31,9 @@ const { loadTypes } = require(path.join(SRC, "network", "proto"));
 
 const ENV = "TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND";
 const BIND = "TIP_DETERMINISTIC_COMMIT_BINDING_ROUND";
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tip-binding-"));   // real SQLite files
+let files = 0;
+afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
 beforeAll(async () => { await initCrypto(); await loadTypes(); });
 afterEach(() => { delete process.env[ENV]; delete process.env[BIND]; jest.useRealTimers(); });
 
@@ -194,7 +199,7 @@ describe("anchor index", () => {
     jest.useFakeTimers();
     process.env[ENV] = "9";                          // W* = 4
     process.env[BIND] = "21";                        // W_b = 10
-    const dag = initDAG({ dbPath: ":memory:" });
+    const dag = initDAG({ dbPath: path.join(dir, `${++files}.db`) });
     const b = mk(dag);
     // Wave 0's anchor is missing: the old rule's counter stays below W*, as on
     // a network whose old rule skipped waves (index = wave would otherwise meet it at W*).
@@ -211,7 +216,7 @@ describe("anchor index", () => {
   test("unset: wave + 1 from the activation wave, as released", () => {
     jest.useFakeTimers();
     process.env[ENV] = "9";
-    const dag = initDAG({ dbPath: ":memory:" });
+    const dag = initDAG({ dbPath: path.join(dir, `${++files}.db`) });
     const b = mk(dag);
     feed(dag, b, fullDag(30));
     const applied = b.detAppliedAnchors();
@@ -224,7 +229,7 @@ describe("anchor index", () => {
     process.env[ENV] = "9";
     process.env[BIND] = "31";                        // W_b = 15
     const byRound = fullDag(50, { skip: (r, a) => r === 1 && a === NODES[0] });
-    const dag = initDAG({ dbPath: ":memory:" });
+    const dag = initDAG({ dbPath: path.join(dir, `${++files}.db`) });
     let b = mk(dag);
     feed(dag, b, byRound, 1, 20);
     const before = b.detAppliedAnchors();
@@ -248,7 +253,7 @@ describe("votes before the binding wave", () => {
     const C0 = ["tip://node/a", "tip://node/b", "tip://node/c", "tip://node/d"];
     const C1 = ["tip://node/a", "tip://node/b", "tip://node/c", "tip://node/e"];
     const committeeAt = (r) => (r >= 6 ? C1 : C0);
-    const dag = initDAG({ dbPath: ":memory:" });
+    const dag = initDAG({ dbPath: path.join(dir, `${++files}.db`) });
     const b = mk(dag, (r) => committeeAt(r == null ? 99 : r));
     const byRound = [[]];
     for (let r = 1; r <= 12; r++) {
@@ -285,17 +290,18 @@ describe("restart on a store without det_last_anchor_ts", () => {
     // Wave 6's anchor (round 13, leader NODES[6 % 4] = c) carries a time older than wave 5's.
     const byRound = fullDag(24, { ts: (r, a) => (r === 13 && a === NODES[2] ? T + 1 : T + r * 1000) });
     const straight = (() => {
-      const dag = initDAG({ dbPath: ":memory:" });
+      const dag = initDAG({ dbPath: path.join(dir, `${++files}.db`) });
       const b = mk(dag);
       feed(dag, b, byRound);
       return b.detAppliedAnchors();
     })();
     const restarted = (() => {
-      const dag = initDAG({ dbPath: ":memory:" });
+      const dag = initDAG({ dbPath: path.join(dir, `${++files}.db`) });
       let b = mk(dag);
       feed(dag, b, byRound, 1, 12);                  // wave 5 applied (vote round 12)
       expect(b.detAppliedAnchors().pop().wave).toBe(5);
       dag.setConsensusMeta("det_last_anchor_ts", null);   // a store from before the key existed
+      dag.setConsensusMeta("det_cursor", "");
       b = mk(dag);
       feed(dag, b, byRound, 13, 24);
       return b.detAppliedAnchors();
@@ -305,5 +311,154 @@ describe("restart on a store without det_last_anchor_ts", () => {
     expect(w6.time).toBe(w5.time + 1);              // lifted
     expect(restarted.find(a => a.wave === 6).time).toBe(w6.time);
     for (const a of restarted) expect(straight.find(s => s.wave === a.wave)).toEqual(a);
+  });
+});
+
+describe("the cursor of the last applied anchor", () => {
+  const KEYS = ["det_cursor", "det_last_applied_wave", "det_last_applied_anchor", "det_last_anchor_ts"];
+  /** Rounds 1 to 12, a restart, then 13 to 24. `between` changes the store before the restart. */
+  function run({ refuse = [], between = () => { }, more = 0 } = {}) {
+    jest.useFakeTimers();
+    process.env[ENV] = "5";
+    process.env[BIND] = "41";
+    const byRound = fullDag(24, { ts: (r, a) => (r === 13 && a === NODES[2] ? T + 1 : T + r * 1000) });
+    const dag = initDAG({ dbPath: path.join(dir, `${++files}.db`) });
+    let b = mk(dag);
+    feed(dag, b, byRound, 1, 11);
+    const write = dag.setConsensusMeta;
+    dag.setConsensusMeta = (k, ...rest) => { if (refuse.includes(k)) throw new Error("refused"); return write(k, ...rest); };
+    feed(dag, b, byRound, 12, 12);                   // wave 5's anchor
+    dag.setConsensusMeta = write;
+    if (more) { feed(dag, b, byRound, 13, 12 + more); b.onRoundComplete(byRound[12 + more], 12 + more); }
+    between(dag);
+    const before = b.detAppliedAnchors();
+    b = mk(dag);
+    feed(dag, b, byRound, 13 + more, 24);
+    return { all: [...before, ...b.detAppliedAnchors()], after: b.detAppliedAnchors().map((a) => a.wave), lifts: b.stats().metrics.det_index_floor_lifts };
+  }
+  const right = () => run();
+
+  test("every anchor is applied once over a restart", () => {
+    const waves = right().all.map((a) => a.wave);
+    expect(waves).toEqual([...new Set(waves)]);
+    expect(waves).toContain(5);
+  });
+
+  test.each(KEYS.slice(1).map((k) => [k]))("%s refused: the restart still resumes after the right anchor, at its time", (key) => {
+    expect(run({ refuse: [key] })).toEqual(right());
+  });
+
+  test("the one value refused: it is written again at the next round", () => {
+    expect(run({ refuse: KEYS, more: 1 })).toEqual(right());
+  });
+
+  test("a store of a release with the separate keys only", () => {
+    expect(run({ between: (dag) => dag.setConsensusMeta("det_cursor", "") })).toEqual(right());
+  });
+
+  test("such a release ran after this one: its later anchor is the last one", () => {
+    const stale = JSON.stringify({ wave: 4, anchor: "x", ts: 1 });
+    expect(run({ between: (dag) => dag.setConsensusMeta("det_cursor", stale) })).toEqual(right());
+  });
+
+  test("such a release went back to a snapshot below this one's last anchor: the state is there, and so it resumes there", () => {
+    const got = run({ between: (dag) => {
+      const at = dag.getCertificatesByRound(7)[0];
+      for (const [k, v] of [["wave", 3], ["anchor", at.hash]]) dag.setConsensusMeta(`det_last_applied_${k}`, v);
+      dag.setConsensusMeta("det_last_anchor_ts", at.timestamp);
+    } });
+    expect(got.after).toEqual([4, 5, 6, 7, 8, 9, 10, 11]);
+  });
+
+  test("such a release went back to exactly the anchor before this one's last", () => {
+    const got = run({ between: (dag) => {
+      for (const [k, v] of [["wave", 4], ["anchor", dag.getCertificatesByRound(9)[0].hash]]) dag.setConsensusMeta(`det_last_applied_${k}`, v);
+    } });
+    expect(got.after).toEqual([5, 6, 7, 8, 9, 10, 11]);
+  });
+
+  test("a snapshot from before the activation, installed after the rule applied anchors here: they are applied again", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "5"; process.env[BIND] = "41";
+    const byRound = fullDag(24);
+    const dag = initDAG({ dbPath: path.join(dir, `${++files}.db`) });
+    let b = mk(dag);
+    feed(dag, b, byRound, 1, 12);
+    expect(b.detAppliedAnchors().at(-1).wave).toBeGreaterThan(2);
+    b.alignToSnapshot(4, 2, T + 3 * 1000);
+    b = mk(dag);
+    feed(dag, b, byRound, 13, 24);
+    expect(b.detAppliedAnchors()[0].wave).toBe(2);
+  });
+
+  test.each([
+    ["det_cursor", false], ["det_last_applied_wave", true], ["det_last_applied_anchor", true],
+  ])("the same, the write of %s refused once: stored or not is told, and what is stored is right", (key, stored) => {
+    jest.useFakeTimers();
+    process.env[ENV] = "5"; process.env[BIND] = "41";
+    const byRound = fullDag(24);
+    const dag = initDAG({ dbPath: path.join(dir, `${++files}.db`) });
+    let b = mk(dag);
+    feed(dag, b, byRound, 1, 12);
+    const write = dag.setConsensusMeta;
+    let refused = false;
+    dag.setConsensusMeta = (k, v) => { if (k === key && !refused) { refused = true; throw new Error("refused"); } return write(k, v); };
+    expect(b.alignToSnapshot(4, 2, T + 3 * 1000)).toBe(stored);
+    dag.setConsensusMeta = write;
+    if (!stored) expect(b.alignToSnapshot(4, 2, T + 3 * 1000)).toBe(true);   // the install is tried again
+    b = mk(dag);
+    feed(dag, b, byRound, 13, 24);
+    expect(b.detAppliedAnchors()[0].wave).toBe(2);
+  });
+
+  test.each([["det_prev_anchor", 4], ["det_cursor", 20], ["det_prev_anchor_round", 20], ["last_consensus_index", 20]])("a snapshot install whose write of %s is refused is told so (round %i)", (key, boundary) => {
+    process.env[ENV] = "5"; process.env[BIND] = "41";
+    const byRound = fullDag(24);
+    const dag = initDAG({ dbPath: path.join(dir, `${++files}.db`) });
+    for (let r = 1; r <= 24; r++) for (const c of byRound[r]) dag.saveCertificate(c);
+    const b = mk(dag);
+    const write = dag.setConsensusMeta;
+    dag.setConsensusMeta = (k, v) => { if (k === key) throw new Error("refused"); return write(k, v); };
+    expect(b.alignToSnapshot(boundary, 9, T + 19 * 1000)).toBe(false);
+    dag.setConsensusMeta = write;
+    expect(b.alignToSnapshot(boundary, 9, T + 19 * 1000)).toBe(true);
+  });
+
+  test("refused at a snapshot install: what follows is applied from the snapshot's anchor on", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "5"; process.env[BIND] = "41";
+    const byRound = fullDag(30);
+    const dag = initDAG({ dbPath: path.join(dir, `${++files}.db`) });
+    const b = mk(dag);
+    feed(dag, b, byRound, 1, 10);
+    for (let r = 11; r <= 30; r++) for (const c of byRound[r]) dag.saveCertificate(c);
+    const write = dag.setConsensusMeta;
+    dag.setConsensusMeta = () => { throw new Error("refused"); };
+    b.alignToSnapshot(20, 9, T + 19 * 1000);
+    b.resetBftTimeFloor();
+    dag.setConsensusMeta = write;
+    const n = b.detAppliedAnchors().length;
+    b.driveCommit(30);
+    expect(b.detAppliedAnchors().slice(n).map((a) => [a.wave, a.index])[0]).toEqual([10, 10]);
+  });
+
+  test("an anchor that fails after one whose cursor was refused: that cursor is still written", () => {
+    jest.useFakeTimers();
+    process.env[ENV] = "5"; process.env[BIND] = "41";
+    const byRound = fullDag(16);
+    for (const c of byRound[12]) c.batch.txs = [{ tx_id: shake256(c.hash), tx_type: "TEST", timestamp: T, data: {} }];
+    const dag = initDAG({ dbPath: path.join(dir, `${++files}.db`) });
+    let fail = false;
+    const b = createBullshark({ dag, getNodeIds: () => NODES, onOrderedTxs: (txs) => { if (fail) throw new Error("not applied"); return { committed: txs.length, dropped: 0 }; } });
+    feed(dag, b, byRound, 1, 10);
+    for (let r = 11; r <= 15; r++) for (const c of byRound[r]) dag.saveCertificate(c);
+    const write = dag.setConsensusMeta;
+    dag.setConsensusMeta = (k, ...rest) => { if (/^det_/.test(k)) { fail = true; throw new Error("refused"); } return write(k, ...rest); };
+    b.driveCommit(14);                               // wave 5 applied, its cursor refused, wave 6 fails
+    dag.setConsensusMeta = write;
+    const last = b.detAppliedAnchors().at(-1).wave;
+    expect(b.stats().metrics.det_apply_failures).toBe(1);
+    b.onRoundComplete(byRound[15], 15);
+    expect(JSON.parse(dag.getConsensusMeta("det_cursor")).wave).toBe(last);
   });
 });

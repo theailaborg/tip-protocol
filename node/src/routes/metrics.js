@@ -21,26 +21,17 @@
 "use strict";
 
 const express = require("express");
-const crypto = require("crypto");
+const { bearerOk, isOperator } = require("../middleware/operator-view");
 const { createMetricsService } = require("../services/metrics-service");
-
-// Constant-time bearer check; length mismatch short-circuits via hashing both
-// sides so the comparison never leaks token length.
-function _bearerOk(header, token) {
-  const presented = typeof header === "string" && header.startsWith("Bearer ") ? header.slice(7) : "";
-  const a = crypto.createHash("sha256").update(presented).digest();
-  const b = crypto.createHash("sha256").update(token).digest();
-  return crypto.timingSafeEqual(a, b);
-}
 
 function createRouter({ dag, config, consensus, network, lookupMeter = null }) {
   const router = express.Router();
   const metricsService = createMetricsService({ dag, config, consensus, network, lookupMeter });
 
   router.get("/metrics", (req, res) => {
-    // TIP_METRICS_TOKEN set -> scrape-only endpoint on the public API port.
-    // Unset -> open (dev / private-network deployments).
-    if (config.metricsToken && !_bearerOk(req.headers.authorization, config.metricsToken)) {
+    // Scrape-only endpoint on the public API port, for the operator. Without a
+    // token it is open in development and closed in production.
+    if (!isOperator(req, config)) {
       return res.status(401).type("text/plain").send("unauthorized");
     }
     res.type("text/plain; version=0.0.4").send(metricsService.buildBody());
@@ -54,7 +45,7 @@ function createRouter({ dag, config, consensus, network, lookupMeter = null }) {
     if (!config.metricsToken) {
       return res.status(403).json({ error: "Lookup counts need TIP_METRICS_TOKEN on this node", code: "not_configured" });
     }
-    if (!_bearerOk(req.headers.authorization, config.metricsToken)) {
+    if (!bearerOk(req.headers.authorization, config.metricsToken)) {
       return res.status(401).json({ error: "unauthorized", code: "unauthorized" });
     }
     if (!lookupMeter) return res.status(404).json({ error: "Lookup meter is off", code: "meter_off" });

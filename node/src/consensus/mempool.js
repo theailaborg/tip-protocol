@@ -25,6 +25,7 @@ const { CONSENSUS } = require("../../../shared/protocol-constants");
 const { TX_REJECTION_REASON, TX_TYPES } = require("../../../shared/constants");
 const { createRejectionSink } = require("./tx-rejection-sink");
 const { recordShapeProblem } = require("../lib/record-shape");
+const { BATCH_BYTES_MAX } = require("./certificate");
 const { getLogger } = require("../logger");
 
 const log = getLogger("tip.mempool");
@@ -64,6 +65,23 @@ function createMempool(dag, options = {}) {
   // after maxTxAgeSec, once every live copy has aged out of peers' mempools.
   /** @type {Map<string, number>} */
   const _tombstones = new Map();
+
+  // Refusals of records accepted since that the database could not take away yet: id to the time of the refusal.
+  /** @type {Map<string, number>} */
+  const _oldRefusals = new Map();
+
+  function _clearRefusal(txId, at = null) {
+    if (!dag || typeof dag.deleteTxRejection !== "function") return;
+    let row = null;
+    try {
+      row = dag.getTxRejection(txId);
+      if (row && (at === null || row.rejected_at_ms === at)) dag.deleteTxRejection(txId);
+      _oldRefusals.delete(txId);
+    } catch (err) {
+      if (row) _oldRefusals.set(txId, row.rejected_at_ms);
+      log.warn(`Rejection cleanup failed for ${txId}, tried again with the next batch: ${err.message}`);
+    }
+  }
 
   /** @type {Function|null} Callback when a tx is added (used by Narwhal to wake from idle) */
   let _onTxAdded = null;
@@ -142,15 +160,18 @@ function createMempool(dag, options = {}) {
       return { added: false, reason: "tx_too_large" };
     }
 
-    _pending.set(tx.tx_id, { tx, receivedAt: nowMs() });
-    _counters.received_total++;
-
-    // Persist to disk
+    // On disk first: a record the database does not take now is not accepted, and the client sends it again.
     if (dag && typeof dag.saveMempoolTx === "function") {
       try { dag.saveMempoolTx(tx); } catch (err) {
-        log.warn(`Mempool persist failed for ${tx.tx_id}: ${err.message}`);
+        _counters.rejected_total++;
+        log.warn(`Mempool persist failed for ${tx.tx_id}, not accepted: ${err.message}`);
+        return { added: false, reason: "persistence_backpressure" };
       }
     }
+    _pending.set(tx.tx_id, { tx, receivedAt: nowMs() });
+    _counters.received_total++;
+    // Accepted now: an earlier refusal says nothing about it any more.
+    _clearRefusal(tx.tx_id);
 
     // Notify listener (Narwhal wakes from idle)
     if (_onTxAdded) _onTxAdded(tx);
@@ -184,16 +205,21 @@ function createMempool(dag, options = {}) {
    * @param {number} limit  Max txs to drain
    * @param {(txs: Array<Object>) => void} [store]  Called with the drained txs
    *   while they are still on disk: a caller that stores them again does it
-   *   here, so a process that dies in between leaves them in one place at least
+   *   here, so a process that dies in between leaves them in one place at least.
+   *   If it throws, they stay in the mempool, in their order. If it returns false
+   *   they stay on disk only, until the caller stored them and calls forget().
+   * @param {(tx: Object) => string|null} [problemOf]  A tx it names a problem
+   *   for could not be in a batch that peers accept: it is taken out for good
    * @returns {Array<Object>}  The drained txs
    */
   // 85% of the cert cap: headroom for 2f+1 acks + parent refs + framing
   // (~3.4KB/ack covers committees to ~60). A full-count batch of large
   // post-quantum-signed txs can otherwise exceed CERTIFICATE_MAX_BYTES and
   // peers reject the cert, stalling consensus (live halt, 2026-07-04).
-  const _batchByteBudget = () => Math.floor(CONSENSUS.CERTIFICATE_MAX_BYTES * 0.85);
+  const _batchByteBudget = () => Math.min(Math.floor(CONSENSUS.CERTIFICATE_MAX_BYTES * 0.85), BATCH_BYTES_MAX - 100_000);
 
-  function drain(limit = CONSENSUS.MAX_TXS_PER_CERTIFICATE, store = null) {
+  function drain(limit = CONSENSUS.MAX_TXS_PER_CERTIFICATE, store = null, problemOf = recordShapeProblem) {
+    for (const [id, at] of [..._oldRefusals]) _clearRefusal(id, at);
     _evictStale();
 
     const byteBudget = _batchByteBudget();
@@ -216,21 +242,21 @@ function createMempool(dag, options = {}) {
     const inOrder = all.filter(([, e]) => !e.last).concat(all.filter(([, e]) => e.last));
     for (const [txId, entry] of inOrder) {
       if (drained.length >= limit) break;
-      let problem = recordShapeProblem(entry.tx);
+      let problem = problemOf(entry.tx);
       const sz = problem ? 0 : _txBytes(entry.tx);
       problem = problem || _sizeProblem(entry.tx, sz);
       if (problem) { _setAside(txId, entry.tx, problem); continue; }
       if (!_take(txId, entry, sz)) break;
     }
 
+    const stored = !(store && drained.length > 0) || store(drained) !== false;
+
     // Remove from memory
     for (const id of drainedIds) _pending.delete(id);
     _counters.drained_total += drained.length;
 
-    if (store && drained.length > 0) store(drained);
-
     // Remove from disk
-    if (drainedIds.length > 0 && dag && typeof dag.deleteMempoolTxs === "function") {
+    if (stored && drainedIds.length > 0 && dag && typeof dag.deleteMempoolTxs === "function") {
       try { dag.deleteMempoolTxs(drainedIds); } catch (err) {
         log.warn(`Mempool disk cleanup failed: ${err.message}`);
       }
@@ -247,12 +273,14 @@ function createMempool(dag, options = {}) {
    * Remove specific tx_ids from the mempool (memory + disk).
    * Used when txs are committed via a certificate from another node.
    * @param {Array<string>} txIds
+   * @param {(id: string, held: Object) => boolean} [goes]  A waiting tx it says no to stays
    * @returns {number}  Count of removed txs
    */
-  function remove(txIds) {
+  function remove(txIds, goes = null) {
     let removed = 0;
     const toDelete = [];
     for (const id of txIds) {
+      if (goes && _pending.has(id) && !goes(id, _pending.get(id).tx)) continue;
       if (_pending.delete(id)) {
         removed++;
         toDelete.push(id);
@@ -264,6 +292,31 @@ function createMempool(dag, options = {}) {
       }
     }
     return removed;
+  }
+
+  /**
+   * Like remove(), but they stay on disk until forget(): a restart has them waiting again.
+   * @returns {Array<Object>}  The txs taken out
+   */
+  function takeOut(txIds, goes = null) {
+    const out = [];
+    for (const id of txIds) {
+      const held = _pending.get(id);
+      if (!held || (goes && !goes(id, held.tx))) continue;
+      _pending.delete(id);
+      out.push(held.tx);
+    }
+    return out;
+  }
+
+  /** Take txs off the disk, except those that wait here (again). */
+  function forget(txIds) {
+    const ids = txIds.filter((id) => !_pending.has(id));
+    if (ids.length > 0 && dag && typeof dag.deleteMempoolTxs === "function") {
+      try { dag.deleteMempoolTxs(ids); } catch (err) {
+        log.warn(`Mempool disk remove failed: ${err.message}`);
+      }
+    }
   }
 
   /**
@@ -342,6 +395,10 @@ function createMempool(dag, options = {}) {
     _expiryPausedAt = 0;
   }
 
+  // Ids of records another part still answers for: one that expires leaves memory, but not the disk.
+  let _answeredFor = () => null;
+  function keepStored(fn) { _answeredFor = fn; }
+
   function _evictStale() {
     if (_expiryPausedAt) return;
     const cutoff = nowMs() - (maxTxAgeSec * 1000);
@@ -368,7 +425,8 @@ function createMempool(dag, options = {}) {
         _persistRejection(e.tx, TX_REJECTION_REASON.MEMPOOL_TTL_EXPIRED, detail);
       }
 
-      const evictedIds = evicted.map(e => e.txId);
+      const kept = _answeredFor();
+      const evictedIds = evicted.map(e => e.txId).filter((id) => !(kept && kept.has(id)));
       if (dag && typeof dag.deleteMempoolTxs === "function") {
         try { dag.deleteMempoolTxs(evictedIds); } catch (err) {
           log.warn(`Mempool disk eviction failed: ${err.message}`);
@@ -425,9 +483,12 @@ function createMempool(dag, options = {}) {
    *
    * @param {Object} tx           A validated transaction (must have tx_id)
    * @param {number} receivedAt   Original submit timestamp (epoch ms)
+   * @param {Object} [opts]
+   * @param {boolean} [opts.accepted]  It waited here before and left in a batch: it goes back even
+   *   when the mempool is full. No more come back than were under way, and add() takes no new ones meanwhile.
    * @returns {{ added: boolean, reason?: string }}
    */
-  function addFront(tx, receivedAt) {
+  function addFront(tx, receivedAt, { accepted = false } = {}) {
     if (!tx || !tx.tx_id) {
       _counters.rejected_total++;
       return { added: false, reason: "tx missing tx_id" };
@@ -441,7 +502,7 @@ function createMempool(dag, options = {}) {
       // Not an error; just leave the existing entry in place.
       return { added: false, reason: "duplicate" };
     }
-    if (_pending.size >= maxSize) {
+    if (_pending.size >= maxSize && !accepted) {
       _counters.rejected_total++;
       _persistRejection(tx, TX_REJECTION_REASON.MEMPOOL_FULL, `cap=${maxSize} (front-load)`);
       log.warn(`Mempool full (${maxSize}), rejecting front-load tx ${tx.tx_id}`);
@@ -517,7 +578,7 @@ function createMempool(dag, options = {}) {
     return null;
   }
 
-  return { add, addFront, addLast, drain, remove, has, getAll, size, clear, stats, onTxAdded, peekRotationTx, tombstone, isTombstoned, pauseExpiry, resumeExpiry };
+  return { add, addFront, addLast, drain, remove, takeOut, forget, has, getAll, size, clear, stats, onTxAdded, keepStored, peekRotationTx, tombstone, isTombstoned, pauseExpiry, resumeExpiry };
 }
 
 module.exports = { createMempool };

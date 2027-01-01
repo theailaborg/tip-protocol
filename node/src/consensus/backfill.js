@@ -18,7 +18,7 @@
 
 "use strict";
 
-const { BACKFILL_AFTER_MS, BACKFILL_INTERVAL_MS } = require("../../../shared/constants");
+const { BACKFILL_AFTER_MS, BACKFILL_INTERVAL_MS, BACKFILL_SLOW_MS } = require("../../../shared/constants");
 
 /**
  * @param {Object}   deps
@@ -28,10 +28,11 @@ const { BACKFILL_AFTER_MS, BACKFILL_INTERVAL_MS } = require("../../../shared/con
  * @param {Function} deps.peers        () => libp2p peer ids of connected, authorized peers
  * @param {Object}   deps.log
  */
-function createBackfill({ narwhal, bullshark, syncFromPeer, peers, log, afterMs = BACKFILL_AFTER_MS, intervalMs = BACKFILL_INTERVAL_MS }) {
+function createBackfill({ narwhal, bullshark, syncFromPeer, peers, log, afterMs = BACKFILL_AFTER_MS, intervalMs = BACKFILL_INTERVAL_MS, slowMs = BACKFILL_SLOW_MS }) {
   const _metrics = { backfill_runs: 0, backfill_imported: 0, backfill_failures: 0, backfill_resolved: 0 };
   let _timer = null;
-  let _busy = false;
+  let _pull = null;                                 // the pull that keeps the next one waiting
+  const _asked = new Set();                         // peers with a pull still open: one each
   let _rr = 0;
 
   /** The lowest round of a gap that has waited long enough, or null. */
@@ -53,7 +54,7 @@ function createBackfill({ narwhal, bullshark, syncFromPeer, peers, log, afterMs 
 
   /** One pass. Returns { pulled, fromRound, peer } or null when nothing to do. */
   async function tick() {
-    if (_busy) return null;
+    if (_pull) return null;
     const ready = !narwhal || typeof narwhal.joinState !== "function" || narwhal.joinState() === "ready";
     if (!ready) return null;
     // Something may already have landed through gossip or sync.
@@ -61,11 +62,16 @@ function createBackfill({ narwhal, bullshark, syncFromPeer, peers, log, afterMs 
     if (early > 0) _metrics.backfill_resolved += early;
     const gap = _gapRound();
     if (gap == null) return null;
-    const list = (typeof peers === "function" ? peers() : []) || [];
+    const list = ((typeof peers === "function" ? peers() : []) || []).filter((p) => !_asked.has(p));
     if (list.length === 0) return null;
     const peer = list[_rr++ % list.length];
     const fromRound = Math.max(1, gap - 1);
-    _busy = true;
+    // A peer that answers a few bytes at a time never stalls, so its pull can
+    // stay open without end. It goes on, but after slowMs another peer is asked.
+    const mine = _pull = {};
+    _asked.add(peer);
+    const slow = setTimeout(() => { if (_pull === mine) _pull = null; }, slowMs);
+    if (typeof slow.unref === "function") slow.unref();
     _metrics.backfill_runs++;
     try {
       const r = await syncFromPeer(peer, { fromRound });
@@ -80,7 +86,9 @@ function createBackfill({ narwhal, bullshark, syncFromPeer, peers, log, afterMs 
       log.warn(`Back-fill from ${String(peer).slice(0, 12)} at round ${fromRound} failed: ${err.message}`);
       return null;
     } finally {
-      _busy = false;
+      clearTimeout(slow);
+      _asked.delete(peer);
+      if (_pull === mine) _pull = null;
     }
   }
 

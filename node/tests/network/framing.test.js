@@ -134,3 +134,9 @@ describe("readAllFrames(stream)", () => {
     await expect(readAllFrames(fakeStream)).rejects.toThrow(/truncated frame/);
   });
 });
+
+test("a limit on the number of frames", () => {
+  const three = Buffer.concat([frame(Buffer.alloc(0)), frame(Buffer.from("a")), frame(Buffer.alloc(0))]);
+  expect(parseLengthPrefixedFrames(three, 3)).toHaveLength(3);
+  expect(() => parseLengthPrefixedFrames(three, 2)).toThrow(/more than 2 frames/);
+});

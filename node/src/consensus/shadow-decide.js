@@ -71,11 +71,14 @@ function createShadowDecider({
   // for ever. { voidRotations: [txId] }: it does once those records are refused.
   extendWindow = null,
   onError = null,
+  // (hash, round) for each parent a wait is for; round is the one it can be at.
+  onMissing = null,
 }) {
   // wave -> { anchor: hash | null, leader, direct: boolean }
   const _decisions = new Map();
   let _lastCommittedWave = Number.isSafeInteger(lastCommittedWave) ? lastCommittedWave : -1;
   let _floorWave = floorWave;    // oldest wave this instance evaluates
+  const _missing = (hash, child) => { if (onMissing) onMissing(hash, child.round - 1); };
   const _maxWalk = maxWalkWaves == null ? SHADOW_MAX_WALK_WAVES : maxWalkWaves;
   const _metrics = {
     shadow_direct_commits: 0,
@@ -112,7 +115,7 @@ function createShadowDecider({
     const backers = new Set();
     for (const h of anchor.parent_hashes || []) {
       const p = getCertificate(h);
-      if (!p) return "wait";
+      if (!p) { _missing(h, anchor); return "wait"; }
       if (p.round === anchor.round - 1 && prevCommittee.has(p.author_node_id)) backers.add(p.author_node_id);
     }
     return backers.size >= thresholds(prevCommittee.size).Q ? "valid" : "invalid";
@@ -148,7 +151,7 @@ function createShadowDecider({
         if (h === target.hash) return true;
         if (seen.has(h)) continue;
         const p = getCertificate(h);
-        if (!p) { missing = true; continue; }
+        if (!p) { missing = true; _missing(h, c); continue; }
         if (p.round > target.round) stack.push(p);
       }
     }
@@ -175,7 +178,7 @@ function createShadowDecider({
       for (const h of c.parent_hashes || []) {
         if (seen.has(h)) continue;
         const p = getCertificate(h);
-        if (!p) { missing = true; continue; }
+        if (!p) { missing = true; _missing(h, c); continue; }
         if (p.round >= r) stack.push(p);
       }
     }

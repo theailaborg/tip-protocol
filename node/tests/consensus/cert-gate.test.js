@@ -130,7 +130,7 @@ describe("cert gate", () => {
     const cert = makeCert(8);
     g.noteVerifiedBatch(cert.batch);
     expect((await g.verify(cert)).valid).toBe(true);
-    expect(calls).toEqual([{ quorum: 4, opts: { batchVerified: true, parentsBound: false }, keys: 4 }]);
+    expect(calls).toEqual([{ quorum: 4, opts: { batchVerified: true, parentsBound: false, recordsBound: false }, keys: 4 }]);
   });
 });
 

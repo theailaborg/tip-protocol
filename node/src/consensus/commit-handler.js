@@ -23,6 +23,7 @@ const { nowMs } = require("../../../shared/time");
 const { TX_TYPES, CONTENT_STATUS, VERDICT, TX_REJECTION_REASON, DOMAIN_HEALTHY_EXPIRY_MS, PRESCAN_REVIEW_STATES, REGISTER_CREDIT, ORG_MEMBER_STATUS, KEY_RETIREMENT_GRACE_MS, KEY_RETIREMENT_ACTIVATION_MS, SCORE_CAUSE_CHECK_ACTIVATION_MS, PRESCAN_REVIEW_CAP, ORG_ID_BASIS } = require("../../../shared/constants");
 const { regCreditSums, regCreditRemaining } = require("../reg-credit");
 const { inAnchorDedupActive } = require("./sealed-requeue-gate");
+const { activeAtRound, recordsBoundAtRound } = require("./deterministic-commit");
 const { createScoreCauseCheck } = require("./score-cause-check");
 const { validateTransaction } = require("../validators/tx-validator");
 const rules = require("../validators/business-rules");
@@ -69,7 +70,7 @@ const { SCHEMA_FOR_TX_TYPE } = require("../schemas/_schema-map");
 // the registry can wire in here cleanly.
 void registerDomainSchema; void prescanReviewAcceptCorrectionSchema; void prescanReviewDisputeSchema;
 const { applyScoreEffect, scoreTargetTipId, initialState } = require("../score-effects");
-const { verifyBodySignature, mldsaVerify, canonicalTx, canonicalJson, shake256, computeTxId, signTransaction } = require("../../../shared/crypto");
+const { verifyBodySignature, mldsaVerify, canonicalTx, canonicalJson, shake256, computeTxId, verifyTxId, signTransaction } = require("../../../shared/crypto");
 const { createRejectionSink } = require("./tx-rejection-sink");
 const { getLogger } = require("../logger");
 
@@ -236,7 +237,7 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
   // O(1) counter for /metrics (was a per-scrape 10k-row scan); benign re-broadcast
   // duplicates excluded to match the metric's intent.
   const _metrics = {
-    committee_rotation_failures: 0, in_anchor_duplicates_skipped: 0,
+    committee_rotation_failures: 0, in_anchor_duplicates_skipped: 0, copies_passed_over: 0,
     score_cause_mismatches: 0, score_cause_rejected: 0, score_cause_check_errors: 0, score_cause_waiting: 0,
   };
   const _scoreCause = createScoreCauseCheck({ dag });
@@ -276,6 +277,8 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
    *                                     through unused — Commit 3 will use it as the trigger
    *                                     clock for post-round verdict logic and clean-record
    *                                     bonus eligibility, replacing scheduler-driven nowMs().
+   * @param {number}  [opts.recordsTime] Newest certificate time among the certificates that carry
+   *                                     these records (deterministic rule only)
    * @returns {{ committed: number, dropped: number }}
    */
   function commitOrderedTxs(orderedTxs, round, opts = {}) {
@@ -302,10 +305,33 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
     // today (dupHeld requeue on every node) are already refused by the key-based
     // dedup below, so for them only node-local rejection rows change.
     const seenInAnchor = inAnchorDedupActive(certTimestamp) ? new Set() : null;
+    // From the records round a copy whose id or signature is wrong is not the record: it takes no
+    // place from the genuine one, in this anchor or later, and leaves no refusal under its id.
+    const recordsBound = recordsBoundAtRound(round);
+    const isGenuine = (tx) => {
+      try { return verifyTxId(tx) && _verifyTxSignature(tx); } catch { return false; }
+    };
+    // The same answer for a copy a score change names as its cause: only the record itself can be one.
+    const genuineAt = new Map();
+    const isGenuineAt = (i) => {
+      if (!genuineAt.has(i)) genuineAt.set(i, isGenuine(orderedTxs[i]));
+      return genuineAt.get(i);
+    };
+    const passOver = (tx, why) => {
+      dropped++;
+      _metrics.copies_passed_over++;
+      log.warn(`Round ${round}: passed over a copy of tx ${String(tx.tx_id).slice(0, 16)} (${tx.tx_type}): ${why}`);
+    };
+    // From the deterministic-commit activation a record's timestamp is judged by
+    // the anchor's time, or by the newest certificate that carries one of these
+    // records where that is later (an anchor's author may have a slow clock).
+    const judgeAt = activeAtRound(round) && certTimestamp > 0
+      ? Math.max(certTimestamp, Number.isSafeInteger(opts.recordsTime) ? opts.recordsTime : 0)
+      : undefined;
 
     // Score-change cause lookups for this batch: accepted siblings, and the
-    // first position of every tx so a cause ordered later can be resolved
-    // once phase 1 is done.
+    // positions of every tx so a cause ordered later can be resolved once
+    // phase 1 is done.
     const validatedIds = new Set();
     let orderIndex = null;
     const scoreCtx = {
@@ -318,9 +344,13 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
         if (validatedIds.has(id)) return { tx: validated.find(t => t.tx_id === id), state: "accepted" };
         if (!orderIndex) {
           orderIndex = new Map();
-          orderedTxs.forEach((t, i) => { if (t && t.tx_id && !orderIndex.has(t.tx_id)) orderIndex.set(t.tx_id, i); });
+          orderedTxs.forEach((t, i) => {
+            if (!t || !t.tx_id) return;
+            if (!orderIndex.has(t.tx_id)) orderIndex.set(t.tx_id, [i]);
+            else if (recordsBound) orderIndex.get(t.tx_id).push(i);
+          });
         }
-        const at = orderIndex.get(id);
+        const at = (orderIndex.get(id) || []).find((i) => !recordsBound || isGenuineAt(i));
         if (at !== undefined && at > scoreCtx.position) return { tx: orderedTxs[at], state: "later" };
         // Earlier in this batch but not accepted: refused, unless it was held
         // as an in-batch duplicate that may still commit later.
@@ -344,7 +374,7 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
           _metrics.in_anchor_duplicates_skipped++;
           continue;
         }
-        seenInAnchor.add(tx.tx_id);
+        if (!recordsBound) seenInAnchor.add(tx.tx_id);
       }
 
       // Skip if already in DAG
@@ -362,9 +392,10 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
 
       // Validate structure (schema/field checks). Ordering is the cert DAG's;
       // there is no prev chain to satisfy.
-      const validation = validateTransaction(tx, dag, { skipState: true });
+      const validation = validateTransaction(tx, dag, { skipState: true, now: judgeAt });
       if (!validation.valid) {
         const detail = validation.errors.join("; ");
+        if (recordsBound && !isGenuine(tx)) { passOver(tx, detail); continue; }
         log.warn(`Round ${round}: rejected tx ${tx.tx_id.slice(0, 16)} (${tx.tx_type}) , ${detail}`);
         _persistRejection(tx, TX_REJECTION_REASON.REVALIDATION_FAILED, detail, { round });
         _tombstone(tx.tx_id);
@@ -374,14 +405,17 @@ function createCommitHandler({ dag, scoring, mempool, verdictTrigger, cleanRecor
 
       // Consume-once skip: this node already verified these exact bytes at
       // its API (tx_id is content-addressed); gossip/trigger txs never match.
-      const _preVerified = typeof isLocallyVerified === "function" && isLocallyVerified(tx.tx_id);
+      const _preVerified = typeof isLocallyVerified === "function" && isLocallyVerified(tx.tx_id, tx, round);
       if (!_preVerified && !_verifyTxSignature(tx)) {
+        if (recordsBound) { passOver(tx, "signature failed"); continue; }
         log.warn(`Round ${round}: rejected tx ${tx.tx_id.slice(0, 16)} (${tx.tx_type}) — signature failed`);
         _persistRejection(tx, TX_REJECTION_REASON.REVALIDATION_FAILED, "signature failed", { round });
         _tombstone(tx.tx_id);
         dropped++;
         continue;
       }
+
+      if (recordsBound && seenInAnchor) seenInAnchor.add(tx.tx_id);
 
       // The key resolved at tx.timestamp may be retired by the time the round
       // certifies (rotation in flight, or a backdated tx signed with a stolen

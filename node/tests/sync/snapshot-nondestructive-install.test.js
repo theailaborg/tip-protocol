@@ -369,6 +369,60 @@ describe("non-destructive install: regression refusal", () => {
   });
 });
 
+describe("the last applied anchor and the install marker", () => {
+  const marker = (dag) => String(dag.getConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY) || "");
+  const quiet = { node: {}, openStream: async () => ({}) };
+  const install = (fx, dag, onSnapshotInstalled, extra = {}) => attemptInstall(fx.sourceDag, dag, { chunkSize: 16, ...extra, destOptions: { onSnapshotInstalled, ...extra.destOptions } });
+
+  test("the anchor is stored first, then the marker is cleared, then this node's own records are looked at", async () => {
+    const fx = buildCommittedDag({ committeeSize: 2, seedTxs: 3 });
+    const destDag = initDAG({ dbPath: ":memory:" });
+    const seen = [];
+    await install(fx, destDag, () => { seen.push(["anchor", marker(destDag)]); }, { destOptions: { narwhal: { markSnapshotInstalled: () => seen.push(["records", marker(destDag)]) } } });
+    expect(seen).toEqual([["anchor", "in_progress:2:final"], ["records", ""]]);
+  });
+
+  test("an anchor the store refused fails the install; only a whole install ends it, not the right root", async () => {
+    const fx = buildCommittedDag({ committeeSize: 2, seedTxs: 3 });
+    const destDag = initDAG({ dbPath: ":memory:" });
+    seedDestState(destDag);
+    await expect(install(fx, destDag, () => false)).rejects.toThrow(/could not be stored/);
+    expect(computeStateMerkleRoot(destDag)).toBe(fx.stateRoot);
+    expect(marker(destDag)).toBe("in_progress:2:final");
+    const again = createSnapshotHandler({ dag: destDag, network: quiet, isAuthorizedPeer: () => true });   // the next start
+    expect(await again.recoverInterruptedInstall()).toBe(true);
+    expect(await again.resolveStaleInstallMarker()).toBe("inconsistent");
+    // One that breaks off meanwhile does not make it resolvable again.
+    const seen = [], write = destDag.setConsensusMeta;
+    destDag.setConsensusMeta = (k, v, ...rest) => { if (k === SNAPSHOT_INSTALL_MARKER_KEY) seen.push(v); return write(k, v, ...rest); };
+    await expect(install(fx, destDag, () => true, { truncateAfterFraction: 0.6 })).rejects.toThrow();
+    destDag.setConsensusMeta = write;
+    expect(new Set(seen)).toEqual(new Set(["in_progress:2:final"]));   // a stop at any moment leaves it
+    expect(marker(destDag)).toBe("in_progress:2:final");
+    await install(fx, destDag, () => true);
+    expect(marker(destDag)).toBe("");
+  });
+
+  test("a failure while the anchor is stored fails the install too", async () => {
+    const fx = buildCommittedDag({ committeeSize: 2, seedTxs: 3 });
+    const destDag = initDAG({ dbPath: ":memory:" });
+    await expect(install(fx, destDag, () => { throw new Error("read failed"); })).rejects.toThrow(/could not be stored/);
+    expect(marker(destDag)).toBe("in_progress:2:final");
+  });
+
+  test("an attempt that ends before its first row leaves the marker of an earlier one", async () => {
+    const fx = buildCommittedDag({ committeeSize: 2, seedTxs: 3 });
+    const destDag = initDAG({ dbPath: ":memory:" });
+    seedDestState(destDag);
+    destDag.beginBulkInstall = () => { throw new Error("stopped"); };
+    for (const before of ["in_progress:1", "in_progress:1:final", ""]) {
+      destDag.setConsensusMeta(SNAPSHOT_INSTALL_MARKER_KEY, before);
+      await expect(install(fx, destDag, () => true)).rejects.toThrow(/stopped/);
+      expect(marker(destDag)).toBe(before);
+    }
+  });
+});
+
 describe("non-destructive install: stale marker resolution", () => {
   // A kept-state node that catches back up via the cert tail has no install
   // to clear its marker; resolveStaleInstallMarker must release it iff the

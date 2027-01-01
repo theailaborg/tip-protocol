@@ -16,7 +16,10 @@ const { nowMs } = require("../../../shared/time");
 
 const { shake256, mldsaSign, mldsaVerify, computeTxId } = require("../../../shared/crypto");
 const { getLogger } = require("../logger");
-const { bindingActiveAtRound } = require("./deterministic-commit");
+const { hexToBytes, countFields } = require("../network/proto");
+const { valueProblem } = require("../lib/record-shape");
+const { isPlain } = require("../lib/db-text");
+const { bindingActiveAtRound, recordsBoundAtRound } = require("./deterministic-commit");
 
 const log = getLogger("tip.certificate");
 
@@ -43,6 +46,25 @@ function _txIdsOf(txs) {
   return (txs || []).filter(t => t && t.tx_id).map(t => t.tx_id).sort().join(",");
 }
 
+/** JSON with sorted keys, every key included. */
+function _stable(v) {
+  if (Array.isArray(v)) return `[${v.map(_stable).join(",")}]`;
+  if (v && typeof v === "object") return `{${Object.keys(v).sort().map(k => `${JSON.stringify(k)}:${_stable(v[k])}`).join(",")}}`;
+  return JSON.stringify(v);
+}
+
+/**
+ * Digest of a batch's records as they travel (certificate-codec.js), every
+ * field and their order: the author and every receiver get the same one, and
+ * two batches with one hash carry the same records.
+ */
+function recordsDigest(txs) {
+  return shake256(`records:${(txs || []).map(t => shake256(_stable([
+    t.tx_id || "", t.tx_type || "", Number(t.timestamp) || 0, t.prev || [],
+    JSON.parse(JSON.stringify(t.data || {})), hexToBytes(t.signature).toString("hex"),
+  ]))).join(",")}`);
+}
+
 /** Digest of a parent set: order-free, duplicates kept (they are refused elsewhere). */
 function parentsDigest(parentHashes) {
   return shake256(`parents:${[...(parentHashes || [])].sort().join(",")}`);
@@ -51,10 +73,12 @@ function parentsDigest(parentHashes) {
 /**
  * The batch hash. Unbound (before R*): `batch:${round}:${author}:${txIds}`.
  * Bound (from R*): `batchp:${round}:${author}:${txIds}:${parentsDigest}:${createdAt}`;
- * the distinct prefix keeps the two inputs apart.
+ * the distinct prefix keeps the two inputs apart. From the records round (R* too
+ * unless set later) `batchr:`, with the records' digest in place of their ids.
  */
-function batchHashOf(round, authorNodeId, txs, parentHashes, bound = parentsBoundAt(round), createdAt) {
+function batchHashOf(round, authorNodeId, txs, parentHashes, bound = parentsBoundAt(round), createdAt, records = recordsBoundAtRound(round)) {
   if (!bound) return shake256(`batch:${round}:${authorNodeId}:${_txIdsOf(txs)}`);
+  if (records) return shake256(`batchr:${round}:${authorNodeId}:${recordsDigest(txs)}:${parentsDigest(parentHashes)}:${createdAt}`);
   return shake256(`batchp:${round}:${authorNodeId}:${_txIdsOf(txs)}:${parentsDigest(parentHashes)}:${createdAt}`);
 }
 
@@ -116,18 +140,66 @@ function createBatch(round, authorNodeId, txs, privateKey, parentHashes, created
  * @returns {{ valid: boolean, error?: string }}
  */
 function verifyBatch(batch, publicKey, opts = {}) {
+  const signed = () => mldsaVerify(batch.hash, batch.signature, publicKey);
+  const unsigned = { valid: false, error: "Batch signature invalid" };
+  // The digest of whole records costs more than the signature: only the
+  // author's own batch gets that far.
+  const whole = opts.records !== undefined ? opts.records === true : !!batch && recordsBoundAtRound(batch.round);
+  if (whole && batch.hash && batch.signature && !signed()) return unsigned;
   const h = _verifyBatchHash(batch, opts);
   if (!h.valid) return h;
-
-  // Verify signature
-  if (!mldsaVerify(batch.hash, batch.signature, publicKey)) {
-    return { valid: false, error: "Batch signature invalid" };
-  }
-
-  return { valid: true };
+  return whole || signed() ? { valid: true } : unsigned;
 }
 
-function _verifyBatchHash(batch, { parentHashes, bound, createdAt } = {}) {
+/**
+ * Why a record cannot be in a batch whose hash covers its records, or null.
+ * The author asks it before cutting a batch, a receiver before the digest, so
+ * the two never disagree about a record.
+ */
+function recordProblem(t) {
+  if (!t || typeof t !== "object") return "is not an object";
+  if (typeof t.tx_id !== "string" || !t.tx_id || typeof t.tx_type !== "string" || !t.tx_type) return "has no id or type";
+  if (!isPlain(t.tx_id) || !isPlain(t.tx_type)) return "has an id or type that cannot be stored";
+  // A sender always writes a data object; any other form would read as one in the digest.
+  if (!t.data || typeof t.data !== "object" || Array.isArray(t.data)) return "has no data object";
+  if (!Number.isSafeInteger(t.timestamp) || t.timestamp <= 0) return "has no valid time";
+  if (t.prev && !(Array.isArray(t.prev) && t.prev.length <= PREV_MAX && t.prev.every(p => typeof p === "string" && isPlain(p)))) return "has no valid prev list";
+  // It travels as bytes: text that is not whole hex would arrive as something else.
+  if (t.signature != null && !(typeof t.signature === "string" && t.signature.length % 2 === 0 && /^[0-9a-f]*$/i.test(t.signature))) return "has no valid signature form";
+  // Not the limits of a database column: those differ between releases, and this rule may not.
+  return valueProblem(t);
+}
+
+// From the records round: what a batch may hold, counted as fields on the wire (a record has 7 at most besides its
+// prev list). This node's own batches have 250 records. Every node must judge it alike, so it is not a setting.
+const BATCH_FIELDS_MAX = 50000;
+// Entries of a record's prev list: no node has ever written more than two.
+const PREV_MAX = 16;
+// Size of a batch's records once written as JSON again, which can be more than what arrived. A node stops filling its own
+// at 100,000 less (mempool.js), which covers what decoding adds to a record; the acks fit between this and a certificate's
+// 2 MB. A fixed number, not the genesis value: the worker threads that check certificates (lib/crypto-worker.js) have no genesis.
+const BATCH_BYTES_MAX = 1_885_000;
+// The same for a whole message, read before it is decoded: a batch within its limit, its acks and its parents pass.
+const MESSAGE_FIELDS_MAX = 2 * BATCH_FIELDS_MAX;
+// Rounds after the records round from which an older batch or certificate is held to it too.
+const OLD_ROUNDS = 100;
+
+/**
+ * Why a batch or certificate is refused before it is decoded, or null.
+ * @param {"Batch"|"Certificate"} typeName
+ * @param {number} [currentRound]
+ */
+function messageProblem(typeName, data, currentRound = 0) {
+  if (!data || data.length <= 2 * MESSAGE_FIELDS_MAX) return null;   // a field takes two bytes at least
+  const old = recordsBoundAtRound(currentRound - OLD_ROUNDS);
+  let n;
+  try { n = countFields(typeName, data, old ? MESSAGE_FIELDS_MAX : Infinity); } catch (err) { return `cannot be read: ${err.message}`; }
+  if (n.fields <= MESSAGE_FIELDS_MAX) return null;
+  if (!old && !recordsBoundAtRound(n.first)) return null;
+  return `holds more than ${MESSAGE_FIELDS_MAX} fields`;
+}
+
+function _verifyBatchHash(batch, { parentHashes, bound, createdAt, records } = {}) {
   if (!batch || !batch.hash || !batch.signature) {
     return { valid: false, error: "Batch missing hash or signature" };
   }
@@ -139,7 +211,24 @@ function _verifyBatchHash(batch, { parentHashes, bound, createdAt } = {}) {
     if (!Array.isArray(parents)) return { valid: false, error: "Batch parents are not a list" };
     const t = createdAt !== undefined ? createdAt : batch.created_at;
     if (!Number.isSafeInteger(t) || t <= 0) return { valid: false, error: "Batch time must be a positive integer ms" };
-    expectedHash = batchHashOf(batch.round, batch.author_node_id, batch.txs, parents, true, t);
+    const whole = records !== undefined ? records === true : recordsBoundAtRound(batch.round);
+    if (whole) {
+      let fields = 0;
+      let bytes = 0;
+      for (const x of batch.txs || []) {
+        const problem = recordProblem(x);
+        if (problem) return { valid: false, error: `Batch record ${problem}` };
+        fields += 7 + (x.prev || []).length;
+        if (fields > BATCH_FIELDS_MAX) return { valid: false, error: "Batch holds too many records" };
+        bytes += Buffer.byteLength(JSON.stringify(x));
+        if (bytes > BATCH_BYTES_MAX) return { valid: false, error: "Batch records are too large" };
+      }
+    }
+    try {
+      expectedHash = batchHashOf(batch.round, batch.author_node_id, batch.txs, parents, true, t, whole);
+    } catch (err) {
+      return { valid: false, error: `Batch records cannot be read: ${err.message}` };
+    }
   } else {
     expectedHash = batchHashOf(batch.round, batch.author_node_id, batch.txs, null, false);
   }
@@ -311,11 +400,13 @@ function createCertificate(round, authorNodeId, batch, acknowledgments, parentHa
  * @param {boolean}  [opts.batchVerified]  The batch signature was already
  *   checked by this node on arrival; recompute the batch hash but skip the
  *   second signature check.
+ * @param {boolean} [opts.recordsBound]  The batch hash covers the records whole
+ *   (default judged on the certificate's round).
  * @param {string[]} [opts.committee]  The committee of the certificate's
  *   round: every acker must be in it (set from the binding round).
  * @returns {{ valid: boolean, error?: string }}
  */
-function verifyCertificate(cert, getNodeKey, quorum, { batchVerified = false, parentsBound, committee } = {}) {
+function verifyCertificate(cert, getNodeKey, quorum, { batchVerified = false, parentsBound, recordsBound, committee } = {}) {
   if (!cert || !cert.hash || !cert.signature || !cert.batch) {
     return { valid: false, error: "Certificate missing required fields" };
   }
@@ -366,7 +457,7 @@ function verifyCertificate(cert, getNodeKey, quorum, { batchVerified = false, pa
     }
     const ph = cert.parent_hashes || [];
     if (new Set(ph).size !== ph.length) return { valid: false, error: "Certificate names a parent twice" };
-    hashOpts = { parentHashes: ph, bound: true, createdAt: cert.timestamp };
+    hashOpts = { parentHashes: ph, bound: true, createdAt: cert.timestamp, records: recordsBound };
   }
 
   // Verify batch (signature skipped only when this node already checked this
@@ -472,6 +563,9 @@ module.exports = {
   parentsDigest,
   batchHashOf,
   certHashOf,
+  recordProblem,
+  messageProblem,
+  BATCH_BYTES_MAX,
   createBatch,
   verifyBatch,
   createBatchAck,

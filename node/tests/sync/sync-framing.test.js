@@ -609,3 +609,101 @@ describe("§19 sync handler — framed wire format", () => {
     expect(footerRootHex).toBe(expectedRoot);  // same snapshot, same root
   });
 });
+
+describe("certificates asked for by their hashes", () => {
+  const { serializeCertificate, deserializeCertificate } = require(path.join(SRC, "consensus", "certificate-codec"));
+  function peers({ serve = null } = {}) {
+    const { dag } = setup();
+    const { client, server } = createStreamPair();
+    const seen = [];
+    const theirs = createSyncHandler({ dag, network: { handle: () => { } }, onCertSyncRequest: (...a) => seen.push(a) });
+    const ours = createSyncHandler({ dag: initDAG({ dbPath: ":memory:" }), network: { handle: () => { }, openStream: async () => client } });
+    return { dag, seen, theirs, fetch: async (hashes) => {
+      const serving = serve ? serve(server) : theirs.handleIncomingSync(server, "peer");
+      const got = await ours.fetchCertificates("peer", hashes, 7);
+      await serving;
+      return got.map((buf) => deserializeCertificate(decode("Certificate", buf)));
+    } };
+  }
+  afterEach(() => { jest.restoreAllMocks(); jest.useRealTimers(); });
+
+  test("those the peer has come back, no others, and it keeps no history for the one asking", async () => {
+    const p = peers();
+    const certs = [1, 2, 3].map((r) => fakeCert(r));
+    for (const c of certs) p.dag.saveCertificate(c);
+    const got = await p.fetch([certs[2].hash, shake256("unknown"), certs[0].hash]);
+    expect(got.map((c) => c.hash)).toEqual([certs[2].hash, certs[0].hash]);
+    expect(p.seen).toEqual([]);
+    expect(p.theirs.isServingTo("peer")).toBe(false);
+  });
+
+  test("one answer holds at most 16 MB", async () => {
+    const p = peers();
+    const big = [1, 2, 3].map((r) => {
+      const c = fakeCert(r);
+      c.batch.txs = [{ tx_id: shake256(`big${r}`), tx_type: "X", timestamp: 1, prev: [], data: { x: "y".repeat(r === 1 ? 17_000_000 : 6_000_000) }, signature: "00" }];
+      p.dag.saveCertificate(c);
+      return c;
+    });
+    expect((await peersWith(p.dag, big.slice(1).map((c) => c.hash))).map((c) => c.round)).toEqual([2, 3]);
+    expect((await peersWith(p.dag, [big[1], big[2], big[0]].map((c) => c.hash))).map((c) => c.round)).toEqual([2, 3]);
+  });
+  async function peersWith(dag, hashes) {
+    const { client, server } = createStreamPair();
+    const theirs = createSyncHandler({ dag, network: { handle: () => { } } });
+    const ours = createSyncHandler({ dag: initDAG({ dbPath: ":memory:" }), network: { handle: () => { }, openStream: async () => client } });
+    const [got] = await Promise.all([ours.fetchCertificates("peer", hashes, 1), theirs.handleIncomingSync(server, "peer")]);
+    return got.map((buf) => deserializeCertificate(decode("Certificate", buf)));
+  }
+
+  test("a peer without this request answers from the round it also names", async () => {
+    let round = null;
+    const p = peers({ serve: async (server) => {
+      const chunks = [];
+      for await (const c of server.source) { chunks.push(c.subarray ? c.subarray() : c); break; }
+      round = Number(decode("SyncRequest", Buffer.concat(chunks)).fromRound);
+      await server.sink([frame(encode("SyncResponseHeader", { fromRound: round })), frame(encode("Certificate", serializeCertificate(fakeCert(7)))), frame(encode("SyncResponseFooter", { certCount: 1 }))]);
+    } });
+    expect((await p.fetch([shake256("a")])).map((c) => c.round)).toEqual([7]);
+    expect(round).toBe(7);
+  });
+
+  test("an answer of more frames than certificates asked for is not read", async () => {
+    const answer = (n) => async (server) => {
+      await server.sink([frame(encode("SyncResponseHeader", { fromRound: 1 })), ...Array(n).fill(frame(encode("Certificate", serializeCertificate(fakeCert(7))))), frame(encode("SyncResponseFooter", { certCount: n }))]);
+    };
+    expect(await peers({ serve: answer(2) }).fetch([shake256("a"), shake256("b")])).toHaveLength(2);
+    await expect(peers({ serve: answer(3) }).fetch([shake256("a"), shake256("b")])).rejects.toThrow(/more than 4 frames/);
+  });
+
+  test("a catch-up answer of frames too small to be certificates is not read", async () => {
+    const pull = async (n) => {
+      const { client, server } = createStreamPair();
+      const ours = createSyncHandler({ dag: initDAG({ dbPath: ":memory:" }), network: { handle: () => { }, openStream: async () => client } });
+      const empty = frame(Buffer.alloc(0));
+      const sent = server.sink([frame(encode("SyncResponseHeader", { fromRound: 1, latestRound: 9 })), Buffer.concat(Array(n).fill(empty)), frame(encode("SyncResponseFooter", { certCount: n }))]);
+      const [got] = await Promise.all([ours.syncFromPeer("peer", { fromRound: 1 }), sent]);
+      return got.peerLatestRound;                 // 0: the answer was dropped whole
+    };
+    expect(await pull(900)).toBe(9);
+    expect(await pull(1100)).toBe(0);
+  });
+
+  test("a peer that answers without end or not at all is left after five seconds", async () => {
+    const closed = jest.fn(), reset = jest.fn();
+    const drip = { sink: async () => { }, close: closed, abort: reset, source: (async function* () { for (;;) { await new Promise((r) => setTimeout(r, 200)); yield Buffer.from([0]); } })() };
+    const ours = (openStream) => createSyncHandler({ dag: initDAG({ dbPath: ":memory:" }), network: { handle: () => { }, openStream } });
+    jest.useFakeTimers();
+    for (const open of [async () => drip, () => new Promise(() => { })]) {
+      const got = ours(open).fetchCertificates("peer", [shake256("a")], 1).then(() => "answered", (e) => e.message);
+      await jest.advanceTimersByTimeAsync(5100);
+      expect(await got).toMatch(/no whole answer/);
+    }
+    expect(reset).toHaveBeenCalledTimes(1);         // tells the sender to stop, a plain close does not
+    expect(closed).not.toHaveBeenCalled();
+    jest.useRealTimers();
+    const whole = { ...drip, source: (async function* () { yield Buffer.concat([encode("SyncResponseHeader", { fromRound: 1 }), encode("SyncResponseFooter", {})].map(frame)); })() };
+    expect(await ours(async () => whole).fetchCertificates("peer", [shake256("a")], 1)).toEqual([]);
+    expect([closed.mock.calls.length, reset.mock.calls.length]).toEqual([1, 1]);
+  });
+});

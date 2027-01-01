@@ -240,7 +240,7 @@ python -m tip_node.main
 curl http://localhost:4000/health
 # {"status":"ok","chain_id":"tip-mainnet-v2",...}
 
-curl http://localhost:4000/v1/node/peers
+curl -H "Authorization: Bearer $TIP_METRICS_TOKEN" http://localhost:4000/v1/node/peers
 # {"peers":["node1.theailab.org:4001",...]}
 ```
 

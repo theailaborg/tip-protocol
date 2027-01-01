@@ -52,6 +52,31 @@ describe("back-fill loop", () => {
     expect(f.calls).toEqual([]);
   });
 
+  test("a peer that never finishes its answer does not keep the others from being asked", async () => {
+    jest.useFakeTimers();
+    try {
+      const calls = [], open = {};
+      const bf = createBackfill({
+        narwhal: { oldestPendingCert: () => ({ round: 100, ageMs: 5000 }), recheckPendingCerts: () => 0, joinState: () => "ready" },
+        bullshark: { parkedAnchorGap: () => null, recheckParkedAnchor: () => false },
+        log, peers: () => ["slow", "good"],
+        syncFromPeer: (peer) => { calls.push(peer); return peer === "slow" ? new Promise((done) => { open.slow = done; }) : Promise.resolve({ imported: 7 }); },
+      });
+      bf.start();
+      await jest.advanceTimersByTimeAsync(5000);
+      expect(calls).toEqual(["slow"]);
+      await jest.advanceTimersByTimeAsync(29000);
+      expect(calls).toEqual(["slow"]);                       // a pull in progress is given its time
+      await jest.advanceTimersByTimeAsync(11000);
+      expect(calls).toEqual(["slow", "good", "good"]);       // then the others, and never a second pull at the slow one
+      expect(bf.stats().backfill_imported).toBe(14);
+      open.slow({ imported: 1 });
+      await jest.advanceTimersByTimeAsync(10000);
+      expect(calls.slice(3)).toContain("slow");              // finished: it can be asked again
+      bf.stop();
+    } finally { jest.useRealTimers(); }
+  });
+
   test("a gap younger than the wait is left to gossip", async () => {
     const f = fakes({ pending: { round: 100, ageMs: 1000 } });
     expect(await f.bf.tick()).toBeNull();

@@ -97,6 +97,7 @@ message SyncRequest {
   uint64 to_round = 2;         // sync up to this round (0 = latest)
   bytes merkle_root = 3;       // requester's current Merkle root (for diff)
   uint32 batch_size = 4;       // max certificates per response
+  repeated bytes cert_hashes = 5;  // only these certificates (a node without this field answers from from_round)
 }
 
 /**

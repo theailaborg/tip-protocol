@@ -121,7 +121,7 @@ function createAntiEntropy({ network, syncHandler, snapshotHandler, narwhal, get
     if (nowMs() - _lastInconsistentResyncAt < cooldown) return "cooldown";
     _lastInconsistentResyncAt = nowMs();
     _log.warn(`anti-entropy: state inconsistent with own attested head under install marker , snapshot resync`);
-    return await triggerSnapshotResync(selfCommitted, 0);
+    return await triggerSnapshotResync(selfCommitted, 0, { repair: true });
   }
 
   // Syncing and behind: certificates or a snapshot? Certificates as long as our state is the one a
@@ -1571,7 +1571,8 @@ function createAntiEntropy({ network, syncHandler, snapshotHandler, narwhal, get
         `${selfState.attested_head_round} , exiting sync mode`
       );
       const resolvedMarker = await _resolveStaleInstallMarker();
-      if (!_markerNeedsResync(resolvedMarker)) narwhal.exitSyncMode(selfCommitted);
+      if (_markerNeedsResync(resolvedMarker)) await _escalateInconsistent(selfCommitted);
+      else narwhal.exitSyncMode(selfCommitted);
       return "equal";
     }
 
@@ -1828,8 +1829,11 @@ function createAntiEntropy({ network, syncHandler, snapshotHandler, narwhal, get
    *
    * Picks the peer with the highest committed_round from recent AE status
    * cache, falling back to any authorized peer if the cache is empty.
+   *
+   * `repair`: an install was left unfinished here. Only a whole one ends that, so a peer
+   * at our own round, or behind it, will do: none may ever get ahead without this node.
    */
-  async function triggerSnapshotResync(fromRound, missingCount) {
+  async function triggerSnapshotResync(fromRound, missingCount, { repair = false } = {}) {
     // Guard: if already syncing/catching_up, a snapshot install is in progress.
     // Firing another resync compounds the cert gap instead of healing it —
     // each install jumps forward ~15 rounds, leaving a fresh gap that triggers
@@ -1896,11 +1900,11 @@ function createAntiEntropy({ network, syncHandler, snapshotHandler, narwhal, get
     // Mixed-state exception: when live state does not reproduce our attested
     // head, a regressing install IS the repair (own log replays forward), and
     // without it every resync is skipped once counters equalize (2026-07-10).
-    let _selfStateInconsistent = false;
+    let _selfStateInconsistent = repair;
     try {
       const _s = getConsensusState ? getConsensusState() : {};
       _selfCommittedNow = Number(_s.committed_round || 0);
-      _selfStateInconsistent = Boolean(
+      _selfStateInconsistent = repair || Boolean(
         _s.attested_head_root && _s.state_merkle_root
         && _s.state_merkle_root !== _s.attested_head_root
       );

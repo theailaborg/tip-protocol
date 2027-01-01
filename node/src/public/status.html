@@ -117,11 +117,6 @@
     const s = Math.max(0, Math.round((Date.now() - t) / 1000));
     return s < 60 ? s + " s ago" : Math.round(s / 60) + " min ago";
   };
-  const dur = (sec) => {
-    if (!Number.isFinite(sec)) return "-";
-    const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
-    return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m ${sec % 60}s`;
-  };
   function dl(rows) {
     return rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join("");
   }
@@ -180,11 +175,8 @@
     $("self").innerHTML = dl([
       ["Node id", `<code>${esc(selfId)}</code>${selfIsFounding ? ' <span class="pill genesis">genesis</span>' : ""}`],
       ["Version", `${esc(hd.version || "-")} <span class="muted">protocol ${esc(hd.protocol || "-")}</span>`],
-      ["Uptime", esc(dur(hd.uptime_seconds))],
       ["Join state", `<span class="pill ${joinState === "ready" ? "ok" : "warn"}">${esc(joinState)}</span>`],
       ["Endpoint", endpoint ? `<code>${esc(endpoint)}</code>` : '<span class="muted">not announced</span>'],
-      ["P2P peer id", `<code>${esc((hd.p2p && hd.p2p.peer_id) || "-")}</code>`],
-      ["Memory", hd.memory_mb ? `${esc(hd.memory_mb.rss)} MB rss, heap ${esc(hd.memory_mb.heap_used)} MB` : "-"],
       ["Chain id", nd.genesis_hash ? `<code>${esc(String(nd.genesis_hash).slice(0, 16))}</code>` : "-"],
     ]);
     $("chain").innerHTML = dl([
@@ -193,8 +185,6 @@
       ["State root", `<code title="${esc(self.state_merkle_root || "")}">${esc(self.state_merkle_root || "-")}</code>`],
       ["Consensus index", esc(self.consensus_index ?? "-")],
       ["Committee", `quorum ${esc(nar.quorum ?? "-")}, active ${esc(nar.activeParticipants ?? "-")}, registered ${esc(nar.registeredNodes ?? "-")}`],
-      ["This round", `${esc(nar.batchesThisRound ?? "-")} batches, ${esc(nar.certificatesThisRound ?? "-")} certificates, ${esc(nar.pendingCerts ?? "-")} pending`],
-      ["Mempool", esc(nar.mempoolSize ?? "-")],
       ["Last round advance", nar.lastRoundAdvanceAt ? esc(ago(nar.lastRoundAdvanceAt)) : "-"],
     ]);
 

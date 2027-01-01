@@ -935,6 +935,29 @@ describe("REST API", () => {
     expect(res.body.data.status).toBeDefined();
   });
 
+  test("6.11b a record is answered as accepted only once it is on disk", async () => {
+    const kp = generateMLDSAKeypair();
+    const authorId = generateTIPID("US", kp.publicKey);
+    dag.saveIdentity({ tip_id: authorId, region: "US", public_key: kp.publicKey, status: "active", vp_id: testVpId, verified_at: nowMs() });
+    dag.setScore(authorId, 500, 0, 1767225600000);
+    let onDisk;
+    const stored = jest.spyOn(dag, "stored").mockImplementation(() => new Promise((next) => { onDisk = next; }));
+    try {
+      let answer = null;
+      const sent = request(app).post("/v1/content/register")
+        .send(_buildContentRegisterBody({ authorTipId: authorId, authorPriv: kp.privateKey, content: "A post the disk takes its time with.", title: "Slow disk" }))
+        .then((r) => { answer = r; });
+      for (let i = 0; i < 100 && !onDisk; i++) await new Promise((next) => setTimeout(next, 20));
+      await new Promise((next) => setTimeout(next, 200));
+      expect(answer).toBeNull();
+      expect((await request(app).get("/health")).status).toBe(200);   // nothing else waits
+      onDisk();
+      await sent;
+      expect(answer.status).toBe(202);
+      expect(answer.body).toMatchObject({ ok: true, status: 202, data: { ctid: expect.stringMatching(/^tip:/) } });
+    } finally { stored.mockRestore(); }
+  });
+
   test("6.12 GET /v1/content/:ctid returns content record", async () => {
     const ctid = generateCTID(ORIGIN.AA, "ai assisted article test", "test001");
     dag.saveContent({

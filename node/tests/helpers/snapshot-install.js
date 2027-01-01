@@ -21,10 +21,11 @@ const { createStreamPair } = require("./stream-pair");
 // the cut lands past the header regardless of absolute size). A truncated
 // stream ends mid-frame / before END, exactly a dropped connection.
 // onFirstServerFrame runs once the header has left the server, before the later phases are built.
+// frames(parts) may change the served frames, each [4-byte length][kind][message].
 // midStream(destHandler) runs once the client has read half the stream (past the header, mid-install).
 async function attemptInstall(sourceDag, destDag, {
   chunkSize = 8, truncateAfterFraction = 1, onFirstServerFrame = null, destOptions = {}, midStream = null, requestOptions = {},
-  sourceOptions = {},
+  sourceOptions = {}, frames = (parts) => parts,
 } = {}) {
   const { client, server } = createStreamPair();
   let streamBytes = 0;
@@ -37,7 +38,7 @@ async function attemptInstall(sourceDag, destDag, {
         if (parts.length === 0 && onFirstServerFrame) onFirstServerFrame();
         parts.push(Buffer.from(f));
       }
-      const whole = Buffer.concat(parts);
+      const whole = Buffer.concat(frames(parts));
       const limit = Math.floor(whole.length * Math.min(1, truncateAfterFraction));
       streamBytes = limit;
       for (let off = 0; off < limit; off += chunkSize) {

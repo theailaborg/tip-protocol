@@ -246,6 +246,61 @@ const batchBuf = (round, author, parents, txs = [], t = BATCH_T) => encode("Batc
 const certBuf = (c) => encode("Certificate", serializeCertificate(c));
 const flush = () => new Promise((r) => setImmediate(r));
 
+describe("from the records round a batch or certificate of too many fields is refused before it is decoded", () => {
+  const { messageProblem } = require(path.join(SRC, "consensus", "certificate"));
+  const { countFields } = require(path.join(SRC, "network", "proto"));
+  const cert = (round, more = {}, batch = {}) => encode("Certificate", { round, authorNodeId: A, batch: { round, authorNodeId: A, ...batch }, ...more });
+  const many = (n) => Array(n).fill({});
+  beforeEach(() => { process.env[ENV] = String(R_STAR); });
+
+  test("fields are counted at every level", () => {
+    // round, author, batch (round, author, two records of one and two fields), one ack of one field, one parent
+    const buf = cert(3, { acknowledgments: [{ ackerNodeId: "x" }], parentHashes: [Buffer.from("p")] }, { txs: [{ txId: "a" }, { txId: "b", txType: "c" }] });
+    expect(countFields("Certificate", buf)).toEqual({ fields: 13, first: 3 });
+    expect(countFields("Batch", encode("Batch", { round: 5, txs: [{ prev: ["a", "b"] }] }))).toEqual({ fields: 4, first: 5 });
+    expect(countFields("Certificate", buf, 4).fields).toBe(5);
+    expect(() => countFields("Certificate", buf.subarray(0, buf.length - 1))).toThrow();
+  });
+
+  test.each([
+    ["records", (r) => cert(r, {}, { txs: many(100001) })],
+    ["acks", (r) => cert(r, { acknowledgments: many(100001) })],
+    ["parents", (r) => cert(r, { parentHashes: Array(100001).fill(Buffer.alloc(0)) })],
+    ["fields it does not know", (r) => Buffer.concat([cert(r), Buffer.alloc(200002, Buffer.from([0x78, 0x01]))])],
+  ])("%s", (_name, make) => {
+    expect(messageProblem("Certificate", make(R_STAR), 1)).toMatch(/more than 100000 fields/);
+    // An older round is read as before, until the records round is 100 rounds back.
+    expect(messageProblem("Certificate", make(R_STAR - 2), R_STAR + 99)).toBeNull();
+    expect(messageProblem("Certificate", make(R_STAR - 2), R_STAR + 100)).toMatch(/more than 100000 fields/);
+    delete process.env[ENV];
+    expect(messageProblem("Certificate", make(R_STAR), 1e6)).toBeNull();
+  });
+
+  test("what cannot be read is refused, and what a batch may hold always passes", () => {
+    const whole = cert(R_STAR, {}, { txs: many(120000) });
+    expect(messageProblem("Certificate", whole.subarray(0, whole.length - 1))).toMatch(/cannot be read/);
+    const parents = [fakeHash(1), fakeHash(2), fakeHash(3)];
+    const small = (n, prev = []) => Array.from({ length: n }, (_, i) => ({ tx_id: `t${i}`, tx_type: "X", timestamp: T, prev, data: {}, signature: "00" }));
+    const judged = (txs) => { const b = createBatch(R_STAR, A, txs, KP[A].privateKey, parents); return [verifyBatch(b, getKey(A)).error || "ok", messageProblem("Batch", encode("Batch", serializeBatch(b)))]; };
+    expect(judged(small(7142))).toEqual(["ok", null]);
+    expect(judged(small(7143))[0]).toMatch(/too many records/);
+    expect(judged(small(2, Array(16).fill("p")))).toEqual(["ok", null]);
+    expect(judged(small(2, Array(17).fill("p")))[0]).toMatch(/no valid prev list/);
+    expect(judged(small(2173, Array(16).fill("p")))).toEqual(["ok", null]);
+    expect(judged(small(2174, Array(16).fill("p")))[0]).toMatch(/too many records/);
+  });
+
+  test("a node takes neither in, by gossip or by catch-up", async () => {
+    const { narwhal } = build();
+    narwhal.start();
+    await narwhal.handleIncomingCertificate(cert(R_STAR, {}, { txs: many(100001) }));
+    expect(narwhal.stats().metrics.messages_unreadable).toBe(1);
+    narwhal.handleIncomingBatch(encode("Batch", { round: R_STAR, authorNodeId: A, txs: many(100001) }));
+    expect(narwhal.stats().metrics.messages_unreadable).toBe(2);
+    narwhal.stop();
+  });
+});
+
 describe("an honest acker signs at most one parent set per (round, author)", () => {
   test("two batches of one author and round with different parents: only the first is acked", async () => {
     const fx = build({ seedRounds: 4 });

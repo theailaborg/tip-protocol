@@ -89,7 +89,7 @@ function ts()           { return nowIso().slice(11, 19); }
 
 function health(port) {
   return new Promise(resolve => {
-    const req = http.get({ hostname: 'localhost', port, path: '/health', timeout: 2000 }, res => {
+    const req = http.get({ hostname: 'localhost', port, path: '/health', timeout: 2000, headers: { authorization: `Bearer ${process.env.TIP_METRICS_TOKEN || ''}` } }, res => {
       let d = '';
       res.on('data', c => d += c);
       res.on('end', () => {

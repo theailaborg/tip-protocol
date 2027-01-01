@@ -9,7 +9,66 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+**Node 2.11.1: the public pages show a node's health, the full detail needs the operator token** (no consensus, message or database change; runs beside 2.11.0)
+
+- `/health` and `/v1/stats` answer the public with the status, node id, version, record count, number of peers, the address a new node dials, and whether the node keeps up. With `TIP_METRICS_TOKEN` as a Bearer token they answer as before.
+- `/node/peers`, `/v1/stats/consensus` and `/v1/debug/*` need the token. Monitoring that reads them, or memory and counters from `/health`, must send it. The SDKs' peer list calls send no token, so they work on a development node only.
+- `/metrics` on a production node without `TIP_METRICS_TOKEN` is closed. Before, it was open. Set the token on the node and in the scrape config.
+- The public `/health` and `/v1/sync-status` are built at most once a second, however many ask. `/node/info` no longer reads every record to count them.
+- The request limit also covers `/node/*` and `/constants`. Behind a proxy, set `TIP_TRUST_PROXY` so it counts each visitor and not the proxy.
+- The front page `/` points to `/status` and `/health`.
+- Tests in `node/tests/routes/public-pages.test.js`.
+
 ### Added
+
+**Node 2.11.0: the commit rule starts at round 37,000,001, with the changes below** (every committee member must run this release before that round)
+
+- `DETERMINISTIC_COMMIT_ACTIVATION_ROUND` is 37,000,001, the round the running nodes already have in `.env`. That line can stay.
+- A node whose database cannot be opened at a start stops, and its supervisor starts it again. Before, it went on with an empty store in memory.
+- A row found both in its table and in `odd_rows` at a start was written by an earlier release in between: the one in the table stays.
+- A request that hands in a record is answered with 202 once the record is on disk, also during a snapshot install. If the node stops before that, the sender sees a failed request and sends it again.
+- `scripts/check-boot-root.js` loads the database as a start does, with the rows kept in `odd_rows`, reads `DATABASE_URL`, refuses a database with an unfinished snapshot install, and says so when the other node has moved on to a later round.
+- The node image installs the exact library versions of `node/image-lock.json` on Node.js 24.24.0, so every host builds the same node. `scripts/update-image-lock.sh` renews the file.
+
+**Network: a handshake whose connection closes midway ends, so the next one can start** (no message or protocol change)
+
+- When two nodes reconnect at the same moment, both connections can close while a handshake runs. That handshake could wait on its closed stream without end, and every later handshake with the same peer joined it, so the two stayed connected but not authorized until one of them restarted.
+- The wait for a stream to finish is now 1 second at most. The regular retry then authorizes the peer again.
+- A handshake that finishes on a connection that has closed meanwhile no longer authorizes the peer. Before, the peer could stay authorized without a connection.
+- Tests in `node/tests/network/handshake-v2.test.js`.
+
+**Deterministic commit: a node whose commit waited for a certificate at or below its last committed round asks for it** (no rule, message or activation change)
+
+- After a short outage a node could be missing one certificate of the round it committed last. Every later certificate names it, the decision waits for it, and the catch-up asks only from the round after. The rounds went on and the commit stood still, with no alarm and nothing to fetch it. In simulation about 1 outage in 70 ended so.
+- The decision now reports the certificate it waits for as a gap (`parkedAnchorGap`), so the back-fill pulls it from a peer after 3 seconds.
+- The age of a gap is measured on the monotonic clock, so a server clock set back neither puts off the pull nor hides the wait.
+- A pull still open after 30 seconds no longer keeps the back-fill from asking another peer, so one peer that answers a few bytes at a time cannot hold it. Each peer has one open pull at most.
+- New metric `tip_bullshark_commit_waiting_seconds`, how long the commit has waited for such a certificate. The halt status does not show this, because the rounds go on. Suggested alerts are in `infra/observability/README.md`.
+- Tests in `node/tests/consensus/deterministic-commit-rules.test.js`.
+
+**Commit: a record's timestamp is judged by the anchor's time** (from the deterministic-commit activation, no new activation round)
+
+- The check that a record is not dated more than 60 seconds ahead now uses the committing anchor's time, or the time of the newest certificate that carries one of the records where that is later. Before the activation, and at the API, nothing changes.
+- From the activation the note that a record's signature was already verified counts only for the signatures and keys it covers (`node/src/consensus/verified-marks.js`); anything else gets the full check at commit.
+- From the activation a batch's hash covers its records as they travel, every field and their order, instead of the record ids (`recordsDigest` in `node/src/consensus/certificate.js`). Every committee member needs this release before the activation round.
+- Request bodies and records nest at most 56 and 64 levels and hold finite numbers only (`node/src/lib/record-shape.js`): refused with a 400 at the API, at the mempool, and from the activation in a batch. No limit of a database column decides whether a batch is valid. Records already waiting that break the limit leave the mempool with the reason `record_shape_invalid`.
+- When no batch can be made from the waiting records they stay in the mempool and the round goes on with an empty batch (`tip_narwhal_batch_cuts_failed_total`).
+- A step of a round that fails (making the batch, its own acknowledgment, the certificate, the advance) is logged and tried again by the round's timer, before the activation too.
+- From the activation a batch's signature is checked before its records are read.
+- `TIP_DETERMINISTIC_COMMIT_RECORDS_ROUND` sets a later round for it, only for a network that is already past its binding round; the same on every node.
+- From the activation a round's batch waits up to half a second for the certificate of a registered node outside the committee whose previous batch this node signed, so its records and its participation count up to about 200 ms away, one way. A node outside the committee waits for its own acknowledgments as members do. After such a wait that ran out that node is not waited for again for 10 rounds, twice as long after each further miss (320 at most), and one certificate in time takes one miss back.
+- From the activation a batch and an acknowledgment leave a node only once they are on disk (`whenStored` in `node/src/db/knex-adapter.js`, on a queue and a connection of their own), after the certificates and waiting records they build on. Rows that wait go together in one transaction. On SQLite such a write is flushed to the disk, so a power cut does not lose it either. A batch or vote the database refuses (busy) is tried again and leaves once it is stored (`tip_narwhal_writes_refused_total`); its records stay stored as waiting until then.
+- From the activation a node that lacks a parent a peer's batch names asks that peer for it after 200 ms: `SyncRequest` has a new field `cert_hashes`, an answer holds at most 16 MB, and there is one request a peer at a time (`tip_narwhal_parent_fetches_total`). An answer is taken one certificate at a time, and only the certificates asked for.
+- From the binding round a node that accepted a record follows it to its commit also when it is in a peer's certificate. If nobody reaches that certificate, the record waits on this node again.
+- From the records round a batch holds at most 50,000 fields (about 7,000 records; a node puts at most 250 in one), and a larger batch or certificate is refused before it is decoded (`tip_narwhal_messages_unreadable_total`).
+- From the records round a batch's records hold at most 1,885,000 bytes as JSON and a record names at most 16 earlier ones.
+- An answer to a request for certificates is read up to the number of frames that can hold certificates.
+- From the records round a copy of a record whose id or signature is wrong is passed over at commit and changes nothing for the record itself (`tip_commit_copies_passed_over_total`), for a score change that names it, for a committee change, or for the same record waiting on its owner's node.
+- Once an activation round is set, a node that restarts or joins by snapshot takes up the last anchor's time also where that anchor carried no records, so it judges the next anchors as a node that ran throughout.
+- A restart before the rule's first anchor goes on from the last commit row when that is later than the noted anchor. A chain that has had no anchor yet starts with the first one.
+- Tests in `node/tests/consensus/commit-time-judgement.test.js`, `verified-marks.test.js`, `certificate-records-bound.test.js` and `deterministic-commit-rules.test.js`.
 
 **Node 2.10.0: deterministic commit rule, switched on at round R* (32,365,237)** (commit rule change, gated on a DAG round; every node must run this release before R*)
 
@@ -18,6 +77,8 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - From R*: one certificate per (round, author), named by its batch; acks count only from committee members; a batch names a quorum of previous-round committee parents; a node never jumps to a round it cannot seal in. A committee change that no anchor able to order it can commit before it takes effect is refused instead of holding the rule.
 - A far committee member keeps its round until its own batch is sealed (at most `PARENT_WAIT_MS`), so its certificates are referenced instead of skipped.
 - Restart and snapshot install resume from the rule's last applied anchor; an anchor apply is one transaction.
+- The last applied anchor is stored as one value (`det_cursor`) and written again at the next round when the store refuses it. The three separate keys are still written, for older releases.
+- After a snapshot install a node puts its own removed records back in their first order, the records of one certificate at a time, then the ones that were waiting in its mempool. Their order is stored, so a restart goes on where it was.
 - `DETERMINISTIC_COMMIT_ACTIVATION_ROUND` in `shared/constants.js` is 32,365,237. `TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND` and `TIP_DETERMINISTIC_COMMIT_BINDING_ROUND` override it on an isolated test network only.
 - Before R* nothing changes: a read-only shadow of the rule has run on mainnet since 2.9.23, and its decisions were the same on all 8 nodes (December 24, 4,047 waves).
 
@@ -46,19 +107,10 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-**Node 2.10.1** (no consensus change, no migration, no activation date; nodes can be upgraded one at a time beside 2.10.0)
-
-- The next three entries. Before going back to 2.10.0, and before moving forward again after that, check that `odd_rows` is empty.
-
 **Mempool: every record is measured before it goes in a batch** (node-local; no consensus change)
 
 - A record that goes back to the mempool is measured like a new one, and one on disk from before is measured when a batch is made. One larger than a batch may be leaves the mempool with the reason `record_shape_invalid`.
 - A score change that waits for its cause goes back first on the node that signed it. Other nodes keep it too, after their own records, a limited number of small ones.
-
-**One fixed limit on the shape of a record** (API, mempool and worker pool; no consensus change, no activation date)
-
-- Request bodies nest at most 56 levels and records 64, and hold finite numbers only (`node/src/lib/record-shape.js`). The API answers 400 `body_shape_invalid`; the mempool refuses with `record_shape_invalid`, and a record already waiting that breaks the limit leaves it with that reason.
-- A certificate that cannot be handed to a verify worker is refused with a reason instead of an exception.
 
 **Stored records read back exactly as they were, on every database** (node-local storage, API and mempool; no consensus change, no migration)
 
@@ -66,7 +118,7 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `odd_rows` is made at startup, not by a migration, so a node can go back to the release before. Before going back, check that it is empty.
 - A node on the built-in SQLite store has no `odd_rows`. It writes a text SQLite cannot store exactly with a mark in front, and 2.10.0 reads that mark as part of the text. Before going back, search a dump of the database for the id in the table `text_mark`: it must be found there and nowhere else.
 - The API answers 400 for a text that cannot be stored in a profile link, handle, display name or review note, and the mempool refuses the record. A record refused for its shape is answered with 400 instead of 503.
-- Search index writes have a queue of their own, bounded in writes and rows, with a time limit each. A row the database refuses is skipped with a warning (`... write skipped`). A snapshot install waits for the state writes only. The connection pool has at least two connections.
+- Search index writes have a queue of their own, bounded in writes and rows, with a time limit each. A row the database refuses is skipped with a warning (`... write skipped`). A snapshot install waits for the state writes only. The connection pool has at least four connections, whatever `DB_POOL_MAX` says.
 - A round whose database transaction is rolled back stops the node (exit 78), as any other lost write does, so the restart goes on from the round before.
 - A row that conflicts on another unique index than its key is left out alone, without the rows written with it.
 - A number in a peer's batch or snapshot that is too large to hold reads as null, on every node alike (`parsePeerJson` in `node/src/lib/record-shape.js`).

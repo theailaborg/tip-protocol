@@ -238,6 +238,18 @@ describe.each(SCENARIOS)("dag.saveTxRejection / getTxRejection — %s", (_label,
       expect(got.rejected_at_ms).toBe(1000);
     });
   });
+
+  test.each(["MEMPOOL_FULL", "MEMPOOL_TTL_EXPIRED", "SEALED_NEVER_COMMITTED"])("a judgment replaces %s, and only a later judgment replaces a judgment", (open) => {
+    withDag(makeStore, (dag) => {
+      const at = (reason, detail, ms) => makeRej({ tx_id: "tip://tx/judged", reason: TX_REJECTION_REASON[reason], reason_detail: detail, rejected_at_ms: ms });
+      expect(dag.saveTxRejection(at(open, "not judged", 1000))).toBe(true);
+      expect(dag.saveTxRejection(at("REVALIDATION_FAILED", "judged", 2000))).toBe(true);
+      expect(dag.saveTxRejection(at("CONTENT_ALREADY_REGISTERED", "judged again", 3000))).toBe(true);
+      expect(dag.saveTxRejection(at(open, "not judged", 4000))).toBe(false);
+      expect(dag.getTxRejection("tip://tx/judged")).toMatchObject({ reason: "content_already_registered", reason_detail: "judged again", rejected_at_ms: 3000 });
+      expect(dag.countTxRejections()).toBe(1);
+    });
+  });
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -332,6 +344,17 @@ describe.each(SCENARIOS)("dag.countTxRejections — %s", (_label, makeStore) => 
       dag.saveTxRejection(makeRej({ tx_id: "tip://tx/b" }));
       dag.saveTxRejection(makeRej({ tx_id: "tip://tx/a" }));  // dup
       expect(dag.countTxRejections()).toBe(2);
+    });
+  });
+});
+
+describe.each(SCENARIOS)("dag.deleteTxRejection — %s", (_label, makeStore) => {
+  test("takes that one away, once; a later one is kept again", () => {
+    withDag(makeStore, (dag) => {
+      for (const id of ["tip://tx/a", "tip://tx/b"]) dag.saveTxRejection(makeRej({ tx_id: id }));
+      expect([dag.deleteTxRejection("tip://tx/a"), dag.deleteTxRejection("tip://tx/a")]).toEqual([true, false]);
+      expect([!!dag.getTxRejection("tip://tx/a"), !!dag.getTxRejection("tip://tx/b")]).toEqual([false, true]);
+      expect(dag.saveTxRejection(makeRej({ tx_id: "tip://tx/a" }))).toBe(true);
     });
   });
 });

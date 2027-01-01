@@ -21,6 +21,8 @@ const { initCrypto, generateMLDSAKeypair, mldsaSign } = require(path.join(SHARED
 const { loadTypes } = require(path.join(SRC, "network", "proto"));
 const { deriveP2pPeerId } = require(path.join(SRC, "network", "peer-key"));
 const { respondV2, initiateV2, transcript } = require(path.join(SRC, "network", "handshake-v2"));
+const { initiate, handleIncomingV2 } = require(path.join(SRC, "network", "handshake"));
+const { nowMs } = require(path.join(SHARED, "time"));
 const { createStreamPair } = require(path.join(__dirname, "..", "helpers", "stream-pair"));
 
 const CHAIN = "tip-test-chain";
@@ -135,4 +137,46 @@ test("a node never completes a handshake with itself", async () => {
   ]);
   expect(resp.ok).toBe(false);
   expect(resp.error).toMatch(/does not handshake itself/);
+});
+
+describe("a stream whose connection is gone never finishes", () => {
+  const never = () => new Promise(() => { });
+  const dead = () => ({ source: (async function* () { })(), sink: never, close: never });
+
+  test("neither side of the exchange waits on it for ever", async () => {
+    const t0 = nowMs();
+    const [resp, init] = await Promise.all([
+      respondV2({ stream: dead(), connection: { remotePeer: pid(A.peer) } }, ctxFor(B)),
+      initiateV2(dead(), B.peer, ctxFor(A)),
+    ]);
+    expect([resp.ok, init.ok]).toEqual([false, false]);
+    expect(nowMs() - t0).toBeLessThan(10000);
+  }, 20000);
+
+  test("the next handshake with that peer is a new attempt, and its response slot is free again", async () => {
+    let dials = 0; let released = 0;
+    const conn = { id: "c", close: async () => { }, newStream: async () => { dials++; return dead(); } };
+    const ctx = { ...ctxFor(A), authorizedPeers: new Map(), peerIdFromString: pid, node: { peerId: pid(A.peer), dial: async () => conn } };
+    await initiate(B.peer, ctx);
+    await initiate(B.peer, ctx);
+    expect(dials).toBe(2);
+    const hello = createStreamPair();
+    const silent = { source: hello.server.source, sink: never, close: never };
+    const answer = respondV2({ stream: silent, connection: { remotePeer: pid(A.peer) } }, ctxFor(B, { admitV2: async () => () => { released++; } }));
+    initiateV2(hello.client, B.peer, ctxFor(A)).catch(() => { });
+    expect((await answer).ok).toBe(false);
+    expect(released).toBe(1);
+  }, 40000);
+
+  test.each([["open", true], ["closing", false], ["closed", false]])("a handshake that ends on a connection that is %s authorizes: %s", async (status, trusted) => {
+    const { client, server } = createStreamPair();
+    const a = { ...ctxFor(A), authorizedPeers: new Map(), peerIdFromString: pid };
+    const b = { ...ctxFor(B), authorizedPeers: new Map(), peerIdFromString: pid };
+    const quiet = { close: async () => { }, abort: () => { } };
+    a.node = { peerId: pid(A.peer), dial: async () => ({ id: "a", status, newStream: async () => client, ...quiet }), getConnections: () => [] };
+    b.node = { peerId: pid(B.peer), getConnections: () => [], getPeers: () => [] };
+    const incoming = { stream: server, connection: { id: "b", status, remotePeer: pid(A.peer), ...quiet } };
+    await Promise.all([handleIncomingV2(incoming, b), initiate(B.peer, a)]);
+    expect([a.authorizedPeers.has(B.peer), b.authorizedPeers.has(A.peer)]).toEqual([trusted, trusted]);
+  }, 20000);
 });

@@ -32,6 +32,18 @@ const MAX_FRAME_BYTES = 64 * 1024;   // pre-authentication: keep it small
 const PREFIX_BYTES = 4;
 const PRE_HELLO_TIMEOUT_MS = 2000;
 const PROOF_TIMEOUT_MS = 3000;
+const STREAM_END_TIMEOUT_MS = 1000;
+
+/**
+ * Wait for a stream to finish, but not for ever: once its connection is gone
+ * that promise may never settle, and an attempt that never ends blocks every
+ * later handshake with the same peer.
+ */
+function settled(promise, ms = STREAM_END_TIMEOUT_MS) {
+  let timer;
+  const limit = new Promise((resolve) => { timer = setTimeout(resolve, ms); });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+}
 
 const _derivedCache = new Map();
 async function peerIdForNode(nodeId) {
@@ -97,7 +109,7 @@ async function makeWriter(stream) {
   const sinkDone = stream.sink(out).catch(() => { });
   return {
     send(msgType, payload) { out.push(frame(encode(msgType, payload))); },
-    async end() { out.end(); await sinkDone; },
+    async end() { out.end(); await settled(sinkDone); },
   };
 }
 
@@ -238,4 +250,4 @@ async function refuseBusy(stream) {
   } catch { /* best effort */ }
 }
 
-module.exports = { HANDSHAKE_V2_PROTOCOL, respondV2, initiateV2, refuseBusy, transcript, peerMatchesNode, NONCE_BYTES };
+module.exports = { HANDSHAKE_V2_PROTOCOL, respondV2, initiateV2, refuseBusy, settled, transcript, peerMatchesNode, NONCE_BYTES };

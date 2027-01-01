@@ -49,6 +49,8 @@ describe("activation helper", () => {
     expect(det.activationWave()).toBe((R - 1) / 2);
     expect(det.activeAtRound(R - 1)).toBe(false);
     expect(det.activeAtRound(R)).toBe(true);
+    process.env[ENV] = "  ";                        // blank is unset, not off
+    expect([det.activationRound(), det.checkActivationConfig()]).toEqual([R, null]);
     process.env[ENV] = "20";
     expect(det.activationRound()).toBe(21);
     expect(det.activationWave()).toBe(10);

@@ -154,7 +154,7 @@ describe("mempool.drain — byte budget (oversize-batch halt guard)", () => {
     const mempool = createMempool(dag);
     expect(mempool.size()).toBe(2);
     expect(mempool.addFront(large("back"), nowMs())).toEqual({ added: false, reason: "tx_too_large" });
-    expect(mempool.drain(10).map((t) => t.tx_id)).toEqual(["behind"]);
+    expect(ids(mempool.drain(10))).toEqual(["behind"]);
     expect([mempool.size(), dag.getMempoolTxs().length]).toEqual([0, 0]);
     for (const id of ["stored", "back"]) expect(dag.getTxRejection(id)).toMatchObject({ reason: TX_REJECTION_REASON.MEMPOOL_RECORD_SHAPE });
   });
@@ -268,6 +268,10 @@ describe("mempool.addFront — rejection paths", () => {
     expect(r).toEqual({ added: false, reason: "mempool_full" });
     expect(mempool.stats().counters.rejected_total).toBe(1);
     expect(mempool.size()).toBe(2);
+    // One that was accepted here before goes back all the same; new ones still find no room.
+    expect(mempool.addFront(makeTx("D"), nowMs(), { accepted: true })).toEqual({ added: true });
+    expect(mempool.add(makeTx("E"))).toEqual({ added: false, reason: "mempool_full" });
+    expect(ids(mempool.drain(10))).toEqual(["D", "A", "B"]);
   });
 });
 
@@ -430,6 +434,57 @@ describe("mempool — tx_rejections wiring on mempool_full", () => {
     expect(dag.countTxRejections()).toBe(0);
   });
 
+  test("a record accepted after a refusal is no longer noted as refused; one that is not accepted still is", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    const mempool = createMempool(dag, { maxSize: 1, nodeId: "tip://node/test" });
+    const note = (id) => dag.saveTxRejection({ tx_id: id, reason: TX_REJECTION_REASON.REVALIDATION_FAILED, dropper_node_id: "x" });
+    note("AGAIN"); note("NOT");
+    expect([mempool.add(makeTx("AGAIN")).added, mempool.add(makeTx("NOT")).added]).toEqual([true, false]);
+    expect([dag.getTxRejection("AGAIN"), dag.getTxRejection("NOT").reason]).toEqual([null, TX_REJECTION_REASON.REVALIDATION_FAILED]);
+    note("AGAIN");
+    expect(mempool.add(makeTx("AGAIN"))).toEqual({ added: false, reason: "duplicate" });
+    expect(dag.getTxRejection("AGAIN")).not.toBeNull();
+  });
+
+  test("a database that cannot take the note away does not hold the record up", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    dag.deleteTxRejection = () => { throw new Error("busy"); };
+    const mempool = createMempool(dag, { nodeId: "tip://node/test" });
+    expect(mempool.add(makeTx("BUSY")).added).toBe(true);
+    expect([mempool.has("BUSY"), !!dag.getMempoolTx("BUSY")]).toEqual([true, true]);
+  });
+
+  test("nor does one that cannot be read", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    dag.getTxRejection = () => { throw new Error("busy"); };
+    const mempool = createMempool(dag, { nodeId: "tip://node/test" });
+    expect(mempool.add(makeTx("UNREAD")).added).toBe(true);
+    expect(mempool.drain(10)).toHaveLength(1);
+  });
+
+  test("and takes it away with a later batch, but never a refusal that came after", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    const mempool = createMempool(dag, { nodeId: "tip://node/test" });
+    const refuse = (id, at) => dag.saveTxRejection({ tx_id: id, tx_type: "X", reason: "revalidation_failed", rejected_at_ms: at, dropper_node_id: "n", tx_data: makeTx(id) });
+    refuse("OLD", 1000); refuse("LATER", 1000);              // LATER is refused again once accepted
+    const real = dag.deleteTxRejection;
+    dag.deleteTxRejection = () => { throw new Error("busy"); };
+    for (const id of ["OLD", "LATER"]) expect(mempool.add(makeTx(id)).added).toBe(true);
+    mempool.drain(10);
+    expect([!!dag.getTxRejection("OLD"), !!dag.getTxRejection("LATER")]).toEqual([true, true]);
+    refuse("LATER", 2000);
+    dag.deleteTxRejection = real;
+    mempool.drain(10);
+    expect([dag.getTxRejection("OLD"), dag.getTxRejection("LATER").rejected_at_ms]).toEqual([null, 2000]);
+    refuse("OLD", 3000);
+    mempool.drain(10);
+    expect(dag.getTxRejection("OLD").rejected_at_ms).toBe(3000);
+    const read = jest.fn(dag.getTxRejection);
+    dag.getTxRejection = read;
+    mempool.drain(10);
+    expect(read).not.toHaveBeenCalled();           // done with both
+  });
+
   test("missing tx_id is logged but not persisted (no PK to index)", () => {
     const dag = initDAG({ dbPath: ":memory:" });
     const mempool = createMempool(dag, { nodeId: "tip://node/test" });
@@ -486,6 +541,17 @@ describe("mempool — tx_rejections wiring on TTL eviction", () => {
     expect(dag.countTxRejections()).toBe(2);
   });
 
+  test("the disk row of an expired record goes, unless another part still answers for it", () => {
+    const dag = initDAG({ inMemory: true });
+    const mempool = createMempool(dag, { maxTxAgeSec: 1 });
+    const [gone, kept] = [makeTx("ttl-gone"), makeTx("ttl-kept")];
+    mempool.keepStored(() => new Set([kept.tx_id]));
+    for (const t of [gone, kept]) { dag.saveMempoolTx(t); mempool.addFront(t, nowMs() - 5000); }
+    expect(mempool.drain(10)).toEqual([]);
+    expect([gone, kept].map((t) => mempool.has(t.tx_id))).toEqual([false, false]);
+    expect([gone, kept].map((t) => !!dag.getMempoolTx(t.tx_id))).toEqual([false, true]);
+  });
+
   test("getAll() also triggers eviction wiring (mempool gossip path)", () => {
     // _evictStale is called from both drain() and getAll(); the gossip
     // path uses getAll, so a tx that ages out without ever being drained
@@ -540,6 +606,47 @@ describe("a record no batch can carry", () => {
     expect(ids(mempool.drain(10))).toEqual(["a", "b"]);
     expect([mempool.size(), dag.getMempoolTxs().length]).toEqual([0, 0]);
     expect(dag.getTxRejection("bad")).toMatchObject({ reason: TX_REJECTION_REASON.MEMPOOL_RECORD_SHAPE });
+  });
+
+  test("the caller's own check decides too", () => {
+    const mempool = createMempool(null, {});
+    for (const id of ["a", "b", "c"]) mempool.add(makeTx(id));
+    expect(ids(mempool.drain(10, null, (tx) => (tx.tx_id === "b" ? "not this one" : null)))).toEqual(["a", "c"]);
+    expect(mempool.size()).toBe(0);
+  });
+
+  test("records stay, in order and on disk, when the batch could not be made", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    const mempool = createMempool(dag, {});
+    for (const id of ["a", "b", "c"]) mempool.add(makeTx(id));
+    expect(() => mempool.drain(2, () => { throw new Error("no batch"); })).toThrow("no batch");
+    expect([mempool.size(), dag.getMempoolTxs().length]).toEqual([3, 3]);
+    expect(ids(mempool.drain(10))).toEqual(["a", "b", "c"]);
+    expect(dag.getMempoolTxs()).toHaveLength(0);
+  });
+});
+
+describe("records on disk while they are elsewhere", () => {
+  const stored = (dag) => dag.getMempoolTxs().map((t) => t.tx_id).sort();
+  test("a drain whose batch is not stored leaves them on disk until forget()", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    const mempool = createMempool(dag);
+    for (const id of ["a", "b"]) mempool.add(makeTx(id));
+    expect(ids(mempool.drain(10, () => false, () => null))).toEqual(["a", "b"]);
+    expect([mempool.size(), stored(dag)]).toEqual([0, ["a", "b"]]);
+    mempool.addFront(makeTx("b"), nowMs());
+    mempool.forget(["a", "b"]);
+    expect(stored(dag)).toEqual(["b"]);           // it waits here again
+    expect(ids(mempool.drain(10, () => undefined, () => null))).toEqual(["b"]);
+    expect(stored(dag)).toEqual([]);
+  });
+
+  test("takeOut takes those the caller says yes to, and only from memory", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    const mempool = createMempool(dag);
+    for (const id of ["a", "b"]) mempool.add(makeTx(id));
+    expect(ids(mempool.takeOut(["a", "b", "c"], (id, held) => held.tx_id === id && id !== "b"))).toEqual(["a"]);
+    expect([mempool.has("a"), mempool.has("b"), stored(dag)]).toEqual([false, true, ["a", "b"]]);
   });
 });
 
@@ -616,5 +723,22 @@ describe("mempool expiry pause (a syncing node cannot batch what it holds)", () 
     await wait(1300);
     expect(ids(mempool.getAll())).toEqual([]);
     expect(mempool.stats().counters.evicted_total).toBe(2);
+  });
+});
+
+describe("mempool.add: a record the database does not take is not accepted", () => {
+  test("it is refused so the client tries again, and the next try is taken", () => {
+    const dag = initDAG({ dbPath: ":memory:" });
+    const save = dag.saveMempoolTx;
+    let busy = true;
+    const seen = [];
+    dag.saveMempoolTx = (tx) => { if (busy) throw new Error("This database connection is busy"); return save(tx); };
+    const mempool = createMempool(dag, {});
+    mempool.onTxAdded?.((tx) => seen.push(tx.tx_id));
+    expect(mempool.add(makeTx("A"))).toEqual({ added: false, reason: "persistence_backpressure" });
+    expect([ids(mempool.getAll()), seen, mempool.stats().counters.received_total]).toEqual([[], [], 0]);
+    busy = false;
+    expect(mempool.add(makeTx("A"))).toEqual({ added: true });
+    expect([ids(mempool.getAll()), dag.getMempoolTxs().map((t) => t.tx_id)]).toEqual([["A"], ["A"]]);
   });
 });

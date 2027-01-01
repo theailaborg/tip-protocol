@@ -30,19 +30,27 @@ const { asyncHandler } = require("../middleware/error-handler");
 const { computeQuorum } = require("../consensus/certificate");
 const { historyDigest } = require("../consensus/history-digest");
 const { nowIso } = require("../../../shared/time");
+const { isOperator, operatorOnly, shared } = require("../middleware/operator-view");
+
+const SYNC_VIEW_MS = 1000;
 
 function createRouter({ dag, config, consensus, network, statsService }) {
   const router = express.Router();
 
-  router.get("/stats", (_req, res) => {
-    res.json(statsService.nodeSnapshot());
+  const operator = operatorOnly(config);
+
+  router.get("/stats", (req, res) => {
+    const s = statsService.nodeSnapshot();
+    if (isOperator(req, config)) return res.set("Cache-Control", "no-store").json(s);
+    const { node_id, node_type, version } = s.node;
+    return res.json({ node: { node_id, node_type, version }, dag: s.dag, timestamp: s.timestamp });
   });
 
   router.get("/stats/scoring", (_req, res) => {
     res.json(statsService.scoringSnapshot());
   });
 
-  router.get("/stats/consensus", (_req, res) => {
+  router.get("/stats/consensus", operator, (_req, res) => {
     const cons = consensus?.current;
     if (!cons) {
       res.status(503).json({ error: "Consensus not running", consensus: null });
@@ -60,7 +68,7 @@ function createRouter({ dag, config, consensus, network, statsService }) {
   // HISTORY_DIGEST_MAX_ROWS commit rows per call.
   //
   //   curl 'https://node.theailab.org/v1/debug/history-digest?from=1&to=50000'
-  router.get("/debug/history-digest", asyncHandler((req, res) => {
+  router.get("/debug/history-digest", operator, asyncHandler((req, res) => {
     const from = Number(req.query.from);
     const to = req.query.to === undefined ? Number.MAX_SAFE_INTEGER : Number(req.query.to);
     if (!Number.isSafeInteger(from) || from < 0 || !Number.isSafeInteger(to) || to < from) {
@@ -79,7 +87,7 @@ function createRouter({ dag, config, consensus, network, statsService }) {
   // Diagnostic: fingerprint of the read-only shadow commit rule's decisions
   // over a wave range, for comparing nodes. Every node that holds the same
   // certificates must return the same digest for a range all have decided.
-  router.get("/debug/shadow-digest", asyncHandler((req, res) => {
+  router.get("/debug/shadow-digest", operator, asyncHandler((req, res) => {
     const cons = consensus?.current;
     if (!cons || typeof cons.shadowDigest !== "function") throw { status: 503, error: "Consensus not running" };
     const from = Number(req.query.from_wave);
@@ -107,7 +115,7 @@ function createRouter({ dag, config, consensus, network, statsService }) {
   //   curl 'http://node1:4000/v1/debug/committee?round=300'
   //   curl 'http://node2:4000/v1/debug/committee?round=300'
   //   diff <(curl ...) <(curl ...)
-  router.get("/debug/committee", asyncHandler((req, res) => {
+  router.get("/debug/committee", operator, asyncHandler((req, res) => {
     const cons = consensus?.current;
     if (!cons) throw { status: 503, error: "Consensus not running" };
 
@@ -188,6 +196,9 @@ function createRouter({ dag, config, consensus, network, statsService }) {
   // in_sync flag (same committed_round + same state_merkle_root) and
   // the top-level `in_sync` = all peers match. Ops dashboards use this
   // to verify N-node convergence at a glance.
+  // Public, so anyone can check that the nodes agree. Shared for a second: the
+  // state root is worked out for each answer built.
+  const syncView = shared(SYNC_VIEW_MS, () => consensus.current.getSyncStatus());
   router.get("/sync-status", (_req, res) => {
     const cons = consensus?.current;
     if (!cons || typeof cons.getSyncStatus !== "function") {
@@ -195,7 +206,7 @@ function createRouter({ dag, config, consensus, network, statsService }) {
       return;
     }
     try {
-      res.json(cons.getSyncStatus());
+      res.json({ ...syncView() });
     } catch (err) {
       res.status(500).json({ error: `sync-status failed: ${err.message}` });
     }
