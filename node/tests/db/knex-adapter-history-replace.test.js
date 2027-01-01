@@ -73,4 +73,15 @@ describe("knex adapter: snapshot history replace and prune", () => {
     expect(dbTxs).toEqual(["keep-1", "keep-2"]);
     expect(a.mirror._txs.size).toBe(dbTxs.length);
   });
+
+  test("getCommitAtOrBefore answers from the history in force, and the same after a restart", async () => {
+    const answers = (store) => [8, 9, 10, 11].map(r => store.getCommitAtOrBefore(r)?.state_merkle_root ?? null);
+    expect(answers(a)).toEqual([null, "net-9", "net-10", "net-10"]);
+
+    const again = new KnexAdapter("better-sqlite3", { dbName: path.join(tmpDir, "history.db") }, logStub);
+    try {
+      await again.migrate();
+      expect(answers(again)).toEqual([null, "net-9", "net-10", "net-10"]);
+    } finally { await again.knex.destroy(); }
+  });
 });

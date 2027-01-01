@@ -588,6 +588,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
   }
 
   _initFromDAG();
+  let _orderingBaseRound = _lastCommittedRound;   // see orderingBaseRound()
 
   /**
    * Called by Narwhal when a round completes (2/3+ certificates collected).
@@ -1721,6 +1722,8 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
 
     /** Get the last committed round */
     lastCommittedRound: () => _lastCommittedRound,
+    /** The round this process's own ordering began at: where it resumed, or its last snapshot. */
+    orderingBaseRound: () => _orderingBaseRound,
     // The last applied anchor's time under the deterministic rule, for a snapshot header; 0 before it.
     detLastAnchorTime: () => (_lastCommittedRound >= 2 * activationWave() + 2 ? _lastAnchorTimestamp : 0),
 
@@ -1881,6 +1884,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
         log.notice(`Bullshark: commit frontier lowered ${_lastCommittedRound} → ${boundaryRound} to the snapshot`);
       }
       _lastCommittedRound = boundaryRound;
+      _orderingBaseRound = boundaryRound;
       // Ordered at the snapshot is exactly the last anchor's causal history: marking it keeps the
       // next anchor from re-collecting shipped certs, and from skipping one only a later anchor orders.
       // Under the deterministic rule the set is rebuilt to exactly that history: a certificate

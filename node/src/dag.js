@@ -1723,6 +1723,13 @@ class MemoryStore {
     }
     return latest;
   }
+  getCommitAtOrBefore(round) {
+    let last = null;
+    for (const c of this._commits.values()) {
+      if (c.round <= round && (!last || c.round > last.round)) last = c;
+    }
+    return last;
+  }
   getCommitsFromRound(fromRound) {
     return [...this._commits.values()]
       .filter(c => c.round >= fromRound)
@@ -3405,6 +3412,9 @@ class SQLiteStore {
          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
       ),
       getCommit: this.db.prepare("SELECT * FROM commits WHERE round=?"),
+      getCommitAtOrBefore: this.db.prepare(
+        "SELECT * FROM commits WHERE round<=? ORDER BY round DESC LIMIT 1"
+      ),
       getCommitsFromRound: this.db.prepare(
         "SELECT * FROM commits WHERE round>=? ORDER BY round ASC"
       ),
@@ -4497,6 +4507,10 @@ class SQLiteStore {
   clearCommits() { this.db.prepare("DELETE FROM commits").run(); }
   getCommit(round) {
     const row = this._stmts.getCommit.get(round);
+    return row ? this._parseCommit(row) : null;
+  }
+  getCommitAtOrBefore(round) {
+    const row = this._stmts.getCommitAtOrBefore.get(round);
     return row ? this._parseCommit(row) : null;
   }
   getLatestCommit() {
@@ -5677,6 +5691,7 @@ function _buildDagHandle(store, config) {
     saveCommit: (rec) => store.saveCommit(rec),
     clearCommits: () => store.clearCommits(),
     getCommit: (round) => store.getCommit(round),
+    getCommitAtOrBefore: (round) => store.getCommitAtOrBefore(round),
     getLatestCommit: () => store.getLatestCommit(),
     getCommitsFromRound: (fromRound) => store.getCommitsFromRound(fromRound),
     getCommitsInRoundRange: (fromRound, toRound, limit) => store.getCommitsInRoundRange(fromRound, toRound, limit),
@@ -5905,12 +5920,14 @@ function initDAG(config) {
 }
 
 // ─── Async entry point (Knex / SQLite / MemoryStore) ─────────────────────────
-// Used by node/src/index.js. Awaits KnexAdapter.migrate() for server-side DBs;
-// SQLite and memory paths go through initDAG(). A node whose database cannot be
-// opened stops here and is started again by its supervisor: on an empty store it
-// would take part in consensus without its own votes and history.
+// Used by node/src/index.js. A configured server database is the only store the
+// node may run on: when it cannot be opened this throws, because on another store
+// the node would start a new chain. Without one, initDAG() takes the SQLite file
+// or memory, and a SQLite file that cannot be opened stops the node too.
+const DB_CONNECT_ATTEMPTS = 15; // with the pauses below: about two minutes
+
 async function initDAGAsync(config) {
-  const { createStore } = require("./db/index");
+  const { createStore, resolveDriver } = require("./db/index");
   const store = createStore(config, log);
   if (!store) {
     // SQLite or memory — run schema migrations then use sync path.
@@ -5925,27 +5942,28 @@ async function initDAGAsync(config) {
     return dag;
   }
 
-  // Retry up to 5 times so the node tolerates the DB container starting after
-  // the node container (profiles-based compose or slow DB init).
-  const MAX_ATTEMPTS = 5;
-  let lastErr;
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    try {
-      await store.migrate();
-      log.info(`DAG store: Knex (${config.dbDriver || process.env.DB_DRIVER}) @ ${config.dbName || process.env.DB_NAME || "tip_protocol"}`);
-      return _buildDagHandle(store, config);
-    } catch (err) {
-      lastErr = err;
-      if (attempt < MAX_ATTEMPTS) {
-        const delaySec = attempt * 2;
-        log.warn(`Knex init attempt ${attempt}/${MAX_ATTEMPTS} failed: ${err.message} — retrying in ${delaySec}s`);
+  const driver = resolveDriver(config);
+  try {
+    // The database container may start after the node's: wait for a connection.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await store.connect();
+        break;
+      } catch (err) {
+        if (attempt === DB_CONNECT_ATTEMPTS) throw err;
+        const delaySec = Math.min(attempt * 2, 10);
+        log.warn(`Database connection attempt ${attempt}/${DB_CONNECT_ATTEMPTS} failed: ${err.message || err.code}; next one in ${delaySec}s`);
         await new Promise(r => setTimeout(r, delaySec * 1000));
       }
     }
+    // What fails from here on (a migration this release does not know) does not fix itself.
+    await store.migrate();
+    log.info(`DAG store: Knex (${driver}) @ ${config.dbName || process.env.DB_NAME || "tip_protocol"}`);
+    return _buildDagHandle(store, config);
+  } catch (err) {
+    store.close();
+    throw new Error(`The configured database (${driver}) cannot be opened: ${err.message || err.code}. The node stops: on another store it would start a new chain.`, { cause: err });
   }
-
-  try { store.close(); } catch { /* ignore */ }
-  throw new Error(`The database could not be opened in ${MAX_ATTEMPTS} attempts: ${lastErr.message}`);
 }
 
 // ─── Write genesis block and founding VP into a fresh store ──────────────────

@@ -102,8 +102,6 @@ if (process.env.TIP_CONFORMANCE_PG === "1") {
       dbUrl: { ...pg.connection, options: `-c search_path=${schema}` },
     });
     stores.set(schema, dag);
-    // Startup can fall back to memory if the adapter fails to load.
-    expect(dag._store.knex).toBeDefined();
     return dag;
   }
 
@@ -119,6 +117,17 @@ if (process.env.TIP_CONFORMANCE_PG === "1") {
     }
   });
   afterAll(() => admin.destroy());
+
+  test("a database with a migration this release does not know is left alone, and the start fails", async () => {
+    const dag = await makePgDag();
+    const [schema] = [...stores.keys()];
+    const dbUrl = { ...pg.connection, options: `-c search_path=${schema}` };
+    await admin.withSchema(schema).table("knex_migrations").insert({ name: "999_newer_release.js", batch: 99, migration_time: admin.fn.now() });
+    await expect(initDAGAsync({ dbDriver: "postgres", dbUrl })).rejects.toThrow(/999_newer_release\.js/);
+    await dag.flush();
+    const [{ count }] = await admin.withSchema(schema).table("transactions").count();
+    expect(Number(count)).toBe(dag.count());
+  });
 
   STORES.push([
     "knex-pg",
@@ -717,6 +726,17 @@ describe.each(STORES)("store contract: %s", (storeName, makeDag, caps) => {
     dag.setConsensusMeta(`k-${storeName}`, "v1");
     dag.setConsensusMeta(`k-${storeName}`, "v2");
     expect(dag.getConsensusMeta(`k-${storeName}`)).toBe("v2");
+  });
+
+  test("getCommitAtOrBefore returns the last commit at or before a round", async () => {
+    const dag = await makeDag();
+    for (const r of [1060, 1052, 1056]) dag.saveCommit(commitRec(r, { anchor_cert_hash: `a-${r}`, consensus_index: r }));
+
+    expect(dag.getCommitAtOrBefore(1052).round).toBe(1052);
+    expect(dag.getCommitAtOrBefore(1055).round).toBe(1052);
+    expect(dag.getCommitAtOrBefore(1059).round).toBe(1056);
+    expect(dag.getCommitAtOrBefore(9999).round).toBe(1060);
+    expect(dag.getCommitAtOrBefore(0)).toBeNull();
   });
 
   test("votes_seen is first-wins per (round, author) — equivocation defense", async () => {

@@ -157,7 +157,7 @@ async function _registerIdentity(label) {
   const region = "US";
   const tipId = generateTIPID(region, kp.publicKey);
   const { dedup_hash: dedupHash, proof: zkProof } =
-    await generateDedupProof(`uat:${tipId}:${label}`, "1990-01-01", region);
+    await generateDedupProof(`uat:${tipId}`, "1990-01-01", region);
   const fields = {
     region, public_key: kp.publicKey, dedup_hash: dedupHash,
     zk_proof: zkProof,

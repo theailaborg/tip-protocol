@@ -403,6 +403,8 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
     }
   }
 
+  const _pulls = new Set();   // pulls still running
+
   /**
    * Request sync from a peer — pull certificates we're missing.
    *
@@ -414,7 +416,21 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
    *   only fetch the catch-up gap instead of the whole chain from round 1.
    * @returns {Promise<{ imported: number, fromRound: number, toRound: number, peerLatestRound: number }>}
    */
-  async function syncFromPeer(peerId, {
+  async function syncFromPeer(peerId, opts = {}) {
+    const pull = { startedAt: nowMs() };
+    _pulls.add(pull);
+    try { return await _pullFromPeer(peerId, opts); }
+    finally { _pulls.delete(pull); }
+  }
+
+  /** Start time (ms) of the oldest pull still running, 0 when there is none. */
+  function oldestPullAt() {
+    let at = 0;
+    for (const p of _pulls) if (!at || p.startedAt < at) at = p.startedAt;
+    return at;
+  }
+
+  async function _pullFromPeer(peerId, {
     fromRound: overrideFromRound,
     totalTimeoutMs: overrideTimeoutMs,
     maxResponseBytes: overrideMaxBytes,
@@ -666,6 +682,7 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
     registerProtocol,
     syncFromPeer,
     fetchCertificates,
+    oldestPullAt,
     onCertificateCommitted,
     onCertsPruned,
     merkleRoot,
