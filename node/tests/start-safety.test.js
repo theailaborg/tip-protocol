@@ -19,7 +19,7 @@ describe("a start without the database", () => {
       let error;
       start.catch((e) => { error = e; });
       for (let i = 0; i < 20000 && !error; i++) { jest.advanceTimersByTime(50); await new Promise((r) => setImmediate(r)); }
-      expect(error && error.message).toMatch(/^The database could not be opened in 5 attempts/);
+      expect(error && error.message).toMatch(/^The configured database \(postgres\) cannot be opened: .*ECONNREFUSED/);
     } finally { jest.useRealTimers(); }
   }, 60000);
 
